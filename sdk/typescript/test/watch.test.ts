@@ -302,3 +302,84 @@ it("ignores a callback that settles after the caller stopped the watch", async (
   expect(watch.onError).not.toHaveBeenCalled();
   expect(watch.connections).toHaveLength(1);
 });
+
+it("resumes from the received cursor even if a callback tries to replace it", async () => {
+  const fake = sockets();
+  const client = new CanaveralClient({ baseUrl: "https://example.test/api/v1", socket: fake.factory });
+  const seen: unknown[] = [];
+  const stop = client.watchResources({
+    scope: "installation", cursor: "first", relist: async () => "relisted",
+    onChange(message) {
+      seen.push(message);
+      expect(Object.isFrozen(message)).toBe(true);
+      expect(Object.isFrozen((message as { resource?: object }).resource)).toBe(true);
+      // A callback that writes to the frame cannot move the resume point, before or after it settles.
+      expect(() => { (message as { cursor: string }).cursor = "skipped-ahead"; }).toThrow(TypeError);
+      return Promise.resolve().then(() => {
+        expect(() => { (message as { cursor: string }).cursor = "skipped-later"; }).toThrow(TypeError);
+      });
+    },
+  });
+  const first = fake.connections[0]!;
+  first.socket.open();
+  first.socket.message({
+    version: 1, type: "upsert", cursor: "upsert-1", subject: { kind: "node", id: node.id },
+    resourceVersion: node.version, resource: node,
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(seen).toHaveLength(1);
+  first.socket.close(1006);
+  await vi.advanceTimersByTimeAsync(250);
+  expect(fake.connections[1]!.url.searchParams.get("cursor")).toBe("upsert-1");
+  stop();
+});
+
+it("reports a callback that never settles without advancing or recovering", async () => {
+  const fake = sockets();
+  const client = new CanaveralClient({ baseUrl: "https://example.test/api/v1", socket: fake.factory });
+  const onStall = vi.fn();
+  const relist = vi.fn(async () => "relisted");
+  const stop = client.watchResources({
+    scope: "installation", cursor: "first", relist, onStall, stallAfterMs: 5_000,
+    onChange: () => new Promise<void>(() => {}),
+  });
+  const first = fake.connections[0]!;
+  first.socket.open();
+  first.socket.message({
+    version: 1, type: "upsert", cursor: "stuck", subject: { kind: "node", id: node.id },
+    resourceVersion: node.version, resource: node,
+  });
+  await vi.advanceTimersByTimeAsync(4_999);
+  expect(onStall).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(onStall).toHaveBeenCalledExactlyOnceWith({ callback: "onChange", cursor: "stuck", elapsedMs: 5_000 });
+  // The stalled callback still holds recovery: the closed stream does not reconnect.
+  first.socket.close(1006);
+  await vi.advanceTimersByTimeAsync(120_000);
+  expect(fake.connections).toHaveLength(1);
+  expect(relist).not.toHaveBeenCalled();
+  expect(onStall).toHaveBeenCalledTimes(1);
+  stop();
+});
+
+it("reports a stalled relist and stops reporting once the watch stops", async () => {
+  const fake = sockets();
+  const client = new CanaveralClient({ baseUrl: "https://example.test/api/v1", socket: fake.factory });
+  const onStall = vi.fn();
+  const watch = () => client.watchResources({
+    scope: "installation", relist: () => new Promise<string>(() => {}), onChange: vi.fn(), onStall,
+  });
+  const stop = watch();
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(onStall).toHaveBeenCalledExactlyOnceWith({ callback: "relist", cursor: null, elapsedMs: 30_000 });
+  expect(fake.connections).toHaveLength(0);
+  stop();
+  const stopEarly = watch();
+  await vi.advanceTimersByTimeAsync(29_999);
+  stopEarly();
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(onStall).toHaveBeenCalledTimes(1);
+  expect(() => client.watchResources({
+    scope: "installation", cursor: "x", relist: vi.fn(), onChange: vi.fn(), stallAfterMs: 0,
+  })).toThrow(/stallAfterMs/);
+});

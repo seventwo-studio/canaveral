@@ -11,7 +11,14 @@
  * - Memory is bounded: a connection queues at most `maxPendingFrames` frames while a
  *   callback is pending; on overflow the SDK closes it and resumes from the cursor.
  *
- * The cursor advances only when a callback for that frame completes.
+ * The cursor advances only when a callback for that frame completes, and only to the cursor
+ * the SDK received in that frame: it is captured before the callback runs, and callbacks get
+ * a frozen copy of the frame, so nothing a callback does can change where the next
+ * connection resumes.
+ *
+ * A callback that never settles stalls the stream and its recovery. That is deliberate:
+ * skipping or overtaking it would break serialization. `onStall` reports such a callback
+ * without advancing the cursor or starting recovery.
  */
 import { retryDelay } from "./backoff.js";
 import { ApiError } from "./client.js";
@@ -40,9 +47,10 @@ export type WatchOptions = WatchScope & {
   relist(signal: AbortSignal): Promise<string | null>;
   /**
    * Apply one change. Frames are delivered one at a time: a returned promise holds later
-   * frames until it settles. The cursor advances only after the callback completes.
+   * frames, and any recovery, until it settles. The message is a frozen copy; the cursor
+   * advances to the received frame's cursor only after the callback completes.
    */
-  onChange(message: Schemas["WatchUpsert"] | Schemas["WatchDelete"]): void | PromiseLike<void>;
+  onChange(message: Readonly<Schemas["WatchUpsert"] | Schemas["WatchDelete"]>): void | PromiseLike<void>;
   onState?(state: WatchState): void;
   onCheckpoint?(cursor: string): void | PromiseLike<void>;
   /**
@@ -55,12 +63,41 @@ export type WatchOptions = WatchScope & {
    * the SDK closes the stream and resumes from the last completed frame.
    */
   maxPendingFrames?: number;
+  /**
+   * Diagnostic for a callback (`onChange`, `onCheckpoint` or `relist`) that has not settled
+   * after `stallAfterMs`. It is reported once per callback and changes nothing: the stream
+   * keeps waiting, the cursor stays where it was and recovery does not start.
+   */
+  onStall?(stall: WatchStall): void;
+  /** Milliseconds before `onStall` reports a pending callback (default 30,000). */
+  stallAfterMs?: number;
 };
+
+export interface WatchStall {
+  callback: "onChange" | "onCheckpoint" | "relist";
+  /** The cursor of the frame being applied, or the cursor the relist resumes from. */
+  cursor: string | null;
+  /** How long the callback has been pending. */
+  elapsedMs: number;
+}
 
 type Frame = Schemas["WatchUpsert"] | Schemas["WatchDelete"] | Schemas["WatchCheckpoint"];
 
 /** Frames one connection may hold while a callback is pending before the SDK closes and resumes it. */
 const defaultMaxPendingFrames = 1024;
+const defaultStallAfterMs = 30_000;
+
+/** A deep-frozen copy, so a callback cannot change the frame the SDK resumes from. */
+function frozenCopy<T>(value: T): T {
+  const copy = structuredClone(value);
+  const freeze = (item: unknown) => {
+    if (item === null || typeof item !== "object" || Object.isFrozen(item)) return;
+    Object.freeze(item);
+    for (const child of Object.values(item)) freeze(child);
+  };
+  freeze(copy);
+  return copy;
+}
 
 /** One socket and the frames it delivered that no callback has started yet. */
 interface Connection {
@@ -77,6 +114,8 @@ export function startWatch(
 ): () => void {
   const maxPending = options.maxPendingFrames ?? defaultMaxPendingFrames;
   if (!Number.isSafeInteger(maxPending) || maxPending < 1) throw new TypeError("Expected a positive maxPendingFrames.");
+  const stallAfter = options.stallAfterMs ?? defaultStallAfterMs;
+  if (!Number.isFinite(stallAfter) || stallAfter <= 0) throw new TypeError("Expected a positive stallAfterMs.");
   let connection: Connection | undefined;
   let generation = 0;
   // The settled form of the one callback that may be running. Recovery awaits it.
@@ -96,9 +135,31 @@ export function startWatch(
     conn.frames.length = 0;
     conn.socket.close();
   }
+  const stallTimers = new Set<ReturnType<typeof setTimeout>>();
+  /** Report a callback still pending after `stallAfterMs`; returns the function that settles it. */
+  function watchStall(callback: WatchStall["callback"], at: string | null): () => void {
+    if (!options.onStall) return () => {};
+    const started = Date.now();
+    const stall = setTimeout(() => {
+      stallTimers.delete(stall);
+      if (stopped()) return;
+      try {
+        options.onStall?.({ callback, cursor: at, elapsedMs: Date.now() - started });
+      } catch {
+        // A diagnostic must not change the stream.
+      }
+    }, stallAfter);
+    stallTimers.add(stall);
+    return () => {
+      clearTimeout(stall);
+      stallTimers.delete(stall);
+    };
+  }
   const destroy = () => {
     controller.abort();
     clearTimeout(timer);
+    for (const stall of stallTimers) clearTimeout(stall);
+    stallTimers.clear();
     if (connection) release(connection);
   };
   const terminate = (value: "signed-out" | "access-lost" | "incompatible") => {
@@ -119,23 +180,27 @@ export function startWatch(
     while (!inFlight && !stopped() && connection?.open && connection.frames.length) {
       const conn = connection;
       const frame = conn.frames.shift()!;
+      // The cursor this frame carries, captured before any callback can see the frame.
+      const received = frame.cursor;
       let result: void | PromiseLike<void>;
       try {
-        result = frame.type === "checkpoint" ? options.onCheckpoint?.(frame.cursor) : options.onChange(frame);
+        result = frame.type === "checkpoint" ? options.onCheckpoint?.(received) : options.onChange(frozenCopy(frame));
       } catch (error) {
         failed(conn, error);
         return;
       }
       if (result && typeof result.then === "function") {
+        const settle = watchStall(frame.type === "checkpoint" ? "onCheckpoint" : "onChange", received);
         inFlight = Promise.resolve(result).then(() => undefined, (error: unknown) => ({ error })).then(failure => {
+          settle();
           inFlight = undefined;
           if (failure) failed(conn, failure.error);
-          else completed(conn, frame);
+          else completed(conn, received);
           pump();
         });
         return;
       }
-      completed(conn, frame);
+      completed(conn, received);
     }
   }
 
@@ -143,10 +208,10 @@ export function startWatch(
    * A callback finished applying a frame. Recovery waits for in-flight callbacks, so this
    * connection is still the latest one even if its socket closed meanwhile.
    */
-  function completed(conn: Connection, frame: Frame) {
+  function completed(conn: Connection, received: string) {
     if (stopped() || conn.generation !== generation) return;
     if (conn.open) failures = 0;
-    cursor = frame.cursor;
+    cursor = received;
   }
 
   /** A callback threw or rejected, possibly after its socket closed: report it and relist. */
@@ -165,6 +230,7 @@ export function startWatch(
     if (stopped()) return;
     if (needsRelist) {
       state("relisting");
+      const settle = watchStall("relist", cursor);
       try {
         cursor = await options.relist(controller.signal);
         needsRelist = false;
@@ -174,6 +240,8 @@ export function startWatch(
         else if (error instanceof ApiError && [403, 404].includes(error.status)) terminate("access-lost");
         else later();
         return;
+      } finally {
+        settle();
       }
     }
     if (stopped()) return;
