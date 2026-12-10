@@ -839,6 +839,7 @@ errors! {
     CapabilitySshHostKeyChanged => ("ssh_host_key_changed", 502, "SSH host key changed"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
+    VoterRequired => ("voter_required", 503, "Send the request to a control voter"),
 }
 
 /// Safe RFC 9457 body. Adapters return the same representation for all 404s.

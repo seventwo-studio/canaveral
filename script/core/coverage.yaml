@@ -1,5 +1,136 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
+  # Lab harness tests drive script/lab/lab against a stubbed limactl. They
+  # prove the harness checks and the commands it dispatches, not Lima or a guest.
+  - capabilities:
+      - feature:lab_cli_arguments
+      - feature:lab_instance_ownership
+      - feature:lab_home_isolation
+      - feature:lab_home_ancestry
+      - feature:lab_user_v2_network_layout
+      - feature:lab_pending_journal_integrity
+      - feature:lab_provision_input
+      - feature:lab_effective_configuration
+      - feature:lab_create_provenance
+      - feature:lab_instance_lifecycle
+      - feature:lab_disk_headroom
+      - feature:lab_boot_recovery
+      - feature:lab_interrupted_create
+      - feature:lab_source_snapshot
+      - feature:lab_guest_command
+      - feature:lab_native_ref_prerequisites
+      - feature:lab_apple_signing_preflight
+      - feature:lab_apple_ref_prerequisites
+      - feature:lab_apple_guest_readiness
+      - feature:lab_apple_relay_modes
+      - feature:lab_macos_disk_budget
+      - feature:lab_macos_disk_guard
+      - feature:lab_macos_restore_fetch
+      - feature:lab_macos_split_budget
+      - feature:lab_macos_split_disk_guard
+      - feature:lab_macos_host_capacity
+      - feature:lab_macos_slot_root_inventory
+      - feature:lab_apple_lifecycle_evidence
+      - feature:lab_linux_cluster_profile
+      - feature:lab_linux_cluster_guest_provisioning
+      - feature:lab_linux_loopback_forward
+      - feature:lab_linux_cluster_recipe
+      - feature:lab_networks_native_stubbed_dispatch
+      - feature:lab_mesh_native_stubbed_dispatch
+      - feature:lab_executor_native_stubbed_dispatch
+      - feature:lab_project_probe_stubbed_dispatch
+      - feature:lab_http_capture_stubbed_evidence
+    checks:
+      - job: core/lab-linux
+        tests:
+          - "lab::help and invalid arguments never invoke Lima"
+          - "lab::instance operations reject unsafe names and unowned or edited guests"
+          - "lab::lab home is created private and refused when Lima would merge other configuration"
+          - "lab::lab home ancestry is refused when another account could replace it"
+          - "lab::the user-v2 network is pinned to the verified Lima layout before Lima runs"
+          - "lab::matching network configuration must still be private and single-link"
+          - "lab::clean refuses pending records that are symlinked, shared or malformed"
+          - "lab::boot refuses an effective Lima configuration outside the template"
+          - "lab::create stamps ownership only after its own create succeeded"
+          - "lab::creation bounds capacity and subsequent lifecycle operations use the owned instance"
+          - "lab::disk headroom counts every lab disk at its maximum size"
+          - "lab::failed or interrupted boots stop the guest and leave a listed recoverable state"
+          - "lab::interrupted create leaves a pending record that clean resolves without adopting foreign instances"
+          - "lab::sync archives source edits without Git metadata or ignored build products"
+          - "lab::run preserves arguments, stdout, stderr and the guest exit status"
+          - "lab::native suites refuse a ref that lacks their files before syncing"
+          - "lab::Apple rehearsal requires caller-provided signing before host operations"
+          - "lab::Apple rehearsal refuses a ref without the VM driver types before building"
+          - "lab::Apple readiness requires root mount followed by guest userspace"
+          - "lab::Apple rehearsal validates relay modes before signing"
+          - "lab::macOS rehearsal budgets the restore, guest disk and free-space floor"
+          - "lab::macOS disk guard refuses low or unreadable space and records samples"
+          - "lab::macOS restore fetch requires caller-provided signing before host operations"
+          - "lab::macOS split budget reserves the internal IPSW copy and the external floor"
+          - "lab::macOS split disk guard checks both volumes even when the internal check fails"
+          - "lab::macOS host budget reserves each guest and enforces the load bound"
+          - "lab::macOS slot provisioning keeps the full supplied root inventory"
+          - "lab::Apple evidence keeps only helper lifecycle events for the requested PID"
+          - "lab::cluster profile sizes three guests and reserves host resources"
+          - "lab::cluster provisioning supplies network tools and persists IPv4 forwarding"
+          - "lab::HTTP forwarding uses only an owned guest and one foreground loopback tunnel"
+          - "lab::cluster recipe is read-only and runtime installation is sent only to an owned guest"
+          - "lab::networks-native dispatches the packet fixture command to a pinned guest snapshot"
+          - "lab::mesh-native dispatches the mesh wire job commands to a pinned guest snapshot"
+          - "lab::executor-native dispatches the enrolled host fixture command with guest scratch space"
+          - "lab::project probe validates arguments before Lima and runs only in an owned guest"
+          - "lab::HTTP capture requires DNS, GET and 200 and never overwrites evidence"
+      - job: core/lab-macos
+        tests:
+          - "lab::help and invalid arguments never invoke Lima"
+          - "lab::instance operations reject unsafe names and unowned or edited guests"
+          - "lab::lab home is created private and refused when Lima would merge other configuration"
+          - "lab::lab home ancestry is refused when another account could replace it"
+          - "lab::the user-v2 network is pinned to the verified Lima layout before Lima runs"
+          - "lab::matching network configuration must still be private and single-link"
+          - "lab::clean refuses pending records that are symlinked, shared or malformed"
+          - "lab::boot refuses an effective Lima configuration outside the template"
+          - "lab::create stamps ownership only after its own create succeeded"
+          - "lab::creation bounds capacity and subsequent lifecycle operations use the owned instance"
+          - "lab::disk headroom counts every lab disk at its maximum size"
+          - "lab::failed or interrupted boots stop the guest and leave a listed recoverable state"
+          - "lab::interrupted create leaves a pending record that clean resolves without adopting foreign instances"
+          - "lab::sync archives source edits without Git metadata or ignored build products"
+          - "lab::run preserves arguments, stdout, stderr and the guest exit status"
+          - "lab::native suites refuse a ref that lacks their files before syncing"
+          - "lab::Apple rehearsal requires caller-provided signing before host operations"
+          - "lab::Apple rehearsal refuses a ref without the VM driver types before building"
+          - "lab::Apple readiness requires root mount followed by guest userspace"
+          - "lab::Apple rehearsal validates relay modes before signing"
+          - "lab::macOS rehearsal budgets the restore, guest disk and free-space floor"
+          - "lab::macOS disk guard refuses low or unreadable space and records samples"
+          - "lab::macOS restore fetch requires caller-provided signing before host operations"
+          - "lab::macOS split budget reserves the internal IPSW copy and the external floor"
+          - "lab::macOS split disk guard checks both volumes even when the internal check fails"
+          - "lab::macOS host budget reserves each guest and enforces the load bound"
+          - "lab::macOS slot provisioning keeps the full supplied root inventory"
+          - "lab::Apple evidence keeps only helper lifecycle events for the requested PID"
+          - "lab::cluster profile sizes three guests and reserves host resources"
+          - "lab::cluster provisioning supplies network tools and persists IPv4 forwarding"
+          - "lab::HTTP forwarding uses only an owned guest and one foreground loopback tunnel"
+          - "lab::cluster recipe is read-only and runtime installation is sent only to an owned guest"
+          - "lab::networks-native dispatches the packet fixture command to a pinned guest snapshot"
+          - "lab::mesh-native dispatches the mesh wire job commands to a pinned guest snapshot"
+          - "lab::executor-native dispatches the enrolled host fixture command with guest scratch space"
+          - "lab::project probe validates arguments before Lima and runs only in an owned guest"
+          - "lab::HTTP capture requires DNS, GET and 200 and never overwrites evidence"
+  - capabilities:
+      - feature:lab_macos_restore_clone
+    checks:
+      - job: core/lab-macos
+        tests:
+          - "lab::macOS restore staging clones on one volume and refuses to replace a destination"
+  - capabilities:
+      - feature:lab_macos_restore_refused_off_macos
+    checks:
+      - job: core/lab-linux
+        tests:
+          - "lab::macOS restore rehearsal is refused off macOS before host operations"
   - capabilities:
       - api:getInstallation
       - api:editInstallation
@@ -652,12 +783,341 @@ coverage:
         tests:
           - canaverald::api::tests::saturated_setup_pool_cannot_starve_sign_in_or_spend_account_budget
   - capabilities:
+      - trait:Clock.now
+      - trait:Clock.sleep
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::elect_forward_and_restart_three
+          - canaveral_store::replication::tests::five_nodes_recover_from_one_way_cut_and_lost_reply
+  - capabilities:
+      - trait:Transport.identity
+      - trait:Transport.open
+      - trait:Transport.accept
+      - trait:SendFrames.send
+      - trait:ReceiveFrames.receive
+      - trait:ReceiveFrames.receive_frame
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::tls_processes::three_tls_processes_fail_over_and_restore_wiped_member
+          - canaveral_store::replication::memory::tests::directional_faults_are_ordered_and_seeded
+  - capabilities:
+      - trait:ConsensusGate.check
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::authenticated_leader_is_gated_and_failed_preflight_cannot_change_vote
+          - canaveral_store::replication::tests::local_campaign_can_defer_bootstrap
+  - capabilities:
+      - trait:ConsensusGate.requires_durable_admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::session::pending_requests_are_bounded_and_cancel_releases_capacity
+  - capabilities:
+      - trait:ConsensusGate.authorize
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::durable_gate_records_self_vote_and_holds_through_apply
+          - canaveral_store::replication::tests::suffix_deferral_stalls_quorum_until_released
+  - capabilities:
+      - trait:ConsensusGate.persisted
+      - gate-change:Vote
+      - gate-change:Append
+      - gate-change:AppendAcknowledgement
+      - gate-change:Truncate
+      - gate-change:Purge
+      - gate-change:Snapshot
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::every_durable_gate_change_is_observed_once_after_commit
+  - capabilities:
+      - membership-op:view
+      - membership-op:add_learner
+      - membership-op:transition
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::elect_forward_and_restart_three
+          - canaveral_store::replication::tests::resume_joint_configuration_after_leader_restart
+          - canaveral_store::replication::tests::rejects_lagging_promotion_and_serializes_leader_removal
+          - canaveral_store::replication::tests::interrupted_transition_resumes_on_the_old_leader
+  - capabilities:
+      - membership-error:Unavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::disjoint_transition_resumes_after_an_interruption_at_each_step
+  - capabilities:
+      - membership-error:Interrupted
+      - feature:replication-transition-resume
+      - feature:replication-pending-transition-report
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::interrupted_transition_resumes_on_the_old_leader
+          - canaveral_store::replication::tests::interrupted_transition_resumes_after_a_leader_change
+          - canaveral_store::replication::tests::interrupted_leader_removal_resumes_and_service_returns
+          - canaveral_store::replication::tests::disjoint_transition_resumes_after_an_interruption_at_each_step
+          - canaveral_store::replication::tests::disjoint_transition_resumes_after_a_leader_change
+          - canaveral_store::replication::tests::resume_joint_configuration_after_leader_restart
+          - canaveral_store::replication::tests::manual_retry_finishes_a_disjoint_transition_after_the_leader_stops_before_followers_learn_the_joint_commit
+          - canaveral_store::replication::tests::a_failed_joint_append_reports_a_committed_joint_configuration
+          - canaveral_store::replication::tests::a_joint_append_whose_reply_outlasts_the_deadline_reports_interrupted
+  - capabilities:
+      - feature:replication-final-waits-for-target-voters
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::final_configuration_waits_for_a_joining_voter_that_missed_the_joint_entry
+          - canaveral_store::replication::tests::final_configuration_waits_for_a_continuing_voter_that_missed_the_joint_entry
+          - canaveral_store::replication::tests::without_the_confirmation_a_continuing_voter_can_deadlock_the_target
+          - canaveral_store::replication::tests::a_new_leader_confirms_every_joining_voter_before_the_final_configuration
+          - canaveral_store::replication::tests::interrupted_transition_resumes_after_a_leader_change
+  - capabilities:
+      - feature:replication-transition-retarget
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::an_operator_retargets_a_joint_configuration_without_a_stranded_voter
+          - canaveral_store::replication::tests::a_retarget_keeps_every_member_that_stored_the_joint_entry_able_to_follow
+  - capabilities:
+      - feature:replication-vouching
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::a_replaced_voter_that_returns_admits_the_new_leader_through_a_voter_it_lists
+          - canaveral_store::replication::tests::without_vouching_a_replaced_voter_that_returns_can_block_every_leader
+          - canaveral_store::replication::tests::only_a_listed_voter_vouches_and_only_for_voters
+  - capabilities:
+      - feature:replication-vouching-committed-only
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::an_abandoned_promotion_never_vouches_for_its_voter
+          - canaveral_store::replication::tests::only_a_listed_voter_vouches_and_only_for_voters
+  - capabilities:
+      - feature:replication-membership-liveness
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::liveness::membership_transitions_stay_live_under_random_faults
+  - capabilities:
+      - feature:replication-leader-finishes-transition
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::leader_finishes_an_interrupted_transition_by_itself
+          - canaveral_store::replication::tests::disjoint_transition_finishes_when_the_leader_stops_before_followers_learn_the_joint_commit
+  - capabilities:
+      - feature:replication-joint-raft-eligibility
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::disjoint_transition_finishes_when_the_leader_stops_before_followers_learn_the_joint_commit
+          - canaveral_store::replication::tests::manual_retry_finishes_a_disjoint_transition_after_the_leader_stops_before_followers_learn_the_joint_commit
+          - canaveral_store::replication::tests::restarted_leader_removed_by_its_uncommitted_final_configuration_commits_it
+          - canaveral_store::replication::tests::joint_leader_replicates_to_a_voter_whose_uncommitted_final_configuration_removes_the_leader
+          - canaveral_store::replication::tests::a_member_that_missed_the_joint_entry_votes_for_the_next_leader
+  - capabilities:
+      - feature:replication-membership-view-for-members
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::learner_transport_admits_only_its_own_proposals
+          - canaveral_store::replication::tests::disjoint_transition_resumes_after_an_interruption_at_each_step
+  - capabilities:
+      - membership-error:StaleRevision
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::elect_forward_and_restart_three
+  - capabilities:
+      - membership-error:InProgress
+      - membership-error:LearnerBehind
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::rejects_lagging_promotion_and_serializes_leader_removal
+          - canaveral_store::replication::tests::disjoint_transition_resumes_after_an_interruption_at_each_step
+          - canaveral_store::replication::tests::final_configuration_waits_for_a_joining_voter_that_missed_the_joint_entry
+  - capabilities:
+      - membership-error:InvalidConfiguration
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::frame_and_membership_identity_are_checked_before_dispatch
+  - capabilities:
+      - replication-limit:MAX_IN_FLIGHT
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::session::pending_requests_are_bounded_and_cancel_releases_capacity
+  - capabilities:
+      - replication-limit:MAX_FRAME_BYTES
+      - replication-limit:MAX_APPEND_BYTES
+      - replication-limit:MAX_APPEND_ENTRIES
+      - replication-limit:MAX_PEERS
+      - replication-limit:MAX_COMMAND_BYTES
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::replication_bounds_frames_appends_commands_and_peers
+  - capabilities:
+      - feature:authenticated-replication
+      - feature:replication-peer-fencing
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::frame_and_membership_identity_are_checked_before_dispatch
+          - canaveral_store::replication::tests::stale_voter_cannot_elect_with_a_wiped_incarnation
+          - canaveral_store::replication::tests::tls_processes::three_tls_processes_fail_over_and_restore_wiped_member
+  - capabilities:
+      - feature:replication-peer-command-binding
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::admission::tests::every_forwarded_mutation_has_a_rule_and_its_denials
+          - canaveral_store::replication::admission::tests::only_a_voter_relays_a_non_member_report
+          - canaveral_store::replication::tests::peer_cannot_propose_node_authority_for_another_node
+          - canaveral_store::replication::tests::forwarded_control_authority_needs_a_committed_voter
+          - canaveral_store::replication::tests::learner_refuses_what_needs_a_voter_before_forwarding
+          - canaveral_store::replication::tests::local_entries_keep_the_bare_command_encoding
+  - capabilities:
+      - feature:learner-authority
+      - feature:learner-heartbeat-pacing
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::learner_transport_admits_only_its_own_proposals
+          - canaveral_store::replication::tests::joint_leader_in_only_one_set_cannot_serve_clients
+          - canaveral_store::replication::tests::idle_learner_receives_only_paced_heartbeats
+          - canaveral_store::replication::tests::learner_has_own_node_operations
+          - canaveral_store::replication::tests::replicated_start_checks_provisioning
+          - canaveral_store::replication::tests::readme_classifies_every_store_entry_point
+  - capabilities:
+      - error:voter_required
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::learner_refuses_what_needs_a_voter_before_forwarding
+  - capabilities:
+      - feature:replicated-clock-ticks-closed
+      - feature:replicated-inherited-tick-refused
+      - feature:replicated-command-time-ignored
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::replicated_clock_ticks_stay_closed_until_term_evidence_exists
+  - capabilities:
+      - feature:replicated-ephemeral-admission
+      - feature:replicated-ephemeral-invariants
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::admission::tests::every_forwarded_mutation_has_a_rule_and_its_denials
+          - canaveral_store::replication::admission::tests::relative_lifetime_takes_the_rule_of_the_wrapped_mutation
+          - canaveral_store::replication::tests::replicated_clock_ticks_stay_closed_until_term_evidence_exists
+  - capabilities:
+      - feature:replication-certificate-lifetime
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::tls_processes::open_channel_closes_when_a_certificate_expires
+          - canaveral_store::replication::tests::tls_processes::frames_in_flight_end_when_a_certificate_expires
+  - capabilities:
+      - feature:replication-trust-replacement
+      - feature:replication-handshake-isolation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::tls_processes::trust_bundle_replacement_disconnects_removed_authority
+          - canaveral_store::replication::tests::tls_processes::stalled_tls_handshake_leaves_capacity_for_a_valid_peer
+  - capabilities:
+      - feature:replication-failover
+      - feature:replication-seeded-faults
+      - feature:replication-receipt-replay
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::five_nodes_recover_from_one_way_cut_and_lost_reply
+          - canaveral_store::replication::tests::tls_processes::three_tls_processes_fail_over_and_restore_wiped_member
+  - capabilities:
+      - feature:replication-forwarded-reads-and-writes
+      - feature:replication-read-index
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::elect_forward_and_restart_three
+          - canaveral_store::replication::tests::five_nodes_recover_from_one_way_cut_and_lost_reply
+          - canaveral_store::replication::tests::replication_has_no_clock_lease_authority
+  - capabilities:
+      - feature:replication-session-recovery
+      - feature:replication-snapshot-transfer
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::lagging_member_restarts_cut_snapshot_stream
+          - canaveral_store::replication::tests::slow_snapshot_install_keeps_channel_live_and_rechecks_removed_peer
+          - canaveral_store::replication::tests::reopen_cleans_only_reserved_snapshot_receive_files
+  - capabilities:
+      - feature:replication-joint-membership
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::resume_joint_configuration_after_leader_restart
+          - canaveral_store::replication::tests::rejects_lagging_promotion_and_serializes_leader_removal
+  - capabilities:
+      - feature:replication-gate-repeated-replies
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::durable_hold_defers_duplicate_vote
+          - canaveral_store::replication::tests::durable_hold_defers_already_covered_snapshot_at_finish
+  - capabilities:
+      - feature:replication-gate-deferral
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::suffix_deferral_keeps_matching_prefix_and_other_quorum_progressing
+          - canaveral_store::replication::tests::suffix_deferral_stalls_quorum_until_released
+          - canaveral_store::replication::session::suffix_backoff_survives_calls_and_caps
+  - capabilities:
+      - feature:replication-local-durable-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::local_durable_hold_refuses_before_append_and_allows_other_writes
+  - capabilities:
+      - feature:replication-gate-disagreement
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::inconsistent_gate_fails_closed_and_recovers_on_restart
+  - capabilities:
+      - feature:replication-higher-vote-propagation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::raft_applies_higher_vote_from_rejected_append
+  - capabilities:
+      - feature:replication-durable-batching-and-replay
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::concurrent_writes_share_one_full_log_commit
+          - canaveral_store::replication::tests::durable_log_replays_after_state_machine_checkpoint_loss
+  - capabilities:
       - feature:coverage-registry
     checks:
       - job: validate
         tests:
           - coverage-checker::missing derived capability fails
           - coverage-checker::snapshot receiver and compaction limits are derived from Rust
+          - coverage-checker::replication traits, limits, membership and gate changes are derived from Rust
           - coverage-checker::missing or ignored test fails
           - coverage-checker::nonexistent hosted job fails
           - coverage-checker::job missing from ci-required fails
@@ -3661,6 +4121,7 @@ coverage:
         tests:
           - http::ephemeral_api_refuses_new_work_without_a_clock_driver
           - canaveral_store::tests::clock_proposals_are_local_to_standalone_until_term_provenance_exists
+          - canaveral_store::replication::tests::replicated_clock_ticks_stay_closed_until_term_evidence_exists
 
   # Lease keys and the API-to-agent path
   - capabilities:

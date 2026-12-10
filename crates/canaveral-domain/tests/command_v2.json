@@ -167,6 +167,7 @@
     {"version":"1","outcome":{"kind":"rejected","value":"io"}},
     {"version":"1","outcome":{"kind":"rejected","value":"ssh_host_key_changed"}},
     {"version":"1","outcome":{"kind":"rejected","value":"internal"}},
-    {"version":"1","outcome":{"kind":"rejected","value":"unavailable"}}
+    {"version":"1","outcome":{"kind":"rejected","value":"unavailable"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"voter_required"}}
   ]
 }

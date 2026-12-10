@@ -254,6 +254,14 @@
     "core/vm-firecracker": [
       "vm"
     ],
+    "core/lab-linux": [
+      "lab",
+      "foundation"
+    ],
+    "core/lab-macos": [
+      "lab",
+      "foundation"
+    ],
     "core/lease-proofs": [
       "lease-model"
     ],
@@ -316,11 +324,7 @@
       "browser"
     ]
   },
-  "optionalJobs": {
-    "core/lab": [
-      "lab"
-    ]
-  },
+  "optionalJobs": {},
   "sharedInputs": [
     ".github/workflows/browser-image.yaml",
     ".github/workflows/coordination-shard.yaml",
@@ -375,6 +379,9 @@
     "crates/canaveral-domain/tests/fixtures/control-ca-1.b64",
     "crates/canaveral-domain/tests/fixtures/control-ca-2.b64",
     "crates/canaveral-supervisor/tests/supervision/goldens/heartbeat.json",
+    "crates/canaveral-vm/Cargo.toml",
+    "crates/canaveral-vm/src/apple.rs",
+    "crates/canaveral-vm/src/lib.rs",
     "crates/canaveral-vm/tests/apple-control-transitions.json",
     "crates/canaveral-vm/tests/apple-protocol-v1.json",
     "crates/guest-agent/worker.test.ts",
@@ -582,6 +589,12 @@
         "mesh"
       ],
       "reason": "Runs the local arrays probe (ip netns exec ... ping) and command (ip netns exec ... timeout ... tcpdump). Its one Cargo command is read and is on canaveral-mesh."
+    },
+    "script/lab/lab.test.mjs": {
+      "areas": [
+        "lab"
+      ],
+      "reason": "Runs script/lab/lab and its helpers (apple, apple-host, apple-disk, provision.sh, container-runtime.sh) by computed paths, with a stubbed limactl and fixture tools built in temporary directories. Its literal Cargo commands are guest recipes it expects the lab to send to stubbed Lima guests; it starts no Cargo command on the runner."
     }
   }
 }

@@ -296,6 +296,7 @@ impl Server {
                         snapshot_size_bytes: None,
                         snapshot_install_limit_bytes: 0,
                         snapshot_approaching_limit: false,
+                        pending_transition: None,
                     })
                 })
             },
