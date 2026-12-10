@@ -362,6 +362,7 @@ dependencies = [
  "sha2",
  "subtle",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]

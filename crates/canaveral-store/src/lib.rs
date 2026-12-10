@@ -160,11 +160,28 @@ pub enum OpenError {
     BootstrapPending,
     ForeignDatabase,
     CorruptDatabase,
-    ForeignNode { expected: Uuid, found: Uuid },
-    ForeignInstallation { expected: Uuid, found: Uuid },
-    ForeignEpoch { expected: u64, found: u64 },
-    NewerSchema { found: u32, supported: u32 },
-    UnsupportedRaftFormat { found: u32, supported: u32 },
+    ForeignNode {
+        expected: Uuid,
+        found: Uuid,
+    },
+    ForeignInstallation {
+        expected: Uuid,
+        found: Uuid,
+    },
+    ForeignEpoch {
+        expected: u64,
+        found: u64,
+    },
+    NewerSchema {
+        found: u32,
+        supported: u32,
+    },
+    UnsupportedRaftFormat {
+        found_schema: u32,
+        expected_schema: u32,
+        found_format: u32,
+        expected_format: u32,
+    },
     InvalidSchema,
     Storage(StoreError),
     RaftStartup,
@@ -200,10 +217,15 @@ impl fmt::Display for OpenError {
                 )
             }
             Self::InvalidSchema => f.write_str("invalid Canaveral store schema"),
-            Self::UnsupportedRaftFormat { found, supported } => {
+            Self::UnsupportedRaftFormat {
+                found_schema,
+                expected_schema,
+                found_format,
+                expected_format,
+            } => {
                 write!(
                     f,
-                    "store Raft format {found} is incompatible with supported format {supported}"
+                    "store has schema {found_schema} and Raft format {found_format}, expected schema {expected_schema} and Raft format {expected_format}. Recreate the store in a fresh state directory."
                 )
             }
             Self::Storage(error) => write!(f, "could not open store: {error:?}"),
@@ -432,7 +454,7 @@ impl Store for SqliteStore {
     }
 }
 
-fn matches_identity(Command::V1(command): &Command, identity: Identity) -> bool {
+fn matches_identity(Command::V2(command): &Command, identity: Identity) -> bool {
     match (command.actor, &command.mutation) {
         (
             Actor::Internal,

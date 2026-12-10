@@ -32,6 +32,7 @@ fn samples() -> Golden {
         health: None,
         logical_cpus: 2,
         memory_bytes: 4096,
+        gpu_memory_bytes: None,
         reported_at: at,
     };
     let state = OrganisationState::Active;
@@ -66,9 +67,13 @@ fn samples() -> Golden {
             },
         ),
         (
-            Actor::Internal,
+            Actor::Node(NodeActor {
+                node_id: id,
+                incarnation: 1,
+            }),
             Mutation::ReportInventory {
                 node_id: id,
+                incarnation: 1,
                 inventory: NodeInventory {
                     disk: Some(DiskInventory {
                         total_bytes: 4096,
@@ -97,6 +102,7 @@ fn samples() -> Golden {
             Actor::Session(verifier),
             Mutation::EditNode {
                 node_id: id,
+                incarnation: 1,
                 name: name.clone(),
             },
         ),
@@ -229,10 +235,125 @@ fn samples() -> Golden {
         ),
         (Actor::Session(verifier), Mutation::SignOut),
     ];
+    let node = NodeActor {
+        node_id: id,
+        incarnation: 1,
+    };
+    let roles = NodeRoles {
+        control: true,
+        host: [HostRole::Vm].into_iter().collect(),
+    };
+    let budgets = NodeBudgets::default();
+    let ca = PublicControlCa::from_base64(include_str!("fixtures/control-ca-1.b64")).unwrap();
+    let issuer = ControlCaIssuer {
+        node_id: id,
+        ca_fingerprint: ca.fingerprint().to_owned(),
+    };
+    let public = PublicNodeIdentity {
+        certificate_fingerprint: Some("fingerprint".into()),
+        certificate_issuer: Some(issuer.clone()),
+        mesh_public_key: "public".into(),
+        endpoints: vec!["endpoint".into()],
+        revision: 1,
+    };
+    let cluster_mutations = [
+        (
+            Actor::Session(verifier),
+            Mutation::ConfigureNode {
+                node,
+                name: None,
+                roles: Some(roles.clone()),
+                budgets: Some(budgets),
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::SetNodeDefaults {
+                roles: roles.clone(),
+                budgets,
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::CreateJoinToken {
+                id,
+                verifier,
+                ttl_seconds: Some(900),
+                name: None,
+                roles: Some(roles.clone()),
+            },
+        ),
+        (Actor::Session(verifier), Mutation::RevokeJoinToken { id }),
+        (
+            Actor::Join(verifier),
+            Mutation::EnrolNode {
+                node_id: id,
+                previous_incarnation: None,
+                name: "fixture".into(),
+                inventory: inventory.clone(),
+                mesh_public_key: "public".into(),
+                endpoints: vec!["endpoint".into()],
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::ActivateNode {
+                node,
+                certificate_fingerprint: "fingerprint".into(),
+                certificate_issuer: issuer.clone(),
+                control_ca: Some(ca.clone()),
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::PublishControlCa {
+                node,
+                ca: ca.clone(),
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::RemoveNode { node, force: true },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::RotateNodeIdentity {
+                node,
+                identity: public,
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::Reserve {
+                node,
+                expected_revision: 1,
+                request: ReservationRequest {
+                    workload_id: id,
+                    bucket: Bucket::Permanent,
+                    architecture: "aarch64".into(),
+                    role: HostRole::Vm,
+                    resources: Resources {
+                        cpu_millicores: 100,
+                        ..Resources::default()
+                    },
+                    borrowed: Resources::default(),
+                },
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::Release {
+                node,
+                expected_revision: 2,
+                workload_id: id,
+            },
+        ),
+    ];
     let commands = mutations
         .into_iter()
+        .chain(cluster_mutations)
         .map(|(actor, mutation)| {
-            Command::V1(CommandV1 {
+            Command::V2(CommandV2 {
                 actor,
                 at,
                 operation: Some(Operation {
@@ -246,6 +367,21 @@ fn samples() -> Golden {
         .collect();
 
     let resources = [
+        Resource::NodeDefaults(NodeDefaults {
+            roles,
+            budgets,
+            version,
+        }),
+        Resource::JoinToken(JoinToken {
+            id,
+            name: Some("fixture".into()),
+            roles: None,
+            state: JoinTokenState::Used,
+            used_by: Some(id),
+            created_at: at,
+            expires_at,
+            version,
+        }),
         Resource::Installation(Installation {
             id,
             name: name.clone(),
@@ -253,6 +389,15 @@ fn samples() -> Golden {
             version,
         }),
         Resource::Node(Node {
+            cluster: Box::new(NodeCluster {
+                control_ca: Some(ca),
+                identity: PublicNodeIdentity {
+                    certificate_fingerprint: Some("fingerprint".into()),
+                    certificate_issuer: Some(issuer),
+                    ..PublicNodeIdentity::default()
+                },
+                ..NodeCluster::default()
+            }),
             id,
             name: name.clone(),
             created_at: at,
@@ -363,15 +508,15 @@ fn command_roundtrip() {
     );
     if std::env::var_os("CANAVERAL_UPDATE_GOLDEN").is_some() {
         std::fs::write(
-            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/command_v1.json"),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/command_v2.json"),
             &encoded,
         )
         .unwrap();
         return;
     }
-    let golden = include_str!("command_v1.json");
+    let golden = include_str!("command_v2.json");
     assert_eq!(encoded, golden);
     assert_eq!(serde_json::from_str::<Golden>(golden).unwrap(), fixture);
-    assert!(serde_json::from_str::<Command>(r#"{"version":"2","command":{}}"#).is_err());
+    assert!(serde_json::from_str::<Command>(r#"{"version":"1","command":{}}"#).is_err());
     assert!(serde_json::from_str::<Outcome>(r#"{"version":"2","outcome":{}}"#).is_err());
 }

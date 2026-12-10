@@ -25,20 +25,11 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 
 ## Disk format
 
-The SQLite application ID identifies Canaveral. The store refuses corrupt
-databases, newer schemas and unknown Raft formats. Before upgrading a
-Phase 0 schema 2 store with Raft format 2, **back up first**. The migration is
-one-way. Schema 3 keeps epoch 1 and adds snapshot storage. Schema 4 adds the
-bootstrap flag and snapshot size. A schema 2 binary refuses the upgraded
-database with `store schema 4 is newer than supported schema 2`.
-
-Schema 2 adds the `raft_format` field. Format 2 adds the first-owner setup
-state to organisation records and their persisted outcomes and changes.
-The store refuses format 1 and unversioned prototype stores because they
-may carry old domain commands and voter shapes. Voter data carries the node
-ID and an optional address list. The log and vote use Openraft's
-serialization under the exact version pin. Changing the pin requires a
-checked migration of persisted values and a bump to `raft_format`.
+The SQLite application ID identifies Canaveral. The store uses SQLite schema 6
+and Raft format 3. Stores from earlier unreleased builds are rejected at open.
+Recreate the store in a fresh state directory. New stores still initialize
+the epoch, snapshot storage, bootstrap flag and snapshot size fields added
+in schema 3 and 4.
 
 | Table | Contents |
 | --- | --- |
@@ -48,6 +39,14 @@ checked migration of persisted values and a bump to `raft_format`.
 | `snapshot_chunks` | Published logical snapshot file, split into bounded chunks |
 | `records` | Typed domain rows, including receipts, tombstones, maintenance watermark and pruning state |
 | `changes`, `change_bounds` | Retained change records, floor and latest cursor |
+
+The log and vote use Openraft's serialization under the exact version pin.
+Changing that pin requires a checked migration of the persisted values and a
+bump to `raft_format`. Schema 2 introduced that field. The foundation and
+cluster prototypes both used Raft format 2 with different persisted values.
+Raft format 3 identifies the combined format, which carries first-owner setup
+state, recorded outcomes and changes, and cluster commands and records. Voter
+data carries the node ID and an optional address list.
 
 Exact record lookups and pruning use the complete encoded key. Collection
 queries match the complete encoded scope and page over UUID bytes. Retained
