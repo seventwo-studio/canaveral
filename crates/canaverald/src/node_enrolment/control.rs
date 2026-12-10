@@ -1646,11 +1646,14 @@ mod tests {
         let (store, endpoint, stop, transport) =
             restart_test_control(store, temp.path(), &db, stop, transport, test_peers).await;
 
-        // Advance the committed clock past the 60-second token TTL.
+        // Advance the committed clock past the 60-second token TTL. Only
+        // internal clock ticks move committed time; a command's own
+        // timestamp is ignored.
+        canaveral_domain::testing::tick_to(&*store, now() + 120).await;
         issue_token(
             &store,
             operator,
-            now() + 120,
+            now(),
             &CredentialKind::Join.generate().unwrap(),
         )
         .await;
@@ -1756,11 +1759,11 @@ mod tests {
                 .unwrap();
             assert!(matches!(applied, Applied::Resource(Resource::JoinToken(_))));
         }
+        canaveral_domain::testing::tick_to(&*store, now() + 120).await;
         let Outcome::V1(applied) = store
             .propose(Command::V2(CommandV2 {
                 actor: operator,
-                // Advance the committed clock past the 60-second token TTL.
-                at: now() + 120,
+                at: now(),
                 if_match: Some(1),
                 operation: operation(b"revoke"),
                 mutation: Mutation::RevokeJoinToken { id: revoked_id },

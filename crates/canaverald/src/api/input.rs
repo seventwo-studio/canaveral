@@ -42,7 +42,7 @@ enum SetupInput {
 input!(Grant {
     id: Uuid,
     token: String,
-    expires_at: u64
+    ttl_seconds: Option<u32>
 });
 input!(OrgPut {
     name: String,
@@ -56,13 +56,13 @@ input!(OrgMemberPut {
 input!(SetupPut {
     member_id: Uuid,
     token: String,
-    expires_at: u64,
+    ttl_seconds: Option<u32>,
     note: Option<String>
 });
 input!(FirstOwnerSetupPut {
     id: Uuid,
     token: String,
-    expires_at: u64,
+    ttl_seconds: Option<u32>,
     note: Option<String>
 });
 input!(ProjectPut {
@@ -72,6 +72,24 @@ input!(ProjectPut {
 input!(ProjectMemberPut {
     organisation_member_id: Uuid,
     role: ProjectRole
+});
+input!(EphemeralRenew {
+    ttl_seconds: u32,
+    generation: u64
+});
+input!(EphemeralGeneration { generation: u64 });
+input!(EphemeralSubmit {
+    kind: EphemeralKind,
+    image: String,
+    image_source: ImageSource,
+    architecture: String,
+    workload_kind: WorkloadKind,
+    resources: Resources,
+    duration_seconds: u32,
+    access: std::collections::BTreeSet<NetworkAccess>,
+    priority: u8,
+    preemptible: bool,
+    queue_ttl_seconds: Option<u32>,
 });
 input!(KeyPut { name: String, actions: Vec<KeyAction>, token: String });
 input!(NodePatch {
@@ -102,7 +120,7 @@ impl Grant {
                 &self.token,
                 ErrorCode::InvalidRequest,
             )?,
-            expires_at: self.expires_at,
+            expires_at: 0,
         })
     }
 }
@@ -188,6 +206,13 @@ fn name(value: String) -> ApiResult<String> {
     Ok(value)
 }
 
+pub(crate) fn timed(seconds: Option<u32>, mutation: Mutation) -> Mutation {
+    Mutation::RelativeTime {
+        seconds,
+        mutation: Box::new(mutation),
+    }
+}
+
 pub(super) async fn mutation(
     endpoint: Endpoint,
     method: &Method,
@@ -206,6 +231,67 @@ pub(super) async fn mutation(
     };
     Ok(match (endpoint, method) {
         (Logout, &Method::DELETE) => Mutation::SignOut,
+        (EphemeralRequest, &Method::PUT) => {
+            let input: EphemeralSubmit = body(request).await?;
+            timed(
+                input.queue_ttl_seconds,
+                Mutation::SubmitEphemeral {
+                    project: ids.project()?,
+                    request_id: required(ids.request_id)?,
+                    spec: EphemeralSpec {
+                        kind: input.kind,
+                        image: input.image,
+                        image_source: input.image_source,
+                        architecture: input.architecture,
+                        workload_kind: input.workload_kind,
+                        resources: input.resources,
+                        duration_seconds: input.duration_seconds,
+                        access: input.access,
+                        priority: input.priority,
+                        preemptible: input.preemptible,
+                        queue_deadline: 0,
+                    },
+                },
+            )
+        }
+        (CancelEphemeral, &Method::PUT) => Mutation::CancelEphemeral {
+            project: ids.project()?,
+            request_id: required(ids.request_id)?,
+            generation: body::<EphemeralGeneration>(request).await?.generation,
+        },
+        (RenewEphemeral, &Method::PUT) => {
+            let input: EphemeralRenew = body(request).await?;
+            timed(
+                Some(input.ttl_seconds),
+                Mutation::RenewEphemeral {
+                    project: ids.project()?,
+                    request_id: required(ids.request_id)?,
+                    generation: input.generation,
+                    deadline: 0,
+                },
+            )
+        }
+        (ReleaseEphemeral, &Method::PUT) => Mutation::ReleaseEphemeral {
+            project: ids.project()?,
+            request_id: required(ids.request_id)?,
+            generation: body::<EphemeralGeneration>(request).await?.generation,
+        },
+        (OrganisationEphemeralCeiling, &Method::PUT) => Mutation::SetEphemeralCeiling {
+            organisation_id: ids.organisation()?,
+            policy: body(request).await?,
+        },
+        (OrganisationEphemeralPolicy, &Method::PUT) => Mutation::SetEphemeralPolicy {
+            scope: EphemeralScope::Organisation {
+                organisation_id: ids.organisation()?,
+            },
+            policy: body(request).await?,
+        },
+        (ProjectEphemeralPolicy, &Method::PUT) => Mutation::SetEphemeralPolicy {
+            scope: EphemeralScope::Project {
+                project: ids.project()?,
+            },
+            policy: body(request).await?,
+        },
         (RemoveNode, &Method::DELETE) => {
             let RemoveQuery { force } =
                 serde_urlencoded::from_str(request.uri().query().unwrap_or_default())
@@ -287,11 +373,16 @@ pub(super) async fn mutation(
                 first_owner_id,
                 setup,
             } = body(request).await?;
-            Mutation::CreateOrganisation {
+            let duration = setup.as_ref().map(|grant| grant.ttl_seconds);
+            let mutation = Mutation::CreateOrganisation {
                 organisation_id: ids.organisation()?,
                 name: name(value)?,
                 first_owner_id,
                 setup: setup.map(Grant::prepare).transpose()?,
+            };
+            match duration {
+                Some(seconds) => timed(seconds, mutation),
+                None => mutation,
             }
         }
         (Organisation, &Method::PATCH) => Mutation::EditOrganisation {
@@ -300,12 +391,15 @@ pub(super) async fn mutation(
         },
         (OrganisationMember, &Method::PUT) => {
             let OrgMemberPut { role, setup } = body(request).await?;
-            Mutation::CreateOrganisationMember {
-                organisation_id: ids.organisation()?,
-                member_id: required(ids.organisation_member_id)?,
-                role,
-                setup: setup.prepare()?,
-            }
+            timed(
+                setup.ttl_seconds,
+                Mutation::CreateOrganisationMember {
+                    organisation_id: ids.organisation()?,
+                    member_id: required(ids.organisation_member_id)?,
+                    role,
+                    setup: setup.prepare()?,
+                },
+            )
         }
         (OrganisationMember, &Method::PATCH) => Mutation::EditOrganisationMember {
             organisation_id: ids.organisation()?,
@@ -316,7 +410,7 @@ pub(super) async fn mutation(
             let SetupPut {
                 member_id,
                 token,
-                expires_at,
+                ttl_seconds,
                 note,
             } = body(request).await?;
             if let Some(note) = note.as_deref() {
@@ -325,36 +419,42 @@ pub(super) async fn mutation(
             let setup = Grant {
                 id: required(ids.setup_id)?,
                 token,
-                expires_at,
+                ttl_seconds,
             }
             .prepare()?;
-            Mutation::IssueSetup {
-                organisation_id: ids.organisation()?,
-                member_id,
-                setup,
-                note,
-            }
+            timed(
+                ttl_seconds,
+                Mutation::IssueSetup {
+                    organisation_id: ids.organisation()?,
+                    member_id,
+                    setup,
+                    note,
+                },
+            )
         }
         (FirstOwnerSetup, &Method::PUT) => {
             let FirstOwnerSetupPut {
                 id,
                 token,
-                expires_at,
+                ttl_seconds,
                 note,
             } = body(request).await?;
             if let Some(note) = note.as_deref() {
                 validate_setup_note(note)?;
             }
-            Mutation::IssueFirstOwnerSetup {
-                organisation_id: ids.organisation()?,
-                setup: Grant {
-                    id,
-                    token,
-                    expires_at,
-                }
-                .prepare()?,
-                note,
-            }
+            timed(
+                ttl_seconds,
+                Mutation::IssueFirstOwnerSetup {
+                    organisation_id: ids.organisation()?,
+                    setup: Grant {
+                        id,
+                        token,
+                        ttl_seconds,
+                    }
+                    .prepare()?,
+                    note,
+                },
+            )
         }
         (Project, &Method::PUT) => {
             let ProjectPut {

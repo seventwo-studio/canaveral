@@ -2,6 +2,28 @@ use super::*;
 use crate::store::MemoryTransaction;
 use std::collections::{BTreeMap, BTreeSet};
 
+thread_local! {
+    static CHECK_EPHEMERAL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Applies a command, then checks the whole ephemeral state against its
+/// invariants. Every command a test applies goes through here.
+fn apply(tx: &mut MemoryTransaction, command: Command) -> StorageResult<Outcome> {
+    let outcome = super::apply(tx, command)?;
+    if CHECK_EPHEMERAL.get() {
+        if let Err(problem) = ephemeral::check_invariants(tx) {
+            panic!("ephemeral invariant broken after {outcome:?}: {problem}");
+        }
+    }
+    Ok(outcome)
+}
+
+/// Turns the per-command invariant check off for the rest of this test, for
+/// timing tests that seed partial indexes directly.
+fn skip_ephemeral_invariants() {
+    CHECK_EPHEMERAL.set(false);
+}
+
 const AT: u64 = 10;
 const CONTROL: NodeActor = NodeActor {
     node_id: Uuid::from_u128(1),
@@ -196,6 +218,8 @@ fn command(actor: Actor, seq: u64, version: Option<u64>, mutation: Mutation) -> 
 }
 
 fn run(tx: &mut MemoryTransaction, command: CommandV2) -> Applied {
+    let at = maintenance::clock(tx).unwrap().at.max(command.at);
+    maintenance::advance(tx, at).unwrap();
     let Outcome::V1(applied) = apply(tx, Command::V2(command)).unwrap();
     applied
 }
@@ -1295,7 +1319,23 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::RedeemSetup { .. }
         | Mutation::AcceptSetup { .. }
         | Mutation::SignIn { .. }
-        | Mutation::SignOut => return None,
+        | Mutation::SignOut
+        | Mutation::RelativeTime { .. }
+        | Mutation::AdvanceClock { .. }
+        | Mutation::SetEphemeralCeiling { .. }
+        | Mutation::SetEphemeralPolicy { .. }
+        | Mutation::SubmitEphemeral { .. }
+        | Mutation::CancelEphemeral { .. }
+        | Mutation::AdmitEphemeral { .. }
+        | Mutation::ReadyEphemeral { .. }
+        | Mutation::RenewEphemeral { .. }
+        | Mutation::ReleaseEphemeral { .. }
+        | Mutation::ExpireEphemeral { .. }
+        | Mutation::NoticeEphemeralPreemption { .. }
+        | Mutation::CancelEphemeralPreemption { .. }
+        | Mutation::FinishEphemeralPreemption { .. }
+        | Mutation::FailEphemeral { .. }
+        | Mutation::DestroyEphemeral { .. } => return None,
     })
 }
 
@@ -3690,3 +3730,6 @@ fn fencing_completes_on_a_ledger_past_the_limit() {
         );
     }
 }
+
+#[path = "ephemeral_tests.rs"]
+mod ephemeral_tests;
