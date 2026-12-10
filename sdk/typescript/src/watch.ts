@@ -1,3 +1,18 @@
+/*
+ * Watch invariant
+ *
+ * - At most one callback (`onChange`, `onCheckpoint` or `relist`) runs at a time.
+ * - Recovery (a reconnect or a relist) never starts while a callback from an earlier
+ *   connection is in flight: it waits for that callback to settle and reports a rejection
+ *   even if the socket has closed meanwhile.
+ * - Nothing from an earlier connection touches the view after recovery starts: each socket
+ *   belongs to a numbered connection generation, its frames are dropped when it closes and
+ *   a callback result counts only for the latest generation.
+ * - Memory is bounded: a connection queues at most `maxPendingFrames` frames while a
+ *   callback is pending; on overflow the SDK closes it and resumes from the cursor.
+ *
+ * The cursor advances only when a callback for that frame completes.
+ */
 import { retryDelay } from "./backoff.js";
 import { ApiError } from "./client.js";
 import type { Schemas } from "./client.js";
@@ -35,32 +50,56 @@ export type WatchOptions = WatchScope & {
    * advancing the cursor past that frame, then relists before accepting another frame.
    */
   onError?(error: unknown): void;
+  /**
+   * Frames a connection may queue while a callback is pending (default 1024). On overflow
+   * the SDK closes the stream and resumes from the last completed frame.
+   */
+  maxPendingFrames?: number;
 };
 
 type Frame = Schemas["WatchUpsert"] | Schemas["WatchDelete"] | Schemas["WatchCheckpoint"];
+
+/** Frames one connection may hold while a callback is pending before the SDK closes and resumes it. */
+const defaultMaxPendingFrames = 1024;
+
+/** One socket and the frames it delivered that no callback has started yet. */
+interface Connection {
+  readonly generation: number;
+  readonly socket: WatchSocket;
+  readonly frames: Frame[];
+  open: boolean;
+}
 
 export function startWatch(
   base: URL, options: WatchOptions,
   factory: WatchFactory = (url, subprotocol) => new WebSocket(url, subprotocol),
   authorization?: string,
 ): () => void {
-  let socket: WatchSocket | undefined;
+  const maxPending = options.maxPendingFrames ?? defaultMaxPendingFrames;
+  if (!Number.isSafeInteger(maxPending) || maxPending < 1) throw new TypeError("Expected a positive maxPendingFrames.");
+  let connection: Connection | undefined;
+  let generation = 0;
+  // The settled form of the one callback that may be running. Recovery awaits it.
+  let inFlight: Promise<void> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let cursor = options.cursor ?? null;
   let failures = 0;
   let needsRelist = options.cursor === undefined;
-  // Frames wait here while a callback is pending, so the cursor never passes an unfinished one.
-  const queue: { from: WatchSocket; message: Frame }[] = [];
-  let busy = false;
   const controller = new AbortController();
   const stopped = () => controller.signal.aborted;
   const state = (value: WatchState) => options.onState?.(value);
+
+  /** Close a connection and drop the frames it queued; its in-flight callback still settles. */
+  function release(conn: Connection) {
+    if (!conn.open) return;
+    conn.open = false;
+    conn.frames.length = 0;
+    conn.socket.close();
+  }
   const destroy = () => {
     controller.abort();
     clearTimeout(timer);
-    const previous = socket;
-    socket = undefined;
-    previous?.close();
+    if (connection) release(connection);
   };
   const terminate = (value: "signed-out" | "access-lost" | "incompatible") => {
     destroy();
@@ -75,53 +114,54 @@ export function startWatch(
     timer = setTimeout(() => void connect(), delay);
   }
 
-  const isCurrent = (from: WatchSocket) => socket === from && !stopped();
-
-  function drain() {
-    while (!busy && queue.length) {
-      const { from, message } = queue.shift()!;
-      if (!isCurrent(from)) continue;
+  /** Run queued frames of the current open connection, one callback at a time. */
+  function pump() {
+    while (!inFlight && !stopped() && connection?.open && connection.frames.length) {
+      const conn = connection;
+      const frame = conn.frames.shift()!;
       let result: void | PromiseLike<void>;
       try {
-        result = message.type === "checkpoint" ? options.onCheckpoint?.(message.cursor) : options.onChange(message);
+        result = frame.type === "checkpoint" ? options.onCheckpoint?.(frame.cursor) : options.onChange(frame);
       } catch (error) {
-        failed(from, error);
-        continue;
+        failed(conn, error);
+        return;
       }
       if (result && typeof result.then === "function") {
-        busy = true;
-        result.then(() => {
-          busy = false;
-          accept(from, message);
-          drain();
-        }, (error: unknown) => {
-          busy = false;
-          failed(from, error);
-          drain();
+        inFlight = Promise.resolve(result).then(() => undefined, (error: unknown) => ({ error })).then(failure => {
+          inFlight = undefined;
+          if (failure) failed(conn, failure.error);
+          else completed(conn, frame);
+          pump();
         });
         return;
       }
-      accept(from, message);
+      completed(conn, frame);
     }
   }
 
-  function accept(from: WatchSocket, message: Frame) {
-    // A stream closed while its callback ran resumes from the last completed frame.
-    if (!isCurrent(from)) return;
-    failures = 0;
-    cursor = message.cursor;
+  /**
+   * A callback finished applying a frame. Recovery waits for in-flight callbacks, so this
+   * connection is still the latest one even if its socket closed meanwhile.
+   */
+  function completed(conn: Connection, frame: Frame) {
+    if (stopped() || conn.generation !== generation) return;
+    if (conn.open) failures = 0;
+    cursor = frame.cursor;
   }
 
-  function failed(from: WatchSocket, error: unknown) {
-    if (!isCurrent(from)) return;
-    socket = undefined;
-    from.close();
+  /** A callback threw or rejected, possibly after its socket closed: report it and relist. */
+  function failed(conn: Connection, error: unknown) {
+    if (stopped() || conn.generation !== generation) return;
     needsRelist = true;
     options.onError?.(error);
+    if (!conn.open) return; // Its close already scheduled recovery, which waits for this callback.
+    release(conn);
     later();
   }
 
   async function connect() {
+    // Recovery never overlaps a callback from an earlier connection.
+    while (inFlight) await inFlight;
     if (stopped()) return;
     if (needsRelist) {
       state("relisting");
@@ -142,21 +182,22 @@ export function startWatch(
     if ("organisationId" in options) url.searchParams.set("organisationId", options.organisationId);
     if ("projectId" in options) url.searchParams.set("projectId", options.projectId);
     if (cursor) url.searchParams.set("cursor", cursor);
-    let current: WatchSocket;
+    let socket: WatchSocket;
     try {
-      current = factory(url, protocol, authorization ? { Authorization: authorization } : {});
+      socket = factory(url, protocol, authorization ? { Authorization: authorization } : {});
     } catch {
       later();
       return;
     }
-    socket = current;
+    const conn: Connection = { generation: ++generation, socket, frames: [], open: true };
+    connection = conn;
     let live = false;
-    const active = () => socket === current && !stopped();
-    current.addEventListener("open", () => {
+    const active = () => conn.open && connection === conn && !stopped();
+    socket.addEventListener("open", () => {
       if (!active()) return;
-      if (current.protocol !== protocol) terminate("incompatible");
+      if (socket.protocol !== protocol) terminate("incompatible");
     });
-    current.addEventListener("message", event => {
+    socket.addEventListener("message", event => {
       if (!active()) return;
       const message = parseFrame(event.data);
       if (!message) {
@@ -169,16 +210,23 @@ export function startWatch(
         live = true;
         state("live");
       }
-      queue.push({ from: current, message });
-      drain();
+      if (conn.frames.length >= maxPending) {
+        // A callback is holding the stream too long: resume from the last completed frame.
+        release(conn);
+        later();
+        return;
+      }
+      conn.frames.push(message);
+      pump();
     });
-    current.addEventListener("close", event => {
+    socket.addEventListener("close", event => {
       if (!active()) return;
-      socket = undefined;
+      conn.open = false;
+      conn.frames.length = 0;
       if (event.code === 4401) terminate("signed-out");
       else if (event.code === 4403) terminate("access-lost");
       else {
-        needsRelist = event.code === 4409;
+        needsRelist ||= event.code === 4409;
         later();
       }
     });

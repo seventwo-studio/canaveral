@@ -40,6 +40,11 @@ export function problem(error: unknown): string {
     }
   }
   if (error instanceof InputError) return error.message;
+  if (error instanceof UncertainMutationError && error.reason === "refused") {
+    return error.status === 401
+      ? "The change may already have been applied, and the retry was refused because the session ended. Sign in again, then reload to check."
+      : "The change may already have been applied, and the retry was refused. Reload to check before trying again.";
+  }
   if (error instanceof UncertainMutationError) return "The response was lost, so the change may already have been applied. Reload to check before trying again.";
   return "Could not reach Canaveral. Check the connection and try again.";
 }

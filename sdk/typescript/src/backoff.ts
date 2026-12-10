@@ -12,6 +12,7 @@ export function retryAfterDelay(header: string | null) {
 
 export async function waitForRetry(delay: number, signal?: AbortSignal | null) {
   signal?.throwIfAborted();
+  if (delay <= 0) return;
   await new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", cancel);

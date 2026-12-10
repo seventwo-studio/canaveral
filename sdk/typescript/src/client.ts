@@ -1,3 +1,24 @@
+/*
+ * Mutation outcome invariant
+ *
+ * Once a mutation has been dispatched and no response has established its outcome, the
+ * outcome stays "unknown" for that operation ID until a response establishes it. Nothing
+ * else (a later refusal, an abort, a new error or the end of the receipt window) may
+ * replace "unknown" with a definite error.
+ *
+ * Each prepared mutation carries an explicit `Progress` through automatic retries and into
+ * the replay attached to `UncertainMutationError`:
+ *
+ *   not-sent --dispatch--> unknown --establishing response--> established
+ *                           ^    |   (2xx resolves; an established refusal is ApiError)
+ *                           +----+   408, 5xx, transport failure, abort, or a refusal
+ *                                    issued before the daemon looked up the receipt
+ *
+ * The daemon checks authentication and authorization before it looks up an operation's
+ * receipt, so such a refusal of a same-ID retry says nothing about the earlier dispatch.
+ * `establishesOutcome` lists which responses do establish it. An abort before the first
+ * dispatch leaves the state "not-sent" and rejects with the signal's reason.
+ */
 import { retryAfterDelay, retryDelay, waitForRetry } from "./backoff.js";
 import { routes } from "./routes.js";
 import type { components, operations } from "./schema.js";
@@ -78,35 +99,129 @@ export class TransportError extends Error {
 }
 
 /**
- * Why a dispatched mutation's outcome is unknown.
+ * Whether a problem returned for a dispatch establishes the outcome of its operation ID.
+ * `true`: the daemon returns this code only after it looked up the operation's receipt,
+ * either as the recorded result or as a rejection it records in a new receipt, so a later
+ * dispatch with the same ID gets the same answer. `false`: the daemon or a proxy can return
+ * it before the receipt lookup (authentication, authorization, request parsing, rate and
+ * quota limits, timeouts, store failures), or the code is ambiguous, such as a `not_found`
+ * that hides an inaccessible resource. A new code must be classified here.
+ */
+const establishedByCode: Record<Schemas["ErrorCode"], boolean> = {
+  operation_conflict: true,
+  already_exists: true,
+  first_owner_setup_complete: true,
+  parent_not_empty: true,
+  membership_fanout_exceeded: true,
+  last_owner: true,
+  version_conflict: true,
+  certificate_change_forbidden: true,
+  node_identity_in_use: true,
+  role_has_reservations: true,
+  assignment_already_reserved: true,
+  reservation_limit_exceeded: true,
+  stale_incarnation: true,
+  last_control_node: true,
+  node_has_reservations: true,
+  no_eligible_node: true,
+  node_affinity_mismatch: true,
+  node_excluded: true,
+  node_fenced: true,
+  node_draining: true,
+  node_over_committed: true,
+  node_tenancy_mismatch: true,
+  platform_mismatch: true,
+  macos_guest_limit: true,
+  preemption_required: true,
+  no_role: true,
+  architecture_mismatch: true,
+  insufficient_cpu: true,
+  insufficient_memory: true,
+  insufficient_disk: true,
+  insufficient_gpu_memory: true,
+  insufficient_failover_reserve: true,
+  failover_reserve_occupied: true,
+  budget_cpu_exceeded: true,
+  budget_memory_exceeded: true,
+  budget_disk_exceeded: true,
+  budget_gpu_memory_exceeded: true,
+  invalid_failover_reserve: true,
+  invalid_request: false,
+  unauthenticated: false,
+  invalid_credentials: false,
+  forbidden: false,
+  origin_rejected: false,
+  not_found: false,
+  method_not_allowed: false,
+  request_timeout: false,
+  payload_too_large: false,
+  unsupported_media_type: false,
+  upgrade_required: false,
+  precondition_required: false,
+  receipt_quota_exceeded: false,
+  rate_limited: false,
+  cursor_expired: false,
+  untrusted_certificate_issuer: false,
+  node_not_active: false,
+  internal: false,
+  unavailable: false,
+};
+
+/**
+ * Whether a problem answering a same-ID retry, after an earlier dispatch left the outcome
+ * unknown, establishes that outcome. 401, 403, 404, 408, 429 and 5xx never do.
+ */
+export function establishesOutcome(error: ApiError): boolean {
+  if ([401, 403, 404, 408, 429].includes(error.status) || error.status >= 500) return false;
+  return establishedByCode[error.code] === true;
+}
+
+/**
+ * Why a dispatched mutation's outcome is unknown, from the most recent dispatch.
  * - `timeout`: the API or a proxy answered 408.
  * - `server`: a 5xx response, with or without a Canaveral problem.
  * - `transport`: the connection failed after sending, or the response was cut or unreadable.
- * - `aborted`: the caller's signal aborted after the request was sent.
+ * - `aborted`: the caller's signal aborted after a dispatch, including during a retry delay.
+ * - `refused`: a same-ID retry was refused before the daemon looked up the receipt, for
+ *   example 401 after the session expired. Re-authenticate, then call `retry`.
  */
-export type UncertainReason = "timeout" | "server" | "transport" | "aborted";
+export type UncertainReason = "timeout" | "server" | "transport" | "aborted" | "refused";
+
+/** A replacement credential for a replay, after re-authenticating as the same account. */
+export interface ReplayCredentials { token: string }
+type Replay<T> = (signal?: AbortSignal, credentials?: ReplayCredentials) => Promise<ApiResponse<T>>;
 
 /**
  * A mutation was sent and its outcome is unknown: it may have committed.
  * The prepared request stays private because it can contain a credential.
  */
 export class UncertainMutationError<T = unknown> extends Error {
-  readonly #replay?: (signal?: AbortSignal) => Promise<ApiResponse<T>>;
+  readonly #replay?: Replay<T>;
+  /**
+   * Earliest time, in milliseconds since the epoch, at which the replay dispatches. It
+   * honours the last Retry-After and the backoff, including after an abort during a delay.
+   */
+  readonly retryAt: number;
 
   constructor(
     readonly operationId: string,
     readonly reason: UncertainReason,
-    /** The API problem when the uncertain response carried one, such as a 408 `request_timeout`. */
+    /**
+     * The most recent API problem received for this operation ID, such as a 408
+     * `request_timeout`, a 503 `unavailable` or the refusal of a retry. A later abort or
+     * transport failure keeps it.
+     */
     readonly apiError?: ApiError,
-    replay?: (signal?: AbortSignal) => Promise<ApiResponse<T>>,
-    options?: ErrorOptions,
+    replay?: Replay<T>,
+    options?: ErrorOptions & { retryAt?: number },
   ) {
     super("The Canaveral API mutation may have committed; its outcome is unknown.", options);
     this.name = "UncertainMutationError";
     this.#replay = replay;
+    this.retryAt = options?.retryAt ?? 0;
   }
 
-  /** The HTTP status of the uncertain response, if one arrived. */
+  /** The HTTP status of `apiError`, if one arrived. */
   get status(): number | undefined {
     return this.apiError?.status;
   }
@@ -115,10 +230,14 @@ export class UncertainMutationError<T = unknown> extends Error {
     return this.#replay !== undefined;
   }
 
-  /** Replay the exact prepared request with the original IDs and precondition. */
-  async retry(signal?: AbortSignal): Promise<ApiResponse<T>> {
+  /**
+   * Replay the exact prepared request with the original operation ID, generated IDs,
+   * preconditions and body, no earlier than `retryAt`. A token client that signed in again
+   * passes its new token; the receipt belongs to the account, not the session.
+   */
+  async retry(signal?: AbortSignal, credentials?: ReplayCredentials): Promise<ApiResponse<T>> {
     if (!this.#replay) throw new Error("This operation cannot be replayed.");
-    return this.#replay(signal);
+    return this.#replay(signal, credentials);
   }
 }
 
@@ -257,77 +376,146 @@ export class CanaveralClient {
     };
   }
 
-  /**
-   * Send a prepared request. Every way a dispatched mutation's outcome can stay unknown
-   * ends here as one `UncertainMutationError`; definite API refusals stay `ApiError`.
-   */
-  private async send<T>(
-    request: PreparedRequest, signal?: AbortSignal, failures = 0, notBefore = 0, dispatched = false,
-  ): Promise<ApiResponse<T>> {
-    const { operationId, replayable, deadline } = request;
-    const retries = replayable ? this.mutationRetries : 0;
-    const ended = new Error("The operation receipt window has ended.");
-    let wait = Math.max(0, notBefore - Date.now());
+  /** Send a read. Reads carry no operation ID, so they never report an uncertain outcome. */
+  private async read<T>(request: PreparedRequest, signal?: AbortSignal): Promise<ApiResponse<T>> {
     for (let attempt = 0; ; attempt++) {
-      let status: number | undefined;
-      let retryAfter = 0;
-      try {
-        if (dispatched && Date.now() >= deadline) throw ended;
-        if (wait > 0) await waitForRetry(wait, signal);
-        signal?.throwIfAborted();
-        if (dispatched && Date.now() >= deadline) throw ended;
-        // From here the daemon may receive the request, so an abort no longer proves it did not commit.
-        if (operationId) dispatched = true;
-        const response = await this.fetcher(new URL(request.url), { ...request.init, headers: new Headers(request.init.headers), signal });
-        status = response.status;
-        if (!response.ok) {
-          if (status >= 500 || status === 408) retryAfter = retryAfterDelay(response.headers.get("retry-after"));
-          if (response.headers.get("content-type")?.split(";")[0]?.trim() !== "application/problem+json") {
-            throw new TransportError();
-          }
-          const problem: Schemas["Problem"] = await response.json();
-          if (typeof problem?.code !== "string") throw new TransportError();
-          throw new ApiError(status, problem, response.headers.get("retry-after"));
-        }
-        const data = (status === 204 ? undefined : await response.json()) as T;
-        const etag = response.headers.get("etag")?.match(/^"([1-9][0-9]*)"$/);
-        const version = etag ? Number(etag[1]) : undefined;
-        return { data, version: Number.isSafeInteger(version) ? version : undefined };
-      } catch (error) {
-        if (error === ended) throw error;
-        const apiError = error instanceof ApiError ? error : undefined;
-        if (!operationId) {
-          if (signal?.aborted) throw signal.reason;
-          if (apiError?.status === 408 && apiError.code === "request_timeout" && attempt === 0) {
-            wait = Math.max(retryAfter, retryDelay(failures));
+      signal?.throwIfAborted();
+      const answer = await this.exchange<T>(request, signal);
+      switch (answer.kind) {
+        case "success": return answer.value;
+        case "aborted": throw answer.cause;
+        case "refused": throw answer.error;
+        case "unknown":
+          if (answer.apiError?.code === "request_timeout" && answer.apiError.status === 408 && attempt === 0) {
+            await waitForRetry(Math.max(answer.retryAfter, retryDelay(0)), signal);
             continue;
           }
-          throw apiError ?? (error instanceof TransportError ? error : new TransportError({ cause: error }));
-        }
-        if (signal?.aborted) {
-          // Cancelled before any attempt was sent: nothing reached the daemon.
-          if (!dispatched) throw signal.reason;
-          const replay = replayable && Date.now() < deadline
-            ? (next?: AbortSignal) => this.send<T>(request, next, failures + attempt, 0, true)
-            : undefined;
-          throw new UncertainMutationError<T>(operationId, "aborted", undefined, replay, { cause: signal.reason });
-        }
-        // The API answered with a definite refusal: the mutation did not commit.
-        if (apiError && apiError.status < 500 && apiError.status !== 408) throw apiError;
-        const reason: UncertainReason = status === 408 ? "timeout" : status !== undefined && status >= 500 ? "server" : "transport";
-        const delay = Math.max(retryAfter, retryDelay(failures + attempt));
-        const retryAt = Date.now() + delay;
-        if (attempt < retries && retryAt < deadline) {
-          wait = delay;
-          continue;
-        }
-        const replay = replayable && retryAt < deadline
-          ? (next?: AbortSignal) => this.send<T>(request, next, failures + attempt + 1, retryAt, true)
-          : undefined;
-        throw new UncertainMutationError<T>(operationId, reason, apiError, replay, { cause: error });
+          throw answer.apiError ?? (answer.cause instanceof TransportError ? answer.cause : new TransportError({ cause: answer.cause }));
       }
     }
   }
+
+  /**
+   * Send a prepared mutation from `progress`, the state an earlier call left it in. See the
+   * mutation outcome invariant at the top of this file: every return path either resolves
+   * from a 2xx, rejects with an `ApiError` that establishes the outcome, rejects with the
+   * signal's reason while still "not-sent", or rejects with `UncertainMutationError`.
+   */
+  private async send<T>(request: PreparedRequest, signal?: AbortSignal, progress: Progress = notSent): Promise<ApiResponse<T>> {
+    const { operationId, replayable, deadline } = request;
+    if (!operationId) return this.read<T>(request, signal);
+    // The only way out while the outcome is unknown. The replay resumes from the same state.
+    const uncertain = (outcome: Unknown, { failures, retryAt }: Progress, cause: unknown = outcome.cause) => {
+      const state: Progress = { outcome, failures, retryAt };
+      const replay = replayable && Math.max(retryAt, Date.now()) < deadline
+        ? (next?: AbortSignal, credentials?: ReplayCredentials) => this.send<T>(reauthenticate(request, credentials), next, state)
+        : undefined;
+      return new UncertainMutationError<T>(operationId, outcome.reason, outcome.apiError, replay, { cause, retryAt });
+    };
+    for (let automatic = replayable ? this.mutationRetries : 0; ; automatic--) {
+      const earlier = progress.outcome;
+      try {
+        await waitForRetry(progress.retryAt - Date.now(), signal);
+      } catch (reason) {
+        // Nothing reached the daemon yet, so the abort is the whole outcome.
+        if (earlier.state === "not-sent") throw reason;
+        throw uncertain({ ...earlier, reason: "aborted", cause: reason }, progress);
+      }
+      if (earlier.state === "unknown" && Date.now() >= deadline) {
+        throw uncertain(earlier, progress, new Error("The operation receipt window has ended."));
+      }
+      // From here the daemon may receive the request: the outcome is unknown until a response establishes it.
+      const last = earlier.state === "unknown" ? earlier.apiError : undefined;
+      const answer = await this.exchange<T>(request, signal);
+      switch (answer.kind) {
+        case "success":
+          return answer.value;
+        case "aborted":
+          throw uncertain({ state: "unknown", reason: "aborted", apiError: last, cause: answer.cause }, progress);
+        case "refused":
+          // A definite answer to the only dispatch, or an answer recorded under this operation ID.
+          if (earlier.state === "not-sent" || establishesOutcome(answer.error)) throw answer.error;
+          throw uncertain({ state: "unknown", reason: "refused", apiError: answer.error, cause: answer.error },
+            { ...progress, retryAt: Date.now() + answer.retryAfter });
+        case "unknown": {
+          const outcome: Unknown = { state: "unknown", reason: answer.reason, apiError: answer.apiError ?? last, cause: answer.cause };
+          progress = {
+            outcome,
+            failures: progress.failures + 1,
+            retryAt: Date.now() + Math.max(answer.retryAfter, retryDelay(progress.failures)),
+          };
+          if (automatic <= 0 || progress.retryAt >= deadline) throw uncertain(outcome, progress);
+        }
+      }
+    }
+  }
+
+  /** Dispatch once and classify the answer without deciding what it means for the operation. */
+  private async exchange<T>(request: PreparedRequest, signal?: AbortSignal): Promise<Exchange<T>> {
+    let status: number | undefined;
+    let retryAfter = 0;
+    try {
+      const response = await this.fetcher(new URL(request.url), { ...request.init, headers: new Headers(request.init.headers), signal });
+      status = response.status;
+      if (!response.ok) {
+        retryAfter = retryAfterDelay(response.headers.get("retry-after"));
+        if (response.headers.get("content-type")?.split(";")[0]?.trim() !== "application/problem+json") {
+          throw new TransportError();
+        }
+        const problem: Schemas["Problem"] = await response.json();
+        if (typeof problem?.code !== "string") throw new TransportError();
+        const error = new ApiError(status, problem, response.headers.get("retry-after"));
+        if (status === 408 || status >= 500) {
+          return { kind: "unknown", reason: status === 408 ? "timeout" : "server", apiError: error, retryAfter, cause: error };
+        }
+        return { kind: "refused", error, apiError: error, retryAfter };
+      }
+      const data = (status === 204 ? undefined : await response.json()) as T;
+      const etag = response.headers.get("etag")?.match(/^"([1-9][0-9]*)"$/);
+      const version = etag ? Number(etag[1]) : undefined;
+      return { kind: "success", value: { data, version: Number.isSafeInteger(version) ? version : undefined } };
+    } catch (cause) {
+      if (signal?.aborted) return { kind: "aborted", cause: signal.reason };
+      const reason = status === 408 ? "timeout" : status !== undefined && status >= 500 ? "server" : "transport";
+      return { kind: "unknown", reason, retryAfter, cause };
+    }
+  }
+}
+
+/** The outcome of a dispatched mutation that no response has established yet. */
+interface Unknown {
+  state: "unknown";
+  reason: UncertainReason;
+  /** The most recent API problem for this operation ID. */
+  apiError?: ApiError;
+  cause: unknown;
+}
+
+/** What a prepared mutation's dispatches have shown so far. "Established" ends the send. */
+interface Progress {
+  outcome: { state: "not-sent" } | Unknown;
+  /** Uncertain responses so far, for capped exponential backoff. */
+  failures: number;
+  /** Absolute time before which the next dispatch must not start. */
+  retryAt: number;
+}
+
+const notSent: Progress = { outcome: { state: "not-sent" }, failures: 0, retryAt: 0 };
+
+type Exchange<T> =
+  | { kind: "success"; value: ApiResponse<T> }
+  | { kind: "refused"; error: ApiError; apiError: ApiError; retryAfter: number }
+  | { kind: "unknown"; reason: "timeout" | "server" | "transport"; apiError?: ApiError; retryAfter: number; cause: unknown }
+  | { kind: "aborted"; cause: unknown };
+
+/** The same prepared request, with a new token of the original scheme. */
+function reauthenticate(request: PreparedRequest, credentials?: ReplayCredentials): PreparedRequest {
+  if (!credentials) return request;
+  const headers = new Headers(request.init.headers);
+  const scheme = headers.get("Authorization")?.split(" ")[0];
+  if (!scheme) throw new TypeError("Only a token-authenticated mutation takes replacement credentials.");
+  headers.set("Authorization", `${scheme} ${credentials.token}`);
+  return { ...request, init: { ...request.init, headers } };
 }
 
 export interface CursorPage<T> { items: T[]; nextCursor: string | null }

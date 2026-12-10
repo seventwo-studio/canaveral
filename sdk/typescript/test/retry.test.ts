@@ -77,7 +77,11 @@ it("blocks manual replay for sign-in and after the receipt deadline", async () =
   await expect(signIn.retry()).rejects.toThrow("cannot be replayed");
   const mutation = await createProject(client).catch((error: unknown) => error) as UncertainMutationError;
   vi.setSystemTime(Date.now() + 24 * 60 * 60 * 1000);
-  await expect(mutation.retry()).rejects.toThrow("receipt window");
+  // The window's end stops replays but never turns the unknown outcome into a definite error.
+  const ended = await mutation.retry().catch((error: unknown) => error) as UncertainMutationError;
+  expect(ended).toBeInstanceOf(UncertainMutationError);
+  expect(ended).toMatchObject({ operationId: mutation.operationId, reason: "transport", canRetry: false });
+  expect((ended.cause as Error).message).toContain("receipt window");
   expect(fake.calls).toHaveLength(2);
   fake.assertValid();
 });

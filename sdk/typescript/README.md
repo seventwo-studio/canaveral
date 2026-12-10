@@ -39,33 +39,58 @@ Generated resource and operation IDs stay fixed across automatic retries.
 
 ### Uncertain mutations
 
+The SDK keeps one invariant: once a mutation has been dispatched and no response
+has established its outcome, the outcome stays unknown for that operation ID
+until a response establishes it. A later refusal, an abort, a new error or the
+end of the receipt window never turns an unknown outcome into a definite error.
+
 A mutation whose outcome is unknown always rejects with
 `UncertainMutationError`. The daemon may already have committed it. The error
-carries the `operationId`, a `reason`, the original API problem as `apiError`
-when one arrived (its `status` is also on the error) and the underlying failure
-as `cause`. Definite refusals, such as 4xx problems other than 408, stay
-`ApiError`.
+carries the `operationId`, the `reason` from the most recent dispatch, the most
+recent API problem for that operation as `apiError` (its `status` is also on the
+error; a later abort or transport failure keeps it), the earliest replay time as
+`retryAt` and the underlying failure as `cause`.
 
-| Cause | `reason` | `apiError` | Automatic retry |
-| --- | --- | --- | --- |
-| 408 response, with or without a problem | `timeout` | the 408 problem, when present | replayable operations |
-| 5xx response, from the daemon or a proxy | `server` | the problem, when present | replayable operations, honouring `Retry-After` |
-| Network failure after sending, a non-problem error response or a cut or unreadable response body | `transport` | none | replayable operations |
-| The caller's signal aborts after the request was sent, including during a retry delay | `aborted` | none | never |
+The daemon checks authentication and authorization before it looks up an
+operation's receipt. A refusal of a same-ID retry therefore says nothing about
+the earlier dispatch. Each response class either establishes the outcome or
+leaves it unknown:
 
-An abort before the first request is sent rejects with the signal's reason,
+| Response to a dispatch | No earlier dispatch is unknown | An earlier dispatch is unknown |
+| --- | --- | --- |
+| 2xx, a fresh commit or a replayed receipt | resolves | resolves |
+| 409 `operation_conflict` | `ApiError` | `ApiError`: the ID is bound to a different request |
+| A committed application rejection, such as 409 `already_exists`, 412 `version_conflict` or 422 budget and placement codes | `ApiError` | `ApiError`: the daemon recorded it under the operation ID |
+| 401, 403, 404, 400 `invalid_request`, 428, 413, 415 and other refusals issued before the receipt lookup | `ApiError` | uncertain, `refused`, no automatic retry |
+| 429 `rate_limited` or `receipt_quota_exceeded` | `ApiError` | uncertain, `refused`; `retryAt` honours `Retry-After` |
+| 408, with or without a problem | uncertain, `timeout` | uncertain, `timeout` |
+| 5xx from the daemon or a proxy, including 503 `unavailable` | uncertain, `server` | uncertain, `server` |
+| Network failure after sending, a non-problem error response, or a cut or unreadable body | uncertain, `transport` | uncertain, `transport` |
+| The caller's signal aborts during a dispatch or a retry delay | uncertain, `aborted` | uncertain, `aborted`; keeps `apiError` and `retryAt` |
+
+`establishesOutcome(error)` applies this table to an `ApiError`. A 404 can hide
+an inaccessible resource, so it never establishes the outcome of an earlier
+dispatch. An abort before the first dispatch rejects with the signal's reason,
 because nothing reached the daemon. Reads never report an uncertain outcome:
 they retry a 408 `request_timeout` once without an operation ID, then reject
 with `ApiError` or `TransportError`, and an abort rejects with the signal's
 reason.
 
+Replayable mutations retry `timeout`, `server` and `transport` outcomes
+automatically. `mutationRetries` (default one) sets how many retries a
+mutation gets before the error reaches the caller. Delays use capped
+exponential backoff with jitter and honour `Retry-After`.
+
 Check `error.canRetry` and call `await error.retry(signal)` with the original
 authenticated account. The replay sends the full prepared request again,
 including the operation ID, generated IDs, preconditions and serialized
-input, which the error keeps in a private closure. The SDK protects the
-24-hour receipt window and delays retries with capped exponential backoff and
-jitter. `mutationRetries` (default one) sets how many automatic retries a
-replayable mutation gets before the error reaches the caller.
+input, which the error keeps in a private closure. It waits until `retryAt`,
+also after an abort during a delay, and continues the backoff. After a
+`refused` 401, sign in again first. A token client passes the new token of the
+same account as `error.retry(signal, { token })`; receipts belong to the
+account, not the session. The SDK replays only inside the 24-hour receipt
+window. After it, `retry` rejects with an `UncertainMutationError` whose
+`canRetry` is false.
 
 Sign-in, setup redemption and sign-out return or revoke a credential, so the
 daemon keeps no replayable receipt: they are never retried and `canRetry` is
@@ -109,16 +134,26 @@ Pass the checkpoint, a scoped `relist` callback and an `onChange` callback to
 `watchResources`. The latter returns a function that closes the connection
 and cancels pending reconnects. Compare resource versions if applying events
 directly to cached rows; a frame can arrive again after a reconnect.
-The SDK delivers frames one at a time. If `onChange` or `onCheckpoint`
-returns a promise, later frames wait until it settles, and the resume cursor
-advances only after a callback completes. If a callback throws or rejects, the
-SDK reports the error to `onError`, closes the stream without advancing the
-cursor past that frame and relists before accepting another frame. The SDK calls `relist` at first start
-when no snapshot cursor was supplied and after close code 4409. Close code
-4401 surfaces `signed-out` and 4403 surfaces `access-lost`; both end the
-subscription. Store unavailability and failed handshakes reconnect with a
-jittered delay and resume the existing cursor. Browsers hide the failed
-upgrade status and its `Retry-After` header.
+The SDK delivers frames one at a time and keeps one invariant. At most one
+callback (`onChange`, `onCheckpoint` or `relist`) runs at a time. A reconnect or
+relist never starts while a callback from an earlier connection is in flight:
+recovery waits for that callback to settle. Nothing from an earlier connection
+touches the view after recovery starts, and memory stays bounded.
+
+If `onChange` or `onCheckpoint` returns a promise, later frames wait until it
+settles, and the resume cursor advances only after a callback completes. If a
+callback throws or rejects, also after its socket closed, the SDK reports the
+error to `onError`, closes the stream without advancing the cursor past that
+frame and relists before accepting another frame. When a stream closes, the SDK
+drops the frames it queued; the next connection resumes from the cursor and
+receives them again. A connection queues at most `maxPendingFrames` frames
+(default 1024) behind a pending callback; on overflow the SDK closes it and
+resumes from the cursor. The SDK calls `relist` at first start when no
+snapshot cursor was supplied, after close code 4409 and after a failed
+callback. Close code 4401 surfaces `signed-out` and 4403 surfaces
+`access-lost`; both end the subscription. Store unavailability and failed
+handshakes reconnect with a jittered delay and resume the existing cursor.
+Browsers hide the failed upgrade status and its `Retry-After` header.
 
 Cookie watches use the browser's WebSocket automatically. In Node, bearer and
 project key watches require a `socket(url, protocol, headers)` factory capable

@@ -164,7 +164,7 @@ it.each(["throws", "rejects"] as const)("relists instead of checkpointing past a
   stop();
 });
 
-it("holds later frames and the cursor while an async callback is pending", async () => {
+it("holds later frames while a callback is pending and reconnects only after it settles", async () => {
   const fake = sockets();
   const client = new CanaveralClient({ baseUrl: "https://example.test/api/v1", socket: fake.factory });
   const relist = vi.fn(async () => "fresh-checkpoint");
@@ -178,22 +178,127 @@ it("holds later frames and the cursor while an async callback is pending", async
   first.socket.message({ version: 1, type: "checkpoint", cursor: "after-pending-event" });
   await vi.advanceTimersByTimeAsync(0);
   expect(onCheckpoint).not.toHaveBeenCalled();
-  // The stream drops while the event is still being applied: resume before it.
+  // The stream drops while the event is still being applied: recovery waits for it.
   first.socket.close(1006);
-  await vi.advanceTimersByTimeAsync(250);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(fake.connections).toHaveLength(1);
+  finish();
+  await vi.advanceTimersByTimeAsync(0);
+  // The completed frame advances the cursor; the closed stream's queued checkpoint is dropped.
   const second = fake.connections[1]!;
-  expect(second.url.searchParams.get("cursor")).toBe("first");
+  expect(second.url.searchParams.get("cursor")).toBe("pending-event");
   second.socket.open();
   second.socket.message({ version: 1, type: "checkpoint", cursor: "second" });
   await vi.advanceTimersByTimeAsync(0);
-  expect(onCheckpoint).not.toHaveBeenCalled();
-  finish();
-  await vi.advanceTimersByTimeAsync(0);
-  // The old stream's queued checkpoint is discarded; the new stream's frame is applied.
   expect(onCheckpoint.mock.calls).toEqual([["second"]]);
   second.socket.close(1006);
   await vi.advanceTimersByTimeAsync(250);
   expect(fake.connections[2]!.url.searchParams.get("cursor")).toBe("second");
   expect(relist).not.toHaveBeenCalled();
   stop();
+});
+
+/** A watch whose callbacks and relist record overlap and their effect on a view. */
+function viewFixture(maxPendingFrames?: number) {
+  const fake = sockets();
+  const client = new CanaveralClient({ baseUrl: "https://example.test/api/v1", socket: fake.factory });
+  const view: string[] = [];
+  let running = 0;
+  let overlap = 0;
+  const enter = () => { if (++running > 1) overlap++; };
+  const pending: { resolve: () => void; reject: (error: unknown) => void }[] = [];
+  const relist = vi.fn(async () => {
+    enter();
+    view.length = 0;
+    view.push("snapshot");
+    running--;
+    return "fresh-checkpoint";
+  });
+  const onChange = vi.fn(async (message: { cursor: string }) => {
+    enter();
+    try {
+      // The callback awaits I/O before writing to the view.
+      await new Promise<void>((resolve, reject) => pending.push({ resolve, reject }));
+      view.push(message.cursor);
+    } finally {
+      running--;
+    }
+  });
+  const onError = vi.fn();
+  const stop = client.watchResources({ scope: "installation", cursor: "first", relist, onChange, onError, maxPendingFrames });
+  return { ...fake, view, pending, relist, onChange, onError, stop, overlap: () => overlap };
+}
+
+it("never relists while an earlier connection's callback is in flight after a 4409 close", async () => {
+  const watch = viewFixture();
+  const first = watch.connections[0]!.socket;
+  first.open();
+  first.message(upsert("in-flight"));
+  first.message(upsert("queued"));
+  await vi.advanceTimersByTimeAsync(0);
+  first.refuse(4409);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(watch.relist).not.toHaveBeenCalled();
+  watch.pending.shift()!.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+  // The old write lands before the relist, which replaces it; the queued frame never runs.
+  expect(watch.relist).toHaveBeenCalledTimes(1);
+  expect(watch.view).toEqual(["snapshot"]);
+  expect(watch.onChange).toHaveBeenCalledTimes(1);
+  expect(watch.connections[1]!.url.searchParams.get("cursor")).toBe("fresh-checkpoint");
+  expect(watch.overlap()).toBe(0);
+  watch.stop();
+});
+
+it("reports a callback that rejects after its socket closed and relists before the next frame", async () => {
+  const watch = viewFixture();
+  const first = watch.connections[0]!.socket;
+  first.open();
+  first.message(upsert("failing"));
+  await vi.advanceTimersByTimeAsync(0);
+  first.close(1006);
+  await vi.advanceTimersByTimeAsync(250);
+  const failure = new Error("apply failed");
+  watch.pending.shift()!.reject(failure);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(watch.onError).toHaveBeenCalledWith(failure);
+  expect(watch.relist).toHaveBeenCalledTimes(1);
+  expect(watch.connections[1]!.url.searchParams.get("cursor")).toBe("fresh-checkpoint");
+  expect(watch.overlap()).toBe(0);
+  watch.stop();
+});
+
+it("bounds frames queued behind a pending callback, then closes and resumes from the cursor", async () => {
+  const watch = viewFixture(3);
+  const first = watch.connections[0]!.socket;
+  first.open();
+  first.message(upsert("pending"));
+  for (const cursor of ["one", "two", "three"]) first.message(upsert(cursor));
+  expect(first.closed).toBe(false);
+  first.message(upsert("overflow"));
+  expect(first.closed).toBe(true);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(watch.connections).toHaveLength(1);
+  watch.pending.shift()!.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+  // Only the completed frame was applied; the dropped ones arrive again from its cursor.
+  expect(watch.view).toEqual(["pending"]);
+  expect(watch.onChange).toHaveBeenCalledTimes(1);
+  expect(watch.connections[1]!.url.searchParams.get("cursor")).toBe("pending");
+  expect(watch.relist).not.toHaveBeenCalled();
+  expect(watch.overlap()).toBe(0);
+  watch.stop();
+});
+
+it("ignores a callback that settles after the caller stopped the watch", async () => {
+  const watch = viewFixture();
+  const first = watch.connections[0]!.socket;
+  first.open();
+  first.message(upsert("late"));
+  await vi.advanceTimersByTimeAsync(0);
+  watch.stop();
+  watch.pending.shift()!.reject(new Error("late failure"));
+  await vi.runAllTimersAsync();
+  expect(watch.onError).not.toHaveBeenCalled();
+  expect(watch.connections).toHaveLength(1);
 });
