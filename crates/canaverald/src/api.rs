@@ -64,7 +64,7 @@ impl<S: Store> State<S> {
             .await??)
     }
 
-    pub async fn propose(self: &Arc<Self>, command: CommandV1) -> ApiResult<Applied>
+    pub async fn propose(self: &Arc<Self>, command: CommandV2) -> ApiResult<Applied>
     where
         S: 'static,
     {
@@ -77,7 +77,7 @@ impl<S: Store> State<S> {
         let result = tokio::spawn(async move {
             let _queued = queued;
             let _ordered = state.changes.write().await;
-            let result = state.store.propose(Command::V1(command)).await;
+            let result = state.store.propose(Command::V2(command)).await;
             state.config.change_signal.notify();
             result
         })
@@ -107,7 +107,13 @@ enum Endpoint {
     Installation,
     Diagnostics,
     Nodes,
+    Placement,
     Node,
+    RemoveNode,
+    NodeIdentity,
+    NodeDefaults,
+    JoinTokens,
+    JoinToken,
     Organisations,
     Organisation,
     OrganisationMembers,
@@ -136,7 +142,16 @@ macro_rules! routes {
 
         fn register<S: Store + 'static>() -> Router<Arc<State<S>>> {
             Router::new()$(.route($path, on(MethodFilter::$method,
-                |state, request| dispatch(Endpoint::$endpoint, Method::$method, state, request)
+                |state, request| async move {
+                    let endpoint = Endpoint::$endpoint;
+                    dispatch(endpoint, Method::$method, state, request).await.map_err(|error| {
+                        if endpoint.hides_unauthenticated() && error.0.status() == 401 {
+                            ErrorCode::NotFound.into()
+                        } else {
+                            error
+                        }
+                    })
+                }
             )))*
         }
     }
@@ -147,8 +162,16 @@ routes! {
     GET "/installation/diagnostics" => Diagnostics,
     PATCH "/installation" => Installation,
     GET "/nodes" => Nodes,
+    GET "/placement" => Placement,
     GET "/nodes/{nodeId}" => Node,
     PATCH "/nodes/{nodeId}" => Node,
+    DELETE "/nodes/{nodeId}" => RemoveNode,
+    PATCH "/nodes/{nodeId}/identity" => NodeIdentity,
+    GET "/installation/node-defaults" => NodeDefaults,
+    PATCH "/installation/node-defaults" => NodeDefaults,
+    GET "/join-tokens" => JoinTokens,
+    PUT "/join-tokens/{joinTokenId}" => JoinToken,
+    DELETE "/join-tokens/{joinTokenId}" => JoinToken,
     GET "/organisations" => Organisations,
     GET "/organisations/{organisationId}" => Organisation,
     PUT "/organisations/{organisationId}" => Organisation,
@@ -276,6 +299,7 @@ async fn request_log(mut request: Request, next: Next, limits: Limits) -> Respon
 #[serde(rename_all = "camelCase")]
 struct Ids {
     node_id: Option<Uuid>,
+    join_token_id: Option<Uuid>,
     organisation_id: Option<Uuid>,
     organisation_member_id: Option<Uuid>,
     setup_id: Option<Uuid>,
@@ -303,9 +327,21 @@ impl Ids {
 }
 
 impl Endpoint {
+    fn hides_unauthenticated(self) -> bool {
+        matches!(
+            self,
+            Self::NodeIdentity
+                | Self::NodeDefaults
+                | Self::JoinTokens
+                | Self::JoinToken
+                | Self::RemoveNode
+        )
+    }
+
     fn collection(self, ids: &Ids) -> ApiResult<Collection> {
         Ok(match self {
             Self::Node | Self::Nodes => Collection::Nodes,
+            Self::JoinTokens => Collection::JoinTokens,
             Self::Organisation | Self::Organisations => Collection::Organisations,
             Self::OrganisationMember | Self::OrganisationMembers => {
                 Collection::OrganisationMembers {
@@ -390,6 +426,23 @@ async fn dispatch<S: Store + 'static>(
     } else {
         None
     };
+    let node = if matches!(
+        endpoint,
+        Endpoint::Node | Endpoint::NodeIdentity | Endpoint::RemoveNode
+    ) {
+        let snapshot = state
+            .read(
+                credentials.actor,
+                QueryKind::Get(Subject::Object(Endpoint::Node.object(&ids)?)),
+            )
+            .await?;
+        let View::Resource(Resource::Node(node)) = snapshot.value else {
+            return Err(ErrorCode::Internal.into());
+        };
+        Some(node)
+    } else {
+        None
+    };
     let request = Request::from_parts(parts, body);
     if matches!(endpoint, Endpoint::Login) {
         // Browser cookies may be left over from an expired session. They
@@ -406,12 +459,12 @@ async fn dispatch<S: Store + 'static>(
     } else {
         (
             credentials.actor,
-            input::mutation(endpoint, &expected, ids, request).await?,
+            input::mutation(endpoint, &expected, ids, node, request).await?,
         )
     };
     let fingerprint = input::fingerprint(&mutation, actor, if_match)?;
     let outcome = state
-        .propose(CommandV1 {
+        .propose(CommandV2 {
             actor,
             at: now(),
             operation: Some(Operation { id, fingerprint }),
@@ -522,10 +575,13 @@ async fn get<S: Store>(
 ) -> ApiResult<Response> {
     let kind = match endpoint {
         Endpoint::Installation => QueryKind::Get(Subject::Installation),
+        Endpoint::NodeDefaults => QueryKind::NodeDefaults,
         Endpoint::Me => QueryKind::Me,
+        Endpoint::Placement => QueryKind::ExplainPlacement(placement_request(query)?),
         Endpoint::Diagnostics => return diagnostics::get(state, actor).await,
         Endpoint::GrantCandidates => return grant_candidates(state, actor, ids, query).await,
         Endpoint::Nodes
+        | Endpoint::JoinTokens
         | Endpoint::Organisations
         | Endpoint::OrganisationMembers
         | Endpoint::Projects
@@ -539,8 +595,60 @@ async fn get<S: Store>(
     match state.read(actor, kind).await?.value {
         View::Resource(resource) => resource_response(StatusCode::OK, resource),
         View::Me(me) => Ok(Json(me).into_response()),
+        View::Placement(explanation) => Ok(Json(explanation).into_response()),
         _ => Err(ErrorCode::Internal.into()),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PlacementParameters {
+    architecture: String,
+    role: HostRole,
+    bucket: Bucket,
+    cpu_millicores: u64,
+    memory_bytes: u64,
+    disk_bytes: u64,
+    gpu_memory_bytes: u64,
+    #[serde(default)]
+    failover: bool,
+    required_node: Option<Uuid>,
+    organisation_id: Option<Uuid>,
+    #[serde(default)]
+    workload_kind: WorkloadKind,
+    #[serde(default)]
+    preemptible: bool,
+    excluded_nodes: Option<String>,
+}
+
+fn placement_request(query: Option<&str>) -> ApiResult<PlacementRequest> {
+    let params: PlacementParameters = serde_urlencoded::from_str(query.unwrap_or_default())
+        .map_err(|_| ErrorCode::InvalidRequest)?;
+    let excluded_nodes = match params.excluded_nodes {
+        Some(ids) => ids
+            .split(',')
+            .map(Uuid::parse_str)
+            .collect::<Result<_, _>>()
+            .map_err(|_| ErrorCode::InvalidRequest)?,
+        None => Default::default(),
+    };
+    Ok(PlacementRequest {
+        architecture: params.architecture,
+        role: params.role,
+        bucket: params.bucket,
+        resources: Resources {
+            cpu_millicores: params.cpu_millicores,
+            memory_bytes: params.memory_bytes,
+            disk_bytes: params.disk_bytes,
+            gpu_memory_bytes: params.gpu_memory_bytes,
+        },
+        failover: params.failover,
+        required_node: params.required_node,
+        organisation_id: params.organisation_id,
+        workload_kind: params.workload_kind,
+        preemptible: params.preemptible,
+        excluded_nodes,
+    })
 }
 
 async fn list<S: Store>(

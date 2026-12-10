@@ -15,7 +15,10 @@ import CanaveralVMHelperPower
             guard let context else { return }
             let observer = Unmanaged<PowerObserver>.fromOpaque(context).takeUnretainedValue()
             if sleeping {
-                let cycle = observer.fence.sleepPending()
+                guard let cycle = observer.fence.sleepPending() else {
+                    Task { @MainActor in observer.acknowledgeUnarmedSleep(token) }
+                    return
+                }
                 Task { @MainActor in await observer.sleep(cycle: cycle, acknowledgement: token) }
             } else {
                 let status = observer.fence.sleepStatus()
@@ -24,6 +27,10 @@ import CanaveralVMHelperPower
             }
         }
         return watch != nil
+    }
+
+    private func acknowledgeUnarmedSleep(_ token: Int) {
+        if let watch { _ = canaveral_power_acknowledge(watch, token) }
     }
 
     private func sleep(cycle: UInt64, acknowledgement: Int) async {

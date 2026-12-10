@@ -266,16 +266,8 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
         try Self.verifyDisk(path: diskPath, against: disk)
         started = true
         try await vm.start()
-        agent?.resume()
     }
     func pause() async throws { try await vm.pause() }
-    func disconnectRelay() { agent?.suspend() }
-    func resume() async throws {
-        try await vm.resume()
-        agent?.resume()
-    }
-    func stop() async throws {
-        agent?.suspend()
-        if vm.state != .stopped { try await vm.stop() }
-    }
+    func resume() async throws { try await vm.resume() }
+    func stop() async throws { if vm.state != .stopped { try await vm.stop() } }
 }

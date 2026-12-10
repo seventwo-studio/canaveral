@@ -11,12 +11,15 @@ const readYaml = path => parse(read(path));
 
 const caller = 'core';
 const foundation = 'core/foundation';
+const leaseModes = ['proofs', 'projection', 'mutations', 'witnesses'];
+const leaseJobs = leaseModes.map(mode => `core/lease-${mode}`);
 const domain = 'crates/canaveral-domain/src';
 const daemon = 'crates/canaverald/src';
 const packages = await Promise.all(readdirSync(new URL('.', import.meta.url))
   .filter(name => name.endsWith('.coverage.mjs'))
   .sort()
   .map(name => import(new URL(name, import.meta.url))));
+const store = 'crates/canaveral-store/src';
 const rustRuns = [
   {
     job: foundation,
@@ -58,6 +61,14 @@ export function rustMembers(path, declaration, memberPattern) {
   return members;
 }
 
+export function configLimits() {
+  return [
+    ...rustMembers(`${daemon}/config.rs`, 'pub struct Settings', /^    pub ((?:max_|watch_|snapshot_|node_certificate_|node_renew_)\w+):/gm),
+    ...rustMembers(`${store}/lib.rs`, 'pub struct CompactionOptions', /^    pub (\w+):/gm)
+      .map(name => `compaction.${name}`),
+  ];
+}
+
 function deriveCapabilities(contract, cli) {
   const sources = {};
   const add = (kind, names) => {
@@ -86,7 +97,7 @@ function deriveCapabilities(contract, cli) {
   add('watch-refusal', rustMembers(`${domain}/wire.rs`, 'pub enum WatchRefusal', variant));
   add('cli', cli);
   add('limit', rustMembers(`${daemon}/limits.rs`, 'pub struct Limits', /^    pub (\w+):/gm));
-  add('config-limit', rustMembers(`${daemon}/config.rs`, 'pub struct Settings', /^    pub ((?:max_|watch_)\w+):/gm));
+  add('config-limit', configLimits());
   const traits = [
     [`${domain}/store.rs`, 'Store'],
     [`${domain}/apply.rs`, 'Reader'],
@@ -145,6 +156,7 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
   if (selectedJob && !inventories[selectedJob]?.tests.size) issues.push(`No test inventory for ${selectedJob}`);
   const known = new Set(Object.values(sources).flat());
   const seen = new Set();
+  const mappedLeaseTests = new Set();
   for (const group of map.coverage) {
     if (!group.capabilities?.length || !group.checks?.length) {
       issues.push('Coverage groups require at least one capability and check');
@@ -166,6 +178,7 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
         if (!suite || (!deferred && !suite.tests.has(test))) {
           issues.push(`Unknown or ignored test ${test} in hosted job ${job}`);
         }
+        if (leaseJobs.includes(job)) mappedLeaseTests.add(test);
       }
     }
   }
@@ -174,10 +187,59 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
       issues.push(`Invalid or also-covered unhosted capability ${entry.capability}`);
     }
   }
+  const uncovered = new Set();
+  for (const { capability, package: owner, reason } of map.uncovered ?? []) {
+    if (capability?.startsWith('feature:')) {
+      if (typeof reason !== 'string' || !reason.trim()) {
+        issues.push('Uncovered entries require a feature capability and a reason');
+      }
+    } else {
+      if (!capability?.startsWith('api:') || (!selectedJob && !known.has(capability))) {
+        issues.push(`Unknown or non-API uncovered capability ${capability}`);
+      }
+      if (typeof owner !== 'string' || !owner.trim() || typeof reason !== 'string' || !reason.trim()) {
+        issues.push(`Uncovered capability ${capability} needs a package and reason`);
+      }
+    }
+    if (seen.has(capability) || uncovered.has(capability)) {
+      issues.push(`Duplicate capability ${capability}`);
+    }
+    uncovered.add(capability);
+  }
   for (const capability of known) {
-    if (!seen.has(capability)) issues.push(`Missing capability ${capability}`);
+    if (!seen.has(capability) && !uncovered.has(capability)) issues.push(`Missing capability ${capability}`);
+  }
+  // A selected job checks only its own suite; sibling suites are checked in their own runs.
+  const leaseScope = selectedJob ? leaseJobs.filter(job => job === selectedJob) : leaseJobs;
+  for (const test of leaseScope.flatMap(job => [...(inventories[job]?.tests ?? [])])) {
+    if (!mappedLeaseTests.has(test)) issues.push(`Missing coverage mapping for ${test}`);
   }
   if (issues.length) throw new Error([...new Set(issues)].join('\n'));
+}
+
+export function parseLeaseInventory(output) {
+  const names = output.trim().split('\n');
+  const modes = new Set();
+  for (const name of names) {
+    const match = /^lease-model::(proofs|projection|mutations|witnesses)\/\w+\/[\w-]+\/\w+(?:\/\w+)?$/.exec(name);
+    if (!match) throw new Error(`Invalid lease inventory entry ${name}`);
+    modes.add(match[1]);
+  }
+  if (new Set(names).size !== names.length || modes.size !== leaseModes.length) {
+    throw new Error('Duplicate or incomplete lease inventory');
+  }
+  return new Set(names);
+}
+
+export function leaseInventories(output) {
+  const tests = output === undefined ? new Set() : parseLeaseInventory(output);
+  return Object.fromEntries(leaseModes.map(mode => [
+    `core/lease-${mode}`,
+    {
+      commands: [`models/lease/check.sh ${mode}`],
+      tests: new Set([...tests].filter(name => name.startsWith(`lease-model::${mode}/`))),
+    },
+  ]));
 }
 
 function invoke(executable, args, env = {}, cwd = '.') {
@@ -198,9 +260,20 @@ function rustTests(binary, args = []) {
     .map(line => line.slice(0, -': test'.length));
 }
 
-function rustInventory({ targets, command, suffix = '', env, cwd, customTargets = [] }, cli) {
+export function selectRustTests(all, ignored, explicitIgnored) {
+  const skipped = new Set(ignored);
+  if (explicitIgnored) {
+    for (const name of explicitIgnored) {
+      if (!all.includes(name) || !skipped.has(name)) throw new Error(`Missing explicit ignored test ${name}`);
+    }
+    return { names: explicitIgnored, skipped: [] };
+  }
+  return { names: all.filter(name => !skipped.has(name)), skipped: ignored };
+}
+
+function rustInventory({ targets, command, inventoryCommand = command, suffix = '', env, cwd, customTargets = [], explicitIgnored }, cli) {
   const output = invoke('cargo', [
-    ...command.split(' ').slice(1), '--no-run', '--message-format=json',
+    ...inventoryCommand.split(' ').slice(1), '--no-run', '--message-format=json',
   ], env, cwd);
   const names = new Set();
   const skipped = new Set();
@@ -211,11 +284,10 @@ function rustInventory({ targets, command, suffix = '', env, cwd, customTargets 
     const target = artifact.target.kind.includes('bin') ? `${artifact.target.name}-bin` : artifact.target.name;
     if (!targets.includes(target)) continue;
     found.add(target);
-    const ignored = new Set(customTargets.includes(target) ? [] : rustTests(artifact.executable, ['--ignored']));
-    for (const name of rustTests(artifact.executable)) {
-      const inventory = ignored.has(name) ? skipped : names;
-      inventory.add(`${target}${suffix}::${name}`);
-    }
+    const listed = selectRustTests(rustTests(artifact.executable),
+      customTargets.includes(target) ? [] : rustTests(artifact.executable, ['--ignored']), explicitIgnored);
+    for (const name of listed.names) names.add(`${target}${suffix}::${name}`);
+    for (const name of listed.skipped) skipped.add(`${target}${suffix}::${name}`);
     if (target === 'canaverald-bin') {
       const inventory = invoke(artifact.executable, ['--exact', 'cli::tests::subcommand_inventory', '--nocapture']);
       const line = inventory.split('\n').find(line => line.startsWith('CORE_CLI_SUBCOMMANDS='));
@@ -312,6 +384,9 @@ async function main() {
       for (const name of result.skipped) skipped.add(name);
     }
   }
+  Object.assign(inventories, leaseInventories(!selectedJob || leaseJobs.includes(selectedJob)
+    ? invoke('models/lease/check.sh', ['inventory'])
+    : undefined));
   const quarantine = readYaml('script/core/quarantine.yaml');
   const relevant = ({ job }) => selectedJob ? job === selectedJob : !job;
   checkSkippedTests({
@@ -340,7 +415,10 @@ async function main() {
     return;
   }
   const total = map.coverage.reduce((count, group) => count + group.capabilities.length, 0);
-  console.log(`Core coverage verified for ${total} capabilities (${counts.join(', ')})`);
+  console.log(`Core coverage verified for ${total} capabilities. Derived inventory: ${counts.join(', ')}`);
+  for (const { capability, package: owner, reason } of map.uncovered ?? []) {
+    console.log(`Core capability not covered: ${capability} | ${owner ? `${owner} | ` : ''}${reason}`);
+  }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
