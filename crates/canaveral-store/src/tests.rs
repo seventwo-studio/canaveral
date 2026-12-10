@@ -1434,9 +1434,10 @@ async fn ephemeral_queue_and_lease_survive_sqlite_restart() {
             .await
             .unwrap();
         assert!(
+            // Destroy is terminal, so it replies with the version it wrote.
             matches!(
                 outcome,
-                Outcome::V1(Applied::Resource(Resource::Ephemeral(_)))
+                Outcome::V1(Applied::Resource(Resource::Ephemeral(_)) | Applied::Recorded { .. })
             ),
             "{outcome:?}"
         );

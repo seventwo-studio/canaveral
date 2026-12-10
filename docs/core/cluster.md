@@ -179,19 +179,26 @@ confirms storage and network exclusion before requesting failover.
 A dedicated node admits only workloads naming its organisation. A shared
 node accepts general workloads. iOS simulators require a Mac dedicated to
 their organisation, and macOS guests require a Mac with fewer than two
-macOS guest reservations. The container driver remains responsible for
-running containers inside their organisation's VM on shared nodes.
+macOS guest reservations. A shared node never holds a direct container
+reservation: the scheduler refuses one, and a dedicated node becomes shared
+only after its direct reservations are gone, or the change is refused with
+`node_has_direct_reservations`. The container driver remains responsible
+for running containers inside their organisation's VM on shared nodes.
 
 Operators can use `GET /placement` to preview a hypothetical request. The
 response contains the placement decision and each node's result in UUID
 order. It contains no workload IDs, tenant names or existing reservations.
 
-Assignment and release receipts share a namespace per active control
-incarnation, across all targets. Each namespace retains up to 60,000
-receipts for five minutes of committed time. An authorised retry replays the
-original outcome while its receipt remains. A separate FIFO prunes up to 32
-expired scheduler receipts per apply,
-independently of the 24-hour ordinary queue. An expired receipt may still
+Assignment and release receipts share an operation namespace per active
+control incarnation, across all targets. Assignment receipts count against
+that incarnation's scheduler budget of 60,000 receipts for five minutes of
+committed time. An authorised retry replays the
+original outcome while its receipt remains. Each budget keeps its own
+receipt queue: a full budget first prunes its own oldest expired receipt,
+and each new receipt prunes up to two, independently of every other
+budget. Releases and other capacity returns use a
+separate unmetered terminal budget with the same window and record a
+receipt only the first time they change state. An expired receipt may still
 replay until pruned. After the window, an active control node can use
 `AssignmentNode` to look up a workload's current node and incarnation before
 using a fresh operation ID. Pruning leaves reservations intact. A previously

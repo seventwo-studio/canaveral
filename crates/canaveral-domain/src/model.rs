@@ -578,6 +578,10 @@ pub enum Mutation {
         expected_revision: Version,
         workload_id: Uuid,
         request: PlacementRequest,
+        /// The permanent slot this placement is for. Required exactly when
+        /// `workload_id` is a permanent slot identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slot: Option<crate::PermanentSlot>,
     },
     SetPlacementHold {
         node: NodeActor,
@@ -797,6 +801,12 @@ pub enum Applied {
     PermanentVersionConflict {
         version: Version,
     },
+    /// A terminal command's fixed-size outcome: the version of the resource
+    /// its write produced, or the current version when the fact was already
+    /// recorded.
+    Recorded {
+        version: Version,
+    },
     Timed {
         outcome: Box<Applied>,
         expires_at: Timestamp,
@@ -861,6 +871,7 @@ errors! {
     StaleIncarnation => ("stale_incarnation", 409, "Node incarnation changed"),
     LastControlNode => ("last_control_node", 409, "At least one control node is required"),
     NodeHasReservations => ("node_has_reservations", 409, "Node still has reservations"),
+    NodeHasDirectReservations => ("node_has_direct_reservations", 409, "Node still runs containers outside an organisation VM"),
     NodeNotActive => ("node_not_active", 409, "Node is not active"),
     NoRole => ("no_role", 409, "Node lacks the requested role"),
     ArchitectureMismatch => ("architecture_mismatch", 409, "Node architecture does not match"),
@@ -890,6 +901,7 @@ errors! {
     PermanentManagementConflict => ("permanent_management_conflict", 409, "Resource management must be resolved first"),
     PermanentReportAuthority => ("permanent_report_authority", 409, "Node has no current observation authority"),
     PermanentReportStale => ("permanent_report_stale", 409, "Observation is outside the current generation or order"),
+    PermanentPlacementStale => ("permanent_placement_stale", 409, "Placement names a slot that is not live at this generation"),
     EphemeralIntentConflict => ("ephemeral_intent_conflict", 409, "Request ID already has a different intent"),
     EphemeralTransition => ("ephemeral_transition", 409, "Request or lease transition is invalid"),
     EphemeralQuota => ("ephemeral_quota", 409, "Ephemeral quota exceeded"),

@@ -288,7 +288,8 @@ impl MemoryTransaction {
                 !matches!(
                     key,
                     RecordKey::Receipt(_)
-                        | RecordKey::ReceiptCount(_)
+                        | RecordKey::ReceiptQueue(_)
+                        | RecordKey::BudgetReceipt(..)
                         | RecordKey::Maintenance
                         | RecordKey::PruneQueue(_)
                         | RecordKey::SchedulerMaintenance

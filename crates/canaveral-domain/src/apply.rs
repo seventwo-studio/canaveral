@@ -7,7 +7,7 @@ mod maintenance;
 mod mutation;
 mod permanent;
 pub use maintenance::{
-    Maintenance, PruneTarget, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
+    Maintenance, PruneTarget, ReceiptQueue, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
 use mutation::{mutation_access, prepare, Plan};
 
@@ -61,7 +61,8 @@ pub enum RecordKey {
     Setup(Verifier),
     PendingSetup(Object),
     Receipt(ReceiptKey),
-    ReceiptCount(ReceiptBudget),
+    ReceiptQueue(ReceiptBudget),
+    BudgetReceipt(ReceiptBudget, u64),
     Maintenance,
     PruneQueue(u64),
     SchedulerMaintenance,
@@ -87,27 +88,63 @@ pub enum ReceiptBudget {
     Ordinary(ReceiptPrincipal),
     Scheduler(NodeActor),
     Observation(NodeActor),
-    Terminal,
+    Terminal(NodeActor),
 }
 
-fn receipt_budget(principal: ReceiptPrincipal, mutation: &Mutation) -> ReceiptBudget {
-    let ReceiptPrincipal::Node(node) = principal else {
-        return ReceiptBudget::Ordinary(principal);
-    };
-    match mutation {
-        Mutation::ReportPermanent { report, .. } if report.state != ReplicaState::Stopped => {
-            ReceiptBudget::Observation(node)
-        }
-        Mutation::ReportPermanent { .. }
-        | Mutation::Unassign { .. }
+/// Terminal commands record a one-time fact: a stop, a fence, a removal, or
+/// capacity coming back (an ephemeral destroy or failure, an unassignment, a
+/// withdrawn preemption hold). They are admitted whatever any budget holds.
+/// Each fact can complete once, so each writes at most one receipt; a
+/// redundant or refused one writes none. A fencing hold is terminal only
+/// while it newly fences the node: changing a fenced node's drain flag is an
+/// ordinary command, since it can repeat.
+fn terminal(reader: &impl Reader, mutation: &Mutation) -> StorageResult<bool> {
+    Ok(match mutation {
+        Mutation::ReportPermanent { report, .. } => report.state == ReplicaState::Stopped,
+        Mutation::Unassign { .. }
         | Mutation::ConfirmPermanentRemoval { .. }
-        | Mutation::FencePermanentExecution { .. } => ReceiptBudget::Terminal,
-        Mutation::SetPlacementHold { hold, .. } if hold.fenced => ReceiptBudget::Terminal,
+        | Mutation::FencePermanentExecution { .. }
+        | Mutation::DestroyEphemeral { .. }
+        | Mutation::FailEphemeral { .. }
+        | Mutation::CancelEphemeralPreemption { .. } => true,
+        Mutation::SetPlacementHold { node, hold, .. } if hold.fenced => {
+            match mutation::current_node(reader, *node) {
+                Ok(current) => !current.cluster.placement.fenced,
+                Err(Failure::Rejected(_)) => false,
+                Err(Failure::Store(error)) => return Err(error),
+            }
+        }
+        _ => false,
+    })
+}
+
+fn receipt_budget(
+    reader: &impl Reader,
+    principal: ReceiptPrincipal,
+    mutation: &Mutation,
+) -> StorageResult<ReceiptBudget> {
+    let ReceiptPrincipal::Node(node) = principal else {
+        return Ok(ReceiptBudget::Ordinary(principal));
+    };
+    Ok(match mutation {
+        _ if terminal(reader, mutation)? => ReceiptBudget::Terminal(node),
+        Mutation::ReportPermanent { .. } => ReceiptBudget::Observation(node),
         Mutation::Assign { .. } | Mutation::PermitPermanentReport { .. } => {
             ReceiptBudget::Scheduler(node)
         }
         _ if ephemeral::internal_command(mutation) => ReceiptBudget::Scheduler(node),
         _ => ReceiptBudget::Ordinary(principal),
+    })
+}
+
+/// A terminal command's reply and receipt carry a fixed-size outcome: the
+/// version its write produced, not the resource.
+fn compact(applied: Applied) -> Applied {
+    match applied {
+        Applied::Resource(resource) => Applied::Recorded {
+            version: resource.version(),
+        },
+        other => other,
     }
 }
 
@@ -157,7 +194,11 @@ pub enum Record {
     Resource(Resource),
     Tombstone,
     Pruned,
-    ReceiptCount(u16),
+    ReceiptQueue(maintenance::ReceiptQueue),
+    BudgetReceipt {
+        at: Timestamp,
+        key: ReceiptKey,
+    },
     Maintenance(Maintenance),
     PruneEntry {
         at: Timestamp,
@@ -734,8 +775,8 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
     Ok(())
 }
 
-/// Panics if the ephemeral or permanent state breaks one of its invariants.
-/// Test and fixture stores run it after every command they apply.
+/// Panics if the ephemeral, permanent or receipt state breaks one of its
+/// invariants. Test and fixture stores run it after every command they apply.
 #[cfg(any(test, feature = "testing"))]
 pub(crate) fn assert_invariants(tx: &crate::store::MemoryTransaction, after: &dyn std::fmt::Debug) {
     if let Err(problem) = ephemeral::check_invariants(tx) {
@@ -743,6 +784,9 @@ pub(crate) fn assert_invariants(tx: &crate::store::MemoryTransaction, after: &dy
     }
     if let Err(problem) = permanent::check_invariants(tx) {
         panic!("permanent invariant broken after {after:?}: {problem}");
+    }
+    if let Err(problem) = maintenance::check_receipts(tx) {
+        panic!("receipt invariant broken after {after:?}: {problem}");
     }
 }
 
@@ -952,18 +996,17 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
     let operation = command.operation.as_ref();
     // Receipt accounting follows the command's budget; the receipt key, and
     // so the operation's identity, never includes it.
-    let budget = receipt_key
-        .as_ref()
-        .map(|key| receipt_budget(key.principal, &command.mutation));
-    let mut receipt_count = None;
-    if let Some((budget, quota)) =
-        budget.and_then(|budget| maintenance::quota(budget).map(|quota| (budget, quota)))
-    {
-        let count = maintenance::count(tx, budget)?;
-        if count >= quota {
+    let budget = match &receipt_key {
+        Some(key) => Some(receipt_budget(tx, key.principal, &command.mutation)?),
+        None => None,
+    };
+    let terminal = terminal(tx, &command.mutation)?;
+    // Admission depends only on this budget's own receipts. Terminal budgets
+    // have no quota, so cleanup is admitted whatever other traffic has spent.
+    if let Some(budget) = budget {
+        if !maintenance::admit(tx, budget, command.at)? {
             return Err(ErrorCode::ReceiptQuotaExceeded.into());
         }
-        receipt_count = Some(count + 1);
     }
     // A lifecycle command's live lookup runs only after its receipt is
     // checked, so a retried command returns its recorded outcome even once
@@ -980,7 +1023,15 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
             Err(error) => return Err(error),
         },
     };
+    let changed = !plan.writes.is_empty() || !plan.events.is_empty();
     let mut applied = plan.outcome;
+    // A terminal command records its fact once. A redundant one (the fact is
+    // already recorded) or a refused one is answered from the current state
+    // and leaves no receipt, so repeating it cannot grow storage.
+    let receipted = !terminal || (changed && !matches!(applied, Applied::Rejected(_)));
+    if terminal {
+        applied = compact(applied);
+    }
     if !plan.events.is_empty() {
         let (_, Cursor(latest)) = tx.change_bounds()?;
         latest
@@ -1038,7 +1089,9 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         }
         tx.append_change(subject, change)?;
     }
-    if let (Some(key), Some(operation), Some(budget)) = (receipt_key, operation, budget) {
+    if let (Some(key), Some(operation), Some(budget), true) =
+        (receipt_key, operation, budget, receipted)
+    {
         tx.put(
             RecordKey::Receipt(key.clone()),
             Record::Receipt {
@@ -1047,10 +1100,7 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
                 outcome: Outcome::clone(&outcome),
             },
         )?;
-        if let Some(count) = receipt_count {
-            tx.put(RecordKey::ReceiptCount(budget), Record::ReceiptCount(count))?;
-        }
-        prune_targets.push(PruneTarget::Receipt { key, budget });
+        prune_targets.extend(maintenance::record(tx, key, budget, command.at)?);
     }
     maintenance::schedule(tx, prune_targets, command.at)?;
     Ok(outcome)

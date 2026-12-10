@@ -3403,7 +3403,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [permanent_quota, permanent_busy, permanent_management_conflict, permanent_report_authority, permanent_report_stale, ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active, failover_reserve_occupied]
+                    enum: [permanent_quota, permanent_busy, permanent_management_conflict, permanent_report_authority, permanent_report_stale, permanent_placement_stale, ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_has_direct_reservations, node_identity_in_use, role_has_reservations, node_not_active, failover_reserve_occupied]
     Problem410:
       description: Cursor expired
       content:
@@ -4287,7 +4287,9 @@ components:
         name: {"$ref":"#/components/schemas/Name"}
         roles: {"$ref":"#/components/schemas/NodeRoles"}
         budgets: {"$ref":"#/components/schemas/NodeBudgets"}
-        tenancy: {$ref: "#/components/schemas/NodeTenancy"}
+        tenancy:
+          description: A node dedicated to one organisation runs that organisation's containers directly. It can become shared only once no such direct reservation remains, otherwise the change returns node_has_direct_reservations; drain the node first. It cannot be dedicated to another organisation while any reservation of a different organisation remains (node_has_reservations).
+          $ref: "#/components/schemas/NodeTenancy"
       minProperties: 1
     NodeDefaults:
       type: "object"
@@ -4410,6 +4412,7 @@ components:
         - stale_incarnation
         - last_control_node
         - node_has_reservations
+        - node_has_direct_reservations
         - node_not_active
         - no_eligible_node
         - node_affinity_mismatch
@@ -4439,6 +4442,7 @@ components:
         - permanent_management_conflict
         - permanent_report_authority
         - permanent_report_stale
+        - permanent_placement_stale
         - ephemeral_intent_conflict
         - ephemeral_transition
         - ephemeral_quota

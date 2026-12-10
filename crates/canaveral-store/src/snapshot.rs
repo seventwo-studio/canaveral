@@ -1499,6 +1499,11 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                     expected_revision: ledger.revision,
                     workload_id: canaveral_domain::permanent_assignment(object, 0),
                     request: spec.placement_for(project, &host).unwrap(),
+                    slot: Some(canaveral_domain::PermanentSlot {
+                        object,
+                        replica: 0,
+                        generation: 1,
+                    }),
                 },
             ))
             .await

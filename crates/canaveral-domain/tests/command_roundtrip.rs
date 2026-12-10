@@ -363,6 +363,7 @@ fn samples() -> Golden {
                     required_node: Some(id),
                     excluded_nodes: Default::default(),
                 },
+                slot: None,
             },
         ),
         (
@@ -689,6 +690,34 @@ fn samples() -> Golden {
         ),
         (
             Actor::Node(node),
+            Mutation::Assign {
+                node,
+                expected_revision: 3,
+                workload_id: permanent_assignment(permanent_object, 0),
+                request: PlacementRequest {
+                    organisation_id: Some(id),
+                    workload_kind: WorkloadKind::IsolatedService,
+                    preemptible: false,
+                    bucket: Bucket::Permanent,
+                    architecture: "aarch64".into(),
+                    role: HostRole::Container,
+                    resources: Resources {
+                        cpu_millicores: 200,
+                        ..Resources::default()
+                    },
+                    failover: false,
+                    required_node: Some(id),
+                    excluded_nodes: Default::default(),
+                },
+                slot: Some(PermanentSlot {
+                    object: permanent_object,
+                    replica: 0,
+                    generation: 1,
+                }),
+            },
+        ),
+        (
+            Actor::Node(node),
             Mutation::ReportPermanent {
                 object: permanent_object,
                 report: report.clone(),
@@ -892,6 +921,7 @@ fn samples() -> Golden {
             Applied::EphemeralHold(None),
             Applied::PermanentPermit(ReportPermit { id: 1, reservation_revision: Some(2), node, generation: 1 }),
             Applied::PermanentReceipt { version: 1 },
+            Applied::Recorded { version: 4 },
             Applied::PermanentVersionConflict { version: 2 },
             Applied::EphemeralPolicyChanged { waiting: 1, held: 2 },
             Applied::Timed { outcome: Box::new(Applied::Empty), expires_at },

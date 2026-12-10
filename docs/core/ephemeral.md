@@ -124,9 +124,12 @@ guarantees.
 A host may report a failed, already-gone environment as destroyed with
 `lease.endedAs = failed`. The same command releases the ledger and quota.
 Admitted leases can end before readiness. Fencing can go straight to
-destroyed. A premature destruction rejection is receipted. Once the lease
-has ended, the host uses a new operation ID and should reuse that ID if it
-retries the same successful report.
+destroyed. Destroy and fail are terminal commands: a rejected or redundant
+one writes no receipt, and the first completion records a fixed-size
+outcome (see
+[Permanent resources](permanent.md#execution-and-receipt-invariants)).
+Once the lease has ended, the host uses a new operation ID and should
+reuse that ID if it retries the same successful report.
 
 The queue compares an unsatisfiable request against the configured nodes at
 submission. A refusal keeps that ID refused while the record is retained.

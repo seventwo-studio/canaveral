@@ -1986,6 +1986,7 @@ async fn verify_cluster(
                 expected_revision: 1,
                 workload_id: id(30_007),
                 request: request.clone(),
+                slot: None,
             }
         )
         .await,
@@ -2063,6 +2064,7 @@ async fn verify_cluster(
                 expected_revision: node.cluster.ledger_revision,
                 workload_id: id(30_017),
                 request,
+                slot: None,
             }
         )
         .await,
@@ -2097,7 +2099,7 @@ async fn verify_cluster(
             }
         )
         .await,
-        Applied::Resource(Resource::Node(_))
+        Applied::Recorded { .. }
     ));
     assert_eq!(
         send(

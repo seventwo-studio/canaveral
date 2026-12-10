@@ -47,6 +47,15 @@ impl NodeTenancy {
     }
 }
 
+/// A reservation that runs its containers directly on the host, outside an
+/// organisation VM. Architecture default A4 allows that only on a node
+/// dedicated to the workload's organisation: no shared node ever holds one.
+/// Ephemeral placements never run direct containers, since every ephemeral
+/// kind maps to a VM, device or browser role.
+pub(crate) fn runs_direct(role: HostRole, workload: WorkloadKind) -> bool {
+    role == HostRole::Container && workload == WorkloadKind::General
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlacementRequest {
@@ -275,6 +284,11 @@ pub(crate) fn allocation(
     }
     if !node.cluster.roles.host.contains(&request.role) {
         return Err(ErrorCode::NoRole.into());
+    }
+    if node.cluster.tenancy == NodeTenancy::Shared
+        && runs_direct(request.role, request.workload_kind)
+    {
+        return Err(ErrorCode::NodeTenancyMismatch.into());
     }
 
     ledger.check_reservation_limit(request.failover)?;

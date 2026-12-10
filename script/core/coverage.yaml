@@ -1470,6 +1470,7 @@ coverage:
         tests:
           - canaveral_domain::apply::cluster_tests::cluster_authority_matrix_and_indistinguishable_node_errors
           - canaveral_domain::apply::cluster_tests::assignment_lookup_and_fencing_reconcile_pruned_receipts
+          - canaveral_domain::apply::cluster_tests::one_principal_cannot_hold_back_another_principals_budget
           - canaveral_store::tests::plan_placement_loads_full_sqlite_snapshot
           - command_roundtrip::command_roundtrip
   - capabilities:
@@ -3747,7 +3748,28 @@ coverage:
           - canaveral_domain::apply::cluster_tests::permanent_tests::retiring_permit_cannot_observe_a_new_generation
           - canaveral_domain::apply::cluster_tests::permanent_tests::node_removal_and_incarnation_changes_are_not_fence_evidence
           - canaveral_domain::apply::cluster_tests::permanent_tests::routine_observations_leave_receipts_for_stop_and_release_needs_unassign
-          - canaveral_domain::apply::cluster_tests::permanent_tests::permit_pins_compute_reservation_across_tenancy_changes_but_not_reuse
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permit_pins_its_compute_reservation_and_not_a_reused_one
+          - canaveral_domain::apply::cluster_tests::permanent_tests::terminal_reports_record_each_fact_once_and_leave_budgets_free
+  - capabilities:
+      - error:node_has_direct_reservations
+      - feature:shared-node-direct-reservation-exclusion
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::tenancy_cannot_share_a_node_that_runs_direct_containers
+  - capabilities:
+      - error:permanent_placement_stale
+      - feature:permanent-placement-slot-binding
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::placement_commits_only_for_a_live_slot_at_its_generation
+  - capabilities:
+      - feature:capacity-return-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::capacity_returns_commit_whatever_every_node_budget_holds
   - capabilities:
       - feature:permanent-safe-scaling
       - feature:permanent-size-drain
