@@ -339,6 +339,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
+name = "canaveral-agent"
+version = "0.1.0"
+dependencies = [
+ "canaveral-agent",
+ "canaveral-agent-protocol",
+ "canaveral-capability",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "canaveral-agent-protocol"
+version = "0.1.0"
+dependencies = [
+ "canaveral-capability",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "canaveral-apple-native"
 version = "0.1.0"
 
@@ -368,6 +396,16 @@ dependencies = [
  "serde_json",
  "sha2",
  "uuid",
+]
+
+[[package]]
+name = "canaveral-capability"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -547,6 +585,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "tempfile",
  "uuid",
 ]

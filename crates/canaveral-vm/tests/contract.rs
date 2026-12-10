@@ -47,8 +47,17 @@ fn future_wire_values_stay_unknown() {
 
 #[test]
 fn apple_protocol_v1_frames() {
+    verify_apple_protocol(include_str!("apple-protocol-v1.json"));
+}
+
+#[test]
+fn apple_protocol_v2_frames() {
+    verify_apple_protocol(include_str!("apple-protocol-v2.json"));
+}
+
+fn verify_apple_protocol(fixture: &str) {
     use canaveral_vm::apple_protocol::{self, Frame, Message, Reply, Request, MAX_FRAME};
-    let cases: Value = serde_json::from_str(include_str!("apple-protocol-v1.json")).unwrap();
+    let cases: Value = serde_json::from_str(fixture).unwrap();
     fn verify<T: Message + Serialize>(
         cases: &Value,
         kinds: &[&str],
@@ -121,7 +130,10 @@ fn apple_protocol_v1_frames() {
 
 #[test]
 fn apple_fifo_frames_fit_pipe_buf_and_larger_frames_are_refused() {
-    use canaveral_vm::apple_protocol::{self, Frame, Reply, Request, FIFO_FRAME_LIMIT, VERSION};
+    use canaveral_vm::apple_protocol::{
+        self, Frame, Reply, Request, FIFO_FRAME_LIMIT, LEGACY_VERSION, VERSION,
+    };
+    use canaveral_vm::SupervisorToken;
     use std::time::Duration;
     use uuid::Uuid;
 
@@ -145,10 +157,12 @@ fn apple_fifo_frames_fit_pipe_buf_and_larger_frames_are_refused() {
         generation: Uuid::max(),
     };
     // Every message the driver and helper exchange over the FIFOs, with the
-    // widest field values, fits in one atomic write.
+    // widest field values and a protected run's owner token, fits in one
+    // atomic write.
+    let owner: SupervisorToken = serde_json::from_value(json!([Uuid::max(), Uuid::max()])).unwrap();
     let requests = [
         Request::Hello {
-            versions: vec![VERSION],
+            versions: vec![VERSION, LEGACY_VERSION],
         },
         Request::Attach {
             run: run.clone(),
@@ -171,6 +185,7 @@ fn apple_fifo_frames_fit_pipe_buf_and_larger_frames_are_refused() {
         let frame = Frame {
             id: u64::MAX,
             session: Some(Uuid::max()),
+            owner: Some(owner),
             message,
         };
         apple_protocol::write_limited(&mut wire, &frame, FIFO_FRAME_LIMIT).unwrap();
@@ -197,6 +212,7 @@ fn apple_fifo_frames_fit_pipe_buf_and_larger_frames_are_refused() {
         let frame = Frame {
             id: u64::MAX,
             session: Some(Uuid::max()),
+            owner: None,
             message,
         };
         apple_protocol::write_limited(&mut wire, &frame, FIFO_FRAME_LIMIT).unwrap();
@@ -209,6 +225,7 @@ fn apple_fifo_frames_fit_pipe_buf_and_larger_frames_are_refused() {
         let empty = Frame {
             id: 0,
             session: None,
+            owner: None,
             message: Value::String(String::new()),
         };
         let base = serde_json::to_vec(&empty).unwrap().len();
@@ -232,6 +249,7 @@ fn apple_fifo_frames_fit_pipe_buf_and_larger_frames_are_refused() {
         let mut body = serde_json::to_vec(&Frame {
             id: 1,
             session: None,
+            owner: None,
             message: Request::Start { run: run.clone() },
         })
         .unwrap();
