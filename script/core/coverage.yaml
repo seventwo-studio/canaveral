@@ -1,5 +1,136 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
+  # Lab harness tests drive script/lab/lab against a stubbed limactl. They
+  # prove the harness checks and the commands it dispatches, not Lima or a guest.
+  - capabilities:
+      - feature:lab_cli_arguments
+      - feature:lab_instance_ownership
+      - feature:lab_home_isolation
+      - feature:lab_home_ancestry
+      - feature:lab_user_v2_network_layout
+      - feature:lab_pending_journal_integrity
+      - feature:lab_provision_input
+      - feature:lab_effective_configuration
+      - feature:lab_create_provenance
+      - feature:lab_instance_lifecycle
+      - feature:lab_disk_headroom
+      - feature:lab_boot_recovery
+      - feature:lab_interrupted_create
+      - feature:lab_source_snapshot
+      - feature:lab_guest_command
+      - feature:lab_native_ref_prerequisites
+      - feature:lab_apple_signing_preflight
+      - feature:lab_apple_ref_prerequisites
+      - feature:lab_apple_guest_readiness
+      - feature:lab_apple_relay_modes
+      - feature:lab_macos_disk_budget
+      - feature:lab_macos_disk_guard
+      - feature:lab_macos_restore_fetch
+      - feature:lab_macos_split_budget
+      - feature:lab_macos_split_disk_guard
+      - feature:lab_macos_host_capacity
+      - feature:lab_macos_slot_root_inventory
+      - feature:lab_apple_lifecycle_evidence
+      - feature:lab_linux_cluster_profile
+      - feature:lab_linux_cluster_guest_provisioning
+      - feature:lab_linux_loopback_forward
+      - feature:lab_linux_cluster_recipe
+      - feature:lab_networks_native_stubbed_dispatch
+      - feature:lab_mesh_native_stubbed_dispatch
+      - feature:lab_executor_native_stubbed_dispatch
+      - feature:lab_project_probe_stubbed_dispatch
+      - feature:lab_http_capture_stubbed_evidence
+    checks:
+      - job: core/lab-linux
+        tests:
+          - "lab::help and invalid arguments never invoke Lima"
+          - "lab::instance operations reject unsafe names and unowned or edited guests"
+          - "lab::lab home is created private and refused when Lima would merge other configuration"
+          - "lab::lab home ancestry is refused when another account could replace it"
+          - "lab::the user-v2 network is pinned to the verified Lima layout before Lima runs"
+          - "lab::matching network configuration must still be private and single-link"
+          - "lab::clean refuses pending records that are symlinked, shared or malformed"
+          - "lab::boot refuses an effective Lima configuration outside the template"
+          - "lab::create stamps ownership only after its own create succeeded"
+          - "lab::creation bounds capacity and subsequent lifecycle operations use the owned instance"
+          - "lab::disk headroom counts every lab disk at its maximum size"
+          - "lab::failed or interrupted boots stop the guest and leave a listed recoverable state"
+          - "lab::interrupted create leaves a pending record that clean resolves without adopting foreign instances"
+          - "lab::sync archives source edits without Git metadata or ignored build products"
+          - "lab::run preserves arguments, stdout, stderr and the guest exit status"
+          - "lab::native suites refuse a ref that lacks their files before syncing"
+          - "lab::Apple rehearsal requires caller-provided signing before host operations"
+          - "lab::Apple rehearsal refuses a ref without the VM driver types before building"
+          - "lab::Apple readiness requires root mount followed by guest userspace"
+          - "lab::Apple rehearsal validates relay modes before signing"
+          - "lab::macOS rehearsal budgets the restore, guest disk and free-space floor"
+          - "lab::macOS disk guard refuses low or unreadable space and records samples"
+          - "lab::macOS restore fetch requires caller-provided signing before host operations"
+          - "lab::macOS split budget reserves the internal IPSW copy and the external floor"
+          - "lab::macOS split disk guard checks both volumes even when the internal check fails"
+          - "lab::macOS host budget reserves each guest and enforces the load bound"
+          - "lab::macOS slot provisioning keeps the full supplied root inventory"
+          - "lab::Apple evidence keeps only helper lifecycle events for the requested PID"
+          - "lab::cluster profile sizes three guests and reserves host resources"
+          - "lab::cluster provisioning supplies network tools and persists IPv4 forwarding"
+          - "lab::HTTP forwarding uses only an owned guest and one foreground loopback tunnel"
+          - "lab::cluster recipe is read-only and runtime installation is sent only to an owned guest"
+          - "lab::networks-native dispatches the packet fixture command to a pinned guest snapshot"
+          - "lab::mesh-native dispatches the mesh wire job commands to a pinned guest snapshot"
+          - "lab::executor-native dispatches the enrolled host fixture command with guest scratch space"
+          - "lab::project probe validates arguments before Lima and runs only in an owned guest"
+          - "lab::HTTP capture requires DNS, GET and 200 and never overwrites evidence"
+      - job: core/lab-macos
+        tests:
+          - "lab::help and invalid arguments never invoke Lima"
+          - "lab::instance operations reject unsafe names and unowned or edited guests"
+          - "lab::lab home is created private and refused when Lima would merge other configuration"
+          - "lab::lab home ancestry is refused when another account could replace it"
+          - "lab::the user-v2 network is pinned to the verified Lima layout before Lima runs"
+          - "lab::matching network configuration must still be private and single-link"
+          - "lab::clean refuses pending records that are symlinked, shared or malformed"
+          - "lab::boot refuses an effective Lima configuration outside the template"
+          - "lab::create stamps ownership only after its own create succeeded"
+          - "lab::creation bounds capacity and subsequent lifecycle operations use the owned instance"
+          - "lab::disk headroom counts every lab disk at its maximum size"
+          - "lab::failed or interrupted boots stop the guest and leave a listed recoverable state"
+          - "lab::interrupted create leaves a pending record that clean resolves without adopting foreign instances"
+          - "lab::sync archives source edits without Git metadata or ignored build products"
+          - "lab::run preserves arguments, stdout, stderr and the guest exit status"
+          - "lab::native suites refuse a ref that lacks their files before syncing"
+          - "lab::Apple rehearsal requires caller-provided signing before host operations"
+          - "lab::Apple rehearsal refuses a ref without the VM driver types before building"
+          - "lab::Apple readiness requires root mount followed by guest userspace"
+          - "lab::Apple rehearsal validates relay modes before signing"
+          - "lab::macOS rehearsal budgets the restore, guest disk and free-space floor"
+          - "lab::macOS disk guard refuses low or unreadable space and records samples"
+          - "lab::macOS restore fetch requires caller-provided signing before host operations"
+          - "lab::macOS split budget reserves the internal IPSW copy and the external floor"
+          - "lab::macOS split disk guard checks both volumes even when the internal check fails"
+          - "lab::macOS host budget reserves each guest and enforces the load bound"
+          - "lab::macOS slot provisioning keeps the full supplied root inventory"
+          - "lab::Apple evidence keeps only helper lifecycle events for the requested PID"
+          - "lab::cluster profile sizes three guests and reserves host resources"
+          - "lab::cluster provisioning supplies network tools and persists IPv4 forwarding"
+          - "lab::HTTP forwarding uses only an owned guest and one foreground loopback tunnel"
+          - "lab::cluster recipe is read-only and runtime installation is sent only to an owned guest"
+          - "lab::networks-native dispatches the packet fixture command to a pinned guest snapshot"
+          - "lab::mesh-native dispatches the mesh wire job commands to a pinned guest snapshot"
+          - "lab::executor-native dispatches the enrolled host fixture command with guest scratch space"
+          - "lab::project probe validates arguments before Lima and runs only in an owned guest"
+          - "lab::HTTP capture requires DNS, GET and 200 and never overwrites evidence"
+  - capabilities:
+      - feature:lab_macos_restore_clone
+    checks:
+      - job: core/lab-macos
+        tests:
+          - "lab::macOS restore staging clones on one volume and refuses to replace a destination"
+  - capabilities:
+      - feature:lab_macos_restore_refused_off_macos
+    checks:
+      - job: core/lab-linux
+        tests:
+          - "lab::macOS restore rehearsal is refused off macOS before host operations"
   - capabilities:
       - api:getInstallation
       - api:editInstallation

@@ -294,6 +294,38 @@ jobs:
       - run: cargo test -p canaveral-vm --features testing --test firecracker_native --locked
       - run: node script/core/check-coverage.mjs --job core/vm-firecracker
 
+  lab-linux:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['lab-linux'] == true
+    name: Lab harness (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: node --test script/lab/lab.test.mjs
+      - run: node script/core/check-coverage.mjs --job core/lab-linux
+
+  lab-macos:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['lab-macos'] == true
+    name: Lab harness (macOS)
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: node --test script/lab/lab.test.mjs
+      - run: node script/core/check-coverage.mjs --job core/lab-macos
+
   installer:
     if: inputs.jobs == '' || fromJSON(inputs.jobs)['installer'] == true
     name: Installer (${{ matrix.os }})
