@@ -4,11 +4,13 @@ import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSyn
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
-import { checkRegistry, checkSkippedTests, configLimits, jobRunners, leaseInventories, parseLeaseInventory, rustMembers, selectRustTests, simpleCommand, swiftTestNames, webInventory } from './check-coverage.mjs';
+import { repositoryWorkflows, triggerIssues, checkRegistry, checkSkippedTests, configLimits, jobRunners, leaseInventories, parseLeaseInventory, rustMembers, selectRustTests, simpleCommand, swiftTestNames, webInventory } from './check-coverage.mjs';
 import { sdkCapabilities, webRuns, webTestSources } from './foundation-web.coverage.mjs';
 import { beginInvocation, createEvidence, evidenceCommand, evidenceLocation, readEvidence, recordResult } from './web-evidence.mjs';
 import EvidenceReporter from './vitest-evidence-reporter.mjs';
+import { concurrencyGroup, condition, coreJobsInput, coreResultsOutput, gateEnv, gateName } from './ci-plan.mjs';
 
 test('Swift inventory selects the workflow filter within the registered target', () => {
   const inventory = [
@@ -41,15 +43,38 @@ function fixture() {
     sources: { api: ['api:list'] },
     inventories: { 'core/foundation': { commands: [command], tests: new Set(['http::verified']) } },
     validate: {
-      on: { pull_request: null },
-      jobs: { core: { uses: './.github/workflows/core.yaml' }, 'ci-required': { needs: ['core'] } },
+      on: { pull_request: { types: ['opened', 'synchronize', 'reopened', 'labeled', 'ready_for_review', 'converted_to_draft', 'edited'] } },
+      concurrency: { group: concurrencyGroup, 'cancel-in-progress': "${{ github.event_name == 'pull_request' }}" },
+      jobs: {
+        detect: {},
+        core: { uses: './.github/workflows/core.yaml', needs: 'detect', if: condition('core'), with: { jobs: coreJobsInput } },
+        'ci-required': { name: gateName, needs: ['detect', 'core'], if: '${{ always() }}', permissions: { contents: 'read', 'pull-requests': 'read' }, steps: [
+          { run: 'node script/core/ci-gate.mjs', env: { ...gateEnv } },
+          { if: 'cancelled()', run: 'exit 1' },
+        ] },
+      },
     },
-    core: { on: { workflow_call: null }, jobs: { foundation: { steps: [{ run: command }] } } },
+    core: { on: { workflow_call: { outputs: { results: { value: coreResultsOutput } } } },
+      jobs: { foundation: { if: condition('core/foundation'), steps: [{ run: command }] } } },
+    // The fixture area covers the whole Cargo workspace, as its commands read it.
+    scopes: { paths: { core: [] }, cargo: { core: { workspaceExcept: [] } }, jobs: { 'core/foundation': ['core'] } },
   };
+}
+
+// A core job registered with an area, as every workflow job must be.
+function addCoreJob(data, id, job) {
+  data.core.jobs[id] = { if: condition('core/' + id), ...job };
+  data.scopes.jobs['core/' + id] = ['core'];
 }
 
 test('complete registry passes', () => {
   assert.doesNotThrow(() => checkRegistry(fixture()));
+});
+
+test('default pull request events omit required review and retarget runs', () => {
+  const data = fixture();
+  data.validate.on.pull_request = null;
+  assert.throws(() => checkRegistry(data), /The unfiltered pull_request workflow must call core.yaml/);
 });
 
 test('missing derived capability fails', () => {
@@ -108,6 +133,47 @@ test('job skipped on pull requests fails', () => {
   assert.throws(() => checkRegistry(data), /core\/foundation is missing from the mandatory ci-required set/);
 });
 
+test('a registered area flag is a sanctioned hosted job condition', () => {
+  const data = fixture();
+  assert.doesNotThrow(() => checkRegistry(data));
+  delete data.core.jobs.foundation.if;
+  assert.throws(() => checkRegistry(data), /Unsanctioned condition for job core\/foundation/);
+});
+
+test('a workflow job missing from the area map fails the check', () => {
+  const data = fixture();
+  delete data.scopes.jobs['core/foundation'];
+  assert.throws(() => checkRegistry(data), /Job core\/foundation has no inputs in script\/core\/ci-areas.json/);
+  const top = fixture();
+  top.validate.jobs.sibling = { needs: 'detect', if: condition('sibling') };
+  top.validate.jobs['ci-required'].needs.push('sibling');
+  assert.throws(() => checkRegistry(top), /Job sibling has no inputs in script\/core\/ci-areas.json/);
+  top.scopes.jobs.sibling = ['core'];
+  assert.doesNotThrow(() => checkRegistry(top));
+});
+
+test('scoped jobs must have at least one known area', () => {
+  const data = fixture();
+  data.scopes.jobs['core/foundation'] = [];
+  assert.throws(() => checkRegistry(data), /nonempty list of known areas/);
+});
+
+test('optional core jobs must use their scope when present', () => {
+  const data = fixture();
+  data.scopes.optionalJobs = { 'core/lab': ['core'] };
+  assert.doesNotThrow(() => checkRegistry(data));
+  data.core.jobs.lab = {};
+  assert.throws(() => checkRegistry(data), /Unsanctioned condition for job core\/lab/);
+  data.core.jobs.lab.if = condition('core/lab');
+  assert.doesNotThrow(() => checkRegistry(data));
+});
+
+test('a sibling job outside coverage must still be accounted for', () => {
+  const data = fixture();
+  data.validate.jobs.sibling = {};
+  assert.throws(() => checkRegistry(data), /Job sibling is missing from ci-required accounting/);
+});
+
 test('test command removed from the workflow fails', () => {
   const data = fixture();
   data.core.jobs.foundation.steps.pop();
@@ -126,7 +192,7 @@ function leaseFixture() {
   const suites = leaseInventories(leaseChecks.join('\n'));
   Object.assign(data.inventories, suites);
   for (const [job, suite] of Object.entries(suites)) {
-    data.core.jobs[job.slice(5)] = { steps: suite.commands.map(run => ({ run })) };
+    addCoreJob(data, job.slice(5), { steps: suite.commands.map(run => ({ run })) });
   }
   data.map.coverage.push({
     capabilities: ['feature:lease-fixture'],
@@ -334,7 +400,7 @@ test('the evidence step hands a fresh directory and nonce to later steps', () =>
   try {
     const output = join(temp, 'output');
     writeFileSync(output, '');
-    const script = new URL('./web-evidence.mjs', import.meta.url).pathname;
+    const script = fileURLToPath(new URL('./web-evidence.mjs', import.meta.url));
     for (let run = 0; run < 2; run++) {
       const result = spawnSync(process.execPath, [script], { env: { ...process.env, RUNNER_TEMP: temp, GITHUB_OUTPUT: output }, encoding: 'utf8' });
       assert.equal(result.status, 0, result.stderr);
@@ -394,7 +460,7 @@ test('the vitest reporter records each test with its expected-failure and retry 
 });
 
 // Evidence lives outside the checkout.
-const repoRoot = new URL('../../', import.meta.url).pathname;
+const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
 
 // Run the Vitest evidence reporter as one suite invocation in its own process, recording
 // `reason` as the run's outcome and exiting non-zero unless it passed.
@@ -534,7 +600,7 @@ test('the browser reporter records every attempt, the configured retries and the
 });
 
 test('mapped web tests carry no expected-failure markers or retries', () => {
-  const root = new URL('../../', import.meta.url).pathname;
+  const root = fileURLToPath(new URL('../../', import.meta.url));
   const files = [];
   const walk = path => {
     if (statSync(path).isDirectory()) {
@@ -685,7 +751,7 @@ test('web suites are inventoried by each job on its own runners', () => {
   const job = 'core/foundation-web-portable';
   const command = 'npm --prefix sdk/typescript test';
   const data = fixture();
-  data.core.jobs['foundation-web-portable'] = { steps: [{ run: command }, { run: `node script/core/check-coverage.mjs --job ${job}` }] };
+  addCoreJob(data, 'foundation-web-portable', { steps: [{ run: command }, { run: `node script/core/check-coverage.mjs --job ${job}` }] });
   data.inventories[job] = { commands: [command], tests: new Set(), deferred: true };
   data.map.coverage.push({ capabilities: ['feature:sdk.portable'], checks: [{ job, tests: ['sdk-unit::skipped on windows'] }] });
   assert.doesNotThrow(() => checkRegistry(data));
@@ -700,6 +766,20 @@ test('web suites are inventoried by each job on its own runners', () => {
   assert.throws(() => checkRegistry({ ...data, selectedJob: job }), /Unknown or ignored test sdk-unit::skipped on windows/);
   assert.throws(() => checkSkippedTests({ quarantine: [], extended: [] }, windows.skipped, '2026-12-10'),
     /Undeclared skipped test sdk-unit::skipped on windows/);
+});
+
+test('no workflow runs on pull_request_target or workflow_run', () => {
+  assert.deepEqual(triggerIssues(repositoryWorkflows()), []);
+  assert.deepEqual(triggerIssues({
+    'a.yaml': { on: { pull_request_target: { types: ['opened'] } } },
+    'b.yaml': { on: ['push', 'workflow_run'] },
+    'c.yaml': { on: 'pull_request_target' },
+    'd.yaml': { on: { pull_request: null, push: null } },
+  }), [
+    'Workflow a.yaml must not run on pull_request_target',
+    'Workflow b.yaml must not run on workflow_run',
+    'Workflow c.yaml must not run on pull_request_target',
+  ]);
 });
 
 test('supervisor registration derives the Rust surface and requires mapped proofs', async () => {
@@ -722,10 +802,10 @@ function webFixture(matrix) {
   const job = 'core/foundation-web-portable';
   const command = 'npm --prefix sdk/typescript test';
   const data = fixture();
-  data.core.jobs['foundation-web-portable'] = {
+  addCoreJob(data, 'foundation-web-portable', {
     'runs-on': '${{ matrix.os }}', strategy: { matrix },
     steps: [{ run: command }, { run: `node script/core/check-coverage.mjs --job ${job}` }],
-  };
+  });
   data.inventories[job] = { commands: [command], tests: new Set(), deferred: true, runners: ['macos-15', 'windows-2025'] };
   return data;
 }
@@ -814,7 +894,7 @@ test('a step inherits the shell and working directory of the job and the workflo
   const masked = (workflow, job, step = {}) => {
     const data = fixture();
     data.core.defaults = workflow;
-    data.core.jobs.foundation = { defaults: job, steps: [{ run: command, ...step }] };
+    data.core.jobs.foundation = { ...data.core.jobs.foundation, defaults: job, steps: [{ run: command, ...step }] };
     return data;
   };
   const noop = { run: { shell: 'bash -n {0}' } };

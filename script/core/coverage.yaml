@@ -3358,6 +3358,141 @@ coverage:
     checks:
       - job: core/foundation-browser
         tests: *foundation-ui-variants
+  - capabilities:
+      - feature:ci-change-scoping
+    checks:
+      - job: validate
+        tests:
+          - ci-scoping::Cargo selection follows transitive, target-specific and development dependencies
+          - ci-scoping::unknown input
+          - ci-scoping::input discovery requires explicit sharing for Rust, script, workflow and fixture reads
+          - ci-scoping::input discovery reads every tracked source kind
+          - ci-scoping::Git comparisons use the merge base and retain both sides of a rename
+          - ci-scoping::Git planner follows document readers and changed coverage rows, and any workflow change runs everything
+          - ci-scoping::Git planner reads both lock and member graphs and widens on graph errors
+          - ci-scoping::Git planner runs locked all-feature Cargo metadata
+          - ci-scoping::an unscoped job in a merging core branch always runs
+          - coverage-checker::a registered area flag is a sanctioned hosted job condition
+          - coverage-checker::scoped jobs must have at least one known area
+          - ci-scoping::checker helpers and tests select inventory jobs and no product-only jobs
+          - ci-scoping::coverage checker changes run the full suite
+          - ci-scoping::member manifests select the workspace graph jobs
+          - ci-scoping::a job running a workspace-wide or globbed command must have an area that covers what it reads
+          - ci-scoping::the scope check follows the scripts a job runs into the Cargo commands they start
+          - ci-scoping::the scope check reports what it cannot read unless a checked declaration covers it
+          - ci-scoping::a step's working directory reaches the npm scripts and shell scripts it runs
+          - ci-scoping::the shell lexer separates commands from quoting, patterns and here-documents
+          - ci-scoping::child_process calls are found by binding, not by name
+          - ci-scoping::a draft edit to a crate that a validation script tests selects that job
+          - ci-scoping::planner changes run the full suite
+          - ci-scoping::planner helper changes run the full suite
+          - ci-scoping::gate source changes run the full suite
+          - ci-scoping::gate tests run the full suite
+          - ci-scoping::shared parser dependencies run the full suite
+          - ci-scoping::unknown core tools run the full suite
+          - ci-scoping::code owners run the full suite
+          - ci-scoping::core workflow changes run the full suite
+          - ci-scoping::reusable workflow changes run the full suite
+          - ci-scoping::area map changes run the full suite
+          - ci-scoping::input discovery changes run the full suite
+          - ci-scoping::draft history changes run the full suite
+          - ci-scoping::a workflow reading a changed input maps to its caller jobs
+          - ci-scoping::every job in the checked-in workflows has inputs in the area map
+          - coverage-checker::a workflow job missing from the area map fails the check
+          - ci-scoping::core jobs from main run only when their own inputs change
+          - ci-scoping::lease models select their own core jobs
+          - coverage-checker::optional core jobs must use their scope when present
+          - ci-scoping::standalone Linux probe and nightly soak scripts are scoped to their workflows
+  - capabilities:
+      - feature:ci-required-gate
+    checks:
+      - job: validate
+        tests:
+          - ci-scoping::unselected skips require a successful detector and cancellation cannot pass
+          - ci-scoping::unexpected nested skip
+          - ci-scoping::missing proof
+          - ci-scoping::missing coverage proof
+          - ci-scoping::checked-in validation separates draft feedback and cannot skip the required gate
+          - ci-scoping::the actual full gate ignores an undersized planner output and rejects skips
+          - coverage-checker::a sibling job outside coverage must still be accounted for
+          - coverage-checker::repository workflows use full action pins and valid reusable calls
+          - coverage-checker::every caller grants each permission its called workflows request
+          - coverage-checker::the permission check rejects a callee that exceeds any caller, at any depth
+          - coverage-checker::action pins reject a truncated SHA before GitHub loads the workflow
+          - coverage-checker::caller jobs reject step keys, missing inputs and wrong literal types
+          - ci-scoping::a reusable browser image job needs its completion proof
+          - ci-scoping::the workflow check rejects step skips, allowed failures and unproven reusable jobs
+          - ci-scoping::a full run requires requested remote TLS and the fixed core jobs
+          - ci-scoping::the full gate requires every core job in the area map, including the SDK and dashboard jobs
+          - coverage-checker::no workflow runs on pull_request_target or workflow_run
+          - ci-scoping::a pull_request_target draft event runs the full suite
+          - ci-scoping::a draft from a fork runs the full suite
+          - ci-scoping::a draft without a known head repository runs the full suite
+          - "ci-scoping::the plan must keep the always-run jobs: shard missing from plan and results"
+          - "ci-scoping::the plan must keep the always-run jobs: core flag missing from plan and results"
+          - "ci-scoping::the plan must keep the always-run jobs: validate unselected and skipped"
+          - "ci-scoping::the plan must keep the always-run jobs: workflow lint unselected and skipped"
+          - "ci-scoping::the plan must keep the always-run jobs: empty core plan"
+          - "ci-scoping::the plan must keep the always-run jobs: selected core job behind an unselected caller"
+          - ci-scoping::a draft skip needs a proof that matches the current job fingerprint
+          - ci-scoping::a gate without an explicit draft flag applies the full rule
+          - ci-scoping::the draft checkpoint records every job that ran without proof as pending
+          - ci-scoping::only a pull request draft gate writes its checkpoint
+  - capabilities:
+      - feature:ci-current-base-gate
+    checks:
+      - job: validate
+        tests:
+          - "ci-scoping::gate freshness: fresh merge commit"
+          - "ci-scoping::gate freshness: base moved"
+          - "ci-scoping::gate freshness: head moved"
+          - "ci-scoping::gate freshness: base retargeted"
+          - "ci-scoping::gate freshness: tested commit is not a merge"
+          - "ci-scoping::gate freshness: malformed live base"
+          - ci-scoping::gate freshness fails closed when the pull request cannot be re-read
+          - ci-scoping::the actual gate re-reads the pull request base on ready pull requests
+  - capabilities:
+      - feature:ci-unchanged-input-events
+    checks:
+      - job: validate
+        tests:
+          - ci-scoping::unchanged-input events neither cancel nor satisfy the full run
+  - capabilities:
+      - feature:ci-ready-scoped-omissions
+    checks:
+      - job: validate
+        tests:
+          - ci-scoping::a ready pull request omits only ready-scoped jobs that its merge tree leaves unchanged
+          - ci-scoping::the ready gate accepts only planned ready-scoped omissions for the tested merge commit
+          - ci-scoping::ready-scoped jobs follow the plan on pull requests and always run on full events
+          - ci-scoping::ready-scoped jobs read only inputs inside their areas
+          - ci-scoping::the actual gate re-reads the pull request base on ready pull requests
+  - capabilities:
+      - feature:ci-incremental-draft-checkpoint
+    checks:
+      - job: validate
+        tests:
+          - ci-scoping::ordinary draft push
+          - ci-scoping::draft scope compares the tested tree against the current base and reuses only matching job inputs
+          - ci-scoping::a shared include changes the scope and proof for both consuming areas
+          - ci-scoping::ready and merge-group events read no draft proof
+          - ci-scoping::draft gate requires a separate fingerprint proof for each skipped core job
+          - ci-scoping::unavailable Actions history and capped inventories are cache misses
+          - ci-scoping::Git ancestry and merge-tree proofs reject rewrites, base advances and changed inputs
+          - ci-scoping::a base-only merge with an unchanged base SHA uses whole PR scope
+          - ci-scoping::draft becomes ready
+          - ci-scoping::ci:full forces full in a draft
+          - ci-scoping::manual run
+          - ci-scoping::push to main
+          - ci-scoping::nightly schedule
+          - ci-scoping::merge queue
+          - coverage-checker::default pull request events omit required review and retarget runs
+          - ci-scoping::previous failure in an untouched area remains selected until it passes
+          - ci-scoping::a red core job from main stays selected on a later unrelated draft push
+          - ci-scoping::a detection checkpoint carries selected jobs on cancellation without widening scope
+          - ci-scoping::missing history including cancellation carries uncertain jobs forward
+          - ci-scoping::an older checkpoint cannot clear jobs in an unobserved push
+          - ci-scoping::the Actions API uses the final checkpoint when its run completed
 
   - capabilities:
       - mesh-macos-operation:OverlayPrefix.new
