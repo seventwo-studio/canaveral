@@ -254,7 +254,10 @@ forwarding resource IDs or replay requests.
 ## Lease capability routes
 
 The submitter can claim a lease key once admission assigns a lease ID. Use
-the same account or project key that submitted the request. The key is a
+the same account or project key that submitted the request. The body names
+the request generation, as for cancel, renew and release: `{ "generation": n }`.
+A claim for another generation of the request ID returns
+`ephemeral_transition` and changes nothing. The key is a
 random 32-byte secret encoded as unpadded base64url with the prefix
 `cnv_lease_`. The state machine stores a SHA-256 verifier. The API returns
 a freshly generated key in a `201` response and disables caching. A replay
@@ -274,10 +277,11 @@ Fingerprint conflicts keep `operation_conflict`.
 
 Set `Authorization: LeaseKey <key>` for every capability request and
 WebSocket upgrade. Access starts when the environment is ready. The claim
-binds the key to its organisation, project, request and lease ID. A new
-lease always gets a new ID. The host also checks the assigned node
+binds the key to its organisation, project, request generation and lease ID,
+so a later generation that reuses the request or lease ID gets its own key. The host also checks the assigned node
 incarnation, fencing and tenant state. Release, expiry and the end of
-preemption notice revoke access. Wrong scopes, wrong credentials and
+preemption notice revoke access. Withdrawing a preemption hold before its
+notice is finished restores the lease, and with it the same key. Wrong scopes, wrong credentials and
 ended leases return the same concealed `not_found` on new calls. If the
 guest cannot find a file or handle, its contract `not_found` becomes
 the HTTP problem `capability_not_found`. A call or socket that already
@@ -289,7 +293,7 @@ The prefix for these routes is
 
 | Method and suffix | Use |
 | --- | --- |
-| `PUT /key` | Claim the key. Send an `Operation-Id` UUID. |
+| `PUT /key` | Claim the key. Send an `Operation-Id` UUID and `{ generation }`. |
 | `GET /capabilities` | Get `{ channel, advertisement }` for the live agent. |
 | `PUT /capabilities/{capabilityOperation}` | Invoke the named operation. Send `{ channel, request }` and receive the operation's JSON result or an RFC 9457 problem. Directory creation uses the `files.write` route and the `files.mkdir` request operation. |
 | `GET /capability-stream` | Upgrade with the `canaveral.capability.v1` WebSocket subprotocol. |

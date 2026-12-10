@@ -1420,7 +1420,7 @@ pub(super) fn prepare(
             };
             queue.sequence = queue.sequence.checked_add(1).ok_or(StoreError::Corrupt)?;
             if state == EphemeralState::Waiting {
-                lease_key::register(&mut plan, object, identity);
+                lease_key::register(&mut plan, object, identity, value.generation);
                 index_shape(&mut plan, reader, &value, true)?;
                 queue.waiting = queue.waiting.checked_add(1).ok_or(StoreError::Corrupt)?;
                 for (key, scope) in EphemeralScope::for_project(*project)
@@ -2364,6 +2364,7 @@ pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(
     use std::collections::BTreeSet;
     let fail = |what: String| Err::<(), String>(what);
     let at = maintenance::clock(tx).map_err(|e| format!("{e:?}"))?.at;
+    lease_key::check_invariants(tx)?;
     let get = |key: &RecordKey| tx.get(key).map_err(|e| format!("{e:?}"));
     let stored = |object: Object| -> Result<Option<EphemeralRequest>, String> {
         match object_resource(tx, object).map_err(|e| format!("{e:?}"))? {

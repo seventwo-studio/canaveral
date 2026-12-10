@@ -644,8 +644,11 @@ pub enum Mutation {
         request_id: Uuid,
         generation: u64,
     },
+    /// Claims the lease key of `scope`. Like the other client lifecycle
+    /// commands it names the request generation it acts on.
     IssueLeaseKey {
         scope: LeaseScope,
+        generation: u64,
         previous: Option<Fingerprint>,
         verifier: Verifier,
     },

@@ -1047,6 +1047,8 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
             operator(),
             Mutation::IssueLeaseKey {
                 scope,
+                // The seeded request is the project's first.
+                generation: 1,
                 previous: None,
                 verifier,
             },
@@ -1056,6 +1058,7 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
             Mutation::ReadyEphemeral {
                 project,
                 request_id: scope.request_id,
+                generation: 1,
                 lease_id,
             },
         ),

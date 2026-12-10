@@ -873,9 +873,18 @@ pub(super) fn prepare(
         }
         Mutation::IssueLeaseKey {
             scope,
+            generation,
             previous,
             verifier,
-        } => lease_key::issue(reader, identity, at, *scope, *previous, *verifier),
+        } => lease_key::issue(
+            reader,
+            identity,
+            at,
+            *scope,
+            *generation,
+            *previous,
+            *verifier,
+        ),
         mutation
             if ephemeral::internal_command(mutation)
                 || matches!(

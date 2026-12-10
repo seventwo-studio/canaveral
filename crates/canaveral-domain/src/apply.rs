@@ -869,13 +869,23 @@ fn settle(tx: &impl Reader, command: &CommandV2) -> Decision<Settled> {
                 // against the key it issued instead of its recorded outcome.
                 if let (
                     Mutation::IssueLeaseKey {
-                        scope, previous, ..
+                        scope,
+                        generation,
+                        previous,
+                        ..
                     },
                     Outcome::V1(Applied::Empty),
                 ) = (&command.mutation, &outcome)
                 {
-                    return lease_key::replay(tx, identity, command.at, *scope, *previous)
-                        .map(Settled::Replay);
+                    return lease_key::replay(
+                        tx,
+                        identity,
+                        command.at,
+                        *scope,
+                        *generation,
+                        *previous,
+                    )
+                    .map(Settled::Replay);
                 }
                 // A replay returns the recorded outcome unchanged, whatever
                 // has happened to the resource since.

@@ -27,6 +27,9 @@ paths:
       x-domain-binding: Mutation::IssueLeaseKey
       summary: Claim the lease key
       description: |
+        The body names the request generation, as for cancel, renew and release. A claim
+        naming another generation of this request ID returns ephemeral_transition and changes
+        nothing.
         Only the submitter can claim the key. After issuance, a claim with the same or a
         different Operation-Id returns lease_key_already_issued. The server cannot recover
         the raw key if the 201 response was lost. A timed-out claim may have committed.
@@ -52,6 +55,11 @@ paths:
         - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
         - {in: path, name: leaseId, required: true, schema: {$ref: '#/components/schemas/Id'}}
         - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EphemeralGeneration'}
       responses:
         "201":
           description: The current key must be kept private. A successful retry returns a newly generated key.
@@ -65,6 +73,8 @@ paths:
         "405": {$ref: '#/components/responses/Problem405'}
         "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
         "429": {$ref: '#/components/responses/Problem429'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}

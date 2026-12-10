@@ -249,6 +249,7 @@ async fn ready_lease(f: &Fixture, request_id: Uuid, lease_id: Uuid) -> (String, 
         panic!("no candidate for fixture lease")
     };
     assert_eq!(expected.request_id, request_id);
+    let generation = expected.generation;
     proposal(
         &f.s,
         Actor::Node(node),
@@ -263,6 +264,7 @@ async fn ready_lease(f: &Fixture, request_id: Uuid, lease_id: Uuid) -> (String, 
         Mutation::ReadyEphemeral {
             project: f.project,
             request_id,
+            generation,
             lease_id,
         },
         None,
@@ -282,6 +284,38 @@ async fn ready_lease(f: &Fixture, request_id: Uuid, lease_id: Uuid) -> (String, 
     )
 }
 
+/// A lease-key claim names the generation of the request on its path.
+async fn claim_body(f: &Fixture, lease_path: &str) -> Value {
+    let request_id = lease_path
+        .split("/ephemeral-requests/")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .unwrap();
+    generation_body(f, request_id).await
+}
+
+/// The body that names a request's current generation.
+async fn generation_body(f: &Fixture, request_id: Uuid) -> Value {
+    let View::Resource(Resource::Ephemeral(request)) =
+        f.s.read(Query {
+            actor: Actor::ProjectKey(verifier(CredentialKind::ProjectKey, &f.key)),
+            at: time(),
+            kind: QueryKind::Get(Subject::Object(Object {
+                collection: Collection::Ephemeral { project: f.project },
+                id: request_id,
+            })),
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("no request {request_id}")
+    };
+    json!({ "generation": request.generation })
+}
+
 async fn claim(server: &Server, f: &Fixture, lease_path: &str) -> Auth {
     let path = format!("{lease_path}/key");
     let operation = Uuid::new_v4();
@@ -290,7 +324,7 @@ async fn claim(server: &Server, f: &Fixture, lease_path: &str) -> Auth {
             Method::PUT,
             &path,
             &Auth::key(&f.key),
-            None,
+            Some(claim_body(f, lease_path).await),
             None,
             operation,
         )
@@ -299,7 +333,13 @@ async fn claim(server: &Server, f: &Fixture, lease_path: &str) -> Auth {
     assert_eq!(issued.headers["cache-control"], "no-store");
     let token = issued.json()["leaseKey"].as_str().unwrap().to_owned();
     server
-        .send(Method::PUT, &path, &Auth::key(&f.key), None, None)
+        .send(
+            Method::PUT,
+            &path,
+            &Auth::key(&f.key),
+            Some(claim_body(f, lease_path).await),
+            None,
+        )
         .await
         .code(ErrorCode::LeaseKeyAlreadyIssued);
     Auth(Some(format!("LeaseKey {token}")))
@@ -610,7 +650,7 @@ async fn lease_keys_are_one_time_and_conceal_other_scopes() {
             Method::PUT,
             &issue_path,
             f.auth("project_owner"),
-            None,
+            Some(claim_body(&f, &path).await),
             None,
         )
         .await
@@ -724,7 +764,7 @@ async fn lease_keys_are_one_time_and_conceal_other_scopes() {
                 id(970)
             ),
             &Auth::key(&f.key),
-            None,
+            Some(generation_body(&f, id(970)).await),
             None,
         )
         .await
@@ -1137,7 +1177,13 @@ async fn revoke(
                 id(request)
             );
             server
-                .send(Method::PUT, &path, &Auth::key(&f.key), None, None)
+                .send(
+                    Method::PUT,
+                    &path,
+                    &Auth::key(&f.key),
+                    Some(generation_body(f, id(request)).await),
+                    None,
+                )
                 .await
                 .assert_status(200);
         }
@@ -1161,13 +1207,17 @@ async fn revoke(
                 time(),
             )
             .await;
-            let Applied::EphemeralNotices(notices) = proposal(
+            let generation = generation_body(f, id(952)).await["generation"]
+                .as_u64()
+                .unwrap();
+            let Applied::EphemeralHold(Some(EphemeralHoldGrant { notices, .. })) = proposal(
                 &f.s,
                 Actor::Node(lease.node),
                 Mutation::NoticeEphemeralPreemption {
                     trigger: EphemeralPreemption::HigherPriority {
                         project: f.project,
                         request_id: id(952),
+                        generation,
                     },
                 },
                 None,
@@ -1190,7 +1240,8 @@ async fn revoke(
                 id(request)
             );
             let owner = Auth::key(&f.key);
-            let release = server.send(Method::PUT, &path, &owner, None, None);
+            let body = generation_body(f, id(request)).await;
+            let release = server.send(Method::PUT, &path, &owner, Some(body), None);
             let (release, ()) = tokio::join!(release, disable_organisation(f));
             assert!(
                 matches!(release.status, 200 | 401 | 403 | 404),
@@ -1313,7 +1364,13 @@ async fn hostile_peer_and_stalled_queue_are_isolated() {
         id(960)
     );
     server
-        .send(Method::PUT, &path, &Auth::key(&f.key), None, None)
+        .send(
+            Method::PUT,
+            &path,
+            &Auth::key(&f.key),
+            Some(generation_body(&f, id(960)).await),
+            None,
+        )
         .await
         .assert_status(200);
     let mut count = 0;
@@ -1444,11 +1501,14 @@ async fn claim_commit_order(order: &[usize]) {
     let issue = format!("{path}/key");
     let operation = id(912);
     let owner = Auth::key(&f.key);
+    let body = claim_body(&f, &path).await;
+    let raw_body = body.to_string();
     let address = servers[0].base.strip_prefix("http://").unwrap();
     let mut abandoned = TcpStream::connect(address).await.unwrap();
     let credentials = owner.0.as_ref().unwrap();
     abandoned.write_all(format!(
-        "PUT /api/v1{issue} HTTP/1.1\r\nHost: {address}\r\nAuthorization: {credentials}\r\nOperation-Id: {operation}\r\nContent-Length: 0\r\n\r\n"
+        "PUT /api/v1{issue} HTTP/1.1\r\nHost: {address}\r\nAuthorization: {credentials}\r\nOperation-Id: {operation}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{raw_body}",
+        raw_body.len()
     ).as_bytes()).await.unwrap();
     let release = timeout(WAIT, admitted.recv()).await.unwrap().unwrap();
     drop(abandoned);
@@ -1457,7 +1517,8 @@ async fn claim_commit_order(order: &[usize]) {
     for server in &servers[1..] {
         let request = server
             .request(Method::PUT, &issue, &owner)
-            .header("Operation-Id", operation.to_string());
+            .header("Operation-Id", operation.to_string())
+            .json(&body);
         let mut upstream =
             tokio::spawn(async move { collect(request.send().await.unwrap()).await });
         let release = timeout(WAIT, async {
@@ -1495,7 +1556,14 @@ async fn claim_commit_order(order: &[usize]) {
         before = Some(target(server, &path, key).await);
     }
     server
-        .send_id(Method::PUT, &issue, &owner, None, None, operation)
+        .send_id(
+            Method::PUT,
+            &issue,
+            &owner,
+            Some(body.clone()),
+            None,
+            operation,
+        )
         .await
         .code(ErrorCode::LeaseKeyAlreadyIssued);
     assert_eq!(store.issued.load(SeqCst), 1);
@@ -1509,7 +1577,7 @@ async fn claim_commit_order(order: &[usize]) {
             id(910)
         );
         server
-            .send(Method::PUT, &release, &owner, None, None)
+            .send(Method::PUT, &release, &owner, Some(body), None)
             .await
             .assert_status(200);
         let (fresh, _) = reserve(&f, 915, 916, 1).await;
@@ -2329,7 +2397,17 @@ async fn refused_owner_claim_before_admission_stays_refused() {
     let path = format!("{base}/key");
     let ad = format!("{base}/capabilities");
     let owner = Auth::key(&f.key);
-    let send = |operation| server.send_id(Method::PUT, &path, &owner, None, None, operation);
+    let body = claim_body(&f, &base).await;
+    let send = |operation| {
+        server.send_id(
+            Method::PUT,
+            &path,
+            &owner,
+            Some(body.clone()),
+            None,
+            operation,
+        )
+    };
     let early = id(1702);
     // Admission has not issued a lease yet, but this is the request's owner.
     send(early).await.code(ErrorCode::NotFound);
@@ -2365,7 +2443,17 @@ async fn refused_owner_claim_after_issuance_stays_refused() {
     let path = format!("{base}/key");
     let ad = format!("{base}/capabilities");
     let owner = Auth::key(&f.key);
-    let send = |operation| server.send_id(Method::PUT, &path, &owner, None, None, operation);
+    let body = claim_body(&f, &base).await;
+    let send = |operation| {
+        server.send_id(
+            Method::PUT,
+            &path,
+            &owner,
+            Some(body.clone()),
+            None,
+            operation,
+        )
+    };
     let issued = id(1707);
     let original = claim_key(&send(issued).await);
     let duplicate = id(1708);
@@ -2449,7 +2537,7 @@ async fn claims_reread_and_bound_reproposals() {
             Method::PUT,
             &format!("{first}/key"),
             &Auth::key(&f.key),
-            None,
+            Some(claim_body(&f, &first).await),
             None,
         )
         .await;
@@ -2460,7 +2548,17 @@ async fn claims_reread_and_bound_reproposals() {
     let path = format!("{base}/key");
     let operation = id(1712);
     let owner = Auth::key(&f.key);
-    let send = || server.send_id(Method::PUT, &path, &owner, None, None, operation);
+    let body = claim_body(&f, &base).await;
+    let send = || {
+        server.send_id(
+            Method::PUT,
+            &path,
+            &owner,
+            Some(body.clone()),
+            None,
+            operation,
+        )
+    };
     let refused = send().await;
     refused.code(ErrorCode::LeaseKeyClaimRaced);
     assert_eq!(refused.headers["retry-after"], "1");
@@ -2512,7 +2610,7 @@ async fn claim_refuses_stalled_clock() {
             Method::PUT,
             &format!("{base}/key"),
             &Auth::key(&f.key),
-            None,
+            Some(claim_body(&f, &base).await),
             None,
         )
         .await

@@ -25,12 +25,12 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 
 ## Disk format
 
-The SQLite application ID identifies Canaveral. The store uses SQLite schema 9
-and Raft format 6. Stores from earlier unreleased builds are rejected at open.
+The SQLite application ID identifies Canaveral. The store uses SQLite schema 10
+and Raft format 7. Stores from earlier unreleased builds are rejected at open.
 Recreate the store in a fresh state directory. New stores still initialize
 the epoch, snapshot storage, bootstrap flag and snapshot size fields added
-in schema 3 and 4, and schemas 6, 7 and 8 still record Raft formats 3, 4 and 5
-before schema 9 moves it to format 6.
+in schema 3 and 4, and schemas 6, 7, 8 and 9 still record Raft formats 3, 4, 5
+and 6 before schema 10 moves it to format 7.
 
 | Table | Contents |
 | --- | --- |
@@ -54,7 +54,8 @@ the limit of 1,024 ordinary reservations per node, from which failover claims
 are exempt, so an assignment that format 4 accepted can be rejected; its
 rejection code is new in outcome version 1. Raft format 6 adds ephemeral
 requests, leases, quotas, policies, the fair queue indexes and the
-replicated logical clock. Voter data carries the node ID and an optional
+replicated logical clock. Raft format 7 adds lease-key records, bound to
+the request generation, and one-time key claim receipts. Voter data carries the node ID and an optional
 address list.
 
 Exact record lookups and pruning use the complete encoded key. Collection
@@ -67,10 +68,11 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-New snapshots start with `CNVSNP04`. Format 3 added the failover
-provenance of each reservation, and format 4 carries the ephemeral queue,
-leases and replicated clock of Raft format 6; the store refuses format 3 and
-earlier images rather than installing them. Each JSON frame has an eight-byte
+New snapshots start with `CNVSNP05`. Format 3 added the failover
+provenance of each reservation, format 4 carries the ephemeral queue,
+leases and replicated clock of Raft format 6, and format 5 carries the lease
+keys of Raft format 7; the store refuses format 4 and earlier images rather
+than installing them. Each JSON frame has an eight-byte
 big-endian length. The header holds the installation ID, epoch, last applied
 log ID, committed membership with its log ID, retained change floor, latest
 cursor and number of record frames. Records follow in encoded-key order and

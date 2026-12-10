@@ -193,6 +193,16 @@ fn bind_live(tx: &impl Reader, mutation: &mut Mutation) {
                     request_id,
                     generation,
                 },
+        }
+        | Mutation::IssueLeaseKey {
+            scope:
+                LeaseScope {
+                    project,
+                    request_id,
+                    ..
+                },
+            generation,
+            ..
         } => (*project, *request_id, generation),
         _ => return,
     };
@@ -4671,6 +4681,7 @@ fn lease_verifier_requires_live_parents_node_and_notice() {
         Mutation::ReadyEphemeral {
             project: PROJECT,
             request_id: scope.request_id,
+            generation: LIVE,
             lease_id: scope.lease_id,
         },
     );
@@ -4680,6 +4691,7 @@ fn lease_verifier_requires_live_parents_node_and_notice() {
         None,
         Mutation::IssueLeaseKey {
             scope,
+            generation: generation_of(&tx, PROJECT, scope.request_id).unwrap(),
             previous: None,
             verifier,
         },
@@ -4769,7 +4781,7 @@ fn lease_verifier_requires_live_parents_node_and_notice() {
             },
         ),
     );
-    let Applied::EphemeralNotices(notices) = send(
+    let notices = notices(send(
         &mut tx,
         CONTROL_ACTOR,
         6,
@@ -4778,11 +4790,10 @@ fn lease_verifier_requires_live_parents_node_and_notice() {
             trigger: EphemeralPreemption::HigherPriority {
                 project: PROJECT,
                 request_id: waiting,
+                generation: LIVE,
             },
         },
-    ) else {
-        panic!("no notice")
-    };
+    ));
     let deadline = notices[0].deadline;
     advance_fixture_clock(&mut tx, deadline).unwrap();
     assert_eq!(
@@ -4798,25 +4809,41 @@ fn lease_verifier_requires_live_parents_node_and_notice() {
         Mutation::CancelEphemeral {
             project: PROJECT,
             request_id: waiting,
+            generation: LIVE,
         },
+    );
+    // Withdrawing the hold restores a notice that was never finished, as the
+    // queue does for every withdrawal, and the same key works again.
+    assert!(
+        matches!(read_ephemeral(&tx, owner, PROJECT, scope.request_id),
+        Ok(View::Resource(Resource::Ephemeral(request))) if request.state == EphemeralState::Ready)
     );
     assert_eq!(
         read(&tx),
-        Err(ErrorCode::NotFound),
-        "withdrawal must not resurrect access"
-    );
-    assert!(
-        matches!(read_ephemeral(&tx, owner, PROJECT, scope.request_id),
-        Ok(View::Resource(Resource::Ephemeral(request))) if request.state == EphemeralState::Preempted)
+        Ok(View::LeaseTarget(LeaseTarget { scope, node: HOST })),
+        "a restored lease keeps its key"
     );
     send(
         &mut tx,
-        HOST_ACTOR,
+        owner,
         8,
+        deadline,
+        Mutation::ReleaseEphemeral {
+            project: PROJECT,
+            request_id: scope.request_id,
+            generation: LIVE,
+        },
+    );
+    assert_eq!(read(&tx), Err(ErrorCode::NotFound), "release ends the key");
+    send(
+        &mut tx,
+        HOST_ACTOR,
+        9,
         deadline,
         Mutation::DestroyEphemeral {
             project: PROJECT,
             request_id: scope.request_id,
+            generation: LIVE,
             lease_id: scope.lease_id,
         },
     );
@@ -4840,7 +4867,7 @@ fn lease_claim_ordering_and_stale_preconditions() {
             owner,
             1,
             10,
-            submit(PROJECT, scope.request_id, spec(950)),
+            submit(PROJECT, scope.request_id, spec(500)),
         );
         let expected = choose(&tx, 10).unwrap();
         send(
@@ -4861,9 +4888,11 @@ fn lease_claim_ordering_and_stale_preconditions() {
             Mutation::ReadyEphemeral {
                 project: scope.project,
                 request_id: scope.request_id,
+                generation: LIVE,
                 lease_id: scope.lease_id,
             },
         );
+        let generation = generation_of(&tx, PROJECT, scope.request_id).unwrap();
         let claim = |previous, verifier| {
             command(
                 owner,
@@ -4871,6 +4900,7 @@ fn lease_claim_ordering_and_stale_preconditions() {
                 None,
                 Mutation::IssueLeaseKey {
                     scope,
+                    generation,
                     previous,
                     verifier,
                 },
@@ -4895,6 +4925,20 @@ fn lease_claim_ordering_and_stale_preconditions() {
         let original = verifier(60);
         let retry = verifier(61);
         let raced = Applied::Rejected(ErrorCode::LeaseKeyClaimRaced);
+        // A claim naming another generation of this request ID changes nothing.
+        let mut other_generation = claim(None, original);
+        other_generation.operation = Some(Operation {
+            id: id(5),
+            fingerprint: Fingerprint::of(b"another generation"),
+        });
+        if let Mutation::IssueLeaseKey { generation, .. } = &mut other_generation.mutation {
+            *generation += 1;
+        }
+        assert_eq!(
+            run(&mut tx, other_generation),
+            Applied::Rejected(ErrorCode::EphemeralTransition),
+        );
+        assert_eq!(observed(&tx), View::LeaseKeyPrevious(None));
         // A stale precondition before issuance must leave the ID available.
         assert_eq!(
             run(
