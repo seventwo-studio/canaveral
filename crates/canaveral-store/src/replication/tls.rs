@@ -343,14 +343,23 @@ struct TlsSend<W>(W, Lifetime);
 impl<W: AsyncWrite + Send + Unpin> SendFrames for TlsSend<W> {
     fn send(&mut self, frame: Vec<u8>) -> Task<'_, io::Result<()>> {
         Box::pin(async move {
-            self.1.check()?;
+            let Self(stream, lifetime) = self;
+            lifetime.check()?;
             if frame.is_empty() || frame.len() > MAX_FRAME_BYTES {
                 return Err(invalid());
             }
-            self.0.write_u32(frame.len() as u32).await?;
-            self.0.write_all(&frame).await?;
-            self.0.flush().await?;
-            self.1.check()
+            // The whole frame races the channel's end: a peer that stops
+            // reading cannot hold a write open past expiry.
+            tokio::select! {
+                biased;
+                () = lifetime.ended() => return Err(refused()),
+                result = async {
+                    stream.write_u32(frame.len() as u32).await?;
+                    stream.write_all(&frame).await?;
+                    stream.flush().await
+                } => result?,
+            }
+            lifetime.check()
         })
     }
 }
@@ -368,25 +377,33 @@ impl<R: AsyncRead + Send + Unpin> ReceiveFrames for TlsReceive<R> {
         timeout: std::time::Duration,
     ) -> Task<'a, io::Result<Vec<u8>>> {
         Box::pin(async move {
+            let Self(stream, lifetime) = self;
             let mut size = [0; 4];
-            self.1.check()?;
+            lifetime.check()?;
             tokio::select! {
                 biased;
-                () = self.1.ended() => return Err(refused()),
-                result = self.0.read_exact(&mut size[..1]) => { result?; }
+                () = lifetime.ended() => return Err(refused()),
+                result = stream.read_exact(&mut size[..1]) => { result?; }
             }
-            super::deadline(clock, timeout, async {
-                self.0.read_exact(&mut size[1..]).await?;
-                let size = u32::from_be_bytes(size) as usize;
-                if size == 0 || size > MAX_FRAME_BYTES {
-                    return Err(invalid());
-                }
-                let mut frame = vec![0; size];
-                self.0.read_exact(&mut frame).await?;
-                self.1.check()?;
-                Ok(frame)
-            })
-            .await
+            // The rest of the frame races both the frame deadline and the
+            // channel's end, so a stalled peer cannot keep a frame open past
+            // expiry.
+            let frame = tokio::select! {
+                biased;
+                () = lifetime.ended() => return Err(refused()),
+                result = super::deadline(clock, timeout, async {
+                    stream.read_exact(&mut size[1..]).await?;
+                    let size = u32::from_be_bytes(size) as usize;
+                    if size == 0 || size > MAX_FRAME_BYTES {
+                        return Err(invalid());
+                    }
+                    let mut frame = vec![0; size];
+                    stream.read_exact(&mut frame).await?;
+                    Ok(frame)
+                }) => result?,
+            };
+            lifetime.check()?;
+            Ok(frame)
         })
     }
 }

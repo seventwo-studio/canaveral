@@ -688,11 +688,23 @@ async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
         node_id: Uuid::from_u128(900),
         ..target.identity
     };
-    // The last leaf passes TLS and the installation check, so only
-    // membership can refuse it: the handshake completes and the target
-    // closes without a reply.
-    for (label, ca, identity, membership_only) in [
-        ("untrusted authority", &rogue_ca, outsider, false),
+    // An untrusted leaf fails the handshake, so the target answers with a
+    // fatal alert, or the client's write meets the reset that follows it.
+    // The other two complete it: the installation check or, for the last
+    // leaf, only membership refuses them, and the target closes the
+    // connection without a reply.
+    let alert: &[io::ErrorKind] = &[
+        io::ErrorKind::InvalidData,
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::BrokenPipe,
+    ];
+    let closed: &[io::ErrorKind] = &[
+        io::ErrorKind::UnexpectedEof,
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::BrokenPipe,
+    ];
+    for (label, ca, identity, expected) in [
+        ("untrusted authority", &rogue_ca, outsider, alert),
         (
             "other installation",
             &fixture.issuer,
@@ -700,9 +712,9 @@ async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
                 installation_id: Uuid::from_u128(901),
                 ..outsider
             },
-            false,
+            closed,
         ),
-        ("not a member", &fixture.issuer, outsider, true),
+        ("not a member", &fixture.issuer, outsider, closed),
     ] {
         let (leaf, key) = certificate(ca, identity);
         let mut config =
@@ -727,20 +739,10 @@ async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
         })
         .await
         .unwrap_or_else(|_| panic!("seed {SEED}: {label}: foreign peer was not closed"));
-        if membership_only {
-            // A refused TLS handshake ends with an alert; this connection
-            // ends at the transport after the handshake.
-            assert!(
-                matches!(&result, Err(error) if matches!(error.kind(),
-                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe)),
-                "seed {SEED}: {label}: expected a completed handshake and a close, got {result:?}"
-            );
-        } else {
-            assert!(
-                result.is_err(),
-                "seed {SEED}: {label}: foreign certificate received a reply"
-            );
-        }
+        assert!(
+            matches!(&result, Err(error) if expected.contains(&error.kind())),
+            "seed {SEED}: {label}: expected one of {expected:?}, got {result:?}"
+        );
     }
 }
 
@@ -872,6 +874,91 @@ async fn open_channel_closes_when_a_certificate_expires() {
             "seed {seed}: {label} end sent after expiry"
         );
     }
+}
+
+#[tokio::test]
+async fn frames_in_flight_end_when_a_certificate_expires() {
+    use rustls::{pki_types::ServerName, ClientConfig};
+    use tokio::net::TcpStream;
+    let seed = 211;
+    let ca = issuer();
+    let identity = |node| PeerIdentity {
+        installation_id: Uuid::from_u128(211),
+        node_id: Uuid::from_u128(node),
+        epoch: 1,
+        incarnation: 1,
+    };
+    let expiry = (SystemTime::now() + Duration::from_secs(3))
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let expires = UNIX_EPOCH + Duration::from_secs(expiry);
+    let (leaf, key) = certificate(&ca, identity(1));
+    let server = TlsTransport::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        roots(ca.der().clone()),
+        vec![leaf],
+        key,
+    )
+    .await
+    .unwrap();
+    // The peer is a raw TLS client with a short certificate. It starts a
+    // frame and then neither finishes it nor reads.
+    let (short, short_key) = certificate_until(&ca, identity(2), Some(expiry));
+    let mut config =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots(ca.der().clone()))
+            .with_client_auth_cert(vec![short], short_key)
+            .unwrap();
+    config.alpn_protocols = vec![b"canaveral-store/1".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let address = server.local_addr().unwrap();
+    let name = ServerName::try_from(identity(1).certificate_dns_name()).unwrap();
+    let (inbound, peer) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(server.accept(), async {
+            let socket = TcpStream::connect(address).await?;
+            connector.connect(name, socket).await
+        })
+    })
+    .await
+    .unwrap();
+    let mut inbound = inbound.unwrap();
+    let mut peer = peer.unwrap();
+    peer.write_u8(0).await.unwrap();
+    peer.flush().await.unwrap();
+    // The receive holds the first byte of a frame, and the sends fill the
+    // socket buffers until a write is in flight. Both must end at expiry,
+    // well before the 15-second frame deadline.
+    let receive = inbound.receive.receive();
+    let send = async {
+        loop {
+            if let Err(error) = inbound.send.send(vec![0; MAX_FRAME_BYTES]).await {
+                return error;
+            }
+        }
+    };
+    let (received, sent) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(receive, send)
+    })
+    .await
+    .unwrap_or_else(|_| panic!("seed {seed}: a frame in flight outlived the certificate"));
+    assert!(
+        SystemTime::now() + Duration::from_millis(50) >= expires,
+        "seed {seed}: channel closed before the certificate expired"
+    );
+    assert_eq!(
+        received.unwrap_err().to_string(),
+        REFUSED,
+        "seed {seed}: partial frame received after expiry"
+    );
+    assert_eq!(
+        sent.to_string(),
+        REFUSED,
+        "seed {seed}: write in flight after expiry"
+    );
+    drop(peer);
 }
 
 struct StalledHandshakeClock;
