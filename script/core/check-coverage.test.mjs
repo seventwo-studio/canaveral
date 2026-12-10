@@ -1,6 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, configLimits, selectRustTests } from './check-coverage.mjs';
+import { checkRegistry, checkSkippedTests, configLimits, selectRustTests, swiftTestNames } from './check-coverage.mjs';
+
+test('Swift inventory selects the workflow filter within the registered target', () => {
+  const inventory = [
+    'CanaveralVMHelperTests.ProtocolTests/testWire',
+    'CanaveralVMHelperTests.WatchdogProcessTests/testProcess',
+    'CanaveralVMHelperTests.UnselectedTests/testAbsent',
+    'OtherTarget.ProtocolTests/testOtherTarget',
+    'warning: SwiftPM diagnostic',
+  ].join('\n');
+  assert.deepEqual(swiftTestNames(inventory, 'CanaveralVMHelperTests', 'ProtocolTests|WatchdogProcessTests'), [
+    'CanaveralVMHelperTests::ProtocolTests.testWire',
+    'CanaveralVMHelperTests::WatchdogProcessTests.testProcess',
+  ]);
+});
 
 test('privileged inventory selects only its explicitly launched ignored cases', () => {
   const all = ['portable', 'preflight', 'wire', 'unrelated'];
