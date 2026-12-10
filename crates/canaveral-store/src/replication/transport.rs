@@ -14,8 +14,8 @@ pub trait Clock: Send + Sync {
     fn sleep(&self, duration: Duration) -> Task<'_, ()>;
 
     /// Wall-clock seconds since the Unix epoch. Only the leader reads it,
-    /// to bound the time of a forwarded command before proposing it; apply
-    /// never does.
+    /// to bound a command time before proposing it. Apply
+    /// never reads wall time.
     fn unix_seconds(&self) -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)

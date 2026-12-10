@@ -1,5 +1,6 @@
 use super::{
-    transport::deadline, valid_peer, GateEntry, Peer, Replication, MAX_PEERS, RPC_TIMEOUT,
+    transport::deadline, valid_peer, voter_authority, GateEntry, Peer, Replication, MAX_PEERS,
+    RPC_TIMEOUT,
 };
 use crate::{
     raft::{LogId, Member, Membership},
@@ -50,17 +51,24 @@ pub enum MembershipError {
 }
 
 impl Replication {
-    async fn memberships(&self) -> Result<(Membership, Membership), MembershipError> {
+    async fn memberships(
+        &self,
+        require_voter: bool,
+    ) -> Result<(Membership, Membership), MembershipError> {
+        let local = self.local;
         deadline(self.clock(), RPC_TIMEOUT, async {
             self.node()?
-                .with_raft_state(|state| {
-                    (
-                        state.membership_state.committed().as_ref().clone(),
-                        state.membership_state.effective().as_ref().clone(),
-                    )
+                .with_raft_state(move |state| {
+                    (!require_voter || voter_authority(local, state)).then(|| {
+                        (
+                            state.membership_state.committed().as_ref().clone(),
+                            state.membership_state.effective().as_ref().clone(),
+                        )
+                    })
                 })
                 .await
-                .map_err(|_| super::unavailable())
+                .map_err(|_| super::unavailable())?
+                .ok_or_else(super::refused)
         })
         .await
         .map_err(|_| MembershipError::Unavailable)
@@ -81,7 +89,7 @@ impl Replication {
     }
 
     async fn at_revision(&self, expected: Revision) -> Result<Membership, MembershipError> {
-        let (committed, effective) = self.memberships().await?;
+        let (committed, effective) = self.memberships(false).await?;
         if effective.log_id().map(Revision::from_log_id) != Some(expected) {
             return Err(MembershipError::StaleRevision);
         }
@@ -143,7 +151,7 @@ impl SqliteStore {
             .replication
             .as_ref()
             .ok_or(MembershipError::Unavailable)?;
-        let (committed, effective) = cluster.memberships().await?;
+        let (committed, effective) = cluster.memberships(true).await?;
         Ok(MembershipView {
             epoch: self.marker().epoch,
             committed: cluster.config_view(&committed),
@@ -164,6 +172,9 @@ impl SqliteStore {
             .authority
             .try_lock()
             .map_err(|_| MembershipError::InProgress)?;
+        super::timeout(cluster, cluster.require_voter())
+            .await
+            .map_err(|_| MembershipError::Unavailable)?;
         if !valid_peer(cluster.local, &peer) {
             return Err(MembershipError::InvalidConfiguration);
         }
@@ -207,6 +218,12 @@ impl SqliteStore {
             return Err(MembershipError::InvalidConfiguration);
         }
 
+        // A Raft leader from one set may finish only the exact pending joint transition.
+        if observed.get_joint_config().len() == 1 {
+            super::timeout(cluster, cluster.require_voter())
+                .await
+                .map_err(|_| MembershipError::Unavailable)?;
+        }
         let old_voters = match observed.get_joint_config().as_slice() {
             [current] if target == current => {
                 deadline(cluster.clock(), RPC_TIMEOUT, async {

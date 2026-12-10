@@ -1391,6 +1391,68 @@ mod tests {
         (endpoint, stop, transport)
     }
 
+    #[derive(Default)]
+    struct ProposalClock(std::sync::atomic::AtomicU64);
+
+    impl ProposalClock {
+        fn advance_past_join_ttl(&self) -> u64 {
+            let at = now() + 120;
+            self.0.store(at, std::sync::atomic::Ordering::Relaxed);
+            at
+        }
+    }
+
+    impl canaveral_store::replication::Clock for ProposalClock {
+        fn now(&self) -> std::time::Instant {
+            Instant::now().into_std()
+        }
+
+        fn sleep(&self, duration: Duration) -> canaveral_store::replication::Task<'_, ()> {
+            Box::pin(tokio::time::sleep(duration))
+        }
+
+        fn unix_seconds(&self) -> u64 {
+            now().max(self.0.load(std::sync::atomic::Ordering::Relaxed))
+        }
+    }
+
+    struct TimedStore {
+        identity: canaveral_store::replication::PeerIdentity,
+        clock: Arc<ProposalClock>,
+    }
+
+    impl TimedStore {
+        fn options(&self) -> canaveral_store::replication::ReplicationOptions {
+            use canaveral_store::replication::{MemoryNetwork, ReplicationOptions};
+            // Each restart gets a fresh single-node transport with the same identity and clock.
+            let network = MemoryNetwork::new(0, self.clock.clone());
+            let mut options = ReplicationOptions::new(network.attach(self.identity).unwrap());
+            options.clock = self.clock.clone();
+            options
+        }
+
+        async fn fixture(directory: &Path, db: &Path) -> (Arc<SqliteStore>, Actor, Self) {
+            let timed = Self {
+                identity: canaveral_store::replication::PeerIdentity {
+                    installation_id: Uuid::new_v4(),
+                    node_id: Uuid::new_v4(),
+                    epoch: 1,
+                    incarnation: 1,
+                },
+                clock: Arc::new(ProposalClock::default()),
+            };
+            let store = SqliteStore::create_replicated(
+                db,
+                canaveral_store::OpenOptions::default(),
+                timed.options(),
+            )
+            .await
+            .unwrap();
+            let (store, operator) = initialise_fixture(directory, store).await;
+            (store, operator, timed)
+        }
+    }
+
     async fn restart_test_control(
         store: Arc<SqliteStore>,
         directory: &Path,
@@ -1398,6 +1460,7 @@ mod tests {
         stop: tokio::sync::watch::Sender<()>,
         transport: tokio::task::JoinHandle<()>,
         test_peers: TestPeers,
+        timed: &TimedStore,
     ) -> (
         Arc<SqliteStore>,
         SocketAddr,
@@ -1407,29 +1470,26 @@ mod tests {
         let _ = stop.send(());
         transport.await.unwrap();
         let store = Arc::try_unwrap(store).ok().unwrap();
-        let id = store.identity();
+        let marker = store.marker();
         store.shutdown().await.unwrap();
         let store = Arc::new(
-            SqliteStore::open(
-                db,
-                canaveral_store::OpenOptions {
-                    installation_id: Some(id.installation_id),
-                    node_id: Some(id.node_id),
-                },
-            )
-            .await
-            .unwrap(),
+            SqliteStore::open_replicated(db, marker, timed.options())
+                .await
+                .unwrap(),
         );
         let (endpoint, stop, transport) = test_listener(&store, directory, test_peers).await;
         (store, endpoint, stop, transport)
     }
 
     pub(super) async fn fixture(directory: &Path, db: &Path) -> (Arc<SqliteStore>, Actor) {
-        let store = Arc::new(
-            SqliteStore::create(db, canaveral_store::OpenOptions::default())
-                .await
-                .unwrap(),
-        );
+        let store = SqliteStore::create(db, canaveral_store::OpenOptions::default())
+            .await
+            .unwrap();
+        initialise_fixture(directory, store).await
+    }
+
+    async fn initialise_fixture(directory: &Path, store: SqliteStore) -> (Arc<SqliteStore>, Actor) {
+        let store = Arc::new(store);
         let loaded =
             canaverald::initialise_durable(&store, directory, "Fixture", "Control", false, |_| {
                 Ok(())
@@ -1565,7 +1625,7 @@ mod tests {
     async fn tls_enrolment_recovers_a_lost_activation_reply_after_token_expiry() {
         let temp = tempfile::tempdir().unwrap();
         let db = temp.path().join("store.sqlite3");
-        let (store, operator) = fixture(temp.path(), &db).await;
+        let (store, operator, timed) = TimedStore::fixture(temp.path(), &db).await;
         let installed = store.identity();
         async fn issue_token(store: &SqliteStore, operator: Actor, at: u64, credential: &str) {
             let id = Uuid::new_v4();
@@ -1644,13 +1704,14 @@ mod tests {
         .await
         .expect("activation was not committed");
         let (store, endpoint, stop, transport) =
-            restart_test_control(store, temp.path(), &db, stop, transport, test_peers).await;
+            restart_test_control(store, temp.path(), &db, stop, transport, test_peers, &timed)
+                .await;
 
         // Advance the committed clock past the 60-second token TTL.
         issue_token(
             &store,
             operator,
-            now() + 120,
+            timed.clock.advance_past_join_ttl(),
             &CredentialKind::Join.generate().unwrap(),
         )
         .await;
@@ -1711,7 +1772,7 @@ mod tests {
     async fn tls_enrolment_recovers_lost_reply_and_rejects_other_claims() {
         let temp = tempfile::tempdir().unwrap();
         let db = temp.path().join("store.sqlite3");
-        let (store, operator) = fixture(temp.path(), &db).await;
+        let (store, operator, timed) = TimedStore::fixture(temp.path(), &db).await;
         let installed = store.identity();
         let token = CredentialKind::Join.generate().unwrap();
         let token_id = Uuid::new_v4();
@@ -1760,7 +1821,7 @@ mod tests {
             .propose(Command::V2(CommandV2 {
                 actor: operator,
                 // Advance the committed clock past the 60-second token TTL.
-                at: now() + 120,
+                at: timed.clock.advance_past_join_ttl(),
                 if_match: Some(1),
                 operation: operation(b"revoke"),
                 mutation: Mutation::RevokeJoinToken { id: revoked_id },
@@ -1911,6 +1972,7 @@ mod tests {
             stop,
             transport,
             Arc::clone(&test_peers),
+            &timed,
         )
         .await;
 
@@ -1941,6 +2003,7 @@ mod tests {
             stop,
             transport,
             Arc::clone(&test_peers),
+            &timed,
         )
         .await;
 

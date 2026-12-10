@@ -2608,3 +2608,24 @@ async fn kill_on_both_sides_of_snapshot_install_commit() {
     }
     source.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn standalone_store_bounds_proposal_time() {
+    let directory = tempdir().unwrap();
+    let store = create(&directory.path().join("store.db")).await;
+    bootstrap(&store).await;
+    let before = store.health().await.unwrap().last_applied;
+    let mut far_future = edit(1);
+    let Command::V2(command) = &mut far_future;
+    command.at = u64::MAX;
+    assert_eq!(
+        store.propose(far_future).await,
+        Err(StoreError::Unavailable)
+    );
+    assert_eq!(store.health().await.unwrap().last_applied, before);
+    assert!(matches!(
+        store.propose(edit(1)).await,
+        Ok(Outcome::V1(Applied::Resource(_)))
+    ));
+    store.shutdown().await.unwrap();
+}

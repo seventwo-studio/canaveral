@@ -1034,7 +1034,7 @@ async fn stalled_tls_handshake_leaves_capacity_for_a_valid_peer() {
     assert!(
         matches!(
             wire::Envelope::parse(&reply).unwrap().response(&reply),
-            Ok(Response::Progress(None))
+            Ok(Response::Refused)
         ),
         "seed {seed}"
     );

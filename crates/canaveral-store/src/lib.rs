@@ -541,6 +541,7 @@ impl SqliteStore {
     async fn barrier(&self) -> StorageResult<()> {
         if let Some(lane) = &self.replication {
             return Box::pin(async {
+                replication::timeout(lane, lane.require_voter()).await?;
                 if !replication::timeout(lane, lane.local_leader()).await? {
                     return lane.forward_read().await;
                 }
@@ -549,8 +550,8 @@ impl SqliteStore {
                     self.raft
                         .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
                         .await
-                        .map(|_| ())
-                        .map_err(std::io::Error::other)
+                        .map_err(std::io::Error::other)?;
+                    lane.require_voter().await
                 })
                 .await
             })
@@ -574,17 +575,25 @@ impl Store for SqliteStore {
                 return Ok(Applied::Rejected(ErrorCode::InvalidRequest).into());
             }
             return Box::pin(async move {
-                if !replication::timeout(lane, lane.local_leader()).await? {
-                    // Every replica holds the credential verifiers, so only a
-                    // voter forwards a command made with one.
-                    if replication::timeout(lane, lane.voter_required(&command)).await? {
-                        return Ok(Applied::Rejected(ErrorCode::VoterRequired).into());
+                use replication::ProposalRoute;
+                match replication::timeout(lane, lane.proposal_route(&command)).await? {
+                    ProposalRoute::Local => {
+                        replication::timeout(lane, lane.write_local(command)).await
                     }
-                    return lane.forward_write(command).await;
+                    ProposalRoute::Forward => lane.forward_write(command).await,
+                    ProposalRoute::VoterRequired => {
+                        Ok(Applied::Rejected(ErrorCode::VoterRequired).into())
+                    }
+                    ProposalRoute::Refused => Err(StoreError::Unavailable),
                 }
-                replication::timeout(lane, lane.write_local(command)).await
             })
             .await;
+        }
+        if !replication::timely(
+            &command,
+            replication::Clock::unix_seconds(&replication::TokioClock),
+        ) {
+            return Err(StoreError::Unavailable);
         }
         self.raft
             .client_write(raft::Prepared::local(command))

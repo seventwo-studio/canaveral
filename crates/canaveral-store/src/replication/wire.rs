@@ -50,10 +50,14 @@ pub(super) enum Request {
 
 impl Request {
     pub fn is_snapshot(&self) -> bool {
-        matches!(
-            self,
-            Self::SnapshotBegin { .. } | Self::SnapshotChunk { .. } | Self::SnapshotFinish
-        )
+        match self {
+            Self::SnapshotBegin { .. } | Self::SnapshotChunk { .. } | Self::SnapshotFinish => true,
+            Self::Vote { .. }
+            | Self::Append(..)
+            | Self::Barrier
+            | Self::Progress
+            | Self::Propose(_) => false,
+        }
     }
 }
 
@@ -370,7 +374,7 @@ pub(super) async fn send_snapshot(
         vote,
         meta: snapshot.meta,
         size,
-        admit_learner: lane.admits_learner(peer.identity).await?,
+        admit_learner: lane.admits_learner(peer.identity, vote).await?,
     };
     unit(session.call(lane, begin, RPC_TIMEOUT).await?)?;
     let mut offset = 0;

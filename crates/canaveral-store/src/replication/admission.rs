@@ -37,6 +37,15 @@ pub(crate) enum Relay {
     Report { node: Uuid },
 }
 
+impl Relay {
+    pub(super) fn needs_voter(self) -> bool {
+        match self {
+            Self::OwnNode => false,
+            Self::Credential | Self::Voter | Self::Report { .. } => true,
+        }
+    }
+}
+
 /// The rule for `peer` forwarding `command`, or `None` when no member may.
 pub(crate) fn requirement(Command::V2(command): &Command, peer: PeerIdentity) -> Option<Relay> {
     let own = NodeActor {
@@ -63,10 +72,7 @@ pub(crate) fn requirement(Command::V2(command): &Command, peer: PeerIdentity) ->
 pub(crate) fn permitted(command: &Command, peer: PeerIdentity, membership: &Membership) -> bool {
     match requirement(command, peer) {
         None => false,
-        Some(Relay::OwnNode) => membership
-            .membership()
-            .get_node(&peer.node_id)
-            .is_some_and(|member| member.incarnation() == peer.incarnation),
+        Some(Relay::OwnNode) => member(peer, membership),
         Some(Relay::Credential | Relay::Voter) => voter(peer, membership),
         Some(Relay::Report { node }) => {
             voter(peer, membership) && membership.membership().get_node(&node).is_none()
@@ -74,21 +80,16 @@ pub(crate) fn permitted(command: &Command, peer: PeerIdentity, membership: &Memb
     }
 }
 
-/// Whether forwarding `command` needs a voter, so that a member which is not
-/// one refuses the request instead of forwarding it.
-pub(crate) fn needs_voter(command: &Command, peer: PeerIdentity) -> bool {
-    matches!(
-        requirement(command, peer),
-        Some(Relay::Credential | Relay::Voter | Relay::Report { .. })
-    )
+pub(crate) fn member(peer: PeerIdentity, membership: &Membership) -> bool {
+    membership
+        .get_node(&peer.node_id)
+        .is_some_and(|member| member.incarnation() == peer.incarnation)
 }
 
 /// Whether `peer` is a current voter of every voter set of `membership`.
 pub(crate) fn voter(peer: PeerIdentity, membership: &Membership) -> bool {
-    let membership = membership.membership();
-    membership
-        .get_node(&peer.node_id)
-        .is_some_and(|member| member.incarnation() == peer.incarnation)
+    member(peer, membership)
+        && !membership.get_joint_config().is_empty()
         && membership
             .get_joint_config()
             .iter()
@@ -413,12 +414,13 @@ mod tests {
             );
             // A member that is not a voter refuses what needs one itself.
             assert_eq!(
-                needs_voter(&from(command, learner), learner),
+                requirement(&from(command, learner), learner).is_some_and(Relay::needs_voter),
                 matches!(rule, Some(Relay::Credential | Relay::Voter)),
                 "{kind}: needs a voter"
             );
             assert_eq!(
-                needs_voter(&with_actor(command, session()), learner),
+                requirement(&with_actor(command, session()), learner)
+                    .is_some_and(Relay::needs_voter),
                 credential_row,
                 "{kind} as a session: needs a voter"
             );

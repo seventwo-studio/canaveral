@@ -775,19 +775,32 @@ coverage:
           - canaveral_store::replication::tests::learner_refuses_what_needs_a_voter_before_forwarding
           - canaveral_store::replication::tests::local_entries_keep_the_bare_command_encoding
   - capabilities:
+      - feature:learner-authority
+      - feature:learner-heartbeat-pacing
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::learner_transport_admits_only_its_own_proposals
+          - canaveral_store::replication::tests::joint_leader_in_only_one_set_cannot_serve_clients
+          - canaveral_store::replication::tests::idle_learner_receives_only_paced_heartbeats
+          - canaveral_store::replication::tests::learner_has_own_node_operations
+          - canaveral_store::replication::tests::replicated_start_checks_provisioning
+          - canaveral_store::replication::tests::readme_classifies_every_store_entry_point
+  - capabilities:
       - error:voter_required
     checks:
       - job: core/foundation
         tests:
           - canaveral_store::replication::tests::learner_refuses_what_needs_a_voter_before_forwarding
   - capabilities:
-      - replication-limit:MAX_FORWARDED_CLOCK_AHEAD
+      - replication-limit:MAX_COMMAND_CLOCK_AHEAD
       - trait:Clock.unix_seconds
       - feature:replication-command-time
     checks:
       - job: core/foundation
         tests:
-          - canaveral_store::replication::tests::leader_bounds_forwarded_time_by_its_own_clock
+          - canaveral_store::replication::tests::leader_bounds_all_proposals_by_its_own_clock
+          - canaveral_store::tests::standalone_store_bounds_proposal_time
           - canaveral_store::replication::tests::forwarded_control_authority_needs_a_committed_voter
           - canaveral_domain::apply::clock_tests::refused_actor_leaves_clock_sessions_and_pruning_untouched
           - canaveral_domain::apply::clock_tests::past_time_acts_at_the_durable_clock

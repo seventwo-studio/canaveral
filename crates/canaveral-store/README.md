@@ -243,13 +243,70 @@ command and under a session credential, from a voter, a learner, a removed
 member, a previous incarnation, a member naming another node and a joining
 or leaving voter.
 
-A member that is not a voter refuses a write that needs one before
-forwarding it: `propose` returns the rejection `voter_required` (HTTP
-503), which tells the client to send the request to a control voter and is
-safe to retry there. The leader applies the same
-rule, so a member that believes itself a voter but is not is still refused;
-that refusal surfaces as retryable unavailability. Learners do not proxy
-client requests to a voter.
+Client writes requiring voter authority are rejected locally with
+`voter_required` (HTTP 503). The leader checks forwarded requests again.
+A stale follower can therefore receive retryable unavailability instead.
+Learners do not proxy client requests.
+
+A control voter has the current incarnation in **every voter set in both
+the committed and effective configurations**. A member present in only one
+set of a joint configuration has learner authority for domain commands.
+If it is the Raft leader, it still runs consensus and may finish the exact
+pending membership change. It cannot serve client reads, watches or writes
+until it has voter authority again. Raft elections and replication use
+Openraft's joint quorum and the union of the voter sets for eligibility.
+
+| Store entry point | Who may call | What is checked and where | Regression test |
+| --- | --- | --- | --- |
+| `create` | Local installer | Private directory and new or pending bootstrap identity in `Database::open` | `create_resumes_only_pending_bootstrap` |
+| `open` | Local operator | Existing database, epoch, node, installation and exclusive file lock in `Database::open` | `empty_member_startup_and_identity`, `shutdown_releases_duplicated_lock` |
+| `create_empty_member` | Local installer | Empty directory, provisioned marker and no Raft bootstrap in `start` / `ready` | `empty_member_startup_and_identity` |
+| `create_replicated` | Local installer | The transport identity matches bootstrap options and epoch, then `start` checks the database marker | `replicated_start_checks_provisioning` |
+| `open_replicated` | Local operator | Database and transport match the marker and an existing member's incarnation in `ready` | `replicated_start_checks_provisioning`, `elect_forward_and_restart_three` |
+| `create_replicated_learner` | Local installer | Transport identity and provisioned marker match, with at least one configured seed and no Raft bootstrap in `start` / `ready` | `replicated_start_checks_provisioning`, `stale_voter_cannot_elect_with_a_wiped_incarnation` |
+| `identity` | Local process, including learners | Reports only the local installation and node from the durable marker | `learner_has_own_node_operations` |
+| `marker` | Local process, including learners | Reports only the durable local marker | `learner_has_own_node_operations` |
+| `snapshot_limits` | Local process, including learners | Reads only this receiver's configured limits | `learner_has_own_node_operations` |
+| `set_snapshot_limits` | Local operator, including learners | Updates only this receiver's limits in `Database` | `learner_has_own_node_operations`, `snapshot_install_enforces_configured_receive_limits` |
+| `gate_faulted` | Local process, including learners | Reads only this process's persistence fault flag | `inconsistent_gate_fails_closed_and_recovers_on_restart` |
+| `health` | Local process, including learners | Reports only local database and Raft health | `learner_has_own_node_operations`, `empty_member_startup_and_identity` |
+| `shutdown` | Local owner of the handle, including learners | Consumes the handle and stops its workers and database | `shutdown_releases_duplicated_lock` |
+| `update_gate_state` | Local consensus policy, including learners | Runs a transaction under the local admission guard and writes only the local gate ledger | `learner_has_own_node_operations`, `durable_hold_defers_duplicate_vote` |
+| `view` | Control voter | Local membership view under `voter_authority`, using the same membership observation for the check and result | `learner_transport_admits_only_its_own_proposals` |
+| `add_learner` | Leader with control voter authority | Local authority, peer identity, limits and exact membership revision in `membership` | `learner_transport_admits_only_its_own_proposals`, `rejects_lagging_promotion_and_serializes_leader_removal` |
+| `transition` | Leader with control voter authority. A joint Raft leader can finish the pending change. | Exact revision, target, progress of joining voters and Raft leadership in `membership` | `joint_leader_in_only_one_set_cannot_serve_clients`, `rejects_lagging_promotion_and_serializes_leader_removal` |
+| `propose` | Control voter, or an enrolled member acting for its own node as listed above | `proposal_route`, leader admission, time bound at submission and deterministic apply check for forwarded commands | `learner_refuses_what_needs_a_voter_before_forwarding`, `forwarded_control_authority_needs_a_committed_voter`, `leader_bounds_all_proposals_by_its_own_clock` |
+| `read` | Control voter | Shared `barrier` before the SQLite snapshot, then domain authorization | `learner_transport_admits_only_its_own_proposals`, `elect_forward_and_restart_three` |
+| `changes` | Control voter | Shared `barrier` before each watch/change scan, then domain authorization | `learner_transport_admits_only_its_own_proposals`, `domain_conformance` |
+| `barrier` (internal) | Control voter | `require_voter` and leader ReadIndex, with the boundary applied locally before reading | `learner_transport_admits_only_its_own_proposals`, `joint_leader_in_only_one_set_cannot_serve_clients` |
+
+Local lifecycle, diagnostics and gate methods require an in-process store handle
+and have no replication RPC. The standalone store uses its local Raft group
+for domain operations and has no replicated membership API.
+
+| Transport entry point | Who may call | What is checked and where | Regression test |
+| --- | --- | --- | --- |
+| `Vote` / `PreVote` | Effective Raft voter | `request_policy`, bound candidate, committed voter at the receiver, durable history and gate admission in `dispatch` | `learner_transport_admits_only_its_own_proposals`, `stale_voter_cannot_elect_with_a_wiped_incarnation`, `durable_hold_defers_duplicate_vote` |
+| `Append` (including heartbeat) | Effective Raft voter or configured seed before enrollment | `request_policy`, authenticated leader vote, history or learner bootstrap, valid membership and gate admission in `dispatch` | `learner_transport_admits_only_its_own_proposals`, `idle_learner_receives_only_paced_heartbeats`, `authenticated_leader_is_gated_and_failed_preflight_cannot_change_vote` |
+| `SnapshotBegin` | Effective Raft voter or configured seed before enrollment | `request_policy`, authenticated leader vote, history or learner bootstrap, limits and gate admission | `learner_transport_admits_only_its_own_proposals`, `durable_hold_defers_already_covered_snapshot_at_finish` |
+| `SnapshotChunk` | Same peer as the snapshot begin, still admitted for Raft | `request_policy`, active per-session transfer, exact offset and size | `learner_transport_admits_only_its_own_proposals`, `lagging_member_restarts_cut_snapshot_stream` |
+| `SnapshotFinish` | Same peer as the snapshot begin, still admitted for Raft | `request_policy`, snapshot validation, membership recheck, vote, committed position and gate before install | `learner_transport_admits_only_its_own_proposals`, `slow_snapshot_install_keeps_channel_live_and_rechecks_removed_peer` |
+| `Progress` | Control voter | `request_policy` checks committed and effective voter authority. The receiver reports only its own applied position. | `learner_transport_admits_only_its_own_proposals`, `rejects_lagging_promotion_and_serializes_leader_removal` |
+| `Barrier` | Control voter | `request_policy` and post-ReadIndex recheck for the sender. The leader checks its own voter authority before and after the barrier. | `learner_transport_admits_only_its_own_proposals`, `joint_leader_in_only_one_set_cannot_serve_clients` |
+| `Propose` | Current member, with the authority in the mutation table | `request_policy`, committed and effective admission, leader authority and time at submission, then committed admission at apply | `forwarded_control_authority_needs_a_committed_voter`, `leader_bounds_all_proposals_by_its_own_clock` |
+| `Reply` | Authenticated peer with a pending correlation ID | `Session` verifies the envelope and correlates the reply. RPC completion rechecks responder membership. Reads and proposals require a control voter reply. | `frame_and_membership_identity_are_checked_before_dispatch`, `slow_snapshot_install_keeps_channel_live_and_rechecks_removed_peer` |
+| `Keepalive` | Authenticated channel peer | `Envelope` checks identities and an empty body. `Session` consumes it without Raft dispatch or authority. | `frame_and_membership_identity_are_checked_before_dispatch` |
+
+Append and snapshot senders derive the learner bootstrap flag from Openraft's
+locally committed membership and effective membership for the RPC's leader
+vote. Both views must name the exact incarnation as a nonvoter. This check
+issues no ReadIndex or other consensus traffic. A stale view can withhold
+bootstrap from a new learner until the membership arrives, or an isolated
+former leader can still offer its old learner history in its old term. It
+cannot use that view to offer voter history or certify a promotion. The
+receiver still verifies the authenticated sender and Raft rejects older
+terms than its durable vote. Enrollment must never reuse a wiped incarnation,
+including when a former leader might still hold the old learner configuration.
 
 ### Command time
 
@@ -259,19 +316,16 @@ setups and receipts and pruning follow it. Apply reads no wall clock, so it
 depends only on the log and committed state, and every replica replays the
 same log to the same state.
 
-- A forwarded command more than 30 seconds
-  (`MAX_FORWARDED_CLOCK_AHEAD`) ahead of the leader's wall clock is refused
-  before it is proposed. A time in the past is accepted and acts at the
-  durable clock, so it cannot revive a credential that expired there.
+- The proposing leader rejects any command more than 30 seconds
+  (`MAX_COMMAND_CLOCK_AHEAD`) ahead of its own wall clock before submitting
+  the batch. The standalone store uses the same bound. Local and forwarded
+  commands use the same check, including retries after leadership changes.
+  The store preserves a permitted command time. Apply raises past times to
+  the durable clock, so they cannot revive an expired credential.
 - The domain checks the actor before the clock moves. A command whose actor
   is refused writes nothing: it neither advances the clock nor expires
   sessions nor advances pruning, whatever time it names. A refused forwarded
   entry does not reach the domain at all.
-- A local command is stamped by the proposing node's own daemon, which is
-  the leader in a replicated store or the only node. Its time is that node's
-  clock; the store does not bound it further. A leader clock that runs
-  ahead moves the durable clock with it, and the durable clock never moves
-  back, as on a single control node.
 
 ### Consensus gate
 

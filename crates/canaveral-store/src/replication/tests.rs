@@ -41,6 +41,7 @@ struct TestGate {
     refuse_votes: AtomicBool,
     refuse_appends: AtomicBool,
     saw_command: AtomicBool,
+    empty_appends: std::sync::atomic::AtomicUsize,
     deferred_suffix: tokio::sync::Notify,
     prefix_ack: tokio::sync::watch::Sender<u64>,
     disagree: std::sync::atomic::AtomicU8,
@@ -60,6 +61,9 @@ impl ConsensusGate for TestGate {
             return GateDecision::Refuse;
         }
         if let GateRequest::Append { entries, .. } = request {
+            if entries.is_empty() {
+                self.empty_appends.fetch_add(1, Ordering::Relaxed);
+            }
             if entries.iter().any(|entry| entry.command.is_some()) {
                 self.saw_command.store(true, Ordering::Release);
             }
@@ -844,6 +848,14 @@ async fn frame_and_membership_identity_are_checked_before_dispatch() {
             ..sender
         },
     ];
+    let keepalive = wire::Envelope::keepalive(sender, lane.local);
+    let envelope = wire::Envelope::parse(&keepalive).unwrap();
+    assert!(envelope.is_keepalive());
+    envelope.check(sender, lane.local).unwrap();
+    assert!(envelope.check(lane.local, sender).is_err());
+    let mut malformed = keepalive;
+    malformed.push(0);
+    assert!(wire::Envelope::parse(&malformed).is_err());
     let wrong_destinations = [
         PeerIdentity {
             incarnation: 2,
@@ -1122,8 +1134,12 @@ async fn forwarded_control_authority_needs_a_committed_voter() {
     // verifiers; and its time moves nothing.
     let clock = durable_clock(leader).await;
     assert_eq!(
-        lane.write(forwarded(at(edit(1), u64::MAX / 2), learner))
+        leader
+            .raft
+            .client_write(forwarded(at(edit(1), u64::MAX / 2), learner))
             .await
+            .unwrap()
+            .data
             .unwrap(),
         Applied::Rejected(ErrorCode::Forbidden).into(),
         "seed {seed}: a learner's session credential at apply"
@@ -1183,7 +1199,7 @@ async fn forwarded_control_authority_needs_a_committed_voter() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn leader_bounds_forwarded_time_by_its_own_clock() {
+async fn leader_bounds_all_proposals_by_its_own_clock() {
     use canaveral_domain::{Applied, ErrorCode};
     let seed = 35;
     let group = Group::start(seed, 3).await;
@@ -1195,7 +1211,7 @@ async fn leader_bounds_forwarded_time_by_its_own_clock() {
     let clock = durable_clock(leader).await;
     let before = leader.health().await.unwrap().last_applied;
     // Too far ahead: refused before it reaches the log.
-    let ahead = now + MAX_FORWARDED_CLOCK_AHEAD + 60;
+    let ahead = now + MAX_COMMAND_CLOCK_AHEAD + 60;
     let result = lane
         .dispatch(voter, Request::Propose(sign_in_at(50, ahead)), &mut None)
         .await;
@@ -1203,6 +1219,12 @@ async fn leader_bounds_forwarded_time_by_its_own_clock() {
         result.err().map(|error| error.to_string()).as_deref(),
         Some(UNTIMELY),
         "seed {seed}: a time ahead of the leader"
+    );
+    assert_eq!(leader.health().await.unwrap().last_applied, before);
+    assert_eq!(durable_clock(leader).await, clock);
+    assert_eq!(
+        leader.propose(sign_in_at(50, ahead)).await,
+        Err(StoreError::Unavailable)
     );
     assert_eq!(leader.health().await.unwrap().last_applied, before);
     assert_eq!(durable_clock(leader).await, clock);
@@ -1240,9 +1262,7 @@ async fn leader_bounds_forwarded_time_by_its_own_clock() {
     group.close().await;
 }
 
-// A running learner keeps a Raft core busy, so Tokio's paused clock never
-// advances while one is present; this test runs on the real clock.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn learner_refuses_what_needs_a_voter_before_forwarding() {
     use canaveral_domain::{Actor, Applied, ErrorCode, NodeActor};
     let seed = 36;
@@ -1282,15 +1302,360 @@ async fn learner_refuses_what_needs_a_voter_before_forwarding() {
     assert_ne!(group.node(0).health().await.unwrap().last_applied, before);
     // A voter forwards the same session command.
     assert!(
-        !matches!(
+        matches!(
             group.node(1).propose(edit(1)).await,
-            Ok(Outcome::V1(Applied::Rejected(
-                ErrorCode::VoterRequired | ErrorCode::Forbidden
-            )))
+            Ok(Outcome::V1(Applied::Resource(_)))
         ),
         "seed {seed}: a voter's session command"
     );
     group.converge(0).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn learner_transport_admits_only_its_own_proposals() {
+    use canaveral_domain::{Cursor, Scope, StoreError, WatchGrant, WatchScope};
+    let group = Group::start_members(38, 3, 2, GateMode::Test).await;
+    let leader = group.node(0);
+    let learner = group.node(2);
+    let lane = leader.replication.as_ref().unwrap();
+    let from = group.identities[2];
+    let vote = Vote::new_committed(900, from.node_id);
+    let snapshot = snapshot::build(&leader.database).await.unwrap();
+    let size = snapshot.snapshot.metadata().unwrap().len();
+    let before = leader.health().await.unwrap().last_applied;
+    for (name, request) in [
+        (
+            "pre-vote",
+            Request::Vote {
+                request: VoteRequest {
+                    vote: Vote::new(900, from.node_id),
+                    last_log_id: snapshot.meta.last_log_id,
+                    leadership_transfer_from: None,
+                },
+                pre_vote: true,
+            },
+        ),
+        (
+            "vote",
+            Request::Vote {
+                request: VoteRequest {
+                    vote: Vote::new(900, from.node_id),
+                    last_log_id: snapshot.meta.last_log_id,
+                    leadership_transfer_from: None,
+                },
+                pre_vote: false,
+            },
+        ),
+        (
+            "append",
+            Request::Append(
+                AppendEntriesRequest {
+                    vote,
+                    prev_log_id: snapshot.meta.last_log_id,
+                    entries: Vec::new(),
+                    leader_commit: snapshot.meta.last_log_id,
+                },
+                false,
+            ),
+        ),
+        ("barrier", Request::Barrier),
+        ("progress", Request::Progress),
+        (
+            "snapshot begin",
+            Request::SnapshotBegin {
+                vote,
+                meta: snapshot.meta,
+                size,
+                admit_learner: false,
+            },
+        ),
+        (
+            "snapshot chunk",
+            Request::SnapshotChunk {
+                offset: 0,
+                bytes: vec![0],
+            },
+        ),
+        ("snapshot finish", Request::SnapshotFinish),
+    ] {
+        let result = lane.dispatch(from, request, &mut None).await;
+        assert!(
+            matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied),
+            "{name}"
+        );
+    }
+    assert_eq!(leader.health().await.unwrap().last_applied, before);
+    let query = canaveral_domain::Query {
+        actor: canaveral_domain::Actor::Anonymous,
+        at: 10,
+        kind: canaveral_domain::QueryKind::Get(canaveral_domain::Subject::Installation),
+    };
+    assert!(matches!(
+        learner.read(query.clone()).await,
+        Err(StoreError::Unavailable)
+    ));
+    assert!(matches!(
+        learner
+            .changes(
+                Scope {
+                    actor: query.actor,
+                    at: 10,
+                    watch: WatchScope::Installation,
+                    limit: 1,
+                    grant: WatchGrant {
+                        membership_revision: Cursor(0),
+                        scope_revision: Cursor(0),
+                        organisation_revision: Cursor(0)
+                    },
+                },
+                Cursor(0)
+            )
+            .await,
+        Err(StoreError::Unavailable)
+    ));
+    assert_eq!(learner.barrier().await, Err(StoreError::Unavailable));
+    assert_eq!(learner.view().await, Err(MembershipError::Unavailable));
+    let revision = leader.view().await.unwrap().committed.revision.unwrap();
+    let extra = Peer {
+        identity: PeerIdentity {
+            node_id: Uuid::from_u128(909),
+            ..from
+        },
+        addresses: vec![],
+    };
+    assert_eq!(
+        learner.add_learner(extra, revision).await,
+        Err(MembershipError::Unavailable)
+    );
+    let voters = BTreeSet::from([group.id(0), group.id(1)]);
+    assert_eq!(
+        learner.transition(vec![voters], revision).await,
+        Err(MembershipError::Unavailable)
+    );
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn joint_leader_in_only_one_set_cannot_serve_clients() {
+    use canaveral_domain::{Applied, ErrorCode, StoreError};
+    let mut group = Group::start(39, 3).await;
+    let leader = group.node(0);
+    let lane = leader.replication.as_ref().unwrap();
+    let revision = leader.view().await.unwrap().committed.revision.unwrap();
+    let target = BTreeSet::from([group.id(1), group.id(2)]);
+    group.gates[0]
+        .postpone_uniform
+        .store(true, Ordering::Release);
+    assert_eq!(
+        leader.transition(vec![target.clone()], revision).await,
+        Err(MembershipError::Unavailable)
+    );
+
+    let (committed, effective) = lane
+        .node()
+        .unwrap()
+        .with_raft_state(|state| {
+            let (committed, effective) = memberships(state);
+            assert!(state.server_state.is_leader());
+            assert_eq!(committed.get_joint_config().len(), 2);
+            (*committed.log_id(), *effective.log_id())
+        })
+        .await
+        .unwrap();
+    assert_eq!(committed, effective);
+    let joint = committed.unwrap();
+    group.applied(1, joint.index).await;
+
+    assert_eq!(
+        leader.propose(edit(1)).await,
+        Ok(Applied::Rejected(ErrorCode::VoterRequired).into())
+    );
+    assert_eq!(leader.barrier().await, Err(StoreError::Unavailable));
+    assert!(lane
+        .dispatch(group.identities[1], Request::Barrier, &mut None)
+        .await
+        .is_err());
+    let other = group.node(1).replication.as_ref().unwrap();
+    assert!(matches!(
+        other.dispatch(group.identities[0], Request::Barrier, &mut None).await,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+    ));
+
+    group.gates[0]
+        .postpone_uniform
+        .store(false, Ordering::Release);
+    let rev = leader
+        .transition(
+            vec![target],
+            membership::Revision {
+                term: joint.committed_leader_id().term(),
+                leader: *joint.committed_leader_id().node_id(),
+                index: joint.index,
+            },
+        )
+        .await
+        .unwrap();
+    group.applied(1, rev.index).await;
+    group.applied(2, rev.index).await;
+    group.stop(0).await;
+    let leader = group.leader(0).await;
+    assert!(matches!(
+        group.node(leader).propose(edit(1)).await,
+        Ok(Outcome::V1(Applied::Resource(_)))
+    ));
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_learner_receives_only_paced_heartbeats() {
+    let group = Group::start_members(37, 3, 2, GateMode::Test).await;
+    group.converge(0).await;
+    let gate = &group.gates[2];
+    // Let the membership/commit traffic settle before sampling the idle link.
+    tokio::time::sleep(HEARTBEAT * 3).await;
+    let before = gate.empty_appends.load(Ordering::Acquire);
+    let start = tokio::time::Instant::now();
+    tokio::time::sleep(HEARTBEAT * 10).await;
+    let count = gate.empty_appends.load(Ordering::Acquire) - before;
+    let elapsed = start.elapsed();
+    let budget = elapsed.as_millis() / HEARTBEAT.as_millis() + 1;
+    eprintln!("{count} learner heartbeats in {elapsed:?}");
+    assert!(
+        count > 0 && count as u128 <= budget,
+        "{count} heartbeats exceeds {budget}"
+    );
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn learner_has_own_node_operations() {
+    let group = Group::start_members(40, 3, 2, GateMode::Test).await;
+    let learner = group.node(2);
+    let leader = group.node(0);
+    let marker = group.marker(2);
+    assert_eq!(learner.marker(), marker);
+    assert_eq!(learner.identity().node_id, marker.node_id);
+    assert_eq!(learner.identity().installation_id, marker.installation_id);
+    let limits = SnapshotLimits {
+        total_bytes: 4096,
+        frame_bytes: 2048,
+    };
+    learner.set_snapshot_limits(limits);
+    assert_eq!(learner.snapshot_limits(), limits);
+    assert_ne!(leader.snapshot_limits(), limits);
+    assert_eq!(
+        learner.health().await.unwrap().snapshot_install_limit_bytes,
+        4096
+    );
+    assert!(!learner.gate_faulted());
+    learner
+        .update_gate_state(|state| state.put("learner", b"local"))
+        .await
+        .unwrap();
+    assert_eq!(
+        leader
+            .update_gate_state(|state| state.get("learner"))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        learner
+            .update_gate_state(|state| state.get("learner"))
+            .await
+            .unwrap(),
+        Some(b"local".to_vec())
+    );
+
+    let lane = leader.replication.as_ref().unwrap();
+    let vote = lane
+        .node()
+        .unwrap()
+        .with_raft_state(|state| *state.vote_ref())
+        .await
+        .unwrap();
+    assert!(lane
+        .admits_learner(group.identities[2], vote)
+        .await
+        .unwrap());
+    assert!(!lane
+        .admits_learner(
+            PeerIdentity {
+                incarnation: 2,
+                ..group.identities[2]
+            },
+            vote
+        )
+        .await
+        .unwrap());
+    assert!(!lane
+        .admits_learner(group.identities[2], Vote::new_committed(900, group.id(0)))
+        .await
+        .unwrap());
+    let revision = leader.view().await.unwrap().committed.revision.unwrap();
+    let promoted = leader
+        .transition(
+            vec![BTreeSet::from([group.id(0), group.id(1), group.id(2)])],
+            revision,
+        )
+        .await
+        .unwrap();
+    group.applied(2, promoted.index).await;
+    assert!(!lane
+        .admits_learner(group.identities[2], vote)
+        .await
+        .unwrap());
+    assert!(learner.view().await.is_ok());
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn replicated_start_checks_provisioning() {
+    let mut group = Group::start(41, 3).await;
+    let marker = group.marker(0);
+    let path = group.path(0);
+    group.stop(0).await;
+    let new_network = MemoryNetwork::new(1, Arc::new(TokioClock));
+    let mismatched = new_network
+        .attach(PeerIdentity {
+            node_id: Uuid::from_u128(900),
+            ..group.identities[0]
+        })
+        .unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    let staged = fresh.path().join("store.db");
+    assert!(matches!(
+        SqliteStore::create_replicated(
+            &staged,
+            OpenOptions {
+                installation_id: Some(marker.installation_id),
+                node_id: Some(marker.node_id),
+            },
+            ReplicationOptions::new(mismatched.clone())
+        )
+        .await,
+        Err(crate::OpenError::RaftStartup)
+    ));
+    assert!(matches!(
+        SqliteStore::open_replicated(&path, marker, ReplicationOptions::new(mismatched)).await,
+        Err(crate::OpenError::RaftStartup)
+    ));
+    let wrong = new_network
+        .attach(PeerIdentity {
+            incarnation: 2,
+            ..group.identities[0]
+        })
+        .unwrap();
+    assert!(matches!(
+        SqliteStore::open_replicated(&path, marker, ReplicationOptions::new(wrong.clone())).await,
+        Err(crate::OpenError::RaftStartup)
+    ));
+    assert!(matches!(
+        SqliteStore::create_replicated_learner(&staged, marker, ReplicationOptions::new(wrong))
+            .await,
+        Err(crate::OpenError::RaftStartup)
+    ));
     group.close().await;
 }
 
@@ -2690,4 +3055,35 @@ async fn reopen_cleans_only_reserved_snapshot_receive_files() {
         "seed {seed}: reopen touched an unrelated file"
     );
     store.shutdown().await.unwrap();
+}
+
+#[test]
+fn readme_classifies_every_store_entry_point() {
+    let readme = include_str!("../../README.md");
+    for (source, implementation) in [
+        (include_str!("../lib.rs"), "impl SqliteStore {"),
+        (include_str!("../lib.rs"), "impl Store for SqliteStore {"),
+        (include_str!("membership.rs"), "impl SqliteStore {"),
+        (include_str!("persistence.rs"), "impl crate::SqliteStore {"),
+    ] {
+        let (_, body) = source.split_once(implementation).unwrap();
+        let (body, _) = body.split_once("\n}").unwrap();
+        for line in body.lines().map(str::trim_start) {
+            let signature = line
+                .strip_prefix("pub async fn ")
+                .or_else(|| line.strip_prefix("pub fn "))
+                .or_else(|| {
+                    (implementation == "impl Store for SqliteStore {")
+                        .then(|| line.strip_prefix("async fn "))
+                        .flatten()
+                });
+            if let Some(signature) = signature {
+                let name = signature.split(['(', '<']).next().unwrap();
+                assert!(
+                    readme.contains(&format!("| `{name}` |")),
+                    "missing admission for {name}"
+                );
+            }
+        }
+    }
 }
