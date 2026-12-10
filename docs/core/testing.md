@@ -18,7 +18,7 @@ platform. The foundation daemon and store currently target Linux and macOS.
 | Multi-process integration | Start the real `canaverald` executable on loopback with an ephemeral port and isolated state. Drive it with the real CLI and prove that acknowledged writes survive kill and restart. Wait for structured readiness and verify the restarted state independently. | Core foundation |
 | Browser end to end | Drive the built dashboard and generated SDK against the real daemon. Test sign-in, tenant selection, a mutation, watch recovery and same-origin assets in a browser. | Add with the core dashboard and SDK |
 | Installer | Use a fake root and service manager to verify install, repair, upgrade and rollback, permissions, bootstrap credential delivery and removal. Run the daemon separately to check the contract at the service boundary. | Add with the installer |
-| Model checking | Run bounded TLA+ configurations for node and lease protocols. Check invariants for fencing and forced recovery, and keep counterexamples as replayable regressions. | Core lease protocol model, Linux. Runs the full, mutation and witness suites. |
+| Model checking | Run bounded TLA+ configurations for node and lease protocols. Check invariants for fencing and forced recovery, and keep counterexamples as replayable regressions. | Core lease protocol model, Linux. Four jobs run the proof, projection, mutation and witness suites. |
 | Privileged Linux | Create a disposable network namespace and verify loopback inside it. Add mesh dataplane tests in isolated namespaces and KVM smoke tests on runners where the device is usable. | Core Linux capability job |
 | Hardware trials | Record real boot, guest isolation, host loss, suspend and resume, partition, failover timing and storage writer exclusion as specified in the architecture. | Explicit trials on real Linux and Apple hardware, recorded separately from CI coverage |
 
@@ -42,8 +42,10 @@ The foundation group's fixture tests and license/advisory checks keep their
 `validate` job has 15 minutes, including compilation of test binaries to
 list their names. The jobs run in parallel.
 
-The lease protocol model job has a 15-minute bound. It verifies the
-checksum of the cached TLC artifact before running the three suites.
+The lease protocol model runs proofs, projections, mutations and witnesses
+in four required Linux jobs, each with a 15-minute bound. Each job
+verifies the checksum of the cached TLC artifact before running its
+suite.
 The coverage checker lists the model checks using the same shell
 dispatch as the hosted job, without starting TLC. It rejects missing
 configuration files, removed checks, and checks without a coverage
@@ -126,6 +128,13 @@ test binary three times, runs the extended seeded crash soak and runs the
 two ignored store measurements. The summary records each run's result and
 seed. A measurement is diagnostic and has no shared-runner throughput gate.
 Reproduce with `CANAVERAL_TEST_SEED=1729 bash script/core/repeat-tests.sh`.
+
+The scheduled Linux lease job checks the repeated-carry safety invariant
+with every independent per-tick clock-rate choice of 1 or 2, within that
+model's bounds of two voters and one target. The required pull-request
+suite checks the same invariant with the host fixed at the slower rate
+and the controller and voters at the faster rate.
+Run the scheduled check locally with `models/lease/check.sh soak`.
 
 Fix a flaky test by finding the missing synchronization or product defect.
 If a temporary quarantine is necessary, list the qualified test ID, owner,
