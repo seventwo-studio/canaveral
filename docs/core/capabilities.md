@@ -157,21 +157,44 @@ starts the process under the configured unprivileged user and group and
 supplies filesystem and process containment. `CommandStatus` reports `code`
 for a normal exit and `signal` for the signal that ended the process.
 Process groups for commands are cancelled on disconnect. A retained
-terminal can reconnect at a byte cursor within its detach window. Cleanup
-failures become `failed` command status with a typed `failure` and do not
-close the channel. A failed cleanup step does not skip the others: the
-leader is killed and its group, the terminal's foreground group and, on
-Linux, the checked session members are still signalled. A failed cleanup is
-retried on each later tick, up to eight times, before the leader is reaped;
-until then the unreaped leader keeps its process and group IDs from being
-recycled.
+terminal can reconnect at a byte cursor within its detach window.
 
-On Linux, terminal cleanup also walks session members and signals checked
-members by pidfd. A member that cannot be checked or signalled does not stop
-the walk. A process that creates a new session, or forks outside the
-cleanup snapshot, can survive until the supervisor reaps the workload. On
-macOS the leader's group and the terminal's foreground group are stopped.
-A separate background job-control group can survive until supervisor cleanup.
+### Process cleanup
+
+Three invariants hold for every command and terminal:
+
+1. The agent never signals a process or group ID that could have been
+   recycled. Every signal goes to a target it holds stable: its own
+   unreaped leader, the group whose ID is that leader's process ID, or, on
+   Linux, a member of the terminal's session through a pidfd the agent
+   opened and then checked to be in the session. A session or group ID
+   equal to the unreaped leader's process ID cannot be reused, and the
+   leader is collected only after the last signal round. No group ID read
+   from elsewhere, such as the terminal's foreground group, is signalled.
+2. No cleanup call blocks without bound. Stopping a process signals it and
+   returns. The leader is collected with non-blocking waits on later ticks
+   for up to 10 seconds. Dropping the agent signals every process and polls
+   for all of them together for at most 100 ms.
+3. Cleanup that cannot be completed is never dropped silently. A process
+   that leaves the API (closed, expired while detached, or evicted) before
+   its cleanup finishes stays tracked until it does. A signal round that
+   fails does not skip the other steps and is retried on each later tick,
+   up to eight rounds in all. When the rounds run out with a failure, or the
+   leader is still not collected after 10 seconds, the cleanup is handed to
+   the supervisor and recorded: the process reports `failed` with the
+   failure (`deadline_exceeded` for a leader that did not exit),
+   `commands.inspect` and terminal reads return that failure even after the
+   resource has left the API, and `Agent::unresolved_cleanup` lists every
+   record for the embedder. An incarnation with 64 unresolved records, or
+   64 processes still being cleaned up, refuses new commands and terminals
+   with `limit_exceeded`.
+
+Cleanup failures do not close the channel. What no stable target reaches
+is the supervisor's: a process that creates a new session or forks outside
+the Linux session snapshot, a job-control group other than the leader's,
+which on macOS is never signalled because the agent has no checked handle
+for it, and everything the agent handed over. The supervisor reaps the
+workload with its own containment.
 
 ## Node to guest
 

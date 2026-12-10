@@ -4,12 +4,12 @@ export const rustRuns = [
   {
     job: 'core/capability-agent',
     command,
-    targets: ['contracts', 'protocol', 'node_driver', 'crossings', 'agent_conformance', 'canaveral_agent'],
+    targets: ['contracts', 'protocol', 'node_driver', 'crossings', 'admission', 'agent_conformance', 'canaveral_agent'],
   },
   {
     job: 'core/capability-windows',
     command,
-    targets: ['contracts', 'protocol', 'node_driver', 'crossings', 'canaveral_agent'],
+    targets: ['contracts', 'protocol', 'node_driver', 'crossings', 'admission', 'canaveral_agent'],
   },
 ];
 

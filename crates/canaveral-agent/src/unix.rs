@@ -1,6 +1,6 @@
 use crate::{
     files::{json, Files},
-    processes::Processes,
+    processes::{Processes, UnresolvedCleanup},
     ServedTarget, OPERATIONS,
 };
 use canaveral_agent_protocol::Binding;
@@ -61,6 +61,13 @@ impl Agent {
             receipts: BTreeMap::new(),
             watermark: 0,
         })
+    }
+
+    /// Process cleanup this incarnation could not complete and left to the
+    /// supervisor, which reaps the workload. Each record also answers the
+    /// resource's `commands.inspect` or terminal read with its failure.
+    pub fn unresolved_cleanup(&self) -> Vec<UnresolvedCleanup> {
+        self.processes.unresolved()
     }
 
     fn call(&mut self, request: &Request, id: u64) -> Result<Value> {

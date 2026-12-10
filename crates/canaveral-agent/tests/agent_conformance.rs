@@ -1366,10 +1366,16 @@ async fn terminal_close_cleans_platform_process_groups() {
     let _: Empty = invoke(&mut client, Operation::TerminalClose, Some(2), terminal)
         .await
         .unwrap();
-    assert_eq!(
-        rustix::process::test_kill_process(rustix::process::Pid::from_raw(pid).unwrap()),
-        Err(rustix::io::Errno::SRCH)
-    );
+    // Close signals at once; the agent collects the leader on a later tick
+    // without blocking, after which the process ID is gone.
+    let pid = rustix::process::Pid::from_raw(pid).unwrap();
+    tokio::time::timeout(OBSERVE, async {
+        while rustix::process::test_kill_process(pid) != Err(rustix::io::Errno::SRCH) {
+            client.progress().await;
+        }
+    })
+    .await
+    .unwrap();
     drop(client);
     task.await.unwrap();
 }

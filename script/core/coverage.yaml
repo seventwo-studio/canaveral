@@ -2815,7 +2815,9 @@ coverage:
       - agent-protocol-limit:MAX_VERSIONS
       - agent-protocol-limit:MAX_PENDING
       - agent-protocol-limit:MAX_STREAMS
-      - agent-protocol-limit:MAX_CLOSED_UNREAD
+      - agent-protocol-limit:CLOSED_UNREAD_CREDIT_THRESHOLD
+      - agent-protocol-limit:MAX_CLOSED_UNREAD_STREAMS
+      - agent-protocol-limit:MAX_ABORTING
       - agent-protocol-limit:MAX_STREAM_CREDIT
       - agent-protocol-limit:MAX_CONNECTION_CREDIT
       - agent-protocol-limit:MAX_STREAM_TRANSFER_BYTES
@@ -2829,6 +2831,8 @@ coverage:
           - protocol::multiplex_credit_and_hostile_streams
           - protocol::aborted_streams_free_slots_and_keep_buffered_bytes_charged
           - crossings::skipped_ranges_are_bounded
+          - admission::closed_unread_streams_reach_the_stated_bound
+          - admission::unacknowledged_aborts_have_their_own_bound
       - job: core/capability-windows
         tests:
           - protocol::oversized_truncated_and_slow_peers
@@ -2837,6 +2841,8 @@ coverage:
           - protocol::multiplex_credit_and_hostile_streams
           - protocol::aborted_streams_free_slots_and_keep_buffered_bytes_charged
           - crossings::skipped_ranges_are_bounded
+          - admission::closed_unread_streams_reach_the_stated_bound
+          - admission::unacknowledged_aborts_have_their_own_bound
   - capabilities:
       - feature:agent-path-confinement
       - feature:agent-file-types
@@ -2846,6 +2852,7 @@ coverage:
           - agent_conformance::file_symlink_race_and_path_types
           - canaveral_agent::files::tests::leaf_metadata_follows_no_link
           - canaveral_agent::files::tests::leaf_metadata_does_not_cross_a_mount
+          - canaveral_agent::files::tests::mutations_by_name_reverify_the_checked_leaf
   - capabilities:
       - feature:agent-workspace-boundary
       - feature:agent-direct-execution
@@ -2886,6 +2893,19 @@ coverage:
           - crossings::crossing_close_and_close
           - crossings::closed_streams_with_unread_bytes_free_their_slots
           - crossings::crossing_heartbeat_and_anything
+  - capabilities:
+      - feature:agent-stream-admission
+    checks:
+      - job: core/capability-agent
+        tests:
+          - admission::admission_model_never_refuses_a_valid_open
+          - admission::replacement_open_crossing_an_unacknowledged_abort_is_admitted
+          - admission::reserving_request_crossing_an_unacknowledged_abort_is_admitted
+      - job: core/capability-windows
+        tests:
+          - admission::admission_model_never_refuses_a_valid_open
+          - admission::replacement_open_crossing_an_unacknowledged_abort_is_admitted
+          - admission::reserving_request_crossing_an_unacknowledged_abort_is_admitted
   - capabilities:
       - feature:agent-opened-stream-tracking
     checks:
@@ -2936,6 +2956,10 @@ coverage:
           - canaveral_agent::processes::tests::terminal_cleanup_during_unwind_with_no_session
           - canaveral_agent::processes::tests::failed_command_stop_still_signals_its_group
           - canaveral_agent::processes::tests::failed_terminal_cleanup_step_still_signals_and_retries
+          - canaveral_agent::processes::tests::exhausted_cleanup_is_recorded_for_closed_and_expired_terminals
+          - canaveral_agent::processes::tests::uncollected_leader_is_handed_over_after_the_window
+          - canaveral_agent::processes::tests::drop_is_bounded_with_a_leader_that_does_not_exit
+          - canaveral_agent::processes::tests::no_raw_group_signal_or_blocking_wait_remains
   # Native Linux coverage gaps in the agent:
   # - Refusal of a same-device bind mount by openat2 needs mount privileges.
   #   The hosted test refuses /proc at the leaf through openat2 itself.
@@ -2999,6 +3023,7 @@ coverage:
       - job: core/capability-agent
         tests:
           - agent_conformance::unacknowledged_agent_abort_closes_the_channel
+          - agent_conformance::abort_deadline_caps_a_blocked_write
   - capabilities:
       - feature:agent-node-driver-peer-faults
     checks:

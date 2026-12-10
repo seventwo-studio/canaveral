@@ -915,7 +915,8 @@ mod tests {
         let outside = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         std::fs::write(outside.path().join("sentinel"), b"outside").unwrap();
         let files = Files::new(root.path()).unwrap();
-        let swaps: [(&str, fn(&OsPath, &OsPath)); 2] = [
+        type Swap = fn(&OsPath, &OsPath);
+        let swaps: [(&str, Swap); 2] = [
             ("link", |victim, outside| {
                 std::fs::remove_file(victim).unwrap();
                 std::os::unix::fs::symlink(outside.join("sentinel"), victim).unwrap();

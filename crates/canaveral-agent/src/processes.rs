@@ -1,3 +1,29 @@
+//! Commands and terminals the agent starts, and their cleanup.
+//!
+//! # Cleanup invariants
+//!
+//! 1. The agent never signals a process or group identifier that could have
+//!    been recycled. Every signal goes to a target it holds stable: its own
+//!    unreaped leader, that leader's group and session (whose IDs equal the
+//!    leader's process ID, which cannot be reused while the leader is
+//!    unreaped), or, on Linux, a session member through a pidfd it opened
+//!    and then checked. The leader is collected only after the last signal
+//!    round. No group ID read from elsewhere, such as a terminal's
+//!    foreground group, is ever signalled. A separate group that no stable
+//!    target reaches, such as a job-control group on macOS or a process that
+//!    left the session, is the supervisor's to clean up.
+//! 2. No cleanup call blocks without bound. Signalling never waits, and the
+//!    leader is collected with non-blocking waits on later ticks, up to
+//!    `COLLECT_WINDOW`. `Drop` signals and then polls for at most
+//!    `DROP_COLLECT`.
+//! 3. Cleanup that cannot be completed is never dropped silently. A process
+//!    that leaves the API (closed, expired or evicted) before its cleanup
+//!    finishes stays tracked in `retiring`. When the signal rounds run out
+//!    with a failure, or the leader is still not collected at the end of the
+//!    window, the cleanup is handed to the supervisor and recorded in
+//!    `unresolved`: `commands.inspect` and terminal reads report its
+//!    failure, and `Agent::unresolved_cleanup` lists every record.
+
 use crate::{
     files::{io_error, os_error},
     lifetime::Lifetime,
@@ -12,7 +38,6 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Write as _};
-use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -20,10 +45,34 @@ use tokio::time::Instant;
 
 const MAX_ARGUMENTS: usize = 128;
 const MAX_ARGUMENT_BYTES: usize = 16 * 1024;
-/// Further cleanup attempts after a failed stop, one per tick, before the
-/// leader is reaped regardless. The leader stays unreaped until then, so its
-/// process and group IDs cannot be recycled while they are still signalled.
-const CLEANUP_RETRIES: u8 = 8;
+/// Signal rounds in one cleanup: the first when the process stops, then one
+/// per tick while a round fails. The leader stays unreaped until a round
+/// succeeds or the rounds run out.
+const SIGNAL_ROUNDS: u8 = 8;
+/// How long ticks keep collecting a signalled leader, without blocking,
+/// before the cleanup is handed to the supervisor.
+const COLLECT_WINDOW: Duration = Duration::from_secs(10);
+/// How long `Drop` polls for signalled leaders before it hands them to the
+/// supervisor.
+const DROP_COLLECT: Duration = Duration::from_millis(100);
+/// Unresolved cleanups recorded, and retiring processes tracked, per
+/// incarnation. At either bound new commands and terminals are refused.
+pub const MAX_UNRESOLVED: usize = 64;
+
+/// A command or terminal by its API identifier.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Resource {
+    Command(u64),
+    Terminal(u64),
+}
+
+/// Cleanup the agent could not complete and handed to the supervisor. The
+/// record stays for the life of the incarnation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnresolvedCleanup {
+    pub resource: Resource,
+    pub failure: Error,
+}
 
 fn nonblocking(fd: impl AsFd) -> Result<()> {
     let flags = fs::fcntl_getfl(&fd).map_err(os_error)?;
@@ -133,6 +182,18 @@ impl Exec {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Cleanup {
+    /// The process has not stopped.
+    Idle,
+    /// Signal rounds left; the leader is not collected yet.
+    Signalling { rounds: u8, until: Instant },
+    /// Collecting the leader without blocking until `until`.
+    Collecting { until: Instant },
+    /// The leader was collected, or the cleanup was handed over.
+    Done,
+}
+
 struct Running {
     child: Child,
     deadline: Instant,
@@ -140,15 +201,25 @@ struct Running {
     code: Option<i32>,
     signal: Option<i32>,
     failure: Option<Error>,
-    /// Cleanup attempts left after a failed stop. Zero once cleanup finished
-    /// or was abandoned and the leader was reaped.
-    retries: u8,
+    cleanup: Cleanup,
+    /// The leader's status was collected. Its IDs may be recycled from then
+    /// on, so nothing is signalled.
+    reaped: bool,
+    /// The cleanup could not be completed and is the supervisor's.
+    handed_over: bool,
+    /// A terminal leader, which leads its own session. Only Linux walks it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    session: bool,
+    /// Injected failure of the next signal round, alongside its steps.
     #[cfg(test)]
     stop_error: Option<Error>,
-    /// Injected failures of the first terminal cleanup step: the session scan
-    /// on Linux, the foreground group elsewhere.
+    /// Injected failures of the first step of the next rounds: on Linux the
+    /// session walk is skipped as if it failed.
     #[cfg(test)]
-    scan_errors: u8,
+    step_errors: u8,
+    /// A leader that never exits as far as collection can tell.
+    #[cfg(test)]
+    hold: bool,
 }
 
 impl Running {
@@ -232,196 +303,252 @@ impl Running {
             code: None,
             signal: None,
             failure: None,
-            retries: 0,
+            cleanup: Cleanup::Idle,
+            reaped: false,
+            handed_over: false,
+            session: terminal,
             #[cfg(test)]
             stop_error: None,
             #[cfg(test)]
-            scan_errors: 0,
+            step_errors: 0,
+            #[cfg(test)]
+            hold: false,
         })
     }
 
-    fn finish(&mut self, state: ProcessState, terminal: Option<&File>) -> Result<()> {
-        self.finish_with(terminal, |process| process.stop(state, terminal))
-    }
-
-    fn finish_with(
-        &mut self,
-        terminal: Option<&File>,
-        stop: impl FnOnce(&mut Self) -> Result<()>,
-    ) -> Result<()> {
+    /// Stop a running process: signal it now and collect it on later ticks.
+    /// Returns the error of a failed first signal round; the failure is also
+    /// recorded and the rounds continue on later ticks.
+    fn finish(&mut self, state: ProcessState) -> Result<()> {
         if self.state != ProcessState::Running {
             return self.failure.map_or(Ok(()), Err);
         }
-        let result = stop(self);
-        if let Err(error) = result {
-            self.fail(error, terminal);
+        self.state = state;
+        self.begin()
+    }
+
+    /// Record a failure and still clean up.
+    fn fail(&mut self, error: Error) {
+        self.record(error);
+        if self.cleanup == Cleanup::Idle {
+            let _ = self.begin();
+        }
+    }
+
+    fn record(&mut self, error: Error) {
+        self.state = ProcessState::Failed;
+        self.failure.get_or_insert(error);
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        let now = Instant::now();
+        self.cleanup = Cleanup::Signalling {
+            rounds: SIGNAL_ROUNDS,
+            until: now + COLLECT_WINDOW,
+        };
+        self.advance(now)
+    }
+
+    /// One non-blocking cleanup step: a signal round while one is due, then
+    /// a collection attempt. Returns the error of this step's signal round.
+    fn advance(&mut self, now: Instant) -> Result<()> {
+        let mut result = Ok(());
+        if let Cleanup::Signalling { rounds, until } = self.cleanup {
+            result = self.signal_round();
+            let rounds = rounds - 1;
+            self.cleanup = match &result {
+                Err(error) => {
+                    self.record(*error);
+                    if rounds == 0 {
+                        // Some target may survive; the leader can now be
+                        // collected, after which nothing more is signalled.
+                        self.handed_over = true;
+                        Cleanup::Collecting { until }
+                    } else {
+                        Cleanup::Signalling { rounds, until }
+                    }
+                }
+                Ok(()) => Cleanup::Collecting { until },
+            };
+        }
+        if let Cleanup::Collecting { until } = self.cleanup {
+            self.collect();
+            if self.reaped {
+                self.cleanup = Cleanup::Done;
+            } else if now >= until {
+                self.record(Error::DeadlineExceeded);
+                self.handed_over = true;
+                self.cleanup = Cleanup::Done;
+            }
         }
         result
     }
 
-    /// Record a failure and still clean up. The leader is killed and every
-    /// group the process may have left behind is signalled; a step that fails
-    /// is retried on later ticks before the leader is reaped.
-    fn fail(&mut self, error: Error, terminal: Option<&File>) {
-        self.state = ProcessState::Failed;
-        self.failure = Some(error);
-        self.retries = CLEANUP_RETRIES;
-        self.retry_cleanup(terminal);
-    }
-
-    /// One more cleanup attempt for a failed process.
-    fn retry_cleanup(&mut self, terminal: Option<&File>) {
-        if self.retries == 0 {
-            return;
-        }
-        let exited = match self.child_pid().map(child_exited) {
-            Some(Ok(exited)) => exited,
-            // Already reaped: its IDs may have been recycled, so signal
-            // nothing more.
-            None | Some(Err(rustix::io::Errno::CHILD)) => {
-                self.retries = 0;
-                return;
-            }
-            Some(Err(_)) => false,
-        };
-        if !exited {
-            let _ = self.child.kill();
-        }
-        let done = self
-            .child_pid()
-            .is_none_or(|pid| self.signal_all(pid, exited, terminal).is_ok());
-        self.retries -= 1;
-        if done || self.retries == 0 {
-            self.retries = 0;
-            self.collect();
-        }
-    }
-
-    /// Reap a failed leader once it has exited, keeping its status.
-    fn collect(&mut self) {
-        if let Ok(Some(status)) = self.child.try_wait() {
-            self.code = status.code();
-            self.signal = status.signal();
-        }
-    }
-
-    /// Use every remaining attempt now, when no later tick will come.
-    fn settle(&mut self, terminal: Option<&File>) {
-        while self.retries > 0 {
-            self.retry_cleanup(terminal);
-        }
-    }
-
-    fn stop(&mut self, state: ProcessState, terminal: Option<&File>) -> Result<()> {
+    /// Signal every target this cleanup holds stable: the unreaped leader,
+    /// its group and, on Linux, the checked members of its session. Every
+    /// step runs even when an earlier one fails; the first failure is
+    /// returned.
+    fn signal_round(&mut self) -> Result<()> {
+        let mut first = None;
         #[cfg(test)]
         if let Some(error) = self.stop_error.take() {
-            return Err(error);
+            note(&mut first, Err(error));
         }
-        let Some(pid) = self.child_pid() else {
-            return self.reap(state);
+        let skipped = self.injected_step_error();
+        if skipped {
+            note(&mut first, Err(Error::Io));
+        }
+        let Some(pid) = self.leader() else {
+            return first.map_or(Ok(()), Err);
         };
         match child_exited(pid) {
-            Err(rustix::io::Errno::CHILD) => return self.reap(state),
-            result => {
-                result.map_err(os_error)?;
-            }
+            // Collected outside this cleanup: its IDs may have been
+            // recycled, so nothing is signalled.
+            Err(rustix::io::Errno::CHILD) => return first.map_or(Ok(()), Err),
+            Err(error) => note(&mut first, Err(os_error(error))),
+            Ok(_) => {}
         }
-        // Keep the leader waitable until after signalling its group, so the
-        // kernel cannot recycle the process ID in between.
-        self.signal_all(pid, state == ProcessState::Exited, terminal)?;
-        self.reap(state)
-    }
-
-    /// Signal the session members, the terminal's foreground group and the
-    /// leader's group. Every step runs even when an earlier one fails; the
-    /// first failure is returned.
-    fn signal_all(&mut self, pid: Pid, exited: bool, terminal: Option<&File>) -> Result<()> {
-        let mut first = None;
-        if terminal.is_some() {
-            // The first terminal step: the session scan on Linux, the
-            // foreground group elsewhere.
-            let injected = self.injected_scan_error();
-            if injected {
-                note(&mut first, Err(Error::Io));
-            }
-            #[cfg(target_os = "linux")]
-            if !injected {
-                note(&mut first, kill_terminal_session(pid));
-            }
-            if let Some(foreground) = terminal.and_then(foreground_group) {
-                if foreground != pid && (cfg!(target_os = "linux") || !injected) {
-                    note(&mut first, signal_group(foreground));
-                }
-            }
+        #[cfg(target_os = "linux")]
+        if self.session && !skipped {
+            note(&mut first, kill_terminal_session(pid));
         }
-        match signal_group(pid) {
-            Err(Error::PermissionDenied) if exited && only_exited_leader(pid) => {}
+        // The group first, which holds the leader unless it moved itself.
+        match signal_leader_group(pid) {
+            // Seatbelt can refuse a group that holds only its exited leader.
+            Err(Error::PermissionDenied)
+                if child_exited(pid) == Ok(true) && only_exited_leader(pid) => {}
             result => note(&mut first, result),
+        }
+        if child_exited(pid) == Ok(false) {
+            note(&mut first, self.child.kill().map_err(io_error));
         }
         first.map_or(Ok(()), Err)
     }
 
     #[cfg(test)]
-    fn injected_scan_error(&mut self) -> bool {
-        self.scan_errors
+    fn injected_step_error(&mut self) -> bool {
+        self.step_errors
             .checked_sub(1)
-            .map(|left| self.scan_errors = left)
+            .map(|left| self.step_errors = left)
             .is_some()
     }
 
     #[cfg(not(test))]
-    fn injected_scan_error(&mut self) -> bool {
+    fn injected_step_error(&mut self) -> bool {
         false
     }
 
-    fn child_pid(&self) -> Option<Pid> {
+    /// The leader's process ID while it is unreaped, and so stable.
+    fn leader(&self) -> Option<Pid> {
+        if self.reaped {
+            return None;
+        }
         i32::try_from(self.child.id()).ok().and_then(positive_pid)
     }
 
-    fn reap(&mut self, state: ProcessState) -> Result<()> {
-        match self.child.wait() {
-            Ok(status) => {
+    /// Collect the leader without blocking, keeping its status.
+    fn collect(&mut self) {
+        #[cfg(test)]
+        if self.hold {
+            return;
+        }
+        if self.reaped {
+            return;
+        }
+        match self.child.try_wait() {
+            Ok(Some(status)) => {
                 self.code = status.code();
                 self.signal = status.signal();
+                self.reaped = true;
             }
-            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {}
-            Err(error) => return Err(io_error(error)),
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => self.reaped = true,
+            Ok(None) | Err(_) => {}
         }
-        self.state = state;
-        Ok(())
     }
 
-    fn tick(&mut self, now: Instant, terminal: Option<&File>) -> Result<()> {
+    /// Nothing is left to do or report for this process.
+    fn settled(&self) -> bool {
+        self.cleanup == Cleanup::Done && self.reaped
+    }
+
+    fn tick(&mut self, now: Instant) -> Result<()> {
         if self.state != ProcessState::Running {
-            if self.state == ProcessState::Failed {
-                if self.retries > 0 {
-                    self.retry_cleanup(terminal);
-                } else {
-                    self.collect();
+            match self.cleanup {
+                // A handed-over leader that exits late is collected; nothing
+                // is signalled.
+                Cleanup::Done => self.collect(),
+                _ => {
+                    let _ = self.advance(now);
                 }
             }
             return Ok(());
         }
         if now >= self.deadline {
-            return self.finish(ProcessState::TimedOut, terminal);
+            return self.finish(ProcessState::TimedOut);
         }
-        let Some(pid) = self.child_pid() else {
-            return self.reap(ProcessState::Exited);
+        let Some(pid) = self.leader() else {
+            return self.finish(ProcessState::Exited);
         };
         match child_exited(pid) {
-            Ok(true) => self.finish(ProcessState::Exited, terminal),
+            Ok(true) | Err(rustix::io::Errno::CHILD) => self.finish(ProcessState::Exited),
             Ok(false) => Ok(()),
-            Err(rustix::io::Errno::CHILD) => self.reap(ProcessState::Exited),
             Err(error) => Err(os_error(error)),
+        }
+    }
+
+    /// Run every signal round now, without waiting between them.
+    fn signal_now(&mut self) {
+        if self.state == ProcessState::Running {
+            let _ = self.finish(ProcessState::Cancelled);
+        }
+        while let Cleanup::Signalling { .. } = self.cleanup {
+            let _ = self.advance(Instant::now());
+        }
+    }
+
+    /// Give up collecting: the supervisor owns what is left.
+    fn hand_over(&mut self) {
+        if self.cleanup != Cleanup::Done {
+            self.handed_over = true;
+            self.cleanup = Cleanup::Done;
         }
     }
 }
 
 impl Drop for Running {
+    /// Bounded: signal now, poll for the leader for at most `DROP_COLLECT`,
+    /// then leave it to the supervisor.
     fn drop(&mut self) {
-        let _ = self.finish(ProcessState::Cancelled, None);
-        self.settle(None);
-        let _ = self.child.try_wait();
+        settle([self]);
+    }
+}
+
+/// Signal every process, then collect them together for at most
+/// `DROP_COLLECT` and hand over the rest.
+fn settle<'a>(processes: impl IntoIterator<Item = &'a mut Running>) {
+    let mut processes: Vec<_> = processes
+        .into_iter()
+        .filter(|process| process.cleanup != Cleanup::Done)
+        .collect();
+    for process in &mut processes {
+        process.signal_now();
+    }
+    let start = std::time::Instant::now();
+    loop {
+        processes.retain_mut(|process| {
+            process.collect();
+            if process.reaped {
+                process.cleanup = Cleanup::Done;
+            }
+            process.cleanup != Cleanup::Done
+        });
+        if processes.is_empty() || start.elapsed() >= DROP_COLLECT {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for process in processes {
+        process.hand_over();
     }
 }
 
@@ -451,14 +578,10 @@ fn positive_pid(raw: libc::pid_t) -> Option<Pid> {
     }
 }
 
-fn foreground_group(pty: &File) -> Option<Pid> {
-    // SAFETY: the live file descriptor is borrowed for this call. The raw
-    // result can be nonpositive when there is no foreground process group.
-    positive_pid(unsafe { libc::tcgetpgrp(pty.as_raw_fd()) })
-}
-
-fn signal_group(pid: Pid) -> Result<()> {
-    match process::kill_process_group(pid, Signal::KILL) {
+/// Signal the group whose ID is the unreaped leader's process ID. Only
+/// `Running::signal_round` calls this, with `Running::leader`.
+fn signal_leader_group(leader: Pid) -> Result<()> {
+    match process::kill_process_group(leader, Signal::KILL) {
         Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
         Err(error) => Err(os_error(error)),
     }
@@ -604,19 +727,32 @@ struct Terminal {
     attached_once: bool,
 }
 
-impl Drop for Terminal {
-    fn drop(&mut self) {
-        let _ = self
-            .process
-            .finish(ProcessState::Cancelled, Some(&self.master));
-        self.process.settle(Some(&self.master));
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct Processes {
     commands: BTreeMap<u64, Job>,
     terminals: BTreeMap<u64, Terminal>,
+    /// Processes that left the API before their cleanup finished, and
+    /// handed-over leaders that may still exit late.
+    retiring: Vec<(Resource, Running)>,
+    unresolved: BTreeMap<Resource, Error>,
+}
+
+impl Drop for Processes {
+    /// Bounded: every process is signalled, then all are collected together
+    /// for at most `DROP_COLLECT`.
+    fn drop(&mut self) {
+        settle(
+            self.commands
+                .values_mut()
+                .map(|job| &mut job.process)
+                .chain(
+                    self.terminals
+                        .values_mut()
+                        .map(|terminal| &mut terminal.process),
+                )
+                .chain(self.retiring.iter_mut().map(|(_, process)| process)),
+        );
+    }
 }
 
 impl Processes {
@@ -625,43 +761,124 @@ impl Processes {
         self.commands.get_mut(&id).unwrap().process.stop_error = Some(Error::PermissionDenied);
     }
 
+    /// Cleanup the agent handed to the supervisor, for the embedder to act on.
+    pub fn unresolved(&self) -> Vec<UnresolvedCleanup> {
+        self.unresolved
+            .iter()
+            .map(|(&resource, &failure)| UnresolvedCleanup { resource, failure })
+            .collect()
+    }
+
+    fn unresolved_failure(&self, resource: Resource) -> Error {
+        self.unresolved
+            .get(&resource)
+            .copied()
+            .unwrap_or(Error::NotFound)
+    }
+
+    /// Admit a new process only while unresolved cleanup is bounded.
+    fn admit_process(&self) -> Result<()> {
+        if self.unresolved.len() >= MAX_UNRESOLVED || self.retiring.len() >= MAX_UNRESOLVED {
+            return Err(Error::LimitExceeded);
+        }
+        Ok(())
+    }
+
+    /// Take a process out of the API. Its cleanup starts if needed and keeps
+    /// running on later ticks; it is never dropped unfinished.
+    fn retire(&mut self, resource: Resource, mut process: Running) {
+        if process.state == ProcessState::Running {
+            let _ = process.finish(ProcessState::Cancelled);
+        }
+        if process.handed_over {
+            self.unresolved
+                .entry(resource)
+                .or_insert(process.failure.unwrap_or(Error::Io));
+        }
+        if !process.settled() {
+            self.retiring.push((resource, process));
+        }
+    }
+
     pub fn tick(&mut self, now: Instant, limits: &Limits) -> Result<()> {
         for job in self.commands.values_mut() {
-            if let Err(error) = job.process.tick(now, None).and_then(|()| job.fill(limits)) {
+            if let Err(error) = job.process.tick(now).and_then(|()| job.fill(limits)) {
                 if job.process.failure.is_none() {
-                    job.process.fail(error, None);
+                    job.process.fail(error);
                 }
             }
         }
-        self.commands
-            .retain(|_, job| job.process.state == ProcessState::Running || now < job.expires);
-        self.terminals.retain(|_, terminal| {
-            terminal.detach_deadline.is_none_or(|expires| now < expires)
-                && terminal.lifetime.live(now)
-        });
+        let expired: Vec<_> = self
+            .commands
+            .iter()
+            .filter(|(_, job)| job.process.state != ProcessState::Running && now >= job.expires)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in expired {
+            if let Some(job) = self.commands.remove(&id) {
+                self.retire(Resource::Command(id), job.process);
+            }
+        }
+        let expired: Vec<_> = self
+            .terminals
+            .iter()
+            .filter(|(_, terminal)| {
+                terminal
+                    .detach_deadline
+                    .is_some_and(|expires| now >= expires)
+                    || !terminal.lifetime.live(now)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in expired {
+            if let Some(terminal) = self.terminals.remove(&id) {
+                self.retire(Resource::Terminal(id), terminal.process);
+            }
+        }
         for terminal in self.terminals.values_mut() {
-            if let Err(error) = terminal
-                .process
-                .tick(now, Some(&terminal.master))
-                .and_then(|()| {
-                    terminal.replay.fill(
-                        &mut terminal.master,
-                        limits.terminal_replay_bytes as usize,
-                        true,
-                    )
-                })
-            {
+            if let Err(error) = terminal.process.tick(now).and_then(|()| {
+                terminal.replay.fill(
+                    &mut terminal.master,
+                    limits.terminal_replay_bytes as usize,
+                    true,
+                )
+            }) {
                 if terminal.process.failure.is_none() {
-                    terminal.process.fail(error, Some(&terminal.master));
+                    terminal.process.fail(error);
                 }
             }
         }
+        for (_, process) in &mut self.retiring {
+            let _ = process.tick(now);
+        }
+        // Record every cleanup handed over this tick, wherever it is tracked.
+        let handed_over = self
+            .commands
+            .iter()
+            .map(|(&id, job)| (Resource::Command(id), &job.process))
+            .chain(
+                self.terminals
+                    .iter()
+                    .map(|(&id, terminal)| (Resource::Terminal(id), &terminal.process)),
+            )
+            .chain(
+                self.retiring
+                    .iter()
+                    .map(|(resource, process)| (*resource, process)),
+            )
+            .filter(|(_, process)| process.handed_over)
+            .map(|(resource, process)| (resource, process.failure.unwrap_or(Error::Io)))
+            .collect::<Vec<_>>();
+        for (resource, failure) in handed_over {
+            self.unresolved.entry(resource).or_insert(failure);
+        }
+        self.retiring.retain(|(_, process)| !process.settled());
         Ok(())
     }
 
     pub fn detach(&mut self, limits: &Limits) {
         for job in self.commands.values_mut() {
-            let _ = job.process.finish(ProcessState::Cancelled, None);
+            let _ = job.process.finish(ProcessState::Cancelled);
         }
         let deadline = Instant::now() + Duration::from_millis(limits.reconnect_ms.into());
         for terminal in self.terminals.values_mut() {
@@ -677,9 +894,12 @@ impl Processes {
     }
 
     pub fn run(&mut self, spec: Process, dir: File, limits: &Limits, id: u64) -> Result<CommandId> {
+        self.admit_process()?;
         if self.commands.len() >= limits.concurrent_commands as usize {
             if let Some((&retired, _)) = self.commands.iter().find(|(_, job)| job.drained()) {
-                self.commands.remove(&retired);
+                if let Some(job) = self.commands.remove(&retired) {
+                    self.retire(Resource::Command(retired), job.process);
+                }
             } else {
                 return Err(Error::LimitExceeded);
             }
@@ -710,10 +930,9 @@ impl Processes {
     }
 
     pub fn inspect(&mut self, args: Inspect, limits: &Limits) -> Result<CommandStatus> {
-        let job = self
-            .commands
-            .get_mut(&args.command)
-            .ok_or(Error::NotFound)?;
+        let Some(job) = self.commands.get_mut(&args.command) else {
+            return Err(self.unresolved_failure(Resource::Command(args.command)));
+        };
         let stdout = job.output.output(args.stdout, limits.chunk_bytes)?;
         // Keep the combined base64 response inside a frame.
         let stderr = job.errors.output(args.stderr, limits.chunk_bytes)?;
@@ -734,7 +953,7 @@ impl Processes {
             .get_mut(&args.command)
             .ok_or(Error::NotFound)?
             .process
-            .finish(ProcessState::Cancelled, None)?;
+            .finish(ProcessState::Cancelled)?;
         Ok(Empty {})
     }
 
@@ -745,6 +964,7 @@ impl Processes {
         limits: &Limits,
         id: u64,
     ) -> Result<TerminalId> {
+        self.admit_process()?;
         if self.terminals.len() >= limits.concurrent_terminals as usize {
             return Err(Error::LimitExceeded);
         }
@@ -775,10 +995,9 @@ impl Processes {
         reconnect: bool,
         cap: u32,
     ) -> Result<TerminalOutput> {
-        let terminal = self
-            .terminals
-            .get_mut(&args.session)
-            .ok_or(Error::NotFound)?;
+        let Some(terminal) = self.terminals.get_mut(&args.session) else {
+            return Err(self.unresolved_failure(Resource::Terminal(args.session)));
+        };
         if reconnect && (!terminal.attached_once || terminal.detach_deadline.is_none()) {
             return Err(Error::Conflict);
         }
@@ -833,10 +1052,9 @@ impl Processes {
             .terminals
             .remove(&args.session)
             .ok_or(Error::NotFound)?;
-        terminal
-            .process
-            .finish(ProcessState::Cancelled, Some(&terminal.master))?;
-        Ok(Empty {})
+        let result = terminal.process.finish(ProcessState::Cancelled);
+        self.retire(Resource::Terminal(args.session), terminal.process);
+        result.map(|()| Empty {})
     }
 }
 
@@ -941,6 +1159,42 @@ mod tests {
         File::open(env!("CARGO_MANIFEST_DIR")).unwrap()
     }
 
+    fn spawn(program: &str, args: &[&str]) -> Running {
+        Running::spawn(
+            fixture(program, args),
+            directory(),
+            &Limits::default(),
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Tick until the cleanup has nothing left to do, as the server would.
+    fn settle_by_ticks(running: &mut Running) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !running.settled() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cleanup did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            running.tick(Instant::now()).unwrap();
+        }
+    }
+
+    fn tick_until(processes: &mut Processes, done: impl Fn(&Processes) -> bool) {
+        let limits = Limits::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !done(processes) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "condition not reached"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            processes.tick(Instant::now(), &limits).unwrap();
+        }
+    }
+
     #[test]
     fn cleanup_rejects_nonpositive_process_ids() {
         for raw in [i32::MIN, -1, 0] {
@@ -970,43 +1224,34 @@ mod tests {
             .open_terminal(open, directory(), &limits, 2)
             .unwrap();
         processes.close_terminal(terminal).unwrap();
+        tick_until(&mut processes, |processes| processes.retiring.is_empty());
+        assert!(processes.unresolved().is_empty());
     }
 
     #[test]
     fn cleanup_accepts_already_reaped_children() {
         for cached in [false, true] {
-            let mut running = Running::spawn(
-                fixture("/bin/sh", &["-c", "exit 7"]),
-                directory(),
-                &Limits::default(),
-                None,
-            )
-            .unwrap();
+            let mut running = spawn("/bin/sh", &["-c", "exit 7"]);
             if cached {
                 assert_eq!(running.child.wait().unwrap().code(), Some(7));
             } else {
-                process::waitpid(running.child_pid(), process::WaitOptions::empty())
+                process::waitpid(running.leader(), process::WaitOptions::empty())
                     .unwrap()
                     .unwrap();
             }
-            running.finish(ProcessState::Cancelled, None).unwrap();
+            running.finish(ProcessState::Cancelled).unwrap();
+            assert!(running.settled());
             assert_eq!(running.code, cached.then_some(7));
             assert_eq!(running.state, ProcessState::Cancelled);
+            assert!(running.leader().is_none(), "nothing more is signalled");
         }
     }
 
     #[test]
     fn terminal_cleanup_during_unwind_with_no_session() {
         let (master, _slave) = pty(window(24, 80).unwrap()).unwrap();
-        assert!(foreground_group(&master).is_none());
-        let running = Running::spawn(
-            fixture("/bin/cat", &["/dev/zero"]),
-            directory(),
-            &Limits::default(),
-            None,
-        )
-        .unwrap();
-        let pid = running.child_pid().unwrap();
+        let running = spawn("/bin/cat", &["/dev/zero"]);
+        let pid = running.leader().unwrap();
         let result = std::panic::catch_unwind(move || {
             let _terminal = Terminal {
                 process: running,
@@ -1045,24 +1290,19 @@ mod tests {
     fn failed_command_stop_still_signals_its_group() {
         // The shell waits on a background child in its own process group.
         // A failed stop must not leave that child running.
-        let mut running = Running::spawn(
-            fixture("/bin/sh", &["-c", "/bin/sleep 30 & /bin/sleep 30; wait"]),
-            directory(),
-            &Limits::default(),
-            None,
-        )
-        .unwrap();
-        let group = running.child_pid().unwrap();
+        let mut running = spawn("/bin/sh", &["-c", "/bin/sleep 30 & /bin/sleep 30; wait"]);
+        let group = running.leader().unwrap();
         std::thread::sleep(Duration::from_millis(200));
         running.stop_error = Some(Error::PermissionDenied);
         assert_eq!(
-            running.finish(ProcessState::Cancelled, None),
+            running.finish(ProcessState::Cancelled),
             Err(Error::PermissionDenied)
         );
         assert_eq!(running.state, ProcessState::Failed);
         assert_eq!(running.failure, Some(Error::PermissionDenied));
-        assert_eq!(running.retries, 0, "cleanup finished on the first retry");
-        assert_eq!(running.child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        settle_by_ticks(&mut running);
+        assert!(!running.handed_over, "the second round succeeded");
+        assert_eq!(running.signal, Some(libc::SIGKILL));
         assert!(group_gone(group), "the command's group survived");
     }
 
@@ -1081,31 +1321,26 @@ mod tests {
             .session;
         std::thread::sleep(Duration::from_millis(200));
         let terminal = processes.terminals.get_mut(&id).unwrap();
-        let group = terminal.process.child_pid().unwrap();
-        // The first step fails on the stop and on every retry but the last.
-        terminal.process.scan_errors = CLEANUP_RETRIES;
+        let group = terminal.process.leader().unwrap();
+        // The first step fails on every round but the last.
+        terminal.process.step_errors = SIGNAL_ROUNDS - 1;
         assert_eq!(
-            terminal
-                .process
-                .finish(ProcessState::Cancelled, Some(&terminal.master)),
+            terminal.process.finish(ProcessState::Cancelled),
             Err(Error::Io)
         );
         assert_eq!(terminal.process.state, ProcessState::Failed);
         assert_eq!(terminal.process.failure, Some(Error::Io));
-        // The leader stays unreaped while retries remain, so its group ID
-        // cannot be recycled, and is reaped once a retry succeeds.
-        assert_eq!(terminal.process.retries, CLEANUP_RETRIES - 1);
-        // Ticks are spaced as the server spaces them, so the killed leader
-        // has exited by the time the last retry succeeds.
-        for _ in 0..CLEANUP_RETRIES {
-            std::thread::sleep(Duration::from_millis(20));
-            processes.tick(Instant::now(), &limits).unwrap();
-        }
+        // The leader stays unreaped while rounds remain, so its group ID
+        // cannot be recycled, and is collected once a round succeeds.
+        assert!(!terminal.process.reaped);
+        tick_until(&mut processes, |processes| {
+            processes.terminals.get(&id).unwrap().process.settled()
+        });
         let terminal = processes.terminals.get(&id).unwrap();
-        assert_eq!(terminal.process.retries, 0);
-        assert_eq!(terminal.process.scan_errors, 0);
+        assert_eq!(terminal.process.step_errors, 0);
+        assert!(!terminal.process.handed_over);
         assert_eq!(terminal.process.signal, Some(libc::SIGKILL));
-        // Every attempt signalled the leader's group despite the failed step.
+        // Every round signalled the leader's group despite the failed step.
         assert!(group_gone(group), "the terminal's group survived");
         assert_eq!(
             processes.read_terminal(
@@ -1123,22 +1358,14 @@ mod tests {
     #[test]
     fn cleanup_failure_is_recorded_and_later_commands_still_work() {
         let limits = Limits::default();
-        let directory = File::open(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut processes = Processes::default();
-        let spec = Process {
-            program: "/bin/cat".to_owned(),
-            args: vec!["/dev/zero".to_owned()],
-            cwd: String::new(),
-            env: BTreeMap::new(),
-            stdin: Bytes::default(),
-            timeout_ms: 10_000,
-        };
+        let spec = fixture("/bin/cat", &["/dev/zero"]);
         processes
-            .run(spec.clone(), directory.try_clone().unwrap(), &limits, 1)
+            .run(spec.clone(), directory(), &limits, 1)
             .unwrap();
-        let job = &mut processes.commands.get_mut(&1).unwrap().process;
+        processes.fail_command_cleanup(1);
         assert_eq!(
-            job.finish_with(None, |_| Err(Error::PermissionDenied)),
+            processes.cancel(CommandId { command: 1 }),
             Err(Error::PermissionDenied)
         );
         processes.tick(Instant::now(), &limits).unwrap();
@@ -1154,7 +1381,178 @@ mod tests {
             .unwrap();
         assert_eq!(result.state, ProcessState::Failed);
         assert_eq!(result.failure, Some(Error::PermissionDenied));
-        processes.run(spec, directory, &limits, 2).unwrap();
+        processes.run(spec, directory(), &limits, 2).unwrap();
         processes.cancel(CommandId { command: 2 }).unwrap();
+    }
+
+    /// Invariant 3: when every signal round fails, the cleanup is handed to
+    /// the supervisor and recorded, whether the terminal was closed or
+    /// expired while detached. It is never dropped with the terminal.
+    #[test]
+    fn exhausted_cleanup_is_recorded_for_closed_and_expired_terminals() {
+        let limits = Limits::default();
+        for expire in [false, true] {
+            let mut processes = Processes::default();
+            let open = TerminalOpen {
+                process: fixture("/bin/sleep", &["30"]),
+                rows: 24,
+                cols: 80,
+            };
+            let id = processes
+                .open_terminal(open, directory(), &limits, 1)
+                .unwrap()
+                .session;
+            let terminal = processes.terminals.get_mut(&id).unwrap();
+            terminal.process.step_errors = u8::MAX;
+            if expire {
+                terminal.detach_deadline = Some(Instant::now());
+                processes.tick(Instant::now(), &limits).unwrap();
+            } else {
+                assert_eq!(
+                    processes.close_terminal(TerminalId { session: id }),
+                    Err(Error::Io)
+                );
+            }
+            assert!(processes.terminals.is_empty());
+            assert_eq!(processes.retiring.len(), 1, "cleanup is still tracked");
+            tick_until(&mut processes, |processes| processes.retiring.is_empty());
+            assert_eq!(
+                processes.unresolved(),
+                vec![UnresolvedCleanup {
+                    resource: Resource::Terminal(id),
+                    failure: Error::Io,
+                }]
+            );
+            // The API reports the recorded failure for the gone terminal.
+            assert_eq!(
+                processes
+                    .read_terminal(
+                        TerminalRead {
+                            session: id,
+                            cursor: 0
+                        },
+                        true,
+                        64
+                    )
+                    .err(),
+                Some(Error::Io)
+            );
+        }
+    }
+
+    /// Invariants 2 and 3: a signalled leader that does not exit is never
+    /// waited for. Ticks keep collecting it without blocking until the
+    /// window ends, then the cleanup is handed over with `deadline_exceeded`
+    /// and the API reports it. A late exit is still collected, without any
+    /// further signal.
+    #[test]
+    fn uncollected_leader_is_handed_over_after_the_window() {
+        let limits = Limits::default();
+        let mut processes = Processes::default();
+        processes
+            .run(fixture("/bin/sleep", &["30"]), directory(), &limits, 1)
+            .unwrap();
+        processes.commands.get_mut(&1).unwrap().process.hold = true;
+        let started = std::time::Instant::now();
+        processes.cancel(CommandId { command: 1 }).unwrap();
+        processes.tick(Instant::now(), &limits).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1), "cancel blocked");
+        assert!(processes.unresolved().is_empty());
+        processes
+            .tick(Instant::now() + COLLECT_WINDOW, &limits)
+            .unwrap();
+        let status = processes
+            .inspect(
+                Inspect {
+                    command: 1,
+                    stdout: 0,
+                    stderr: 0,
+                },
+                &limits,
+            )
+            .unwrap();
+        assert_eq!(status.state, ProcessState::Failed);
+        assert_eq!(status.failure, Some(Error::DeadlineExceeded));
+        assert_eq!(
+            processes.unresolved(),
+            vec![UnresolvedCleanup {
+                resource: Resource::Command(1),
+                failure: Error::DeadlineExceeded,
+            }]
+        );
+        let job = &mut processes.commands.get_mut(&1).unwrap().process;
+        assert!(job.leader().is_some(), "still unreaped");
+        job.hold = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !job.reaped {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+            job.tick(Instant::now()).unwrap();
+        }
+        assert_eq!(job.signal, Some(libc::SIGKILL));
+    }
+
+    /// Invariant 2: `Drop` returns promptly with a leader that never exits.
+    #[test]
+    fn drop_is_bounded_with_a_leader_that_does_not_exit() {
+        let mut running = spawn("/bin/sleep", &["30"]);
+        running.hold = true;
+        let pid = running.leader().unwrap();
+        let started = std::time::Instant::now();
+        drop(running);
+        let elapsed = started.elapsed();
+        assert!(elapsed >= DROP_COLLECT, "polled for {elapsed:?}");
+        assert!(elapsed < DROP_COLLECT * 10, "drop took {elapsed:?}");
+        // The fixture leader was signalled; reap it here so it leaves no zombie.
+        process::waitpid(Some(pid), process::WaitOptions::empty()).unwrap();
+
+        let mut processes = Processes::default();
+        let limits = Limits::default();
+        for id in 1..=4 {
+            processes
+                .run(fixture("/bin/sleep", &["30"]), directory(), &limits, id)
+                .unwrap();
+            processes.commands.get_mut(&id).unwrap().process.hold = true;
+        }
+        let pids: Vec<_> = processes
+            .commands
+            .values()
+            .map(|job| job.process.leader().unwrap())
+            .collect();
+        let started = std::time::Instant::now();
+        drop(processes);
+        assert!(started.elapsed() < DROP_COLLECT * 10, "one shared window");
+        for pid in pids {
+            process::waitpid(Some(pid), process::WaitOptions::empty()).unwrap();
+        }
+    }
+
+    /// Invariants 1 and 2, as a lint: the production code signals no group
+    /// ID it did not derive from its own unreaped leader, reads no foreground
+    /// group, and has no blocking wait.
+    #[test]
+    fn no_raw_group_signal_or_blocking_wait_remains() {
+        let source = include_str!("processes.rs");
+        let production = &source[..source.find("#[cfg(test)]\nmod tests").unwrap()];
+        let code: String = production
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in [
+            "tcgetpgrp",
+            "foreground_group",
+            "killpg",
+            "libc::kill(",
+            "kill_process(",
+            ".wait()",
+            "waitpid(",
+        ] {
+            assert!(!code.contains(forbidden), "found {forbidden}");
+        }
+        assert_eq!(code.matches("kill_process_group(").count(), 1);
+        assert_eq!(code.matches("signal_leader_group(").count(), 2);
+        assert!(code.contains("match signal_leader_group(pid)"));
+        assert!(code.contains("let Some(pid) = self.leader() else"));
     }
 }

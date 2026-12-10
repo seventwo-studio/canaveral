@@ -11,6 +11,8 @@ mod processes;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use processes::{Resource, UnresolvedCleanup, MAX_UNRESOLVED};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use unix::Agent;
 #[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
 mod unsupported;
