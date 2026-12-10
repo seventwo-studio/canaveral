@@ -1747,6 +1747,46 @@ coverage:
         tests:
           - canaveral_mesh::macos::native::tests::a_relay_send_refuses_between_a_failed_verification_and_the_revoke
   - capabilities:
+      - feature:macos-mesh-block-anchor-repaired-only-from-current-provisioning
+      - feature:macos-mesh-superseded-adapter-rewrites-nothing-and-reports
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::filter::tests::a_superseded_adapter_rewrites_nothing_and_reports_it
+          - canaveral_mesh::macos::filter::tests::the_provisioned_rules_file_is_trusted_only_as_the_service_wrote_it
+          - canaveral_mesh::macos::filter::tests::start_refuses_a_mac_without_the_provisioned_state
+          - canaveral_mesh::macos::native::tests::the_watcher_reloads_the_deny_rules_first_and_reports_what_it_cannot
+          - canaveral_mesh::macos::native::qualification::macos_packet_filter_fixture
+  - capabilities:
+      - feature:macos-mesh-sentinel-liveness-closes-admission-and-withdraws-passes
+      - feature:macos-mesh-drop-replaces-an-ended-sentinel-when-the-clear-fails
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::filter::tests::a_sentinel_that_was_killed_reads_as_ended
+          - canaveral_mesh::macos::native::tests::the_sentinel_ending_first_closes_admission_and_withdraws_the_utun_passes
+          - canaveral_mesh::macos::native::tests::drop_abandons_a_fresh_sentinel_when_the_first_ended_and_the_clear_fails
+  - capabilities:
+      - feature:macos-mesh-sentinel-pfctl-runs-bounded-without-held-descriptors
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::filter::tests::a_sentinel_kills_a_pfctl_run_past_its_bound_and_retries
+  - capabilities:
+      - feature:macos-mesh-watcher-heartbeat-gates-admission
+      - feature:macos-mesh-watcher-end-and-stall-reported
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::native::tests::a_watcher_that_ends_closes_admission_and_is_reported
+          - canaveral_mesh::macos::native::tests::a_stalled_watcher_closes_admission_and_revokes_when_it_resumes
+  - capabilities:
+      - feature:macos-mesh-owner-record-removed-on-clean-teardown
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::native::tests::a_clean_teardown_removes_the_owner_record
+  - capabilities:
       - feature:macos-mesh-pfctl-bounded-run-with-fixed-argv-and-environment
       - feature:macos-mesh-pfctl-child-inherits-only-its-pipes
     checks:

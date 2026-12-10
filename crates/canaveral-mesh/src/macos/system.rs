@@ -559,7 +559,14 @@ impl Spawned {
         }
         let mut status = 0;
         // SAFETY: waitpid writes the status of our own unreaped child.
-        let waited = result(unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) })?;
+        let waited = result(unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) })
+            .inspect_err(|error| {
+                // Someone else reaped it: the pid may already be another
+                // process's, so it is never signalled again.
+                if error.raw_os_error() == Some(libc::ECHILD) {
+                    self.reaped = true;
+                }
+            })?;
         if waited == 0 {
             return Ok(None);
         }
@@ -567,6 +574,11 @@ impl Spawned {
         Ok(Some(
             libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
         ))
+    }
+
+    #[cfg(test)]
+    pub fn id(&self) -> libc::pid_t {
+        self.pid
     }
 
     /// Kill the child and reap it. Until it is reaped its pid cannot be

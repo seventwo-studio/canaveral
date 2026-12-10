@@ -17,6 +17,19 @@ const SPARE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 221, 77));
 /// A foreign utun's own address stays outside the prefix: the shadow scan
 /// would rightly refuse an unrelated interface address inside it.
 const FOREIGN: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 222, 3));
+/// The block rules file provisioning writes, as the installer would, and
+/// every fixture adapter is configured with. Root-owned in `/var/run`, so
+/// the adapter (root under sudo) trusts it.
+const PROVISIONED: &str = "/var/run/canaveral-mesh-fixture.block.rules";
+
+/// Replace the provisioned rules file atomically, mode 0644.
+fn write_provisioned(rules: &[String]) {
+    use std::os::unix::fs::PermissionsExt;
+    let temporary = format!("{PROVISIONED}.new");
+    std::fs::write(&temporary, rules_text(rules)).expect("write the provisioned rules file");
+    std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::rename(&temporary, PROVISIONED).expect("install the provisioned rules file");
+}
 
 fn ip(node: u8) -> IpAddr {
     [198, 18, 221, node].into()
@@ -86,6 +99,7 @@ fn configure(
             overlay_prefixes: vec![prefix()],
             underlay: "lo0".into(),
             runtime,
+            provisioning: PROVISIONED.into(),
         },
         clock,
     )
@@ -676,6 +690,8 @@ impl Provisioned {
             main_before: main.stdout,
             prefixes: prefixes.to_vec(),
         };
+        // As the installer does: the file first, then the anchor from it.
+        write_provisioned(&block_rules(prefixes));
         provisioned.load_block(&block_rules(prefixes));
         assert_eq!(
             filter::anchor_rules(&pfctl(&["-a", BLOCK_ANCHOR, "-s", "rules"], None)),
@@ -712,6 +728,7 @@ impl Provisioned {
 
 impl Drop for Provisioned {
     fn drop(&mut self) {
+        let _ = std::fs::remove_file(PROVISIONED);
         let mut anchors = vec![BLOCK_ANCHOR.to_owned()];
         anchors.extend((1..=3).map(pass_anchor));
         for anchor in &anchors {
@@ -1938,6 +1955,45 @@ fn macos_packet_filter_fixture() {
         grant(&mut a, 1, 60_000);
     }
 
+    // A reprovisioning for another configuration supersedes this adapter:
+    // it closes, reports and rewrites nothing, so the new deny rules stay.
+    let reprovisioned = block_rules(&[prefix(), prefix6()]);
+    drift_closes(&a, "block-superseded", || {
+        write_provisioned(&reprovisioned);
+        pf.load_block(&reprovisioned);
+    });
+    until(
+        "block-superseded: the adapter to report itself superseded",
+        Duration::from_secs(5),
+        || {
+            matches!(
+                a.packet_filter().degraded,
+                Some(filter::FilterRefusal::Superseded(_))
+            )
+        },
+    );
+    let checks = a.packet_filter().checks;
+    until(
+        "block-superseded: two more watcher checks",
+        Duration::from_secs(5),
+        || a.packet_filter().checks >= checks + 2,
+    );
+    println!("ASSERT block-superseded-kept");
+    assert_eq!(
+        filter::anchor_rules(&pfctl(&["-a", BLOCK_ANCHOR, "-s", "rules"], None)),
+        Ok(Anchor::Rules(reprovisioned)),
+        "block-superseded-kept: the superseded adapter rewrote the block anchor"
+    );
+    assert!(a.set_gate(Some(gate(&a, 1, 60_000))).is_err());
+    println!(
+        "EVIDENCE block-superseded-kept: {:?}",
+        a.packet_filter().degraded
+    );
+    // Provisioned for this adapter again.
+    write_provisioned(&block_rules(&[prefix()]));
+    pf.load_block(&block_rules(&[prefix()]));
+    grant(&mut a, 1, 60_000);
+
     println!("ASSERT a released utun name carries no pass rule to its next owner");
     grant(&mut a, 1, 60_000);
     let name = CString::new(a.interface_name().unwrap()).unwrap();
@@ -2010,6 +2066,7 @@ fn macos_production_route_fixture() {
             overlay_prefixes: prefixes,
             underlay: "lo0".into(),
             runtime: runtime.path().into(),
+            provisioning: PROVISIONED.into(),
         },
         clock,
     )

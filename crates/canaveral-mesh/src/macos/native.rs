@@ -1,5 +1,8 @@
 use super::{
-    filter::{PacketFilter, PacketFilterStatus, Pfctl, Sentinel, SystemPfctl},
+    filter::{
+        PacketFilter, PacketFilterStatus, Pfctl, ProvisionedFile, Provisioning, Sentinel,
+        SystemPfctl,
+    },
     invalid, read_back, routes,
     system::{self, Owned, RouteMonitor, RoutingSocket, RuntimeDirectory, Tunnel},
     wire::{Output, Wire, MTU, TIMER_PERIOD, WIRE_LIMIT},
@@ -55,6 +58,12 @@ pub struct MacosConfig {
     pub underlay: String,
     /// Private daemon-owned directory, reserved for this installation.
     pub runtime: PathBuf,
+    /// The block rules file installation provisioning loads into the block
+    /// anchor at boot: owned by the service's user (root), writable by no
+    /// one else, holding exactly `block_rules(overlay_prefixes)`, one rule
+    /// per line. The adapter opens only while it holds this configuration
+    /// and repairs the block anchor only from it.
+    pub provisioning: PathBuf,
 }
 
 /// Frames read per descriptor per wakeup, so one busy direction cannot
@@ -78,6 +87,14 @@ const FENCE_BUDGET: usize = 4096;
 /// Each verification runs pfctl five times, each bounded by
 /// `filter::PFCTL_LIMIT`.
 const WATCH_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Admission holds only while the watcher's heartbeat is younger than this.
+/// The watcher stamps it each time it finishes a pass, so its age is at most
+/// `WATCH_PERIOD` plus one pass, normally tens of milliseconds. A watcher
+/// that dies, hangs or runs slower closes admission at this age, whatever
+/// pfctl is doing, and after such a stall it revokes every grant before it
+/// stamps again.
+const WATCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The system-wide directory of pass anchor locks and owner records. A pass
 /// anchor is system-wide, so its lock cannot live in a runtime directory a
@@ -206,6 +223,15 @@ struct Shared {
     /// A grant is between loading its utun passes and admission; the
     /// watcher leaves them in place.
     granting: AtomicBool,
+    /// When the watcher last finished a pass, in nanoseconds of the
+    /// continuous clock (which counts sleep); zero before it starts.
+    /// Admission holds only while this is younger than `WATCH_DEADLINE`.
+    heartbeat: AtomicU64,
+    /// The watcher thread ended. Sticky: nothing restarts it.
+    watcher_lost: AtomicBool,
+    /// The sentinel ended while the adapter ran. Cleared when configure
+    /// starts a new one.
+    sentinel_lost: AtomicBool,
     /// Nonblocking pipe: the read end, then the write end.
     wake: (File, File),
     /// The adapter has been dropped; every driver and the watcher end.
@@ -243,6 +269,10 @@ struct TestHooks {
     send_errno: [std::sync::atomic::AtomicI32; 2],
     /// Send attempts per direction, injected failures included.
     attempts: [std::sync::atomic::AtomicU64; 2],
+    /// Added to the watcher's clock, for heartbeat and stall checks only.
+    watch_skew_nanos: std::sync::atomic::AtomicU64,
+    /// Runs on the watcher thread before each pass.
+    watch_pass: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[cfg(test)]
@@ -290,6 +320,9 @@ impl Shared {
             filter,
             watch: (Mutex::new(false), Condvar::new()),
             granting: AtomicBool::new(false),
+            heartbeat: AtomicU64::new(0),
+            watcher_lost: AtomicBool::new(false),
+            sentinel_lost: AtomicBool::new(false),
             wake: system::pipe().map(|(read, write)| (read.into(), write.into()))?,
             closed: AtomicBool::new(false),
             driving: AtomicBool::new(false),
@@ -320,10 +353,56 @@ impl Shared {
     }
 
     /// The grant was decided under the current route generation and
-    /// packet filter epoch.
+    /// packet filter epoch, and the watcher is alive.
     fn current(&self, admission: &Admission) -> bool {
         admission.routes == self.routes.load(Ordering::SeqCst)
             && admission.filter == self.filter.epoch()
+            && self.watched()
+    }
+
+    /// The watcher's clock: continuous, so it counts sleep, and unaffected
+    /// by the test hooks that move the admission clock.
+    fn watch_now(&self) -> u64 {
+        let now = self.clock.now();
+        #[cfg(test)]
+        let now = now
+            + std::time::Duration::from_nanos(self.test.watch_skew_nanos.load(Ordering::SeqCst));
+        u64::try_from(now.as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// The watcher finished a pass within `WATCH_DEADLINE`.
+    fn watched(&self) -> bool {
+        let beat = self.heartbeat.load(Ordering::SeqCst);
+        beat != 0
+            && !self.watcher_lost.load(Ordering::SeqCst)
+            && self.watch_now().saturating_sub(beat) < WATCH_DEADLINE.as_nanos() as u64
+    }
+
+    /// The watcher is alive now.
+    fn beat(&self) {
+        self.heartbeat
+            .store(self.watch_now().max(1), Ordering::SeqCst);
+    }
+
+    /// With the devices lock held: whether the sentinel has ended on its
+    /// own. If so, it is dropped (nothing is left to release), the loss is
+    /// recorded, and the adapter fails closed until it is configured again.
+    /// The watcher then withdraws the utun passes, since no grant is open.
+    fn sentinel_ended(&self, devices: &mut Option<Devices>) -> bool {
+        let Some(devices) = devices.as_mut() else {
+            return false;
+        };
+        if !devices
+            .sentinel
+            .as_mut()
+            .is_some_and(|sentinel| sentinel.ended())
+        {
+            return false;
+        }
+        devices.sentinel = None;
+        self.sentinel_lost.store(true, Ordering::SeqCst);
+        self.fail();
+        true
     }
 
     /// Read every pending route message. A change bumps the route
@@ -450,6 +529,10 @@ impl Shared {
     fn reset(&self, devices: Option<Devices>) {
         let owned = devices.as_ref().map_or(0, |devices| devices.tunnel.index());
         self.owned_tunnel.store(owned.into(), Ordering::SeqCst);
+        if devices.is_some() {
+            // New devices come with a new sentinel.
+            self.sentinel_lost.store(false, Ordering::SeqCst);
+        }
         *self.devices.lock().unwrap_or_else(PoisonError::into_inner) = devices;
         self.devices.clear_poison();
         self.relay.clear_poison();
@@ -494,6 +577,13 @@ pub struct MacosAdapter {
     /// The system-wide lock on this node's pass anchor. The sentinel holds
     /// a copy, so the lock outlives this process until the anchor is empty.
     anchor_lock: File,
+    /// The directory of anchor locks and owner records.
+    anchors: RuntimeDirectory,
+    /// The owner record's file name and contents. The record exists from
+    /// before this owner first loads rules into its pass anchor until a
+    /// clean teardown has emptied the anchor again.
+    owner_name: String,
+    owner_record: String,
 }
 
 /// What the owner record says: the pass anchor was last loaded by this
@@ -517,10 +607,15 @@ impl MacosAdapter {
     /// any tunnel. Refuses unless installation provisioning has left pf
     /// enabled with the block anchor in place (see `PacketFilterStatus`).
     pub fn open(config: MacosConfig, clock: MacosClock) -> io::Result<Self> {
+        let provisioning = Arc::new(ProvisionedFile {
+            path: config.provisioning.clone(),
+            owner: system::service_user(),
+        });
         Self::open_with(
             config,
             clock,
             Arc::new(SystemPfctl),
+            provisioning,
             std::path::Path::new(ANCHOR_LOCKS),
         )
     }
@@ -529,6 +624,7 @@ impl MacosAdapter {
         config: MacosConfig,
         clock: MacosClock,
         pfctl: Arc<dyn Pfctl>,
+        provisioning: Arc<dyn Provisioning>,
         anchors: &std::path::Path,
     ) -> io::Result<Self> {
         if config.overlay_prefixes.is_empty()
@@ -561,38 +657,60 @@ impl MacosAdapter {
             "-",
             RoutingSocket::open,
         )?);
-        let filter = PacketFilter::new(pfctl, config.overlay_prefixes.clone(), config.node);
+        let filter = PacketFilter::new(
+            pfctl,
+            provisioning,
+            config.overlay_prefixes.clone(),
+            config.node,
+        );
         // The pass anchor is system-wide, so it is locked system-wide: an
         // opener with another runtime directory, or a sentinel still
         // emptying the anchor for a run that died, holds it and this open
         // is refused without touching pf.
         let anchors = RuntimeDirectory::create(anchors, system::service_user())?;
         let leaf = filter.pass_leaf().to_owned();
-        let anchor_lock = lock_owner(&anchors, &format!("{leaf}.lock"), &config.underlay)?;
+        let anchor_lock = lock_owner(&anchors, &format!("{leaf}.lock"), &config.underlay)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::WouldBlock => io::Error::new(
+                    error.kind(),
+                    format!("{error}: a live adapter, or a sentinel still emptying the pass anchor, holds it"),
+                ),
+                _ => error,
+            })?;
         // Rules left in the anchor are flushed only on evidence that this
         // installation's node loaded them in this boot.
-        let record = owner_record(config.scope, config.node, clock.boot_id());
-        let owned = anchors.read(&format!("{leaf}.owner"))?.as_deref() == Some(record.as_bytes());
+        let owner_record = owner_record(config.scope, config.node, clock.boot_id());
+        let owner_name = format!("{leaf}.owner");
+        let owned = anchors.read(&owner_name)?.as_deref() == Some(owner_record.as_bytes());
         system::network_step(
             "verify provisioned packet filter",
             &config.underlay,
             "-",
             || filter.start(owned).map_err(io::Error::from),
         )?;
-        // Before this owner loads anything into the anchor.
-        anchors.publish(&format!("{leaf}.owner"), record.as_bytes())?;
+        // The anchor is empty and verified so: a record left by an earlier
+        // run attests to nothing any more. Configure writes a fresh one
+        // before it loads anything.
+        anchors.remove(&owner_name)?;
         let shared = Arc::new(Shared::new(clock, config.overlay_prefixes.clone(), filter)?);
         let stoppers = Arc::new(Mutex::new(Some(Arc::downgrade(&shared))));
         let watcher = Arc::clone(&shared);
         let (done, finished) = mpsc::channel::<()>();
+        // Started now: admission waits for no first pass, and a watcher that
+        // never runs one closes it at `WATCH_DEADLINE`.
+        shared.beat();
         std::thread::Builder::new()
             .name("canaveral-mesh-pf".into())
             .spawn(move || {
                 let watched =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| watch(&watcher)));
                 if watched.is_err() {
-                    // Nothing watches the filter any more: stay closed.
+                    // Nothing watches the filter any more: drift is neither
+                    // seen nor repaired. Stay closed and report it.
+                    watcher.watcher_lost.store(true, Ordering::SeqCst);
                     watcher.fail();
+                    // The utun passes go with the grant, without a watcher.
+                    let _ = watcher.filter.withdraw();
                 }
                 drop(watcher);
                 drop(done);
@@ -609,13 +727,30 @@ impl MacosAdapter {
             routing,
             _lock: lock,
             anchor_lock,
+            anchors,
+            owner_name,
+            owner_record,
         })
     }
 
     /// The packet filter anchors: what is loaded, whether this adapter
     /// holds a pf enable reference, and the last verification's outcome.
     pub fn packet_filter(&self) -> PacketFilterStatus {
-        self.shared.filter.status()
+        let shared = &self.shared;
+        PacketFilterStatus {
+            sentinel_lost: shared.sentinel_lost.load(Ordering::SeqCst),
+            watcher_lost: shared.watcher_lost.load(Ordering::SeqCst),
+            watcher_stalled: !shared.watcher_lost.load(Ordering::SeqCst) && !shared.watched(),
+            ..shared.filter.status()
+        }
+    }
+
+    /// Write the owner record, then take the enable reference and load the
+    /// lo0 passes: the record exists before anything is loaded.
+    fn prepare_filter(&self, local: &BTreeSet<IpAddr>) -> io::Result<()> {
+        self.anchors
+            .publish(&self.owner_name, self.owner_record.as_bytes())?;
+        self.shared.filter.prepare(local).map_err(io::Error::from)
     }
 
     pub fn interface_name(&self) -> Option<String> {
@@ -649,6 +784,9 @@ impl MacosAdapter {
         // be the next allocation's, and a pass rule naming it would apply to
         // that owner. If pf cannot be changed, the utun stays ours.
         self.shared.filter.clear()?;
+        // Emptied: nothing is left for the record to attest to. Configure
+        // writes it again before it loads anything.
+        let unrecorded = self.anchors.remove(&self.owner_name);
         // Closing the last fd tears down the utun and interface-scoped routes.
         // Explicit deletion occurs while this instance still owns its fd.
         let devices = self
@@ -673,7 +811,9 @@ impl MacosAdapter {
         self.runtime.remove(&self.record)?;
         // pf stays enabled while provisioning or anyone else holds a
         // reference; the block anchor stays loaded either way.
-        result.and(self.shared.filter.release().map_err(io::Error::from))
+        result
+            .and(unrecorded)
+            .and(self.shared.filter.release().map_err(io::Error::from))
     }
 
     /// Move one batch of frames in each direction and run due timers,
@@ -828,14 +968,34 @@ impl Drop for MacosAdapter {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(sentinel) = devices.and_then(|mut devices| devices.sentinel.take()) {
-            match cleared {
-                Ok(()) => drop(sentinel.release()),
+        if let Some(mut devices) = devices {
+            let sentinel = devices.sentinel.take();
+            if cleared.is_ok() {
+                if let Some(sentinel) = sentinel {
+                    drop(sentinel.release());
+                }
+            } else {
                 // The pass anchor may still name the utun: the sentinel
                 // keeps the utun and the anchor lock until it has emptied
-                // the anchor, so this drop cannot hand the name on.
-                Err(_) => sentinel.abandon(),
+                // the anchor, so this drop cannot hand the name on. If it
+                // ended first, a fresh one holding the same two descriptors
+                // is abandoned in its place. Should even that fail to
+                // start, the name is released with the passes still naming
+                // it.
+                match sentinel.and_then(|mut sentinel| (!sentinel.ended()).then_some(sentinel)) {
+                    Some(sentinel) => sentinel.abandon(),
+                    None => {
+                        let held = [devices.tunnel.descriptor(), self.anchor_lock.as_raw_fd()];
+                        if let Ok(fresh) = self.shared.filter.sentinel(&held) {
+                            fresh.abandon();
+                        }
+                    }
+                }
             }
+        }
+        if cleared.is_ok() {
+            // A clean teardown: the anchor is empty, so the record goes.
+            let _ = self.anchors.remove(&self.owner_name);
         }
         self.shared
             .relay
@@ -967,6 +1127,13 @@ fn discard(
 /// as soon as admission is revoked, until the adapter is dropped.
 fn watch(shared: &Shared) {
     loop {
+        // Finished a pass. One that ran past the deadline (a hang, a slow
+        // pfctl, a suspended machine) let admission lapse meanwhile: nothing
+        // decided before it continues once the heartbeat is fresh again.
+        if !shared.watched() {
+            shared.revoke();
+        }
+        shared.beat();
         {
             let (pending, wake) = &shared.watch;
             let mut pending = pending.lock().unwrap_or_else(PoisonError::into_inner);
@@ -981,6 +1148,8 @@ fn watch(shared: &Shared) {
         if shared.closed.load(Ordering::SeqCst) {
             return;
         }
+        #[cfg(test)]
+        TestHooks::run(&shared.test.watch_pass);
         watch_pass(shared);
     }
 }
@@ -991,6 +1160,14 @@ fn watch(shared: &Shared) {
 /// cannot be repaired is reported as degraded isolation. Once no grant is
 /// open, withdraw the utun passes.
 fn watch_pass(shared: &Shared) {
+    // The sentinel first: if it has ended, the adapter fails closed and the
+    // withdrawal below removes the utun passes it no longer guards.
+    shared.sentinel_ended(
+        &mut shared
+            .devices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
     let configured = shared.owned_tunnel.load(Ordering::SeqCst) != 0;
     if (configured || shared.open_for().is_some()) && shared.filter.verify().is_err() {
         // The epoch has moved, so nothing decided before it is admitted from
@@ -1291,8 +1468,8 @@ impl Adapter for MacosAdapter {
         }
         // The block anchor holds before the utun exists: this adapter's
         // enable reference, the lo0 passes for its own addresses and no
-        // utun pass until a grant.
-        self.shared.filter.prepare(&config.overlay_addresses)?;
+        // utun pass until a grant. The owner record is written first.
+        self.prepare_filter(&config.overlay_addresses)?;
         let udp = system::bind_udp(config.listen, self.underlay)?;
         let tunnel = Tunnel::open()?;
         // Before any pass can name the utun: from here on its name is held
@@ -1342,6 +1519,12 @@ impl Adapter for MacosAdapter {
         if shared.failed.load(Ordering::SeqCst) {
             return Err(failed());
         }
+        if !shared.watched() {
+            shared.revoke();
+            return Err(io::Error::other(
+                "the macOS packet filter watcher is not running; nothing would see pf drift",
+            ));
+        }
         // The packet filter part of the admission runs before the devices
         // lock is taken, so the driver never waits on pfctl: the utun
         // passes are loaded and everything is read back.
@@ -1355,6 +1538,13 @@ impl Adapter for MacosAdapter {
             io::Error::from(refusal)
         })?;
         let mut devices = shared.devices()?;
+        // Without a live sentinel, a crash from here on would release the
+        // utun name while a pass names it.
+        if shared.sentinel_ended(&mut devices) {
+            return Err(io::Error::other(
+                "the macOS pass anchor sentinel ended; uninstall and configure again",
+            ));
+        }
         if shared.failed.load(Ordering::SeqCst) {
             return Err(failed());
         }
@@ -1624,6 +1814,7 @@ mod tests {
     fn modelled_filter(model: &Arc<Model>) -> PacketFilter {
         PacketFilter::new(
             Arc::clone(model) as Arc<dyn Pfctl>,
+            Arc::clone(model) as Arc<dyn Provisioning>,
             vec![prefix()],
             Uuid::from_u128(1),
         )
@@ -1666,8 +1857,10 @@ mod tests {
                 overlay_prefixes: vec![prefix()],
                 underlay: "lo0".into(),
                 runtime: runtime.into(),
+                provisioning: "/nonexistent/modelled".into(),
             },
             MacosClock::open().unwrap(),
+            Arc::clone(&pf) as Arc<dyn Pfctl>,
             pf,
             &anchors(runtime),
         )
@@ -1718,6 +1911,7 @@ mod tests {
             overlay_prefixes: vec![OverlayPrefix::new([198, 18, 221, 0].into(), 24).unwrap()],
             underlay: "lo0".into(),
             runtime: runtime.path().into(),
+            provisioning: "/nonexistent".into(),
         };
         let error = MacosAdapter::open(config, MacosClock::open().unwrap())
             .err()
@@ -1911,6 +2105,9 @@ mod tests {
                 )
                 .unwrap(),
             );
+            // No watcher thread runs here: the plane stands in for a live
+            // one whose heartbeat never ages.
+            shared.heartbeat.store(u64::MAX, Ordering::SeqCst);
             let (ours, utun) = UnixDatagram::pair().unwrap();
             ours.set_nonblocking(true).unwrap();
             utun.set_nonblocking(true).unwrap();
@@ -2796,6 +2993,7 @@ mod tests {
             overlay_prefixes: vec![prefix()],
             underlay: "lo0".into(),
             runtime: runtime.into(),
+            provisioning: "/nonexistent/modelled".into(),
         }
     }
 
@@ -2825,6 +3023,7 @@ mod tests {
             let error = MacosAdapter::open_with(
                 config(runtime.path()),
                 MacosClock::open().unwrap(),
+                Arc::clone(&model) as Arc<dyn Pfctl>,
                 model,
                 &anchors(runtime.path()),
             )
@@ -2896,6 +3095,7 @@ mod tests {
                 config(runtime.path()),
                 MacosClock::open().unwrap(),
                 Arc::clone(&model) as Arc<dyn Pfctl>,
+                Arc::clone(&model) as Arc<dyn Provisioning>,
                 &anchors(runtime.path()),
             )
             .err()
@@ -2929,6 +3129,7 @@ mod tests {
             config(second.path()),
             MacosClock::open().unwrap(),
             Arc::clone(&model) as Arc<dyn Pfctl>,
+            Arc::clone(&model) as Arc<dyn Provisioning>,
             &anchors(first.path()),
         )
         .err()
@@ -2942,6 +3143,7 @@ mod tests {
             config(second.path()),
             MacosClock::open().unwrap(),
             Arc::clone(&model) as Arc<dyn Pfctl>,
+            Arc::clone(&model) as Arc<dyn Provisioning>,
             &anchors(first.path()),
         )
         .unwrap();
@@ -2956,7 +3158,7 @@ mod tests {
         devices.hosts.clear();
         devices.sentinel = Some(adapter.shared.filter.sentinel(&[]).unwrap());
         adapter.shared.reset(Some(devices));
-        adapter.shared.filter.prepare(&[ip(1)].into()).unwrap();
+        adapter.prepare_filter(&[ip(1)].into()).unwrap();
         adapter.shared.filter.grant("lo0").unwrap();
         adapter
     }
@@ -3191,8 +3393,19 @@ mod tests {
             plane.shared.filter.grant("lo0").unwrap();
         }
 
-        let degraded: [(Drift, Expected); 4] = [
+        let degraded: [(Drift, Expected); 5] = [
             (|pf| pf.main.clear(), |r| *r == FilterRefusal::NotReached),
+            // Reprovisioned for other prefixes while this adapter runs: it
+            // is superseded and rewrites nothing, so the new deny rules stay.
+            (
+                |pf| {
+                    let other = OverlayPrefix::new([198, 18, 222, 0].into(), 24).unwrap();
+                    pf.provisioned = block_rules(&[other]);
+                    pf.anchors
+                        .insert(BLOCK_ANCHOR.into(), block_rules(&[other]));
+                },
+                |r| matches!(r, FilterRefusal::Superseded(_)),
+            ),
             (
                 |pf| pf.siblings.push("000.early".into()),
                 |r| matches!(r, FilterRefusal::EarlierAnchor(_)),
@@ -3348,5 +3561,230 @@ mod tests {
         .unwrap();
         drop(admission);
         assert!(!plane.shared.admits());
+    }
+
+    /// Open a sixty-second grant at the current route generation and
+    /// filter epoch, as a passing `set_gate` would.
+    fn open_grant(adapter: &MacosAdapter) {
+        let mut admission = adapter.shared.admission.lock().unwrap();
+        admission.stamp = Some(crate::AppliedRevision {
+            epoch: 1,
+            revision: 1,
+        });
+        admission.grant = Some(gate_for(adapter));
+        admission.routes = adapter.shared.routes.load(Ordering::SeqCst);
+        admission.filter = adapter.shared.filter.epoch();
+    }
+
+    fn gate_for(adapter: &MacosAdapter) -> Gate {
+        Gate {
+            deadline: adapter.shared.now() + Duration::from_secs(60),
+            required_revision: 1,
+            epoch: 1,
+        }
+    }
+
+    /// End the watcher thread, so the test alone runs watch passes.
+    fn stop_watcher(adapter: &mut MacosAdapter) {
+        adapter.shared.closed.store(true, Ordering::SeqCst);
+        adapter.shared.notify_watcher();
+        let _ = adapter.workers.remove(0).recv();
+        adapter.shared.closed.store(false, Ordering::SeqCst);
+    }
+
+    /// Finding: the adapter neither noticed nor stopped granting when its
+    /// sentinel died first.
+    #[test]
+    fn the_sentinel_ending_first_closes_admission_and_withdraws_the_utun_passes() {
+        let runtime = private_runtime();
+        let model = Model::provisioned(&[prefix()]);
+        let mut adapter = with_sentinel(runtime.path(), &model);
+        stop_watcher(&mut adapter);
+        open_grant(&adapter);
+        assert!(adapter.shared.admits());
+        assert!(adapter.shared.filter.granted());
+        model.pf().sentinel_ended = true;
+        watch_pass(&adapter.shared);
+        assert!(!adapter.shared.admits());
+        assert!(
+            !adapter.shared.filter.granted(),
+            "a utun pass outlived the sentinel guarding its name"
+        );
+        assert_eq!(
+            model.pf().anchors[PASS2],
+            pass_rules(&[prefix()], &[ip(1)].into(), None)
+        );
+        let status = adapter.packet_filter();
+        assert!(status.sentinel_lost && status.isolation_degraded());
+        // Closed until configured again, which starts a new sentinel.
+        let error = adapter.set_gate(Some(gate_for(&adapter))).unwrap_err();
+        assert!(error.to_string().contains("configure again"), "{error}");
+        // Nothing is left to release at uninstall.
+        adapter.uninstall().unwrap();
+        assert!(!model
+            .pf()
+            .log
+            .iter()
+            .any(|run| run.starts_with("sentinel release")));
+
+        // A grant that comes before the watcher's next pass sees it too.
+        let runtime = private_runtime();
+        let model = Model::provisioned(&[prefix()]);
+        let mut adapter = with_sentinel(runtime.path(), &model);
+        stop_watcher(&mut adapter);
+        model.pf().sentinel_ended = true;
+        let error = adapter.set_gate(Some(gate_for(&adapter))).unwrap_err();
+        assert!(error.to_string().contains("sentinel ended"), "{error}");
+        assert!(adapter.packet_filter().sentinel_lost);
+        assert!(!adapter.shared.admits());
+    }
+
+    /// Finding: a sentinel that died first left a failed clear at drop to
+    /// release the utun with stale passes.
+    #[test]
+    fn drop_abandons_a_fresh_sentinel_when_the_first_ended_and_the_clear_fails() {
+        let runtime = private_runtime();
+        let model = Model::provisioned(&[prefix()]);
+        let mut adapter = with_sentinel(runtime.path(), &model);
+        stop_watcher(&mut adapter);
+        {
+            let mut pf = model.pf();
+            pf.hang = true;
+            pf.sentinel_ended = true;
+            pf.log.clear();
+        }
+        drop(adapter);
+        let mut pf = model.pf();
+        pf.hang = false;
+        let start = pf
+            .log
+            .iter()
+            .position(|run| *run == format!("sentinel start {PASS2}"));
+        let abandon = pf
+            .log
+            .iter()
+            .position(|run| *run == format!("sentinel abandon {PASS2}"));
+        assert!(start.is_some() && start < abandon, "{:?}", pf.log);
+        assert!(!pf.anchors.contains_key(PASS2));
+    }
+
+    /// Finding: the watcher's panic closed admission but reported nothing.
+    #[test]
+    fn a_watcher_that_ends_closes_admission_and_is_reported() {
+        let runtime = private_runtime();
+        let model = Model::provisioned(&[prefix()]);
+        let mut adapter = unprivileged_with(runtime.path(), Arc::clone(&model));
+        adapter.shared.filter.prepare(&[ip(1)].into()).unwrap();
+        adapter.shared.filter.grant("utun99").unwrap();
+        open_grant(&adapter);
+        assert!(adapter.shared.admits());
+        *adapter.shared.test.watch_pass.lock().unwrap() =
+            Some(Box::new(|| panic!("injected watcher panic")));
+        adapter.shared.notify_watcher();
+        until("the watcher's end to be reported", || {
+            adapter.packet_filter().watcher_lost
+        });
+        assert!(!adapter.shared.admits());
+        let status = adapter.packet_filter();
+        assert!(status.isolation_degraded());
+        until("the utun passes to go", || {
+            !adapter.packet_filter().utun_pass
+        });
+        // Configuring again ends a failure, never a lost watcher.
+        adapter.shared.reset(None);
+        let error = adapter.set_gate(Some(gate_for(&adapter))).unwrap_err();
+        assert!(
+            error.to_string().contains("watcher is not running"),
+            "{error}"
+        );
+        open_grant(&adapter);
+        assert!(!adapter.shared.admits());
+    }
+
+    /// Finding: admission stayed open whatever became of the watcher.
+    #[test]
+    fn a_stalled_watcher_closes_admission_and_revokes_when_it_resumes() {
+        let runtime = private_runtime();
+        let model = Model::provisioned(&[prefix()]);
+        let adapter = unprivileged_with(runtime.path(), Arc::clone(&model));
+        adapter.shared.filter.prepare(&[ip(1)].into()).unwrap();
+        adapter.shared.filter.grant("utun99").unwrap();
+        open_grant(&adapter);
+        assert!(adapter.shared.admits());
+        let (entered, inside) = mpsc::channel();
+        let (resume, held) = mpsc::channel::<()>();
+        *adapter.shared.test.watch_pass.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            let _ = held.recv();
+        }));
+        adapter.shared.notify_watcher();
+        inside.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The watcher hangs mid-pass while its heartbeat ages past the
+        // deadline: admission closes without it.
+        adapter
+            .shared
+            .test
+            .watch_skew_nanos
+            .fetch_add(WATCH_DEADLINE.as_nanos() as u64, Ordering::SeqCst);
+        assert!(!adapter.shared.admits());
+        assert!(adapter.shared.open_for().is_none());
+        let status = adapter.packet_filter();
+        assert!(status.watcher_stalled && status.isolation_degraded());
+        assert!(adapter.shared.admission.lock().unwrap().grant.is_some());
+        // It resumes: the grant decided before the stall is revoked before
+        // the heartbeat is fresh again, and the utun passes go.
+        resume.send(()).unwrap();
+        until("a fresh heartbeat", || {
+            !adapter.packet_filter().watcher_stalled
+        });
+        assert_eq!(adapter.shared.admission.lock().unwrap().grant, None);
+        assert!(!adapter.shared.admits());
+        until("the utun passes to go", || {
+            !adapter.packet_filter().utun_pass
+        });
+    }
+
+    /// Finding: an owner record matching this owner survived a clean
+    /// teardown.
+    #[test]
+    fn a_clean_teardown_removes_the_owner_record() {
+        let record = |runtime: &std::path::Path| {
+            anchors(runtime).join(format!("{}.owner", &PASS2["com.apple/".len()..]))
+        };
+        let runtime = private_runtime();
+        let model = Model::provisioned(&[prefix()]);
+        let mut adapter = with_sentinel(runtime.path(), &model);
+        assert!(
+            record(runtime.path()).exists(),
+            "written before the first load"
+        );
+        adapter.uninstall().unwrap();
+        assert!(
+            !record(runtime.path()).exists(),
+            "uninstall left the record"
+        );
+        adapter.prepare_filter(&[ip(1)].into()).unwrap();
+        assert!(record(runtime.path()).exists());
+        drop(adapter);
+        assert!(!record(runtime.path()).exists(), "drop left the record");
+
+        // A drop whose clear fails keeps it: the anchor may still hold this
+        // owner's rules, and the next open in this boot flushes them on it
+        // and then removes it.
+        let runtime = private_runtime();
+        let model = Model::provisioned(&[prefix()]);
+        let adapter = with_sentinel(runtime.path(), &model);
+        model.pf().hang = true;
+        drop(adapter);
+        model.pf().hang = false;
+        assert!(record(runtime.path()).exists());
+        model
+            .pf()
+            .anchors
+            .insert(PASS2.into(), vec!["pass all".into()]);
+        let adapter = unprivileged_with(runtime.path(), Arc::clone(&model));
+        assert!(!model.pf().anchors.contains_key(PASS2));
+        assert!(!record(runtime.path()).exists());
+        drop(adapter);
     }
 }
