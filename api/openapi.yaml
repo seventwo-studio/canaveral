@@ -2610,7 +2610,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active]
+                    enum: [ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active, failover_reserve_occupied]
     Problem410:
       description: Cursor expired
       content:
@@ -3015,7 +3015,7 @@ components:
           type: integer
           const: 1024
           readOnly: true
-          description: Maximum number of simultaneous reservations on this node.
+          description: Maximum number of simultaneous ordinary reservations on this node, which is every reservation except failover claims. Failover claims do not count toward it and are never refused by it; they remain subject to capacity, the failover reserve and the other admission checks.
         tenancy: {$ref: "#/components/schemas/NodeTenancy"}
     NodeTenancy:
       oneOf:
@@ -3179,6 +3179,7 @@ components:
         - insufficient_disk
         - insufficient_gpu_memory
         - insufficient_failover_reserve
+        - failover_reserve_occupied
         - budget_cpu_exceeded
         - budget_memory_exceeded
         - budget_disk_exceeded

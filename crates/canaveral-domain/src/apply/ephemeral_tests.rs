@@ -27,6 +27,14 @@ fn spec(cpu_count: u64) -> EphemeralSpec {
     }
 }
 
+/// Fills the node: only a preemptible environment may occupy the failover reserve.
+fn blocker() -> EphemeralSpec {
+    EphemeralSpec {
+        preemptible: true,
+        ..spec(950)
+    }
+}
+
 fn world() -> (MemoryTransaction, Actor, Actor, Uuid) {
     let (mut tx, operator) = fixture();
     for actor in [CONTROL, SECOND] {
@@ -1126,7 +1134,7 @@ fn run_generated(seed: u64, turns: u64) {
 fn ephemeral_admission_skips_blocked_head_and_scales() {
     let (mut tx, _, owner, _) = world();
     state(
-        send(&mut tx, owner, 1, 10, submit(PROJECT, id(1), spec(950))),
+        send(&mut tx, owner, 1, 10, submit(PROJECT, id(1), blocker())),
         EphemeralState::Waiting,
     );
     let expected = choose(&tx, 10).unwrap();
@@ -1764,7 +1772,7 @@ fn ephemeral_parked_scope_cannot_bank_service_credit() {
             &[(account, OrganisationRole::Owner, ProjectRole::Owner)],
         );
         state(
-            send(&mut tx, owner, 1, 10, submit(PROJECT, id(1), spec(950))),
+            send(&mut tx, owner, 1, 10, submit(PROJECT, id(1), blocker())),
             EphemeralState::Waiting,
         );
         let expected = choose(&tx, 10).unwrap();
@@ -1886,10 +1894,7 @@ fn ephemeral_equal_charge_bounds_hold_for_generated_arrivals() {
                 .max(1)
         },
     );
-    for (seed, max_cpu) in (201..=208)
-        .map(|seed| (seed, 100u64))
-        .chain([(fresh, 1000)])
-    {
+    for (seed, max_cpu) in (201..=208).map(|seed| (seed, 100u64)).chain([(fresh, 850)]) {
         eprintln!("ephemeral round bounds seed {seed}");
         let mut rng = Rng(seed);
         let (mut tx, _, owner, account) = world();
@@ -1910,7 +1915,9 @@ fn ephemeral_equal_charge_bounds_hold_for_generated_arrivals() {
                     let cpu = if max_cpu == 100 {
                         1 + rng.next(100)
                     } else {
-                        101 + rng.next(900)
+                        // Non-preemptible work stays within the ephemeral budget minus
+                        // the failover reserve (1,000 - 150 millicores).
+                        101 + rng.next(max_cpu - 100)
                     };
                     jobs.push((scope, cpu, rng.next(8) as u8));
                 }
@@ -2186,7 +2193,7 @@ fn seed_fit_index(tx: &mut MemoryTransaction, value: &EphemeralRequest) {
 fn clock_backfills_pre_index_waiting_rows_without_changing_admission() {
     let (mut tx, _, owner, _) = world();
     let waiting = state(
-        send(&mut tx, owner, 1, 10, submit(PROJECT, id(1), spec(950))),
+        send(&mut tx, owner, 1, 10, submit(PROJECT, id(1), blocker())),
         EphemeralState::Waiting,
     );
     let indexed = choose(&tx, 10);
@@ -2222,7 +2229,7 @@ fn ephemeral_admission_skips_whole_nonfitting_shapes() {
             );
         }
         state(
-            send(&mut tx, owner, 1, 10, submit(running, id(1), spec(950))),
+            send(&mut tx, owner, 1, 10, submit(running, id(1), blocker())),
             EphemeralState::Waiting,
         );
         let expected = choose(&tx, 10).unwrap();
@@ -2237,7 +2244,7 @@ fn ephemeral_admission_skips_whole_nonfitting_shapes() {
             },
         );
         let mut parked = state(
-            send(&mut tx, owner, 3, 10, submit(PROJECT, id(2), spec(950))),
+            send(&mut tx, owner, 3, 10, submit(PROJECT, id(2), blocker())),
             EphemeralState::Waiting,
         );
         state(

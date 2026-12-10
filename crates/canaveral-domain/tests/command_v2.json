@@ -131,6 +131,7 @@
     {"version":"1","outcome":{"kind":"rejected","value":"preemption_required"}},
     {"version":"1","outcome":{"kind":"rejected","value":"node_draining"}},
     {"version":"1","outcome":{"kind":"rejected","value":"insufficient_failover_reserve"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"failover_reserve_occupied"}},
     {"version":"1","outcome":{"kind":"rejected","value":"budget_cpu_exceeded"}},
     {"version":"1","outcome":{"kind":"rejected","value":"budget_memory_exceeded"}},
     {"version":"1","outcome":{"kind":"rejected","value":"budget_disk_exceeded"}},

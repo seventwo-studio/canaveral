@@ -69,13 +69,12 @@ fn uncovered_operations() -> &'static BTreeSet<String> {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .map(|entry| {
+            .filter_map(|entry| {
                 entry["capability"]
                     .as_str()
                     .unwrap()
                     .strip_prefix("api:")
-                    .unwrap()
-                    .to_owned()
+                    .map(str::to_owned)
             })
             .collect()
     })
@@ -3790,6 +3789,9 @@ async fn edit_node_budget_refusal_matches_contract() {
         before.json()["cluster"]["reservationLimit"],
         MAX_NODE_RESERVATIONS
     );
+    assert!(before.json()["cluster"]
+        .get("failoverReservationSlots")
+        .is_none());
     let version = before.json()["version"].as_u64().unwrap();
     let zero = Resources::default();
     let cases = [
