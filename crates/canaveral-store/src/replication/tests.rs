@@ -1,7 +1,7 @@
 use super::*;
 mod tls_processes;
 use crate::{
-    tests::{bootstrap, edit, read_installation},
+    tests::{bootstrap, edit, read_installation, sign_in_command},
     CompactionOptions, OpenOptions, SqliteStore, StartupOptions,
 };
 use canaveral_domain::Store;
@@ -965,6 +965,193 @@ fn report(actor: canaveral_domain::Actor, node: canaveral_domain::NodeActor, at:
     })
 }
 
+/// The golden command of `kind`, naming `node`.
+fn golden_for(kind: &str, node: canaveral_domain::NodeActor) -> Command {
+    use canaveral_domain::Mutation;
+    let golden: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../canaveral-domain/tests/command_v2.json"
+    ))
+    .unwrap();
+    let value = golden["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|value| value["command"]["mutation"]["kind"] == kind)
+        .unwrap();
+    let Command::V2(mut command) = serde_json::from_value(value.clone()).unwrap();
+    match &mut command.mutation {
+        Mutation::Reserve { node: named, .. } | Mutation::Release { node: named, .. } => {
+            *named = node;
+        }
+        _ => panic!("{kind} names no node"),
+    }
+    Command::V2(command)
+}
+
+fn rejected(result: io::Result<Response>) -> Option<canaveral_domain::ErrorCode> {
+    match result {
+        Ok(Response::Outcome(Outcome::V1(canaveral_domain::Applied::Rejected(code)))) => Some(code),
+        _ => None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn forwarded_control_authority_needs_a_committed_voter() {
+    use canaveral_domain::{Actor, Applied, ErrorCode, NodeActor};
+    let seed = 32;
+    let mut group = Group::start(seed, 3).await;
+    group.converge(0).await;
+    let leader = group.node(0);
+    let lane = leader.replication.as_ref().unwrap();
+    let voter = group.identities[1];
+    // A learner the leader knows from the membership; it never runs.
+    let learner = PeerIdentity {
+        node_id: Uuid::from_u128(990),
+        ..voter
+    };
+    let revision = leader.view().await.unwrap().effective.revision.unwrap();
+    leader
+        .add_learner(
+            Peer {
+                identity: learner,
+                addresses: Vec::new(),
+            },
+            revision,
+        )
+        .await
+        .unwrap();
+    let worker = NodeActor {
+        node_id: Uuid::from_u128(77),
+        incarnation: 1,
+    };
+    let own = NodeActor {
+        node_id: learner.node_id,
+        incarnation: learner.incarnation,
+    };
+
+    // The leader refuses a learner's sign-in and its relayed report before
+    // proposing them, and still admits what the learner holds itself.
+    for (label, command) in [
+        ("sign-in", sign_in_command(40)),
+        ("relayed report", report(Actor::Node(worker), worker, 7_100)),
+    ] {
+        let result = lane
+            .dispatch(learner, Request::Propose(command), &mut None)
+            .await;
+        assert_eq!(
+            result.err().map(|error| error.to_string()).as_deref(),
+            Some(REFUSED),
+            "seed {seed}: {label} from a learner"
+        );
+    }
+    let report_own = lane
+        .dispatch(
+            learner,
+            Request::Propose(report(Actor::Node(own), own, 7_101)),
+            &mut None,
+        )
+        .await;
+    assert!(
+        rejected(report_own).is_some_and(|code| code != ErrorCode::Forbidden),
+        "seed {seed}: a learner's own report reaches the domain"
+    );
+    // A voter signs in an account whose password it verified.
+    assert!(
+        matches!(
+            lane.dispatch(voter, Request::Propose(sign_in_command(41)), &mut None)
+                .await,
+            Ok(Response::Outcome(Outcome::V1(Applied::Session(_))))
+        ),
+        "seed {seed}: a voter's sign-in"
+    );
+
+    // Every replica checks the rule again at apply, against the membership
+    // committed before the entry. An entry that passed admission and lost
+    // its authority on the way applies nothing.
+    let forwarded = |command, forwarded_by| Prepared {
+        command,
+        forwarded_by: Some(forwarded_by),
+    };
+    assert_eq!(
+        lane.write(forwarded(sign_in_command(42), learner))
+            .await
+            .unwrap(),
+        Applied::Rejected(ErrorCode::Forbidden).into(),
+        "seed {seed}: a learner's sign-in at apply"
+    );
+    let relayed = report(Actor::Node(worker), worker, 7_102);
+    let before = lane.write(forwarded(relayed.clone(), voter)).await.unwrap();
+    assert!(
+        matches!(&before, Outcome::V1(Applied::Rejected(code)) if *code != ErrorCode::Forbidden),
+        "seed {seed}: a voter's relayed report reaches the domain: {before:?}"
+    );
+    // The relayed node joins the replication membership after admission.
+    let revision = leader.view().await.unwrap().effective.revision.unwrap();
+    leader
+        .add_learner(
+            Peer {
+                identity: PeerIdentity {
+                    node_id: worker.node_id,
+                    ..voter
+                },
+                addresses: Vec::new(),
+            },
+            revision,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        lane.write(forwarded(relayed, voter)).await.unwrap(),
+        Applied::Rejected(ErrorCode::Forbidden).into(),
+        "seed {seed}: a report relayed for a node that joined"
+    );
+    // A voter removed after admission no longer qualifies.
+    let removed = group.identities[2];
+    let revision = leader.view().await.unwrap().effective.revision.unwrap();
+    let completed = leader
+        .transition(vec![BTreeSet::from([group.id(0), group.id(1)])], revision)
+        .await
+        .unwrap_or_else(|error| panic!("seed {seed}: remove a voter: {error:?}"));
+    group.applied(1, completed.index).await;
+    assert_eq!(
+        lane.write(forwarded(sign_in_command(43), removed))
+            .await
+            .unwrap(),
+        Applied::Rejected(ErrorCode::Forbidden).into(),
+        "seed {seed}: a removed voter's sign-in at apply"
+    );
+    // The followers applied the same refusals.
+    let last = leader.health().await.unwrap().last_applied.unwrap();
+    group.applied(1, last).await;
+    group.stop(2).await;
+    group.converge(0).await;
+    group.close().await;
+}
+
+#[test]
+fn local_entries_keep_the_bare_command_encoding() {
+    let command = edit(1);
+    let local = serde_json::to_value(Prepared::local(command.clone())).unwrap();
+    assert_eq!(local, serde_json::to_value(&command).unwrap());
+    let decoded: Prepared = serde_json::from_value(local).unwrap();
+    assert_eq!(decoded.command, command);
+    assert_eq!(decoded.forwarded_by, None);
+    let peer = PeerIdentity {
+        installation_id: Uuid::from_u128(1),
+        node_id: Uuid::from_u128(2),
+        incarnation: 3,
+        epoch: 1,
+    };
+    let forwarded = serde_json::to_vec(&Prepared {
+        command: command.clone(),
+        forwarded_by: Some(peer),
+    })
+    .unwrap();
+    let decoded: Prepared = serde_json::from_slice(&forwarded).unwrap();
+    assert_eq!(decoded.command, command);
+    assert_eq!(decoded.forwarded_by, Some(peer));
+}
+
 #[tokio::test(start_paused = true)]
 async fn peer_cannot_propose_node_authority_for_another_node() {
     use canaveral_domain::{Actor, Applied, NodeActor};
@@ -988,10 +1175,27 @@ async fn peer_cannot_propose_node_authority_for_another_node() {
     // the peer check must refuse it, and internal authority for another
     // node, before it is proposed.
     let initialise = crate::tests::initialise(leader.identity());
+    // A previous incarnation of the sender's own node is not the sender.
+    let stale = NodeActor {
+        incarnation: 2,
+        ..member
+    };
     for (label, command) in [
         ("node actor", report(Actor::Node(owner), owner, 7_000)),
         ("internal actor", report(Actor::Internal, owner, 7_001)),
         ("initialise", initialise),
+        (
+            "other incarnation",
+            report(Actor::Node(stale), stale, 7_005),
+        ),
+        (
+            "reserve for other incarnation",
+            golden_for("reserve", stale),
+        ),
+        (
+            "release for other incarnation",
+            golden_for("release", stale),
+        ),
     ] {
         let result = lane
             .dispatch(sender, Request::Propose(command), &mut None)
@@ -1082,7 +1286,7 @@ async fn replication_bounds_frames_appends_commands_and_peers() {
     assert!(!bounded_command(&command));
     let mut entry = crate::raft::Entry {
         log_id: crate::raft::LogId::new(vote.leader_id().to_committed(), 0),
-        payload: EntryPayload::Normal(Prepared(command)),
+        payload: EntryPayload::Normal(Prepared::local(command)),
     };
     let encode_append = |entry: crate::raft::Entry, n| {
         wire::Envelope::encode_request(

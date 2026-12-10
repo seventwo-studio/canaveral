@@ -1,6 +1,6 @@
 //! Internal cluster API for control-node replication.
 
-mod admission;
+pub(crate) mod admission;
 mod membership;
 mod memory;
 mod persistence;
@@ -498,10 +498,14 @@ impl Replication {
     }
 
     pub(crate) async fn write_local(&self, command: Command) -> io::Result<Outcome> {
+        self.write(Prepared::local(command)).await
+    }
+
+    async fn write(&self, prepared: Prepared) -> io::Result<Outcome> {
         self.allow_local(&[GateEntry {
             index: None,
             position: None,
-            command: Some(&command),
+            command: Some(&prepared.command),
             voter_sets: None,
         }])
         .await?;
@@ -509,7 +513,7 @@ impl Replication {
         self.writes
             .get()
             .ok_or_else(unavailable)?
-            .try_send((Prepared(command), reply))
+            .try_send((prepared, reply))
             .map_err(|_| unavailable())?;
         result.await.map_err(|_| unavailable())
     }
@@ -819,23 +823,30 @@ impl Replication {
             }
             Request::Propose(command) => {
                 self.authorize(from).await?;
-                let members = node
+                // An early refusal. Every replica checks the rule again at
+                // apply, against the membership committed before the entry.
+                let (committed, effective) = node
                     .with_raft_state(|state| {
-                        state
-                            .membership_state
-                            .effective()
-                            .nodes()
-                            .map(|(id, _)| *id)
-                            .collect::<std::collections::BTreeSet<_>>()
+                        (
+                            state.membership_state.committed().as_ref().clone(),
+                            state.membership_state.effective().as_ref().clone(),
+                        )
                     })
                     .await
                     .map_err(|_| unavailable())?;
-                if !admission::peer_may_propose(&command, from, |id| members.contains(&id))
+                if !admission::permitted(&command, from, &committed)
+                    || !admission::permitted(&command, from, &effective)
                     || !bounded_command(&command)
                 {
                     return Err(refused());
                 }
-                Ok(Response::Outcome(self.write_local(command).await?))
+                Ok(Response::Outcome(
+                    self.write(Prepared {
+                        command,
+                        forwarded_by: Some(from),
+                    })
+                    .await?,
+                ))
             }
             Request::SnapshotBegin {
                 vote,

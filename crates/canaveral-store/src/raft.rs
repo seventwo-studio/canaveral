@@ -3,7 +3,7 @@ use crate::{
     records::Rows,
     snapshot::{self, SNAPSHOT_META},
 };
-use canaveral_domain::{apply, Command, Outcome, StorageResult, StoreError};
+use canaveral_domain::{apply, Applied, Command, ErrorCode, Outcome, StorageResult, StoreError};
 use futures_util::{Stream, TryStreamExt};
 use openraft::{
     async_runtime::WatchReceiver,
@@ -53,6 +53,14 @@ impl Member {
             node_id,
             addresses: None,
             incarnation: initial_incarnation(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_incarnation(self, incarnation: u64) -> Self {
+        Self {
+            incarnation,
+            ..self
         }
     }
 }
@@ -585,14 +593,34 @@ impl RaftStateMachine<Types> for Backend {
                         return Err(StoreError::Corrupt);
                     }
                     let outcome = match entry.payload {
-                        EntryPayload::Normal(Prepared(command)) => Some(apply(
-                            &mut Rows::new(
-                                &tx,
-                                #[cfg(test)]
-                                handle.fault.as_ref(),
-                            ),
-                            command,
-                        )?),
+                        EntryPayload::Normal(Prepared { command, forwarded_by }) => {
+                            let admitted = match forwarded_by {
+                                None => true,
+                                Some(peer) => {
+                                    let membership: Membership = raft_state(&tx, MEMBERSHIP)?
+                                        .ok_or(StoreError::Corrupt)?;
+                                    crate::replication::admission::permitted(
+                                        &command,
+                                        peer,
+                                        &membership,
+                                    )
+                                }
+                            };
+                            Some(if admitted {
+                                apply(
+                                    &mut Rows::new(
+                                        &tx,
+                                        #[cfg(test)]
+                                        handle.fault.as_ref(),
+                                    ),
+                                    command,
+                                )?
+                            } else {
+                                // The forwarding member lost the authority it
+                                // was admitted with. Nothing applies.
+                                Applied::Rejected(ErrorCode::Forbidden).into()
+                            })
+                        }
                         EntryPayload::Membership(membership) => {
                             let stored = Membership::new(Some(entry.log_id), membership);
                             save_raft_state(&tx, MEMBERSHIP, &stored)?;
@@ -685,10 +713,63 @@ pub(crate) fn io_error(error: StoreError) -> io::Error {
     }
 }
 
-/// Serialize the domain command, but never render it into Raft diagnostics.
+/// A domain command in the log, with the replication member that forwarded
+/// it. Serialize it, but never render it into Raft diagnostics.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
-#[serde(transparent)]
-pub(crate) struct Prepared(pub(crate) Command);
+#[serde(from = "EncodedCommand", into = "EncodedCommand")]
+pub(crate) struct Prepared {
+    pub(crate) command: Command,
+    /// The member whose forwarded command the leader proposed. Every replica
+    /// checks at apply that this member may still forward it.
+    pub(crate) forwarded_by: Option<crate::replication::PeerIdentity>,
+}
+
+impl Prepared {
+    pub(crate) fn local(command: Command) -> Self {
+        Self {
+            command,
+            forwarded_by: None,
+        }
+    }
+}
+
+/// A local command keeps the bare command encoding.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum EncodedCommand {
+    Forwarded {
+        forwarded_by: crate::replication::PeerIdentity,
+        command: Command,
+    },
+    Local(Command),
+}
+
+impl From<EncodedCommand> for Prepared {
+    fn from(encoded: EncodedCommand) -> Self {
+        match encoded {
+            EncodedCommand::Forwarded {
+                forwarded_by,
+                command,
+            } => Self {
+                command,
+                forwarded_by: Some(forwarded_by),
+            },
+            EncodedCommand::Local(command) => Self::local(command),
+        }
+    }
+}
+
+impl From<Prepared> for EncodedCommand {
+    fn from(prepared: Prepared) -> Self {
+        match prepared.forwarded_by {
+            Some(forwarded_by) => Self::Forwarded {
+                forwarded_by,
+                command: prepared.command,
+            },
+            None => Self::Local(prepared.command),
+        }
+    }
+}
 
 impl std::fmt::Display for Prepared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

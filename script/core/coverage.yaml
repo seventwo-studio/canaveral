@@ -768,14 +768,18 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - canaveral_store::replication::admission::tests::peer_commands_with_node_authority_are_bound_to_the_peer
+          - canaveral_store::replication::admission::tests::every_forwarded_mutation_has_a_rule_and_its_denials
+          - canaveral_store::replication::admission::tests::only_a_voter_relays_a_non_member_report
           - canaveral_store::replication::tests::peer_cannot_propose_node_authority_for_another_node
+          - canaveral_store::replication::tests::forwarded_control_authority_needs_a_committed_voter
+          - canaveral_store::replication::tests::local_entries_keep_the_bare_command_encoding
   - capabilities:
       - feature:replication-certificate-lifetime
     checks:
       - job: core/foundation
         tests:
           - canaveral_store::replication::tests::tls_processes::open_channel_closes_when_a_certificate_expires
+          - canaveral_store::replication::tests::tls_processes::frames_in_flight_end_when_a_certificate_expires
   - capabilities:
       - feature:replication-trust-replacement
       - feature:replication-handshake-isolation

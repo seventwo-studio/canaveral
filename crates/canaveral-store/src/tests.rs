@@ -135,6 +135,24 @@ async fn sign_in(store: &SqliteStore, account_id: Uuid, session: Verifier) {
     assert!(matches!(result, Ok(Outcome::V1(Applied::Session(_)))));
 }
 
+/// A sign-in for the operator account with a fresh session.
+pub(super) fn sign_in_command(seq: u64) -> Command {
+    let session: Verifier =
+        serde_json::from_value(serde_json::to_value([seq as u8; 32]).unwrap()).unwrap();
+    command(
+        Actor::Internal,
+        seq,
+        None,
+        Mutation::SignIn {
+            account_id: operator_id(),
+            checked_version: 1,
+            session_id: Uuid::from_u128(seq.into()),
+            verifier: session,
+            expires_at: AT + 100,
+        },
+    )
+}
+
 pub(super) fn edit(seq: u64) -> Command {
     command(
         operator(),

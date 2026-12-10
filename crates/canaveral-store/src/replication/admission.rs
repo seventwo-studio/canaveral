@@ -1,54 +1,104 @@
 //! Which forwarded commands a replication peer may submit.
 //!
-//! A peer authenticates as one control node of the installation. A command
-//! it forwards either carries its own credential, which the domain checks,
-//! or acts with node or internal authority, which only the peer's node may
-//! hold. The one exception is the inventory report a control node relays for
-//! a member node it authenticated over mutual TLS; a peer can never act as
-//! another replication member. Every mutation has an explicit rule here and
-//! anything else is refused, so a new mutation is refused from peers until it
-//! gets one.
+//! A forwarded command carries only the authority the leader can verify
+//! itself: the forwarding member's own authenticated identity, or a
+//! credential inside the command that the domain checks. A member's
+//! assertion about anyone else is never authority, with two named
+//! exceptions that the architecture gives to control nodes: a control voter
+//! signs in an account whose password it verified, and relays the inventory
+//! report of a node outside the replication membership that it authenticated
+//! over mutual TLS. Learners hold neither.
+//!
+//! Every mutation has an explicit rule here and anything else is refused, so
+//! a new mutation is refused from peers until it gets one. The leader checks
+//! the rule before it proposes a forwarded command, and every replica checks
+//! it again when the command applies, against the membership committed before
+//! the command in the log. A membership change between the two therefore
+//! cannot widen what a forwarded command may do.
 
 use super::PeerIdentity;
+use crate::raft::Membership;
 use canaveral_domain::{Actor, Command, CommandV2, Mutation, NodeActor};
 use uuid::Uuid;
 
-/// Whether `peer` may submit `command` to the leader. `member` tells whether
-/// a node belongs to the replication membership, learners included.
-pub(crate) fn peer_may_propose(
-    Command::V2(command): &Command,
-    peer: PeerIdentity,
-    member: impl Fn(Uuid) -> bool,
-) -> bool {
+/// What the forwarding member must be for a command to apply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Relay {
+    /// The command carries its own credential, which the domain checks. The
+    /// member only has to be current.
+    Credential,
+    /// The command acts as the member's own node and incarnation.
+    OwnNode,
+    /// The command acts with control-node authority, which only a voter of
+    /// every voter set holds.
+    Voter,
+    /// A voter relays the report of `node`, which must not be a member.
+    Report { node: Uuid },
+}
+
+/// The rule for `peer` forwarding `command`, or `None` when no member may.
+pub(crate) fn requirement(Command::V2(command): &Command, peer: PeerIdentity) -> Option<Relay> {
+    let own = NodeActor {
+        node_id: peer.node_id,
+        incarnation: peer.incarnation,
+    };
     match command.actor {
         Actor::Anonymous
         | Actor::Session(_)
         | Actor::ProjectKey(_)
         | Actor::Setup(_)
-        | Actor::Join(_) => credential_authorized(&command.mutation),
-        Actor::Node(actor) if actor.node_id == peer.node_id => node_bound(actor, command),
-        Actor::Node(actor) => relayed_report(actor, command) && !member(actor.node_id),
-        Actor::Internal => internal_bound(peer, &command.mutation),
+        | Actor::Join(_) => credential_authorized(&command.mutation).then_some(Relay::Credential),
+        Actor::Node(actor) if actor == own => node_bound(actor, command),
+        // Another incarnation of the peer's node is not the peer.
+        Actor::Node(actor) if actor.node_id == peer.node_id => None,
+        Actor::Node(actor) => reports_itself(actor, command).then_some(Relay::Report {
+            node: actor.node_id,
+        }),
+        Actor::Internal => internal_bound(peer, own, &command.mutation),
     }
 }
 
-/// A command acting as the peer's own node may only name that node where the
-/// mutation has a node of its own.
-fn node_bound(actor: NodeActor, command: &CommandV2) -> bool {
+/// Whether `membership` lets `peer` forward `command`.
+pub(crate) fn permitted(command: &Command, peer: PeerIdentity, membership: &Membership) -> bool {
+    let membership = membership.membership();
+    let current = membership
+        .get_node(&peer.node_id)
+        .is_some_and(|member| member.incarnation() == peer.incarnation);
+    let voter = || {
+        membership
+            .get_joint_config()
+            .iter()
+            .all(|voters| voters.contains(&peer.node_id))
+    };
+    match requirement(command, peer) {
+        None => false,
+        Some(Relay::Credential | Relay::OwnNode) => current,
+        Some(Relay::Voter) => current && voter(),
+        Some(Relay::Report { node }) => current && voter() && membership.get_node(&node).is_none(),
+    }
+}
+
+/// A command acting as the peer's own node.
+fn node_bound(actor: NodeActor, command: &CommandV2) -> Option<Relay> {
     match &command.mutation {
-        Mutation::ReportInventory { .. } => relayed_report(actor, command),
-        Mutation::PublishControlCa { node, .. } | Mutation::RotateNodeIdentity { node, .. } => {
-            *node == actor
+        Mutation::ReportInventory { .. } => {
+            reports_itself(actor, command).then_some(Relay::OwnNode)
         }
-        // The actor is the acting control node; the domain checks its control
-        // role, the target node and, for activation, the certificate issuer.
-        Mutation::ActivateNode { .. } | Mutation::ReplaceNodeEnrolmentKey { .. } => true,
-        _ => false,
+        Mutation::RotateNodeIdentity { node, .. } => (*node == actor).then_some(Relay::OwnNode),
+        // Publishing a CA adds a trust anchor for every node.
+        Mutation::PublishControlCa { node, .. } => (*node == actor).then_some(Relay::Voter),
+        // The actor is the control node that terminated the target node's
+        // TLS; the domain checks its control role, the target node and, for
+        // activation, that the certificate issuer is the actor's CA.
+        Mutation::ActivateNode { .. } | Mutation::ReplaceNodeEnrolmentKey { .. } => {
+            Some(Relay::Voter)
+        }
+        _ => None,
     }
 }
 
 /// An inventory report that names its own actor, as the domain requires.
-fn relayed_report(actor: NodeActor, command: &CommandV2) -> bool {
+fn reports_itself(actor: NodeActor, command: &CommandV2) -> bool {
     matches!(
         command.mutation,
         Mutation::ReportInventory { node_id, incarnation, .. }
@@ -57,20 +107,21 @@ fn relayed_report(actor: NodeActor, command: &CommandV2) -> bool {
 }
 
 /// Internal authority is trusted by the domain without a credential, so a
-/// peer may use it only where the effect stays on its own node, or where the
-/// forwarding daemon verified the account's password itself.
-fn internal_bound(peer: PeerIdentity, mutation: &Mutation) -> bool {
+/// peer may use it only where the effect stays on its own node, or to sign
+/// in an account whose password a control voter verified itself.
+fn internal_bound(peer: PeerIdentity, own: NodeActor, mutation: &Mutation) -> Option<Relay> {
     match mutation {
         Mutation::Initialise {
             installation_id,
             node_id,
             ..
-        } => *installation_id == peer.installation_id && *node_id == peer.node_id,
+        } => (*installation_id == peer.installation_id && *node_id == peer.node_id)
+            .then_some(Relay::OwnNode),
         Mutation::Reserve { node, .. } | Mutation::Release { node, .. } => {
-            node.node_id == peer.node_id
+            (*node == own).then_some(Relay::OwnNode)
         }
-        Mutation::SignIn { .. } => true,
-        _ => false,
+        Mutation::SignIn { .. } => Some(Relay::Voter),
+        _ => None,
     }
 }
 
@@ -119,34 +170,59 @@ fn credential_authorized(mutation: &Mutation) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raft::Member;
     use canaveral_domain::Verifier;
-    use uuid::Uuid;
+    use std::collections::{BTreeMap, BTreeSet};
 
-    const NODE_AUTHORITY: [&str; 9] = [
-        "initialise",
-        "refresh_operator_setup",
-        "report_inventory",
-        "activate_node",
-        "publish_control_ca",
-        "replace_node_enrolment_key",
-        "rotate_node_identity",
-        "reserve",
-        "release",
-    ];
-
-    /// Nodes 1 and 2 are replication members; any other node is a member
-    /// node that a control node serves.
-    fn admit(command: &Command, peer: PeerIdentity) -> bool {
-        peer_may_propose(command, peer, |id| id.as_u128() <= 2)
+    /// The admission table in the store README, one row per mutation kind:
+    /// the rule for the member that originates it.
+    fn table(kind: &str) -> Option<Relay> {
+        match kind {
+            "refresh_operator_setup" => None,
+            "initialise" | "report_inventory" | "rotate_node_identity" | "reserve" | "release" => {
+                Some(Relay::OwnNode)
+            }
+            "activate_node" | "publish_control_ca" | "replace_node_enrolment_key" | "sign_in" => {
+                Some(Relay::Voter)
+            }
+            _ => Some(Relay::Credential),
+        }
     }
 
-    fn peer(node: u128) -> PeerIdentity {
+    fn peer(node: u128, incarnation: u64) -> PeerIdentity {
         PeerIdentity {
             installation_id: Uuid::from_u128(1),
             node_id: Uuid::from_u128(node),
-            incarnation: 1,
+            incarnation,
             epoch: 1,
         }
+    }
+
+    fn actor(peer: PeerIdentity) -> NodeActor {
+        NodeActor {
+            node_id: peer.node_id,
+            incarnation: peer.incarnation,
+        }
+    }
+
+    /// Voter sets over nodes 1 to 3; every listed node is a member with
+    /// incarnation 1 except node 2, which is on incarnation 2.
+    fn membership(voters: &[&[u128]], learners: &[u128]) -> Membership {
+        let nodes = voters
+            .iter()
+            .flat_map(|set| set.iter())
+            .chain(learners)
+            .map(|&node| {
+                let id = Uuid::from_u128(node);
+                let incarnation = if node == 2 { 2 } else { 1 };
+                (id, Member::new(id).with_incarnation(incarnation))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let config = voters
+            .iter()
+            .map(|set| set.iter().map(|&node| Uuid::from_u128(node)).collect())
+            .collect::<Vec<BTreeSet<_>>>();
+        Membership::new(None, openraft::Membership::new(config, nodes).unwrap())
     }
 
     /// One command per mutation kind, all naming node 1 of installation 1.
@@ -198,139 +274,180 @@ mod tests {
         Command::V2(command)
     }
 
+    /// The command as `origin` itself would forward it: node actors and the
+    /// node-local internal kinds name its own node and incarnation.
+    fn from(command: &Command, origin: PeerIdentity) -> Command {
+        let Command::V2(inner) = command;
+        let node = actor(origin);
+        match (&inner.actor, &inner.mutation) {
+            (Actor::Node(_), Mutation::ActivateNode { .. })
+            | (Actor::Node(_), Mutation::ReplaceNodeEnrolmentKey { .. }) => {
+                with_actor(command, Actor::Node(node))
+            }
+            (Actor::Node(_), _) => with_actor(&with_node(command, node), Actor::Node(node)),
+            (Actor::Internal, _) => with_node(command, node),
+            _ => command.clone(),
+        }
+    }
+
     #[test]
-    fn peer_commands_with_node_authority_are_bound_to_the_peer() {
-        let own = peer(1);
-        let other = peer(2);
-        let other_node = NodeActor {
-            node_id: other.node_id,
-            incarnation: 1,
-        };
-        let own_node = NodeActor {
-            node_id: own.node_id,
-            incarnation: 1,
-        };
+    fn every_forwarded_mutation_has_a_rule_and_its_denials() {
+        let voters = membership(&[&[1, 2]], &[3]);
+        let voter = peer(1, 1);
+        let learner = peer(3, 1);
         let commands = fixtures();
-        let kinds: std::collections::BTreeSet<_> =
-            commands.iter().map(|(kind, _)| kind.as_str()).collect();
+        let kinds: BTreeSet<_> = commands.iter().map(|(kind, _)| kind.as_str()).collect();
         assert_eq!(kinds.len(), 34, "the fixture names every mutation kind");
         for (kind, command) in &commands {
-            let node_authority = NODE_AUTHORITY.contains(&kind.as_str());
-            // As recorded: node and internal authority are refused from any
-            // other node, credential actors are relayed for the domain.
+            let rule = table(kind);
+            // The originator's own command follows the table.
             assert_eq!(
-                admit(command, own),
-                kind != "refresh_operator_setup",
-                "{kind} from its own node"
+                requirement(&from(command, voter), voter),
+                rule,
+                "{kind}: rule"
             );
             assert_eq!(
-                admit(command, other),
-                !node_authority || kind == "sign_in",
-                "{kind} from another node"
+                permitted(&from(command, voter), voter, &voters),
+                rule.is_some(),
+                "{kind} from a voter"
             );
-            // Node authority for another node, even when sent by itself.
-            if node_authority && kind != "refresh_operator_setup" {
+            // A learner holds no control-node authority.
+            assert_eq!(
+                permitted(&from(command, learner), learner, &voters),
+                matches!(rule, Some(Relay::Credential | Relay::OwnNode)),
+                "{kind} from a learner"
+            );
+            // A removed member, and a previous incarnation of a current one,
+            // hold nothing.
+            let removed = peer(4, 1);
+            assert!(
+                !permitted(&from(command, removed), removed, &voters),
+                "{kind} from a removed member"
+            );
+            let previous = peer(2, 1);
+            assert!(
+                !permitted(&from(command, previous), previous, &voters),
+                "{kind} from a previous incarnation"
+            );
+            // A current member cannot act for its node's other incarnation.
+            let current = peer(2, 2);
+            let other_incarnation = from(command, previous);
+            assert_eq!(
+                permitted(&other_incarnation, current, &voters),
+                // Neither initialise nor sign-in names an incarnation.
+                matches!(rule, Some(Relay::Credential))
+                    || matches!(kind.as_str(), "initialise" | "sign_in"),
+                "{kind} for another incarnation of its own node"
+            );
+            // Nor for another member's node.
+            assert_eq!(
+                permitted(&from(command, peer(3, 1)), voter, &voters),
+                matches!(rule, Some(Relay::Credential)) || kind == "sign_in",
+                "{kind} naming another member"
+            );
+            // While voters change, only a voter of both sets is a voter.
+            let joint = membership(&[&[1, 2], &[2, 3]], &[]);
+            for (label, sender) in [("leaving", voter), ("joining", learner)] {
                 assert_eq!(
-                    admit(&with_node(command, other_node), own),
-                    matches!(
-                        kind.as_str(),
-                        "activate_node" | "replace_node_enrolment_key"
-                    ),
-                    "{kind} naming another node"
-                );
-            }
-            // Internal authority only for the explicit node-local kinds.
-            assert_eq!(
-                admit(&with_actor(command, Actor::Internal), own),
-                matches!(
-                    kind.as_str(),
-                    "initialise" | "reserve" | "release" | "sign_in"
-                ),
-                "{kind} as internal"
-            );
-            // A node actor only for the kinds a node performs itself.
-            for (actor, sender) in [(own_node, own), (other_node, own), (own_node, other)] {
-                let expected = actor.node_id == sender.node_id
-                    && matches!(
-                        kind.as_str(),
-                        "report_inventory"
-                            | "activate_node"
-                            | "publish_control_ca"
-                            | "replace_node_enrolment_key"
-                            | "rotate_node_identity"
-                    );
-                assert_eq!(
-                    admit(&with_actor(command, Actor::Node(actor)), sender),
-                    expected,
-                    "{kind} as node {actor:?} from {sender:?}"
+                    permitted(&from(command, sender), sender, &joint),
+                    matches!(rule, Some(Relay::Credential | Relay::OwnNode)),
+                    "{kind} from a {label} voter"
                 );
             }
             // A credential actor never carries node or internal authority. An
             // operator session may rotate a node identity; the domain checks it.
             let verifier: Verifier =
                 serde_json::from_value(serde_json::to_value([7u8; 32]).unwrap()).unwrap();
-            let session = Actor::Session(verifier);
             assert_eq!(
-                admit(&with_actor(command, session), own),
-                (!node_authority || kind == "rotate_node_identity") && kind != "sign_in",
+                permitted(
+                    &with_actor(command, Actor::Session(verifier)),
+                    voter,
+                    &voters
+                ),
+                matches!(rule, Some(Relay::Credential)) || kind == "rotate_node_identity",
                 "{kind} as a session"
+            );
+            // Internal authority only for the node-local kinds and sign-in.
+            assert_eq!(
+                permitted(
+                    &with_actor(&from(command, voter), Actor::Internal),
+                    voter,
+                    &voters
+                ),
+                matches!(
+                    kind.as_str(),
+                    "initialise" | "reserve" | "release" | "sign_in"
+                ),
+                "{kind} as internal"
             );
         }
         let (_, initialise) = &commands[0];
         let foreign = PeerIdentity {
             installation_id: Uuid::from_u128(9),
-            ..own
+            ..voter
         };
-        assert!(!admit(initialise, foreign));
-        let stale = commands
-            .iter()
-            .find(|(kind, _)| kind == "report_inventory")
-            .map(|(_, command)| {
-                with_node(
-                    command,
-                    NodeActor {
-                        incarnation: 2,
-                        ..own_node
-                    },
-                )
-            })
-            .unwrap();
-        assert!(!admit(&stale, own), "another incarnation");
+        assert!(!permitted(&from(initialise, voter), foreign, &voters));
+    }
 
-        // A control node relays a member node's own report, but never acts as
-        // another replication member, and relays nothing else.
+    #[test]
+    fn only_a_voter_relays_a_non_member_report() {
+        let voters = membership(&[&[1, 2]], &[3]);
         let worker = NodeActor {
-            node_id: Uuid::from_u128(3),
+            node_id: Uuid::from_u128(7),
             incarnation: 4,
         };
-        for (kind, command) in &commands {
-            let relayed = with_actor(&with_node(command, worker), Actor::Node(worker));
-            for sender in [own, other] {
-                assert_eq!(
-                    admit(&relayed, sender),
-                    kind == "report_inventory",
-                    "{kind} relayed for a member node from {sender:?}"
-                );
-            }
+        for (kind, command) in fixtures() {
+            let relayed = with_actor(&with_node(&command, worker), Actor::Node(worker));
+            let report = kind == "report_inventory";
+            assert_eq!(
+                requirement(&relayed, peer(1, 1)),
+                report.then_some(Relay::Report {
+                    node: worker.node_id
+                }),
+                "{kind} relayed for a member node"
+            );
+            assert_eq!(
+                permitted(&relayed, peer(1, 1), &voters),
+                report,
+                "{kind} relayed by a voter"
+            );
+            assert!(
+                !permitted(&relayed, peer(3, 1), &voters),
+                "{kind} relayed by a learner"
+            );
+            // The relayed node joins, or the relay leaves, before it applies.
+            let joined = membership(&[&[1, 2]], &[3, 7]);
+            assert!(
+                !permitted(&relayed, peer(1, 1), &joined),
+                "{kind} relayed for a node that joined"
+            );
+            let removed = membership(&[&[2]], &[3]);
+            assert!(
+                !permitted(&relayed, peer(1, 1), &removed),
+                "{kind} relayed by a removed voter"
+            );
         }
-        let report = &commands
-            .iter()
+        let report = fixtures()
+            .into_iter()
             .find(|(kind, _)| kind == "report_inventory")
             .unwrap()
             .1;
-        let as_other = with_actor(&with_node(report, other_node), Actor::Node(other_node));
-        assert!(!admit(&as_other, own), "a report for another member");
-        assert!(admit(&as_other, other), "a member's own report");
+        // A voter never reports for another member, learners included.
+        for member in [peer(2, 2), peer(3, 1)] {
+            let forged = with_actor(
+                &with_node(&report, actor(member)),
+                Actor::Node(actor(member)),
+            );
+            assert!(!permitted(&forged, peer(1, 1), &voters), "{member:?}");
+            assert!(permitted(&forged, member, &voters), "{member:?} itself");
+        }
         let mismatched = with_actor(
-            &with_node(report, worker),
+            &with_node(&report, worker),
             Actor::Node(NodeActor {
                 incarnation: 5,
                 ..worker
             }),
         );
-        assert!(
-            !admit(&mismatched, own),
-            "a relayed report for another incarnation"
-        );
+        assert_eq!(requirement(&mismatched, peer(1, 1)), None);
     }
 }

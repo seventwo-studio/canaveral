@@ -161,7 +161,9 @@ allows 16 concurrent incoming handshakes and caps them at two per source IP.
 listener runs. A replacement closes existing channels and authenticates
 reconnects against the new anchors. An open channel also closes when the
 earlier of the two leaf certificates expires, so a short-lived certificate
-bounds the channel as well as the handshake. Renew a node's certificate
+bounds the channel as well as the handshake. The whole of each frame read
+and write races that deadline, so a peer that stalls inside a frame or
+stops reading cannot hold the channel past it. Renew a node's certificate
 before it expires and bind a new transport with it.
 
 On TLS, a four-byte network-order length prefixes each `CNV1` frame. The
@@ -187,18 +189,54 @@ membership, applied position and snapshot. An append reply follows SQLite's
 durable vote and log flush. A granted vote follows durable persistence of that
 vote. Pre-vote probes do not write a vote. Client replies follow committed,
 durably applied commands and receipts. A follower forwards writes with the
-original operation ID and forwards read authorization to the leader. The
-leader admits a forwarded write only under an explicit rule for its
-mutation. A command acting as a node must come from that node and name it.
-The one exception is an inventory report a control node relays for a node
-outside the replication membership, which it authenticated over mutual TLS;
-a peer never acts as another member. Internal authority is limited to the sender's own `Initialise`, `Reserve`
-and `Release`, and to `SignIn` after the forwarding daemon verified the
-password. Session, key, setup and join credentials are relayed for the domain
-to check, and never carry node or internal authority. Anything else is
-refused. It waits
-for the leader's ReadIndex boundary to apply locally before reading SQLite.
-Transport failures and missing leaders surface as retryable unavailability.
+original operation ID and forwards read authorization to the leader, and
+waits for the leader's ReadIndex boundary to apply locally before reading
+SQLite. Transport failures and missing leaders surface as retryable
+unavailability.
+
+### Forwarded authority
+
+A forwarded command carries only the authority the leader can verify
+itself: the forwarding member's own authenticated identity (node and
+incarnation from its certificate), or a credential inside the command that
+the domain checks. A member's assertion about anyone else is never
+authority. The architecture gives control nodes two exceptions, and only a
+voter holds them: it signs in an account whose password it verified, and it
+relays the inventory report of a node it authenticated over mutual TLS.
+A learner is still catching up and is not yet a control node.
+
+The leader checks the rule below before proposing a forwarded command,
+against both its committed and effective membership. The log entry records
+the forwarding member, and every replica checks the rule again when the
+entry applies, against the membership committed before it. An entry that
+fails there applies nothing and returns `forbidden`. A membership change
+between admission and apply therefore cannot widen a forwarded command, and
+a removed member's queued command does not apply. "Voter" means a voter of
+every voter set, so a voter that is joining or leaving during a joint change
+holds no control authority. Local entries keep the bare command encoding;
+forwarded entries wrap it with the member's identity.
+
+| Mutation | Who may forward it | What the leader verifies | What a malicious learner can do |
+| --- | --- | --- | --- |
+| `EnrolNode`, `ConfigureNode`, `SetNodeDefaults`, `CreateJoinToken`, `RevokeJoinToken`, `RemoveNode`, `EditInstallation`, `EditNode`, `CreateOrganisation`, `EditOrganisation`, `CreateOrganisationMember`, `EditOrganisationMember`, `IssueSetup`, `IssueFirstOwnerSetup`, `CreateProject`, `EditProject`, `CreateProjectMember`, `EditProjectMember`, `CreateProjectKey`, `Delete`, `EditMe`, `RedeemSetup`, `AcceptSetup`, `SignOut` | Any current member, with a session, project key, setup or join credential | The domain checks the credential; the member must be current | Use a credential a client presented to it, as any API endpoint can. Never with node or internal authority |
+| `RotateNodeIdentity` | An operator session through any current member, or the member's own node | The domain checks the session; or the node and incarnation are the member's own | Rotate its own node's identity |
+| `ReportInventory` for itself | The member's own node | The node and incarnation are the member's own | Report its own inventory |
+| `ReportInventory` relayed | A voter, for a node outside the replication membership | The voter's identity; the reported node is no member when the entry applies | Nothing: refused |
+| `ActivateNode`, `ReplaceNodeEnrolmentKey` | A voter acting as its own node | The voter's identity; the domain checks its control role and, for activation, that the issuer is its CA | Nothing: refused |
+| `PublishControlCa` | A voter, for its own node | The voter's identity; the domain checks its control role | Nothing: refused, because a CA is a trust anchor for every node |
+| `Initialise` | A member, internal, for its own installation and node | The installation and node are the member's own | Initialise only an empty store as itself |
+| `Reserve`, `Release` | A member, internal, for its own node | The node and incarnation are the member's own | Change its own node's capacity ledger |
+| `SignIn` | A voter, internal | The voter's identity; the domain checks the account version the voter verified the password against | Nothing: refused |
+| `RefreshOperatorSetup` | Nobody | — | Nothing: refused |
+
+Every other combination is refused, including a command acting as another
+incarnation of the member's own node, internal authority for any other
+mutation, and node or internal authority under a credential actor. The
+tests in `replication::admission` cover the denial of every row from a
+learner, a removed member, a previous incarnation, a member naming another
+node and a joining or leaving voter.
+
+### Consensus gate
 
 The gate has four synchronous methods.
 

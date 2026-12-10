@@ -582,7 +582,7 @@ impl Store for SqliteStore {
             .await;
         }
         self.raft
-            .client_write(raft::Prepared(command))
+            .client_write(raft::Prepared::local(command))
             .await
             .map_err(|_| StoreError::Unavailable)?
             .data
