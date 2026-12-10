@@ -713,12 +713,39 @@ coverage:
           - canaveral_store::replication::tests::elect_forward_and_restart_three
           - canaveral_store::replication::tests::resume_joint_configuration_after_leader_restart
           - canaveral_store::replication::tests::rejects_lagging_promotion_and_serializes_leader_removal
+          - canaveral_store::replication::tests::interrupted_transition_resumes_on_the_old_leader
   - capabilities:
       - membership-error:Unavailable
     checks:
       - job: core/foundation
         tests:
+          - canaveral_store::replication::tests::disjoint_transition_resumes_after_an_interruption_at_each_step
+  - capabilities:
+      - membership-error:Interrupted
+      - feature:replication-transition-resume
+      - feature:replication-pending-transition-report
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::interrupted_transition_resumes_on_the_old_leader
+          - canaveral_store::replication::tests::interrupted_transition_resumes_after_a_leader_change
+          - canaveral_store::replication::tests::interrupted_leader_removal_resumes_and_service_returns
+          - canaveral_store::replication::tests::disjoint_transition_resumes_after_an_interruption_at_each_step
+          - canaveral_store::replication::tests::disjoint_transition_resumes_after_a_leader_change
           - canaveral_store::replication::tests::resume_joint_configuration_after_leader_restart
+  - capabilities:
+      - feature:replication-leader-finishes-transition
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::leader_finishes_an_interrupted_transition_by_itself
+  - capabilities:
+      - feature:replication-membership-view-for-members
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::learner_transport_admits_only_its_own_proposals
+          - canaveral_store::replication::tests::disjoint_transition_resumes_after_an_interruption_at_each_step
   - capabilities:
       - membership-error:StaleRevision
     checks:
@@ -732,6 +759,7 @@ coverage:
       - job: core/foundation
         tests:
           - canaveral_store::replication::tests::rejects_lagging_promotion_and_serializes_leader_removal
+          - canaveral_store::replication::tests::disjoint_transition_resumes_after_an_interruption_at_each_step
   - capabilities:
       - membership-error:InvalidConfiguration
     checks:

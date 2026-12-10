@@ -260,13 +260,22 @@ Client writes requiring voter authority are rejected locally with
 A stale follower can therefore receive retryable unavailability instead.
 Learners do not proxy client requests.
 
+`proposal_route` sends every command proposed on a leader with voter
+authority down the local path, including a command that no row of the table
+above admits. The table limits what a peer may forward on another member's
+behalf; it is not domain authorization. A local entry carries no forwarding
+identity, and the domain authorizes it from its own actor and credential,
+as on a standalone store. The write path checks voter authority again
+before the gate or the write queue sees the command.
+
 A control voter has the current incarnation in **every voter set in both
 the committed and effective configurations**. A member present in only one
 set of a joint configuration has learner authority for domain commands.
-If it is the Raft leader, it still runs consensus and may finish the exact
-pending membership change. It cannot serve client reads, watches or writes
-until it has voter authority again. Raft elections and replication use
-Openraft's joint quorum and the union of the voter sets for eligibility.
+If it is the Raft leader, it still runs consensus and finishes the exact
+pending membership change (see [membership transitions](#membership-transitions)).
+It cannot serve client reads, watches or writes until it has voter
+authority again. Raft elections and replication use Openraft's joint quorum
+and the union of the voter sets for eligibility.
 
 | Store entry point | Who may call | What is checked and where | Regression test |
 | --- | --- | --- | --- |
@@ -281,12 +290,12 @@ Openraft's joint quorum and the union of the voter sets for eligibility.
 | `snapshot_limits` | Local process, including learners | Reads only this receiver's configured limits | `learner_has_own_node_operations` |
 | `set_snapshot_limits` | Local operator, including learners | Updates only this receiver's limits in `Database` | `learner_has_own_node_operations`, `snapshot_install_enforces_configured_receive_limits` |
 | `gate_faulted` | Local process, including learners | Reads only this process's persistence fault flag | `inconsistent_gate_fails_closed_and_recovers_on_restart` |
-| `health` | Local process, including learners | Reports only local database and Raft health | `learner_has_own_node_operations`, `empty_member_startup_and_identity` |
+| `health` | Local process, including learners | Reports only local database and Raft health, including a pending membership transition read from local Raft state | `learner_has_own_node_operations`, `empty_member_startup_and_identity`, `interrupted_transition_resumes_on_the_old_leader` |
 | `shutdown` | Local owner of the handle, including learners | Consumes the handle and stops its workers and database | `shutdown_releases_duplicated_lock` |
 | `update_gate_state` | Local consensus policy, including learners | Runs a transaction under the local admission guard and writes only the local gate ledger | `learner_has_own_node_operations`, `durable_hold_defers_duplicate_vote` |
-| `view` | Control voter | Local membership view under `voter_authority`, using the same membership observation for the check and result | `learner_transport_admits_only_its_own_proposals` |
+| `view` | Committed member, voter or learner | The local incarnation is a member of this replica's committed membership; returns that membership, the effective one and any pending transition from the same observation, and no domain state | `learner_transport_admits_only_its_own_proposals`, `disjoint_transition_resumes_after_an_interruption_at_each_step` |
 | `add_learner` | Leader with control voter authority | Local authority, peer identity, limits and exact membership revision in `membership` | `learner_transport_admits_only_its_own_proposals`, `rejects_lagging_promotion_and_serializes_leader_removal` |
-| `transition` | Leader with control voter authority. A joint Raft leader can finish the pending change. | Exact revision, target, progress of joining voters and Raft leadership in `membership` | `joint_leader_in_only_one_set_cannot_serve_clients`, `rejects_lagging_promotion_and_serializes_leader_removal` |
+| `transition` | Leader with control voter authority. Any Raft leader of a joint configuration can finish the exact pending change. | Exact revision, target, progress of joining voters and Raft leadership in `membership`. A failure after the joint configuration commits returns `Interrupted` with its revision | `joint_leader_in_only_one_set_cannot_serve_clients`, `rejects_lagging_promotion_and_serializes_leader_removal`, `interrupted_transition_resumes_on_the_old_leader`, `interrupted_transition_resumes_after_a_leader_change`, `interrupted_leader_removal_resumes_and_service_returns`, `disjoint_transition_resumes_after_an_interruption_at_each_step`, `disjoint_transition_resumes_after_a_leader_change` |
 | `propose` | Control voter, or an enrolled member acting for its own node as listed above | `proposal_route`, leader admission, time bound at submission and deterministic apply check for forwarded commands | `learner_refuses_what_needs_a_voter_before_forwarding`, `forwarded_control_authority_needs_a_committed_voter`, `leader_bounds_all_proposals_by_its_own_clock` |
 | `read` | Control voter | Shared `barrier` before the SQLite snapshot, then domain authorization | `learner_transport_admits_only_its_own_proposals`, `elect_forward_and_restart_three` |
 | `changes` | Control voter | Shared `barrier` before each watch/change scan, then domain authorization | `learner_transport_admits_only_its_own_proposals`, `domain_conformance` |
@@ -319,6 +328,87 @@ cannot use that view to offer voter history or certify a promotion. The
 receiver still verifies the authenticated sender and Raft rejects older
 terms than its durable vote. Enrollment must never reuse a wiped incarnation,
 including when a former leader might still hold the old learner configuration.
+
+### Membership transitions
+
+`transition` moves the voters to one target set in two configurations: a
+joint one with the current and target sets, then the target alone. Former
+voters leave the membership with the final configuration; other learners
+stay.
+
+**The membership view is not client data.** `view` returns the epoch, the
+committed and effective configurations (revision, voter sets, and each
+learner's identity and advertised addresses) and the pending transition.
+Every committed member holds all of this in its replica and uses it for
+transport admission. `view` reads no domain state: no tenant data,
+credential verifiers, CA material or node records. It therefore serves any
+local in-process caller on a node whose incarnation is in its own replica's
+committed membership, voter or learner, including during a joint
+configuration in which no node has voter authority. An empty learner, a
+previous incarnation and a member whose replica has recorded its removal
+are refused with `Unavailable`. The view is this replica's, read without a
+ReadIndex, so a lagging member reports an older configuration. `add_learner`
+and `transition` still need voter authority, or Raft leadership of the
+joint configuration to finish it, and check the revision on the leader.
+Reads, watches and writes keep the voter authority the tables above require.
+
+**A pending transition is visible and resumable.** `view().pending` and
+`health().pending_transition` report the joint configuration's revision,
+the target set and whether the joint configuration has committed. A
+`transition` call that fails after the joint configuration commits returns
+`Interrupted(revision)`. To resume, call `transition` again with that
+revision and the same target. Only the Raft leader can append the final
+configuration; on another node the call returns `Interrupted` or
+`Unavailable`, so a caller tries the node that leads. The other results:
+
+| Result | Meaning |
+| --- | --- |
+| `Unavailable` before the joint configuration commits | Read the view. If nothing is pending, repeat the call with the original revision. If the joint configuration is pending, resume from its revision once it has committed. |
+| `InProgress` | The expected configuration has not committed, or a later configuration, the final one, awaits commit. Read the view again. |
+| `StaleRevision` | The membership has moved past the revision. If the view's committed voter set is the target and nothing is pending, the change is finished. |
+
+A final configuration that is appended but not committed can be discarded
+by a newly elected leader, for example when the old leader is outside the
+target and stops sending heartbeats. The change is then pending at the
+joint revision again.
+
+**The Raft leader finishes a pending change on its own.** A leader looks
+for a committed joint configuration every second and appends its final
+configuration on the second poll that sees the same one, which leaves the
+first to a `transition` caller. A failed attempt doubles the wait, up to 16
+seconds, and each attempt is bounded by the 5-second call deadline. It holds
+the same membership guard as `transition`, so it never races a call on its
+own node, and the membership precondition lets only one final
+configuration follow a joint one. Nothing else is needed after a
+`transition` call aborts, the caller crashes or the leader changes.
+
+**A target need not overlap the current voters.** Joint consensus needs a
+majority of both sets for every decision during the change, so overlap is
+not needed for safety, and the store finishes a disjoint change like any
+other: every member reports it, the error carries its revision, and the
+leader completes it. The tests resume a disjoint change after an
+interruption before the joint configuration is appended, after it commits,
+and after the final configuration is appended, and after a leader change.
+Overlap matters for client service only, as described next. To keep serving
+clients throughout, replace voters in overlapping steps that keep the
+leader in both sets.
+
+**How long client service is refused.** During the joint configuration,
+only a voter of both sets has voter authority, and only a leader with voter
+authority serves client reads, watches and writes; followers forward to it.
+
+- The leader is in both sets: clients are served throughout. Only nodes
+  joining or leaving refuse them, with `voter_required`.
+- The leader is in one set only, which includes every change that removes
+  the leader and every disjoint change: every node refuses clients from the
+  commit of the joint configuration until the commit of the final one. When
+  the call is not interrupted, that is one replication round. When it is,
+  the leader finishes the change within two seconds of the joint
+  configuration committing, plus a replication round, if the target set can
+  commit; while it cannot, until it can, with attempts at most 16 seconds
+  apart. A leader change adds an election, 500–849 ms without contact.
+  When the final configuration removes the leader, the target set elects a
+  new one, again 500–849 ms, before clients are served.
 
 ### Command time
 

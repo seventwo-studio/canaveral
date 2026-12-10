@@ -12,7 +12,7 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
-pub use membership::{Configuration, MembershipError, MembershipView, Revision};
+pub use membership::{Configuration, MembershipError, MembershipView, PendingTransition, Revision};
 pub use memory::{FaultAction, MemoryNetwork};
 pub(crate) use persistence::{gate_entries, vote_change};
 pub use persistence::{DurableChange, GateState, LogPosition};
@@ -271,9 +271,11 @@ impl Replication {
         let (writes, queue) = mpsc::channel(WRITE_QUEUE);
         let _ = self.writes.set(writes);
         let writer = self.clone();
+        let resuming = self.clone();
         let mut workers = vec![
             tokio::spawn(async move { ticking.tick().await }),
             tokio::spawn(async move { writer.write_batches(queue).await }),
+            tokio::spawn(async move { resuming.resume_transitions().await }),
         ];
         for _ in 0..16 {
             let incoming = self.clone();

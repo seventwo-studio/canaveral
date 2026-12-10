@@ -119,7 +119,7 @@ impl From<StoreMarker> for StartupOptions<OpenIdentity> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoreHealth {
     /// Index of the most recently applied Raft entry, including internal entries.
     pub last_applied: Option<u64>,
@@ -134,6 +134,9 @@ pub struct StoreHealth {
     pub snapshot_build_failures: u32,
     /// Last log index covered by the latest durable snapshot.
     pub snapshot_last_index: Option<u64>,
+    /// A replicated store's membership transition whose final configuration
+    /// has not committed, from this replica's Raft state.
+    pub pending_transition: Option<replication::PendingTransition>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -508,7 +511,15 @@ impl SqliteStore {
         let (last_applied, schema_version, size_bytes, snapshot_size_bytes, snapshot_last_index) =
             self.database.health().await?;
         let snapshot_install_limit_bytes = self.database.snapshot_limits().total_bytes;
+        let pending_transition = match &self.replication {
+            Some(lane) => replication::timeout(lane, lane.pending_transition())
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
         Ok(StoreHealth {
+            pending_transition,
             last_applied,
             schema_version,
             raft_running: raft::running(&self.raft),

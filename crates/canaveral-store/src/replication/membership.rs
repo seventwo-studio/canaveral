@@ -1,14 +1,25 @@
 use super::{
-    transport::deadline, valid_peer, voter_authority, GateEntry, Peer, Replication, MAX_PEERS,
-    RPC_TIMEOUT,
+    admission, raft_voter, transport::deadline, valid_peer, GateEntry, Peer, Replication,
+    MAX_PEERS, RPC_TIMEOUT,
 };
 use crate::{
     raft::{LogId, Member, Membership},
     SqliteStore,
 };
 use openraft::{raft::Precondition, vote::RaftLeaderId, EntryPayload};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    sync::Arc,
+    time::Duration,
+};
 use uuid::Uuid;
+
+/// How often a leader looks for a joint configuration to finish. It acts on
+/// the second poll that sees the same one, leaving the first to a caller.
+pub(super) const RESUME_POLL: Duration = Duration::from_secs(1);
+/// The longest wait between failed attempts to finish a joint configuration.
+pub(super) const RESUME_BACKOFF_MAX: Duration = Duration::from_secs(16);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Revision {
@@ -18,7 +29,7 @@ pub struct Revision {
 }
 
 impl Revision {
-    fn from_log_id(log: LogId) -> Self {
+    pub(super) fn from_log_id(log: LogId) -> Self {
         Self {
             term: log.committed_leader_id().term(),
             leader: *log.committed_leader_id().node_id(),
@@ -34,11 +45,28 @@ pub struct Configuration {
     pub learners: BTreeMap<Uuid, Peer>,
 }
 
+/// A transition whose joint configuration is in the log and whose final
+/// configuration has not committed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingTransition {
+    /// The joint configuration. `transition` with this revision and `target`
+    /// finishes the change.
+    pub revision: Revision,
+    /// The final voter set.
+    pub target: BTreeSet<Uuid>,
+    /// Whether the joint configuration has committed on this replica. Until
+    /// it has, and while a final configuration awaits commit, resuming
+    /// returns `InProgress`.
+    pub joint_committed: bool,
+}
+
+/// This replica's membership. It holds no domain state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MembershipView {
     pub epoch: u64,
     pub committed: Configuration,
     pub effective: Configuration,
+    pub pending: Option<PendingTransition>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,20 +76,44 @@ pub enum MembershipError {
     InProgress,
     InvalidConfiguration,
     LearnerBehind,
+    /// The joint configuration at this revision committed, and the final
+    /// configuration has not. Call `transition` again with this revision and
+    /// the same target, or let the Raft leader finish it.
+    Interrupted(Revision),
+}
+
+/// The joint configuration a transition left pending, if any.
+pub(crate) fn pending(committed: &Membership, effective: &Membership) -> Option<PendingTransition> {
+    let (joint, joint_committed) = if effective.get_joint_config().len() == 2 {
+        (effective, committed.log_id() == effective.log_id())
+    } else if committed.get_joint_config().len() == 2 {
+        // The final configuration is appended and awaits commit.
+        (committed, true)
+    } else {
+        return None;
+    };
+    Some(PendingTransition {
+        revision: joint.log_id().map(Revision::from_log_id)?,
+        target: joint.get_joint_config()[1].clone(),
+        joint_committed,
+    })
 }
 
 impl Replication {
+    /// This replica's committed and effective membership. With
+    /// `require_member`, the local incarnation must be a committed member.
     async fn memberships(
         &self,
-        require_voter: bool,
+        require_member: bool,
     ) -> Result<(Membership, Membership), MembershipError> {
         let local = self.local;
         deadline(self.clock(), RPC_TIMEOUT, async {
             self.node()?
                 .with_raft_state(move |state| {
-                    (!require_voter || voter_authority(local, state)).then(|| {
+                    let committed = state.membership_state.committed();
+                    (!require_member || admission::member(local, committed)).then(|| {
                         (
-                            state.membership_state.committed().as_ref().clone(),
+                            committed.as_ref().clone(),
                             state.membership_state.effective().as_ref().clone(),
                         )
                     })
@@ -88,15 +140,97 @@ impl Replication {
         }
     }
 
+    pub(crate) async fn pending_transition(&self) -> io::Result<Option<PendingTransition>> {
+        self.node()?
+            .with_raft_state(|state| {
+                pending(
+                    state.membership_state.committed(),
+                    state.membership_state.effective(),
+                )
+            })
+            .await
+            .map_err(|_| super::unavailable())
+    }
+
     async fn at_revision(&self, expected: Revision) -> Result<Membership, MembershipError> {
         let (committed, effective) = self.memberships(false).await?;
-        if effective.log_id().map(Revision::from_log_id) != Some(expected) {
-            return Err(MembershipError::StaleRevision);
+        if effective.log_id().map(Revision::from_log_id) == Some(expected) {
+            if committed.log_id() != effective.log_id() {
+                return Err(MembershipError::InProgress);
+            }
+            return Ok(effective);
         }
-        if committed.log_id() != effective.log_id() {
+        // A later configuration follows the expected one and awaits commit.
+        if committed.log_id().map(Revision::from_log_id) == Some(expected) {
             return Err(MembershipError::InProgress);
         }
-        Ok(effective)
+        Err(MembershipError::StaleRevision)
+    }
+
+    /// Append the final configuration of a committed joint configuration.
+    /// Former voters leave the membership instead of staying on as
+    /// learners; unrelated learners stay.
+    async fn finish(&self, joint: &Membership) -> Result<Revision, MembershipError> {
+        let [old, target] = joint.get_joint_config().as_slice() else {
+            return Err(MembershipError::InvalidConfiguration);
+        };
+        let remaining = joint
+            .nodes()
+            .filter(|(id, _)| !old.contains(id) || target.contains(id))
+            .map(|(id, node)| (*id, node.clone()))
+            .collect();
+        self.append_config(joint, vec![target.clone()], remaining)
+            .await
+    }
+
+    /// Finish committed joint configurations that this node leads. A
+    /// `transition` call that fails after the joint configuration commits,
+    /// or a leader change, would otherwise leave it for an operator.
+    pub(super) async fn resume_transitions(self: Arc<Self>) {
+        let mut seen = None;
+        let mut wait = RESUME_POLL;
+        loop {
+            self.clock().sleep(wait).await;
+            wait = match self.resume_once(&mut seen).await {
+                Ok(()) => RESUME_POLL,
+                Err(_) => wait.saturating_mul(2).min(RESUME_BACKOFF_MAX),
+            };
+        }
+    }
+
+    async fn resume_once(&self, seen: &mut Option<Revision>) -> Result<(), MembershipError> {
+        let local = self.local;
+        let joint = deadline(self.clock(), RPC_TIMEOUT, async {
+            self.node()?
+                .with_raft_state(move |state| {
+                    let committed = state.membership_state.committed();
+                    let effective = state.membership_state.effective();
+                    (state.server_state.is_leader()
+                        && raft_voter(local, effective)
+                        && committed.log_id() == effective.log_id()
+                        && effective.get_joint_config().len() == 2)
+                        .then(|| effective.as_ref().clone())
+                })
+                .await
+                .map_err(|_| super::unavailable())
+        })
+        .await
+        .map_err(|_| MembershipError::Unavailable)?;
+        let Some((revision, joint)) =
+            joint.and_then(|joint| Some((Revision::from_log_id((*joint.log_id())?), joint)))
+        else {
+            *seen = None;
+            return Ok(());
+        };
+        if seen.replace(revision) != Some(revision) {
+            return Ok(());
+        }
+        // A caller of `transition` on this node holds the guard. The
+        // membership precondition refuses a second final configuration.
+        let Ok(_guard) = self.authority.try_lock() else {
+            return Ok(());
+        };
+        self.finish(&joint).await.map(|_| ())
     }
 
     async fn append_config(
@@ -156,6 +290,7 @@ impl SqliteStore {
             epoch: self.marker().epoch,
             committed: cluster.config_view(&committed),
             effective: cluster.config_view(&effective),
+            pending: pending(&committed, &effective),
         })
     }
 
@@ -196,7 +331,8 @@ impl SqliteStore {
     }
 
     /// The caller supplies one final voter set. A resumed transition must pass
-    /// the committed joint revision and the same final set.
+    /// the committed joint revision and the same final set: the revision from
+    /// `MembershipError::Interrupted`, or `pending` in `view` or `health`.
     pub async fn transition(
         &self,
         voter_sets: Vec<BTreeSet<Uuid>>,
@@ -273,24 +409,25 @@ impl SqliteStore {
                     }
                 }
                 let revision = cluster
-                    .append_config(
-                        &observed,
-                        vec![old_voters.clone(), target.clone()],
-                        members.clone(),
-                    )
+                    .append_config(&observed, vec![old_voters.clone(), target.clone()], members)
                     .await?;
-                cluster.at_revision(revision).await?
+                cluster
+                    .at_revision(revision)
+                    .await
+                    .map_err(|_| MembershipError::Interrupted(revision))?
             }
             [_, pending] if pending == target => observed,
             _ => return Err(MembershipError::InProgress),
         };
-
-        // Remove former voters from the configuration instead of granting
-        // learner access after their removal. Keep unrelated learners.
-        let remaining = members
-            .into_iter()
-            .filter(|(id, _)| !old_voters.contains(id) || target.contains(id))
-            .collect();
-        cluster.append_config(&joint, voter_sets, remaining).await
+        let joint_revision = joint
+            .log_id()
+            .map(Revision::from_log_id)
+            .ok_or(MembershipError::Unavailable)?;
+        match cluster.finish(&joint).await {
+            // Another leader appended a configuration after the joint one.
+            Err(MembershipError::StaleRevision) => Err(MembershipError::StaleRevision),
+            Err(_) => Err(MembershipError::Interrupted(joint_revision)),
+            Ok(revision) => Ok(revision),
+        }
     }
 }
