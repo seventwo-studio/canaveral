@@ -150,10 +150,10 @@ private final class ScriptedWire: ControlWire, @unchecked Sendable {
 }
 
 final class ProtocolTests: XCTestCase {
-    private func fixture() throws -> [String: [[String: Any]]] {
+    private func fixture(version: Int = 1) throws -> [String: [[String: Any]]] {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let url = root.appendingPathComponent("crates/canaveral-vm/tests/apple-protocol-v1.json")
+        let url = root.appendingPathComponent("crates/canaveral-vm/tests/apple-protocol-v\(version).json")
         return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: [[String: Any]]])
     }
 
@@ -162,7 +162,12 @@ final class ProtocolTests: XCTestCase {
     }
 
     @MainActor func testSharedWireFixtures() throws {
-        let cases = try fixture()
+        try checkWireFixtures(version: 1)
+        try checkWireFixtures(version: 2)
+    }
+
+    private func checkWireFixtures(version: Int) throws {
+        let cases = try fixture(version: version)
         let decoder = JSONDecoder()
         let requests = try XCTUnwrap(cases["requests"])
         var requestKinds = [Request.Kind]()
@@ -331,6 +336,56 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(counter.count("disk"), 1)
         XCTAssertEqual(counter.count("guest"), 1)
         XCTAssertNotNil(service.supervisor)
+    }
+
+    /// A helper launched for one generation that wakes after a later launch
+    /// replaced `attach.json` refuses that rendezvous, so it can never publish
+    /// stop proof naming the later generation. The check runs through
+    /// `Helper.launch`, the only way `main` obtains its service. The helper's
+    /// own proof names its launch generation and its own process, under a
+    /// file name for that generation, so it cannot replace another
+    /// generation's proof.
+    @MainActor func testHelperIsBoundToItsLaunchGeneration() async throws {
+        let fifos = try FIFOFixture()
+        defer { fifos.remove() }
+        let record = fifos.root.appendingPathComponent("attach.json")
+        let (launched, later) = (UUID(), UUID())
+        let parent = String(getpid())
+        func arguments(_ generation: UUID) -> [String] { ["helper", parent, generation.uuidString] }
+        try JSONEncoder().encode(Rendezvous(generation: launched, ticket: UUID(), boot: UUID(),
+                                            fifos: fifos.identities)).write(to: record)
+        XCTAssertEqual(chmod(record.path, 0o600), 0)
+        let started = try XCTUnwrap(Helper.launch(arguments: arguments(launched), directory: fifos.root))
+        XCTAssertEqual(started.parent, getpid())
+        XCTAssertEqual(started.service.launchGeneration, launched)
+
+        try JSONEncoder().encode(Rendezvous(generation: later, ticket: UUID(), boot: UUID(),
+                                            fifos: fifos.identities)).write(to: record)
+        XCTAssertEqual(chmod(record.path, 0o600), 0)
+        XCTAssertNil(Helper.launch(arguments: arguments(launched), directory: fifos.root))
+        XCTAssertNotNil(Helper.launch(arguments: arguments(later), directory: fifos.root))
+        XCTAssertNil(Helper.launch(arguments: ["helper", parent], directory: fifos.root))
+        XCTAssertNil(Helper.launch(arguments: ["helper", "1", later.uuidString], directory: fifos.root))
+        XCTAssertNil(Helper.launch(arguments: ["helper", parent, "not-a-generation"], directory: fifos.root))
+        XCTAssertEqual(chmod(fifos.root.path, 0o750), 0)
+        XCTAssertNil(Helper.launch(arguments: arguments(later), directory: fifos.root))
+        XCTAssertEqual(chmod(fifos.root.path, 0o700), 0)
+
+        // A later generation's proof is already published.
+        let laterProof = fifos.root.appendingPathComponent(StopProof.fileName(for: later))
+        let published = try JSONEncoder().encode(StopProof(generation: later.uuidString.lowercased(), helper_pid: 7))
+        try published.write(to: laterProof)
+        let service = started.service
+        service.fence = FenceWatch(notice: {}, hardExit: {}, automatic: false)
+        // Input ends before configuration: the helper holds no guest and exits with proof.
+        await service.stdioEnded()
+        XCTAssertTrue(service.terminal)
+        let proof = try JSONDecoder().decode(StopProof.self, from: Data(contentsOf:
+            fifos.root.appendingPathComponent("framework-stopped-\(launched.uuidString.lowercased()).json")))
+        XCTAssertEqual(proof, StopProof(generation: launched.uuidString.lowercased(), helper_pid: getpid()))
+        XCTAssertEqual(try Data(contentsOf: laterProof), published)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fifos.root.appendingPathComponent(
+            "framework-stopped.json").path))
     }
 
     /// Drives the helper's FIFO request loop: every accepted attach issues a
@@ -707,7 +762,7 @@ final class ProtocolTests: XCTestCase {
                 XCTAssertEqual(ticket != previousTicket, step.rotated ?? false, context)
                 previousTicket = ticket
                 XCTAssertEqual(counters.count("hardExit"), step.hardExits ?? 0, context)
-                let proof = fixture.root.appendingPathComponent("framework-stopped.json")
+                let proof = fixture.root.appendingPathComponent(StopProof.fileName(for: generation))
                 XCTAssertEqual(FileManager.default.fileExists(atPath: proof.path), step.phase == "stopped", context)
             }
         }
@@ -733,5 +788,137 @@ final class ProtocolTests: XCTestCase {
         try bytes.write(to: overlay)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: overlay.path)
         XCTAssertThrowsError(try diskHandle(disk, directory: root))
+    }
+}
+
+extension ProtocolTests {
+    /// A configured protected helper over standard I/O, with an injected guest.
+    @MainActor private func protectedHelper(directory: URL, fifos: [Rendezvous.FIFOIdentity] = [])
+        throws -> (Service, StillGuest, [[String: Any]]) {
+        let requests = try XCTUnwrap(fixture(version: 2)["requests"])
+        let configure = try JSONDecoder().decode(Request.self, from: json(requests[2]))
+        let generation = try XCTUnwrap(configure.message.body?.run?.generation)
+        let service = Service(rendezvous: Rendezvous(generation: generation, ticket: UUID(), boot: UUID(),
+                                                     fifos: fifos), directory: directory)
+        service.fence = FenceWatch(notice: {}, hardExit: {}, automatic: false)
+        let guest = StillGuest()
+        service.stageDisk = { _, _ in FileHandle.nullDevice }
+        service.makeGuest = { _, _, _ in guest }
+        return (service, guest, requests)
+    }
+
+    @MainActor func testProtectedFramesRequireNegotiatedOwnership() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (service, guest, requests) = try protectedHelper(directory: root)
+        let generation = try XCTUnwrap(
+            JSONDecoder().decode(Request.self, from: json(requests[2])).message.body?.run?.generation)
+        func check(_ input: [String: Any], _ expected: Reply.Message.Body, line: UInt = #line) async throws {
+            let actual = try await service.handle(json(input))
+            let encoded = try Reply.frame(id: try XCTUnwrap((input["id"] as? NSNumber)?.uint64Value), expected)
+            XCTAssertEqual(try json(JSONSerialization.jsonObject(with: actual)),
+                           try json(JSONSerialization.jsonObject(with: encoded)), line: line)
+        }
+        // A version 1 session cannot configure a protected run.
+        let oldHello = try XCTUnwrap(fixture()["requests"])[0]
+        try await check(oldHello, .hello(.init(version: 1)))
+        try await check(requests[2], .error(["Refused": "protected_helper_protocol_unsupported"]))
+        XCTAssertNil(service.supervisor)
+        try await check(requests[0], .hello(.init(version: 2)))
+        var noOwner = requests[2]
+        noOwner.removeValue(forKey: "owner")
+        try await check(noOwner, .error(["Refused": "supervisor_token_required"]))
+        var wrongOwner = requests[2]
+        wrongOwner["owner"] = [UUID().uuidString, UUID().uuidString]
+        try await check(wrongOwner, .error(["Refused": "supervisor_token_mismatch"]))
+        XCTAssertNil(service.supervisor)
+        try await check(requests[2], .ack)
+        XCTAssertNotNil(service.supervisorVerifier)
+        // Once protected, the helper no longer speaks version 1.
+        try await check(oldHello, .unknown)
+        try await check(requests[0], .hello(.init(version: 2)))
+        var arm = requests[3]
+        var armMessage = try XCTUnwrap(arm["message"] as? [String: Any])
+        var armBody = try XCTUnwrap(armMessage["body"] as? [String: Any])
+        let due = continuousNanoseconds() + 60_000_000_000
+        armBody["instant"] = ["secs": due / 1_000_000_000, "nanos": due % 1_000_000_000]
+        armMessage["body"] = armBody
+        arm["message"] = armMessage
+        arm.removeValue(forKey: "session")
+        try await check(arm, .ack)
+        arm["owner"] = [UUID().uuidString, UUID().uuidString]
+        try await check(arm, .error(["Refused": "supervisor_token_mismatch"]))
+        for index in 4...7 {
+            var absent = requests[index]
+            absent.removeValue(forKey: "owner")
+            absent.removeValue(forKey: "session")
+            try await check(absent, .error(["Refused": "supervisor_token_required"]))
+        }
+        XCTAssertEqual(guest.state, .configured)
+        // Ordinary start never runs a protected guest; resume after arm does.
+        try await check(requests[4], .error(["Refused": "deadline_required"]))
+        try await check(requests[6], .ack)
+        XCTAssertEqual(guest.state, .running)
+        var observe = requests[8]
+        observe.removeValue(forKey: "session")
+        try await check(observe, .observed(.init(state: "running", generation: generation.uuidString.lowercased())))
+    }
+
+    /// A refused protected attach changes nothing: control stays detached,
+    /// the published ticket stays valid and no session is issued. The
+    /// supervisor's attach then succeeds with the same ticket.
+    @MainActor func testRefusedProtectedAttachKeepsControlTicketAndSession() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (service, guest, requests) = try protectedHelper(directory: root)
+        _ = try await service.handle(json(requests[0]))
+        let configured = try await service.handle(json(requests[2]))
+        XCTAssertEqual(try replyMessage(configured)["kind"] as? String, "ack")
+        guest.state = .running
+        XCTAssertTrue(service.watchParent(getpid()))
+        await service.parentDied(getpid())
+        await service.fifoTask?.value
+        XCTAssertEqual(service.control, .detached)
+        let record = root.appendingPathComponent("attach.json")
+        let ticket = try Rendezvous.read(path: record.path).ticket
+        let configure = try XCTUnwrap(requests[2]["message"] as? [String: Any])
+        let run = try XCTUnwrap((configure["body"] as? [String: Any])?["run"] as? [String: Any])
+        let valid = try attachFrame(run: run, ticket: ticket, id: 60)
+        let owner = try XCTUnwrap(requests[1]["owner"])
+        for (token, code) in [(nil, "supervisor_token_required"),
+                              ([UUID().uuidString, UUID().uuidString] as Any?, "supervisor_token_mismatch")] {
+            var refused = valid
+            refused["owner"] = token
+            let reply = try replyMessage(await service.handle(json(refused), over: .fifo))
+            XCTAssertEqual(try json(reply), try json(["kind": "error", "body": ["Refused": code]]))
+            XCTAssertEqual(service.control, .detached)
+            XCTAssertNil(service.session)
+            XCTAssertEqual(try Rendezvous.read(path: record.path).ticket, ticket)
+            XCTAssertEqual(guest.state, .running)
+        }
+        var accepted = valid
+        accepted["owner"] = owner
+        let attached = try replyMessage(await service.handle(json(accepted), over: .fifo))
+        XCTAssertEqual(attached["kind"] as? String, "attached")
+        let session = try XCTUnwrap((attached["body"] as? [String: Any])?["session"] as? String)
+        XCTAssertNotEqual(try Rendezvous.read(path: record.path).ticket, ticket)
+        // The supervisor confirms the session with a version 2 hello.
+        let hello = try json(["id": 61, "session": session, "message": ["kind": "hello", "body": ["versions": [2, 1]]]])
+        let confirmed = try await service.handle(hello, over: .fifo)
+        XCTAssertEqual(try json(replyMessage(confirmed)), try json(["kind": "hello", "body": ["version": 2]]))
+        XCTAssertEqual(service.control, .attached(try XCTUnwrap(UUID(uuidString: session))))
+
+        // While attached, a same-parent attach without the token cannot
+        // revoke the supervisor's session.
+        let current = try Rendezvous.read(path: record.path).ticket
+        let stolen = try await service.handle(json(attachFrame(run: run, ticket: current, id: 62)), over: .fifo)
+        XCTAssertEqual(try json(replyMessage(stolen)),
+                       try json(["kind": "error", "body": ["Refused": "supervisor_token_required"]]))
+        XCTAssertEqual(service.control, .attached(try XCTUnwrap(UUID(uuidString: session))))
+        XCTAssertEqual(try Rendezvous.read(path: record.path).ticket, current)
     }
 }
