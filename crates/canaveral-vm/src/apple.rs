@@ -26,11 +26,19 @@ pub trait Channel: Send {
     fn broken(&self) -> bool {
         false
     }
+    /// Whether this channel still holds evidence that it controls the helper:
+    /// no other controller has attached since it took control. The driver
+    /// terminates the helper only through a channel that does, and never
+    /// after the helper refused the channel as not owned, so a revoked
+    /// controller never touches a helper another controller owns.
+    fn holds_control(&mut self) -> bool {
+        true
+    }
     /// True when the identified helper has exited. This says nothing about
     /// the Virtualization service or the guest.
     fn reaped(&mut self) -> io::Result<bool>;
     /// Request termination of the identified helper and check for exit within
-    /// the supplied budget.
+    /// the supplied budget. The driver calls it only while `holds_control`.
     fn terminate(&mut self, limit: Duration) -> io::Result<bool>;
 }
 
@@ -494,10 +502,22 @@ impl<B: Backend> AppleDriver<B> {
                         generation,
                         outcome: StopOutcome::Stopped,
                     }) if generation == reference.generation => Ok(StopOutcome::Stopped),
-                    _ if session
-                        .channel
-                        .terminate(STOP_BOUND - RPC_BOUND)
-                        .map_err(|_| unknown())? =>
+                    // The helper refused this session: another controller
+                    // attached, or the helper detached. This driver no longer
+                    // controls the run, so it leaves the helper alone and
+                    // records nothing.
+                    Err(error @ DriverError::Refused(ErrorCode::InstanceNotOwned)) => {
+                        sessions.remove(&reference.generation);
+                        return Err(error);
+                    }
+                    // Any other failure may fall back to terminating the
+                    // helper, but only while this channel still holds
+                    // evidence of control.
+                    _ if session.channel.holds_control()
+                        && session
+                            .channel
+                            .terminate(STOP_BOUND - RPC_BOUND)
+                            .map_err(|_| unknown())? =>
                     {
                         self.helper_exit()
                     }

@@ -6,12 +6,14 @@ fn main() {
             println!("native_launch_failure_permits_retry_and_destroy: test");
             println!("native_reaped_unrequested_helper_never_ran: test");
             println!("native_accepted_attach_revokes_the_previous_channel: test");
+            println!("native_revoked_channel_never_signals_the_helper: test");
         }
         Some(arg) if arg.parse::<u32>().is_ok() => native::child(),
         _ => {
             native::launch_failure();
             native::reaped_unrequested_helper();
             native::revocation();
+            native::revoked_channel();
             native::run();
         }
     }
@@ -52,6 +54,8 @@ mod native {
         LoseAttachAck,
         /// Answer the first observation only after the driver gave up.
         SlowObserve,
+        /// Answer the first observation with another request's ID.
+        WrongReplyId,
         /// No fault: the test attaches several controllers in turn.
         Revocation,
     }
@@ -62,15 +66,21 @@ mod native {
                 Self::Garble => "scenario-garble",
                 Self::LoseAttachAck => "scenario-lose-attach-ack",
                 Self::SlowObserve => "scenario-slow-observe",
+                Self::WrongReplyId => "scenario-wrong-reply-id",
                 Self::Revocation => "scenario-revocation",
             }
         }
 
         fn current() -> Self {
-            [Self::LoseAttachAck, Self::SlowObserve, Self::Revocation]
-                .into_iter()
-                .find(|scenario| Path::new(scenario.file()).exists())
-                .unwrap_or(Self::Garble)
+            [
+                Self::LoseAttachAck,
+                Self::SlowObserve,
+                Self::WrongReplyId,
+                Self::Revocation,
+            ]
+            .into_iter()
+            .find(|scenario| Path::new(scenario.file()).exists())
+            .unwrap_or(Self::Garble)
         }
     }
 
@@ -350,6 +360,89 @@ mod native {
         first_backend.release(&run);
     }
 
+    /// A controller whose session another attach revoked no longer owns the
+    /// run. Its stop, pause and destroy are refused as not owned, and it
+    /// never signals the helper: the other controller keeps control. A stop
+    /// whose refusal is lost times out, and with the ticket rotated the
+    /// driver has no evidence of control, so it reports an unknown outcome
+    /// and still leaves the helper alone. Only a later attach with the
+    /// current ticket makes it the controller again.
+    pub fn revoked_channel() {
+        let root = private_root();
+        let executable = std::env::current_exe().unwrap();
+        let boot = Uuid::new_v4();
+        let launcher = NativeBackend::new(executable.clone())
+            .unwrap()
+            .with_test_boot_session(boot)
+            .with_reconnect_grace(BOUND)
+            .unwrap();
+        let backend = NativeBackend::new(executable)
+            .unwrap()
+            .with_test_boot_session(boot);
+        let installation = Uuid::new_v4();
+        let (run, directory, mut original) =
+            detached_helper(&launcher, root.path(), installation, Scenario::Revocation);
+        let _fixture = OwnedFixture(&launcher, &run);
+        let path = directory.as_path();
+        let driver =
+            AppleDriver::new(root.path().to_owned(), installation, backend.clone()).unwrap();
+        let not_owned = DriverError::Refused(ErrorCode::InstanceNotOwned);
+        let observe = Request::Observe { run: run.clone() };
+        let run_file = || fs::read(path.join("run.json")).unwrap();
+        let recorded = run_file();
+        // The driver attaches, then a writer with the current ticket revokes it.
+        let revoke = || {
+            assert_eq!(
+                driver.observe(&run.instance).unwrap().state,
+                VmState::Paused
+            );
+            let raw = raw_attach(path, &run);
+            assert_eq!(
+                raw_exchange(path, Some(raw), Request::Hello { versions: vec![1] }),
+                Reply::Hello { version: 1 }
+            );
+            raw
+        };
+        let mut untouched = |raw: Uuid| {
+            assert!(!original.reaped().unwrap(), "the helper was signalled");
+            assert!(matches!(
+                raw_exchange(path, Some(raw), observe.clone()),
+                Reply::Observed(_)
+            ));
+            assert_eq!(run_file(), recorded);
+            assert!(path.is_dir());
+        };
+
+        let raw = revoke();
+        assert_eq!(driver.force_stop(&run), Err(not_owned));
+        untouched(raw);
+        let raw = revoke();
+        assert_eq!(driver.pause(&run), Err(not_owned));
+        untouched(raw);
+        let raw = revoke();
+        assert_eq!(driver.destroy(&run.instance), Err(not_owned));
+        untouched(raw);
+        let raw = revoke();
+        fs::write(path.join("mute-stale"), []).unwrap();
+        assert_eq!(
+            driver.force_stop(&run),
+            Err(DriverError::OutcomeUnknown(
+                ErrorCode::CannotVerifyWorkloadStop
+            ))
+        );
+        fs::remove_file(path.join("mute-stale")).unwrap();
+        untouched(raw);
+
+        // Attaching with the current ticket makes the driver the controller.
+        assert_eq!(driver.force_stop(&run).unwrap(), StopOutcome::Stopped);
+        let ceiling = Instant::now() + BOUND;
+        while !original.reaped().unwrap() {
+            assert!(Instant::now() < ceiling, "fake child did not exit");
+            thread::yield_now();
+        }
+        backend.release(&run);
+    }
+
     pub fn run() {
         let root = private_root();
         let executable = std::env::current_exe().unwrap();
@@ -389,6 +482,7 @@ mod native {
             (Scenario::Garble, false),
             (Scenario::LoseAttachAck, false),
             (Scenario::SlowObserve, false),
+            (Scenario::WrongReplyId, false),
             (Scenario::Garble, true),
         ] {
             let run = RunRef {
@@ -662,7 +756,12 @@ mod native {
                     }
                 }
                 // Only the latest attachment's session controls the helper.
+                // With `mute-stale`, the refusal is lost, as when another
+                // controller's exchange consumed it.
                 _ if state.session.is_none() || request.session != state.session => {
+                    if Path::new("mute-stale").exists() {
+                        continue;
+                    }
                     Reply::Error(DriverError::Refused(ErrorCode::InstanceNotOwned))
                 }
                 Request::Hello { .. } => {
@@ -681,6 +780,17 @@ mod native {
                     }
                     if observes == 1 && scenario == Scenario::SlowObserve {
                         thread::sleep(LATE);
+                    }
+                    if observes == 1 && scenario == Scenario::WrongReplyId {
+                        respond_fifo(
+                            &mut output,
+                            request.id ^ 1,
+                            Reply::Observed(canaveral_vm::Observation::new(
+                                VmState::Paused,
+                                Some(run.generation),
+                            )),
+                        );
+                        continue;
                     }
                     Reply::Observed(canaveral_vm::Observation::new(
                         VmState::Paused,

@@ -23,6 +23,8 @@ enum Fault {
     IgnoreStop,
     StaleGeneration,
     Garble,
+    /// Another controller attached: every request but hello is refused.
+    Revoked,
 }
 
 struct Guest {
@@ -36,6 +38,10 @@ struct Guest {
     started: bool,
     epoch: Option<u64>,
     configure_gate: Option<ConfigureGate>,
+    /// The channel lost its evidence of control, as when a later attach
+    /// rotated the ticket while this channel's reply was lost.
+    lost_control: bool,
+    terminations: usize,
 }
 
 struct ConfigureGate {
@@ -54,6 +60,9 @@ impl Channel for FakeChannel {
         let guest = &mut *self.0.lock().unwrap();
         let reply = match frame.message {
             Request::Hello { versions } if versions.contains(&1) => Reply::Hello { version: 1 },
+            _ if guest.fault == Some(Fault::Revoked) => {
+                Reply::Error(DriverError::Refused(ErrorCode::InstanceNotOwned))
+            }
             Request::Configure {
                 run, supervised, ..
             } if run == guest.run => {
@@ -141,8 +150,13 @@ impl Channel for FakeChannel {
         Ok(guest.exited && guest.stop_cut != Some(StopCut::ObscureExit))
     }
 
+    fn holds_control(&mut self) -> bool {
+        !self.0.lock().unwrap().lost_control
+    }
+
     fn terminate(&mut self, _: Duration) -> io::Result<bool> {
         let mut guest = self.0.lock().unwrap();
+        guest.terminations += 1;
         if guest.stop_cut == Some(StopCut::ObscureExit) {
             return Ok(false);
         }
@@ -198,6 +212,8 @@ impl Backend for FakeBackend {
             started: false,
             epoch: None,
             configure_gate: self.configure_gate.lock().unwrap().take(),
+            lost_control: false,
+            terminations: 0,
         };
         let channel = FakeChannel(Arc::new(Mutex::new(guest)));
         self.live
@@ -438,6 +454,58 @@ fn faults_cannot_confirm_a_running_or_stale_guest_stopped() {
             assert!(!fixture.process_has_exited(&run));
         }
     }
+}
+
+/// A controller whose session was revoked no longer owns the run. Stop,
+/// pause, observe and destroy are refused as not owned without signalling
+/// the helper or recording anything. A stop that fails for another reason
+/// terminates the helper only while the channel still holds evidence of
+/// control; without it the outcome is unknown and the helper is untouched.
+#[test]
+fn a_channel_without_control_never_signals_the_helper() {
+    let fixture = TestFixture::new();
+    let id = Uuid::new_v4();
+    let driver = fixture.reopen();
+    let instance = driver.prepare(id, &fixture.spec(id)).unwrap().instance;
+    let run = driver.start(&instance).unwrap();
+    let run_file = fixture.root.path().join(id.to_string()).join("run.json");
+    let recorded = fs::read(&run_file).unwrap();
+    let not_owned = DriverError::Refused(ErrorCode::InstanceNotOwned);
+    let terminations = || fixture.channel(&run).0.lock().unwrap().terminations;
+
+    fixture.channel(&run).0.lock().unwrap().fault = Some(Fault::Revoked);
+    assert_eq!(driver.force_stop(&run), Err(not_owned));
+    assert_eq!(driver.pause(&run), Err(not_owned));
+    assert_eq!(driver.resume(&run), Err(not_owned));
+    assert_eq!(driver.observe(&instance), Err(not_owned));
+    assert_eq!(driver.destroy(&instance), Err(not_owned));
+    assert_eq!(terminations(), 0);
+    assert!(!fixture.process_has_exited(&run));
+    assert_eq!(fs::read(&run_file).unwrap(), recorded);
+    assert!(fixture.root.path().join(id.to_string()).is_dir());
+
+    // A stop that times out after another controller attached.
+    {
+        let channel = fixture.channel(&run);
+        let mut guest = channel.0.lock().unwrap();
+        guest.fault = Some(Fault::IgnoreStop);
+        guest.lost_control = true;
+    }
+    assert_eq!(
+        driver.force_stop(&run),
+        Err(DriverError::OutcomeUnknown(
+            ErrorCode::CannotVerifyWorkloadStop
+        ))
+    );
+    assert_eq!(terminations(), 0);
+    assert!(!fixture.process_has_exited(&run));
+    assert_eq!(fs::read(&run_file).unwrap(), recorded);
+
+    // The same timeout with evidence of control may terminate the helper.
+    fixture.channel(&run).0.lock().unwrap().lost_control = false;
+    assert_eq!(driver.force_stop(&run), Ok(StopOutcome::ExitedUnverified));
+    assert_eq!(terminations(), 1);
+    assert!(fixture.process_has_exited(&run));
 }
 
 #[test]

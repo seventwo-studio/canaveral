@@ -23,10 +23,44 @@ const FIFO_NAMES: [&str; 2] = ["attach.in", "attach.out"];
 /// helper's session check enforces the same across processes.
 static CONTROLLERS: LazyLock<Mutex<HashMap<Uuid, Arc<AtomicBool>>>> = LazyLock::new(Mutex::default);
 
+/// The rendezvous ticket a channel saw right after it took control. Every
+/// accepted attach rotates the ticket in `attach.json` before acknowledging,
+/// so while the record still carries this ticket no other controller has
+/// attached since. Without a readable record there is no evidence.
+#[derive(Clone)]
+struct ControlEvidence {
+    directory: PathBuf,
+    generation: Uuid,
+    ticket: Option<Uuid>,
+}
+
+impl ControlEvidence {
+    fn ticket(directory: &Path, generation: Uuid) -> Option<Uuid> {
+        load::<Rendezvous>(&directory.join("attach.json"))
+            .ok()
+            .flatten()
+            .filter(|current| current.generation == generation)
+            .map(|current| current.ticket)
+    }
+
+    fn current(directory: &Path, generation: Uuid) -> Self {
+        Self {
+            directory: directory.to_owned(),
+            generation,
+            ticket: Self::ticket(directory, generation),
+        }
+    }
+
+    fn holds(&self) -> bool {
+        self.ticket.is_some() && Self::ticket(&self.directory, self.generation) == self.ticket
+    }
+}
+
 #[derive(Clone)]
 struct ProcessChannel {
     child: Arc<Mutex<Child>>,
     sender: mpsc::SyncSender<Work>,
+    control: ControlEvidence,
 }
 
 impl Channel for ProcessChannel {
@@ -36,6 +70,12 @@ impl Channel for ProcessChannel {
             .try_send((frame, send))
             .map_err(io::Error::other)?;
         receive.recv_timeout(limit).map_err(io::Error::other)?
+    }
+
+    /// The launching parent loses control once any attach over the FIFOs
+    /// succeeded, which it can only see as a rotated ticket.
+    fn holds_control(&mut self) -> bool {
+        self.control.holds()
     }
 
     fn reaped(&mut self) -> io::Result<bool> {
@@ -187,12 +227,20 @@ impl Backend for NativeBackend {
                 fifos.push(FifoIdentity::of(&file.metadata().map_err(|_| unknown())?));
             }
         }
+        // The launching parent controls the helper until an attach over the
+        // FIFOs rotates this ticket.
+        let ticket = Uuid::new_v4();
+        let control = ControlEvidence {
+            directory: directory.to_owned(),
+            generation: run.generation,
+            ticket: Some(ticket),
+        };
         save(
             &directory.join("attach.json"),
             &Rendezvous {
                 generation: run.generation,
                 boot: self.boot_session()?,
-                ticket: Uuid::new_v4(),
+                ticket,
                 grace_nanos: self.grace.as_nanos() as u64,
                 fifos,
             },
@@ -259,6 +307,7 @@ impl Backend for NativeBackend {
         let channel = ProcessChannel {
             child: Arc::new(Mutex::new(child)),
             sender,
+            control,
         };
         self.live
             .lock()
@@ -470,6 +519,7 @@ struct SharedFifo {
     wire: Arc<Mutex<FifoChannel>>,
     helper: HelperIdentity,
     broken: Arc<AtomicBool>,
+    control: ControlEvidence,
 }
 
 impl Channel for SharedFifo {
@@ -498,6 +548,13 @@ impl Channel for SharedFifo {
 
     fn broken(&self) -> bool {
         self.broken.load(Ordering::Acquire)
+    }
+
+    /// A broken channel may still hold control: a timeout, an unmatched
+    /// reply or an invalid FIFO does not revoke the session. A later attach
+    /// does, and it rotated the ticket.
+    fn holds_control(&mut self) -> bool {
+        self.control.holds()
     }
 
     fn reaped(&mut self) -> io::Result<bool> {
@@ -782,10 +839,15 @@ impl NativeBackend {
                 ..
             }) if reply_id == id => {
                 channel.session = Some(session);
+                // The helper published the next ticket before acknowledging.
+                // If another attach landed before this read, this session is
+                // already revoked and the hello that opens it is refused.
+                let control = ControlEvidence::current(directory, run.generation);
                 let shared = SharedFifo {
                     wire: Arc::new(Mutex::new(channel)),
                     helper,
                     broken: broken.clone(),
+                    control,
                 };
                 if let Some(previous) = CONTROLLERS
                     .lock()
