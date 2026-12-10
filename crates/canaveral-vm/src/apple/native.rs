@@ -18,8 +18,10 @@ const FIFO_NAMES: [&str; 2] = ["attach.in", "attach.out"];
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const KEEPALIVE_BOUND: Duration = Duration::from_millis(500);
 /// How long an unconfigured helper may take to exit on its own, and then to
-/// be reaped after it is killed.
+/// be reaped after it is killed. A new launch also waits this long for the
+/// previous helper of its instance to be gone.
 const END_BOUND: Duration = Duration::from_secs(1);
+const REAP_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Serialize the FIFO byte streams within this process. Mark the previous
 /// channel superseded only after the helper acknowledges an attach.
@@ -46,8 +48,27 @@ enum Wire {
 }
 
 enum Process {
-    Child(Mutex<Child>),
+    /// A helper this process launched for the instance in `directory`. The
+    /// handle is kept until the child is reaped, so its PID cannot be reused
+    /// while this process may still signal it.
+    Child {
+        child: Mutex<Child>,
+        directory: PathBuf,
+    },
     Watched(HelperIdentity),
+}
+
+impl Process {
+    /// True once an owned child has been reaped (or can no longer be waited
+    /// for). A watched helper is never reaped by this process.
+    fn reaped(&self) -> bool {
+        match self {
+            Process::Child { child, .. } => child
+                .lock()
+                .map_or(true, |mut child| !matches!(child.try_wait(), Ok(None))),
+            Process::Watched(_) => false,
+        }
+    }
 }
 
 struct ControlChannel {
@@ -162,9 +183,7 @@ impl ControlChannel {
 
 impl Drop for ControlChannel {
     fn drop(&mut self) {
-        if matches!(&*self.process, Process::Child(_)) {
-            reap_in_background(self.process.clone());
-        }
+        reap_in_background(self.process.clone());
     }
 }
 
@@ -181,7 +200,7 @@ impl Channel for Arc<ControlChannel> {
 
     fn reaped(&mut self) -> io::Result<bool> {
         match &*self.process {
-            Process::Child(child) => Ok(child
+            Process::Child { child, .. } => Ok(child
                 .lock()
                 .map_err(|_| io::ErrorKind::Other)?
                 .try_wait()?
@@ -211,6 +230,8 @@ pub struct NativeBackend {
     attached: Arc<Mutex<HashMap<Uuid, Arc<ControlChannel>>>>,
     #[cfg(feature = "testing")]
     test_boot_session: Option<Uuid>,
+    #[cfg(feature = "testing")]
+    test_signal_fails: bool,
 }
 
 impl NativeBackend {
@@ -224,6 +245,8 @@ impl NativeBackend {
             attached: Arc::default(),
             #[cfg(feature = "testing")]
             test_boot_session: None,
+            #[cfg(feature = "testing")]
+            test_signal_fails: false,
         })
     }
 
@@ -231,6 +254,76 @@ impl NativeBackend {
     pub fn with_test_boot_session(mut self, boot: Uuid) -> Self {
         self.test_boot_session = Some(boot);
         self
+    }
+
+    /// Behave as if signalling an unconfigured helper failed, so it outlives
+    /// the foreground cleanup and is left to the background reaper.
+    #[cfg(feature = "testing")]
+    pub fn with_test_signal_failure(mut self) -> Self {
+        self.test_signal_fails = true;
+        self
+    }
+
+    fn signals(&self) -> bool {
+        #[cfg(feature = "testing")]
+        if self.test_signal_fails {
+            return false;
+        }
+        true
+    }
+
+    /// Whether a helper launched for an earlier generation of the instance in
+    /// `directory` may still run: a child of this process that is not yet
+    /// reaped, or the recorded helper identity of the last launch.
+    fn previous_helper_alive(&self, directory: &Path) -> io::Result<bool> {
+        let owned = |process: &Process| {
+            matches!(process, Process::Child { directory: owner, .. } if owner == directory)
+                && !process.reaped()
+        };
+        // Take the locks one at a time: dropping a channel under the `live`
+        // lock registers its child with the reaper.
+        let pending = REAPER
+            .lock()
+            .map_err(|_| io::ErrorKind::Other)?
+            .children
+            .values()
+            .any(|process| owned(process));
+        let live = || -> io::Result<bool> {
+            Ok(self
+                .live
+                .lock()
+                .map_err(|_| io::ErrorKind::Other)?
+                .values()
+                .any(|channel| owned(&channel.process)))
+        };
+        if pending || live()? {
+            return Ok(true);
+        }
+        let (generation, helper) =
+            match load::<(Uuid, HelperIdentity)>(&directory.join("helper-process.json")) {
+                Ok(None) => return Ok(false),
+                Ok(Some(recorded)) => recorded,
+                Err(_) => return Err(io::ErrorKind::InvalidData.into()),
+            };
+        // The same launch wrote the rendezvous: a helper from an earlier host
+        // boot is gone.
+        if load_rendezvous(directory)
+            .ok()
+            .flatten()
+            .is_some_and(|record| {
+                record.generation == generation
+                    && self.boot_session().is_ok_and(|boot| record.boot != boot)
+            })
+        {
+            return Ok(false);
+        }
+        match helper_identity(helper.pid) {
+            Ok(current) => Ok(current == Some(helper)),
+            // Only another user's process refuses this query. The helper runs
+            // as this user, so the PID now names a different process.
+            Err(error) if error.raw_os_error() == Some(libc::EPERM) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     fn boot_session(&self) -> Result<Uuid> {
@@ -333,8 +426,12 @@ impl Backend for NativeBackend {
         let gate =
             rendezvous().map_err(|_| DriverError::Failed(ErrorCode::CannotLaunchWatchdog))?;
         let mut command = Command::new(&self.helper);
+        // The generation is the helper's immutable launch binding: it accepts
+        // only a rendezvous for this generation and publishes stop proof only
+        // for it, whatever a later launch writes to the shared names.
         command
             .arg(std::process::id().to_string())
+            .arg(run.generation.to_string())
             .current_dir(directory)
             .env_clear()
             .stdin(Stdio::piped())
@@ -383,15 +480,25 @@ impl Backend for NativeBackend {
             }
             Ok(Wire::Stdio { input, output })
         });
+        let process = |child| Process::Child {
+            child: Mutex::new(child),
+            directory: directory.to_owned(),
+        };
         let wire = match wire {
             Ok(wire) => wire,
-            Err(error) => return Err(abandon(child, error)),
+            // No request reached the helper, so it holds no guest. A helper
+            // that cannot be reaped leaves the launch uncertain.
+            Err(error) => {
+                drop(child.stdin.take());
+                drop(child.stdout.take());
+                return Err(if end_child(Arc::new(process(child)), self.signals()) {
+                    DriverError::Failed(ErrorCode::CannotLaunchWatchdog)
+                } else {
+                    error
+                });
+            }
         };
-        let channel = Arc::new(ControlChannel::new(
-            wire,
-            gate,
-            Process::Child(Mutex::new(child)),
-        ));
+        let channel = Arc::new(ControlChannel::new(wire, gate, process(child)));
         {
             let mut current = channel.gate.lock().map_err(|_| unknown())?;
             name_controller(&mut current, &channel);
@@ -399,7 +506,7 @@ impl Backend for NativeBackend {
         if ControlChannel::keepalive(&channel).is_err() {
             // No request has reached the helper yet.
             channel.close();
-            return Err(if end_child(channel.process.clone()) {
+            return Err(if end_child(channel.process.clone(), self.signals()) {
                 DriverError::Failed(ErrorCode::CannotLaunchWatchdog)
             } else {
                 unknown()
@@ -477,13 +584,42 @@ impl Backend for NativeBackend {
             .and_then(|mut live| live.remove(&run.generation))
         {
             channel.close();
-            end_child(channel.process.clone());
+            end_child(channel.process.clone(), self.signals());
         }
     }
 
+    /// Called under the instance lock before a new generation's intent is
+    /// persisted. Every launch rewrites the shared rendezvous names, so wait
+    /// briefly for the previous helper to be gone and otherwise refuse.
+    fn admit_launch(&self, directory: &Path) -> Result<()> {
+        let deadline = Instant::now() + END_BOUND;
+        loop {
+            match self.previous_helper_alive(directory) {
+                Ok(false) => return Ok(()),
+                Ok(true) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Ok(true) => {
+                    return Err(DriverError::Refused(
+                        ErrorCode::InstanceStillHasALiveProcess,
+                    ))
+                }
+                Err(_) => return Err(DriverError::Refused(ErrorCode::CannotVerifyProcessIdentity)),
+            }
+        }
+    }
+
+    /// Framework stop proof counts only for the generation it names and only
+    /// when it names the helper process recorded for that generation.
     fn stopped_proof(&self, run: &RunRef, directory: &Path) -> Result<bool> {
-        if load::<Uuid>(&directory.join("framework-stopped.json"))? == Some(run.generation) {
-            return Ok(true);
+        let proof = load::<serde_json::Value>(&directory.join("framework-stopped.json"))?
+            .and_then(|value| serde_json::from_value::<StopProof>(value).ok());
+        if let Some(proof) = proof.filter(|proof| proof.generation == run.generation) {
+            if load::<(Uuid, HelperIdentity)>(&directory.join("helper-process.json"))?.is_some_and(
+                |(generation, helper)| {
+                    generation == run.generation && helper.pid == proof.helper_pid
+                },
+            ) {
+                return Ok(true);
+            }
         }
         let Some(record) = load_rendezvous(directory)? else {
             return Ok(false);
@@ -492,28 +628,63 @@ impl Backend for NativeBackend {
     }
 }
 
+/// Helpers this process gave up controlling before they were reaped. One
+/// thread polls all of them, each registered once by PID, and keeps every
+/// `Child` until it is reaped. A helper that refuses to die stays registered
+/// and blocks a new launch of its instance (`admit_launch`).
+#[derive(Default)]
+struct Reaper {
+    children: HashMap<u32, Arc<Process>>,
+    polling: bool,
+}
+
+static REAPER: LazyLock<Mutex<Reaper>> = LazyLock::new(Mutex::default);
+
 fn reap_in_background(process: Arc<Process>) {
-    let _ = thread::Builder::new().spawn(move || {
-        if let Process::Child(child) = &*process {
-            // Poll without holding the child lock while it is still running.
-            loop {
-                let running = child
-                    .lock()
-                    .is_ok_and(|mut child| matches!(child.try_wait(), Ok(None)));
-                if !running {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
+    let Process::Child { child, .. } = &*process else {
+        return;
+    };
+    let Ok(pid) = child.lock().map(|child| child.id()) else {
+        return;
+    };
+    if process.reaped() {
+        return;
+    }
+    let Ok(mut reaper) = REAPER.lock() else {
+        return;
+    };
+    // An unreaped child keeps its PID, so the key cannot name another child.
+    reaper.children.entry(pid).or_insert(process);
+    if !reaper.polling {
+        // A failed spawn keeps the handles; the next registration retries.
+        reaper.polling = thread::Builder::new()
+            .name("canaveral-helper-reaper".into())
+            .spawn(poll_reaper)
+            .is_ok();
+    }
+}
+
+fn poll_reaper() {
+    loop {
+        thread::sleep(REAP_INTERVAL);
+        let Ok(mut reaper) = REAPER.lock() else {
+            return;
+        };
+        reaper.children.retain(|_, process| !process.reaped());
+        if reaper.children.is_empty() {
+            reaper.polling = false;
+            return;
         }
-    });
+    }
 }
 
 /// End a launched helper whose input is already closed and which holds no
-/// guest: wait briefly for it to exit on its own, then kill it. True once it
-/// is reaped; otherwise it is reaped in the background.
-fn end_child(process: Arc<Process>) -> bool {
-    let Process::Child(child) = &*process else {
+/// guest: wait briefly for it to exit on its own, then kill it. The signal
+/// targets the owned `Child` under the same lock as `try_wait`, so it cannot
+/// reach a reused PID. True once it is reaped; otherwise the shared reaper
+/// keeps it.
+fn end_child(process: Arc<Process>, signal: bool) -> bool {
+    let Process::Child { child, .. } = &*process else {
         return false;
     };
     let reaped_by = |deadline: Instant| loop {
@@ -531,8 +702,10 @@ fn end_child(process: Arc<Process>) -> bool {
     if reaped_by(Instant::now() + END_BOUND) {
         return true;
     }
-    if let Ok(mut child) = child.lock() {
-        let _ = child.kill();
+    if signal {
+        if let Ok(mut child) = child.lock() {
+            let _ = child.kill();
+        }
     }
     if reaped_by(Instant::now() + END_BOUND) {
         return true;
@@ -541,16 +714,12 @@ fn end_child(process: Arc<Process>) -> bool {
     false
 }
 
-/// No request reached the helper, so it holds no guest. Close its input and
-/// end it. A helper that cannot be reaped leaves the launch uncertain.
-fn abandon(mut child: Child, uncertain: DriverError) -> DriverError {
-    drop(child.stdin.take());
-    drop(child.stdout.take());
-    if end_child(Arc::new(Process::Child(Mutex::new(child)))) {
-        DriverError::Failed(ErrorCode::CannotLaunchWatchdog)
-    } else {
-        uncertain
-    }
+/// Written by the helper launched for `generation` once the framework
+/// confirms its guest stopped or no guest was created.
+#[derive(Deserialize)]
+struct StopProof {
+    generation: Uuid,
+    helper_pid: u32,
 }
 
 #[derive(Deserialize, Serialize)]

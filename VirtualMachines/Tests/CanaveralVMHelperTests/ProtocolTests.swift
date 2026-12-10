@@ -338,6 +338,34 @@ final class ProtocolTests: XCTestCase {
         XCTAssertNotNil(service.supervisor)
     }
 
+    /// A helper launched for one generation that wakes after a later launch
+    /// replaced `attach.json` refuses that rendezvous, so it can never publish
+    /// stop proof naming the later generation. Its own proof names its
+    /// launch generation and its own process.
+    @MainActor func testHelperIsBoundToItsLaunchGeneration() async throws {
+        let fifos = try FIFOFixture()
+        defer { fifos.remove() }
+        let record = fifos.root.appendingPathComponent("attach.json")
+        let (launched, later) = (UUID(), UUID())
+        for generation in [launched, later] {
+            try JSONEncoder().encode(Rendezvous(generation: generation, ticket: UUID(), boot: UUID(),
+                                                fifos: fifos.identities)).write(to: record)
+            XCTAssertEqual(chmod(record.path, 0o600), 0)
+        }
+        XCTAssertThrowsError(try Rendezvous.read(path: record.path, launchedFor: launched))
+        XCTAssertEqual(try Rendezvous.read(path: record.path, launchedFor: later).generation, later)
+
+        let service = Service(rendezvous: Rendezvous(generation: launched, ticket: UUID(), boot: UUID(),
+                                                     fifos: []), directory: fifos.root)
+        service.fence = FenceWatch(notice: {}, hardExit: {}, automatic: false)
+        // Input ends before configuration: the helper holds no guest and exits with proof.
+        await service.stdioEnded()
+        XCTAssertTrue(service.terminal)
+        let proof = try JSONDecoder().decode(StopProof.self, from: Data(contentsOf:
+            fifos.root.appendingPathComponent("framework-stopped.json")))
+        XCTAssertEqual(proof, StopProof(generation: launched.uuidString.lowercased(), helper_pid: getpid()))
+    }
+
     /// Drives the helper's FIFO request loop: every accepted attach issues a
     /// new session, and a request on the previous one is refused.
     @MainActor func testAcceptedAttachRevokesThePreviousFIFOSessionInTheRequestLoop() async throws {

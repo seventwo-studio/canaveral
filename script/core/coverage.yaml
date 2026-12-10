@@ -3448,6 +3448,20 @@ coverage:
     checks:
       - job: core/host-supervisor
         tests: [supervision::record_roundtrip_detects_torn_older_and_corrupt_state]
+  - capabilities:
+      - feature:vm-apple-helper-generation-binding
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::relaunch_waits_until_the_previous_helper_is_gone]
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_stale_helper_cannot_prove_a_later_generation
+          - CanaveralVMHelperTests::ProtocolTests.testHelperIsBoundToItsLaunchGeneration
+  - capabilities:
+      - feature:vm-apple-shared-helper-reaper
+    checks:
+      - job: core/apple-helper
+        tests: [apple_native::native_failed_cleanups_share_one_reaper]
 
 unhosted:
   - capability: vm-native-kvm-boot

@@ -43,6 +43,23 @@ struct Rendezvous: Codable, Sendable {
         else { throw POSIXError(.EACCES) }
         return try JSONDecoder().decode(Self.self, from: file.readToEnd() ?? Data())
     }
+
+    /// Read the rendezvous for the generation this helper was launched for.
+    /// The generation comes from the helper's own arguments, which no later
+    /// launch can change, so a helper that wakes after another launch
+    /// replaced `attach.json` refuses that rendezvous instead of adopting it.
+    static func read(path: String, launchedFor generation: UUID) throws -> Self {
+        let record = try read(path: path)
+        guard record.generation == generation else { throw POSIXError(.ESTALE) }
+        return record
+    }
+}
+
+/// The helper's stop proof. It names the helper's own launch generation and
+/// process, so the driver accepts it only from that generation's helper.
+struct StopProof: Codable, Equatable {
+    let generation: String
+    let helper_pid: Int32
 }
 
 /// Compare a supervisor token with the verifier configured for the run. The
@@ -297,7 +314,8 @@ enum ControlState: Equatable {
         let path = directory.appendingPathComponent("framework-stopped.json")
         let stage = directory.appendingPathComponent(".stopped-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: stage) }
-        if let bytes = try? JSONEncoder().encode(rendezvous.generation.uuidString.lowercased()) {
+        let proof = StopProof(generation: rendezvous.generation.uuidString.lowercased(), helper_pid: getpid())
+        if let bytes = try? JSONEncoder().encode(proof) {
             do {
                 try bytes.write(to: stage, options: .withoutOverwriting)
                 let descriptor = try FileHandle(forWritingTo: stage)
@@ -456,9 +474,12 @@ enum ControlState: Equatable {
 
 @main struct Helper {
     @MainActor static func main() async {
-        guard CommandLine.arguments.count == 2, let parent = Int32(CommandLine.arguments[1]), parent > 1,
+        // Arguments: the launching parent's PID and the launch generation.
+        // A rendezvous for any other generation ends the helper without proof.
+        guard CommandLine.arguments.count == 3, let parent = Int32(CommandLine.arguments[1]), parent > 1,
+              let generation = UUID(uuidString: CommandLine.arguments[2]),
               Rendezvous.privateDirectory(FileManager.default.currentDirectoryPath),
-              let rendezvous = try? Rendezvous.read(path: "attach.json")
+              let rendezvous = try? Rendezvous.read(path: "attach.json", launchedFor: generation)
         else { exit(2) }
         umask(0o077)
         signal(SIGPIPE, SIG_IGN)

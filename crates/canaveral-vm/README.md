@@ -138,7 +138,8 @@ CNV_QEMU_HELPER="$PWD/target/debug/examples/qemu-helper" \
 
 ## Apple helper protocol
 
-The initial control channel uses inherited stdin and stdout. Each direction
+The driver launches the helper with two arguments: its own PID and the run
+generation. The initial control channel uses inherited stdin and stdout. Each direction
 sends a four-byte unsigned big-endian JSON byte count followed by exactly
 that many UTF-8 bytes. The cap is 1 MiB on standard I/O. On the attach FIFOs
 a whole frame, length prefix included, is at most 512 bytes (`PIPE_BUF` on
@@ -217,8 +218,17 @@ Recovery uses a fresh attach for a broken channel. During attach it can
 skip complete late replies for other IDs. A failed stop remains uncertain.
 Only the helper can stop the guest. The driver closes its descriptors and
 reaps its own child without sending the helper a signal. The one exception
-is a child that never received configuration and so holds no guest: the
-driver closes its input, waits up to a second, then kills and reaps it.
+is a child that holds no guest because it received no configuration or
+refused or failed the configuration it received. The driver closes its
+input, waits up to a second for it to exit, then kills it and waits up to
+another second. The kill targets the owned child handle under the lock
+that also guards reaping it, so it cannot reach a reused PID.
+
+A child that is still running after that, and a child whose channel is
+dropped before it exits, passes to one background reaper shared by the
+process. Its single thread registers each child once, keeps the child's
+handle until it is reaped and ends when no children remain. A helper that
+refuses to die stays registered, and its instance cannot launch again.
 
 Configuration is the only request that creates a guest, and a refused or
 failed configuration creates none. Every exit after the launch intent is
@@ -229,7 +239,29 @@ helper for a protected run, or a configuration the helper refuses or fails.
 The driver records the proof before releasing the helper and caches no
 session, so stop and a retry both succeed without the helper. An uncertain
 configuration, such as a timeout, keeps the session for observation and
-stop and can leave uncertainty. Helper exit alone cannot
+stop and can leave uncertainty.
+
+Each helper is bound to the generation it was launched for. The generation
+comes from the helper's own arguments, which no later launch can change. The
+helper accepts only a rendezvous for that generation and otherwise exits
+without proof, so a helper that wakes after a later launch replaced
+`attach.json` cannot adopt it. Stop proof in `framework-stopped.json` names
+the helper's launch generation and its PID. The driver accepts it only for
+that generation and only when the PID is the helper recorded for it in
+`helper-process.json`. Proof from an older helper build, a bare generation,
+is not accepted.
+
+Every launch rewrites the instance's shared names: `attach.json`, both
+FIFOs and `helper-process.json`. A new generation therefore launches only
+once the instance's previous helper is gone. The earlier run's stop proof
+stands, but `start` waits up to a second and then refuses with
+`InstanceStillHasALiveProcess` while this process holds an unreaped helper
+for the instance or the recorded helper identity is still live. A recorded
+helper from an earlier host boot, or whose PID now names another user's
+process, is gone. An unreadable identity record refuses with
+`CannotVerifyProcessIdentity`.
+
+Helper exit alone cannot
 establish stopped vCPUs or a released disk writer because the framework's
 service runs outside the helper. A generation-matched framework stop or a
 recorded prior host boot establishes stopped state. Native qualification

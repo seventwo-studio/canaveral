@@ -2,6 +2,8 @@
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("--list") => {
+            println!("native_failed_cleanups_share_one_reaper: test");
+            println!("native_stale_helper_cannot_prove_a_later_generation: test");
             println!("native_recovery_and_descriptor_cleanup: test");
             println!("native_control_state_transitions: test");
             println!("native_broken_stdio_recovers_over_fifos: test");
@@ -13,6 +15,9 @@ fn main() {
         }
         Some(arg) if arg.parse::<u32>().is_ok() => native::child(),
         _ => {
+            // First, while no other test's threads are winding down.
+            native::shared_reaper();
+            native::stale_helper();
             native::launch_failure();
             native::reaped_unrequested_helper();
             native::protected_legacy_helper();
@@ -118,6 +123,23 @@ mod native {
         assert_eq!(
             call(channel, Request::Hello { versions: vec![1] }),
             Reply::Hello { version: 1 }
+        );
+    }
+
+    /// Configure the fake helper over standard I/O. Like the shipped helper,
+    /// it opens its attach FIFOs only after configuration.
+    fn configure(channel: &mut dyn Channel, run: &RunRef) {
+        assert_eq!(
+            call(
+                channel,
+                Request::Configure {
+                    run: run.clone(),
+                    spec: Box::new(serde_json::from_value(golden_spec()).unwrap()),
+                    supervised: true,
+                    supervisor_verifier: None,
+                },
+            ),
+            Reply::Ack
         );
     }
 
@@ -341,6 +363,189 @@ mod native {
         scoped.destroy(&instance).unwrap();
     }
 
+    /// Threads in this process, from the kernel's task information.
+    fn thread_count() -> i32 {
+        let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+        let size = i32::try_from(std::mem::size_of::<libc::proc_taskinfo>()).unwrap();
+        // SAFETY: proc_pidinfo writes at most size bytes into our storage.
+        let count = unsafe {
+            libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDTASKINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        assert_eq!(count, size);
+        // SAFETY: a full record was delivered above.
+        unsafe { info.assume_init() }.pti_threadnum
+    }
+
+    fn recorded_helper(directory: &Path) -> (Uuid, i32) {
+        let (generation, helper): (Uuid, Value) =
+            serde_json::from_slice(&fs::read(directory.join("helper-process.json")).unwrap())
+                .unwrap();
+        (
+            generation,
+            i32::try_from(helper["pid"].as_u64().unwrap()).unwrap(),
+        )
+    }
+
+    /// True while the process exists, including as an unreaped zombie.
+    fn exists(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks whether the process still exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    fn await_reaped(pid: i32) {
+        let ceiling = Instant::now() + Duration::from_secs(5);
+        while exists(pid) {
+            assert!(Instant::now() < ceiling, "helper {pid} was not reaped");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Foreground cleanup that cannot end a helper leaves it to one shared
+    /// reaper. Each child is registered once, however many cleanup paths
+    /// give it up: discarding it unconfigured when signalling fails, and
+    /// dropping its channel. Many such failures add at most one thread, and
+    /// that thread reaps every child once it exits and then ends.
+    pub fn shared_reaper() {
+        let root = private_root();
+        let backend = NativeBackend::new(std::env::current_exe().unwrap())
+            .unwrap()
+            .with_test_boot_session(Uuid::new_v4())
+            .with_test_signal_failure();
+        let baseline = thread_count();
+        let mut helpers = Vec::new();
+        for round in 0..12 {
+            let run = RunRef {
+                instance: InstanceHandle::issue(Uuid::new_v4(), Uuid::new_v4()),
+                generation: Uuid::new_v4(),
+            };
+            let directory = root.path().join(run.instance.id.to_string());
+            private_dir(&directory);
+            fs::write(directory.join("fd-to-check"), "-1").unwrap();
+            // The fake helper outlives its closed input.
+            fs::write(directory.join("ignore-eof"), []).unwrap();
+            let mut channel = backend.launch(&run, &directory).unwrap();
+            hello(&mut *channel);
+            helpers.push(recorded_helper(&directory).1);
+            if round < 3 {
+                // Two foreground windows, then the helper is left running.
+                backend.discard(&run);
+            } else {
+                backend.release(&run);
+            }
+            drop(channel);
+            assert!(exists(*helpers.last().unwrap()));
+        }
+        // Keepalive threads of the closed channels end within one interval.
+        thread::sleep(Duration::from_secs(6));
+        let held = thread_count();
+        assert!(
+            held <= baseline + 1,
+            "{} threads for {} unreaped helpers",
+            held - baseline,
+            helpers.len()
+        );
+        for &pid in &helpers {
+            // SAFETY: each fake helper is an unreaped child of this process,
+            // so its PID cannot have been reused.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        }
+        for &pid in &helpers {
+            await_reaped(pid);
+        }
+        let ceiling = Instant::now() + Duration::from_secs(2);
+        while thread_count() > baseline {
+            assert!(Instant::now() < ceiling, "the reaper did not end");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The stale-helper sequence. Helper A stalls before it reads its
+    /// rendezvous. The driver gives up at negotiation, records that A's
+    /// generation never ran, and here fails to signal A. A retry is refused
+    /// while A lives, and A's proof still stands. A launch that replaces the
+    /// rendezvous anyway, made here directly through the backend, cannot
+    /// lend A its generation: A refuses the later rendezvous and publishes
+    /// nothing, and proof for the later generation counts only from that
+    /// generation's own helper. Once A is gone the retry succeeds.
+    pub fn stale_helper() {
+        let root = private_root();
+        let backend = NativeBackend::new(std::env::current_exe().unwrap())
+            .unwrap()
+            .with_test_boot_session(Uuid::new_v4())
+            .with_test_signal_failure();
+        let installation = Uuid::new_v4();
+        let driver =
+            AppleDriver::new(root.path().to_owned(), installation, backend.clone()).unwrap();
+        let instance = InstanceHandle::issue(installation, Uuid::new_v4());
+        let directory = root.path().join(instance.id.to_string());
+        private_dir(&directory);
+        fs::write(
+            directory.join("owner.json"),
+            json!({"instance": instance, "spec": golden_spec()}).to_string(),
+        )
+        .unwrap();
+        fs::write(directory.join("fd-to-check"), "-1").unwrap();
+        fs::write(directory.join("stall-before-rendezvous"), []).unwrap();
+        assert_eq!(
+            driver.start_paused(&instance),
+            Err(DriverError::Failed(ErrorCode::CannotLaunchWatchdog))
+        );
+        assert!(directory.join("stalled").exists());
+        let (stale, pid) = recorded_helper(&directory);
+        assert!(exists(pid), "the stalled helper outlived its cleanup");
+        let never_ran = Observation::new(VmState::Stopped, Some(stale));
+        assert_eq!(driver.observe(&instance).unwrap(), never_ran);
+
+        assert_eq!(
+            driver.start_paused(&instance),
+            Err(DriverError::Refused(
+                ErrorCode::InstanceStillHasALiveProcess
+            ))
+        );
+        assert_eq!(driver.observe(&instance).unwrap(), never_ran);
+        assert_eq!(recorded_helper(&directory), (stale, pid));
+
+        let later = RunRef {
+            instance: instance.clone(),
+            generation: Uuid::new_v4(),
+        };
+        let mut successor = backend.launch(&later, &directory).unwrap();
+        let (_, successor_pid) = recorded_helper(&directory);
+        fs::write(directory.join("wake"), []).unwrap();
+        await_reaped(pid);
+        assert!(!directory.join("framework-stopped.json").exists());
+        assert!(!backend.stopped_proof(&later, &directory).unwrap());
+        let proof = |pid: i32| {
+            fs::write(
+                directory.join("framework-stopped.json"),
+                json!({"generation": later.generation, "helper_pid": pid}).to_string(),
+            )
+            .unwrap();
+            backend.stopped_proof(&later, &directory).unwrap()
+        };
+        assert!(!proof(pid), "proof from another generation's helper");
+        assert!(proof(successor_pid));
+        fs::remove_file(directory.join("framework-stopped.json")).unwrap();
+        backend.release(&later);
+        let ceiling = Instant::now() + BOUND;
+        while !successor.reaped().unwrap() {
+            assert!(Instant::now() < ceiling, "fake child did not exit on EOF");
+            thread::yield_now();
+        }
+        drop(successor);
+
+        let next = driver.start_paused(&instance).unwrap();
+        assert_ne!(next.generation, stale);
+        assert_eq!(driver.force_stop(&next), Ok(StopOutcome::Stopped));
+        driver.destroy(&instance).unwrap();
+    }
+
     /// Launch the fake helper, then make it lose its parent so that it
     /// accepts attachments over its FIFOs.
     fn detached_helper(
@@ -360,6 +565,7 @@ mod native {
         fs::write(directory.join(scenario.file()), []).unwrap();
         let mut original = backend.launch(&run, &directory).unwrap();
         hello(&mut *original);
+        configure(&mut *original, &run);
         assert_eq!(
             call(&mut *original, Request::Pause { run: run.clone() }),
             Reply::Ack
@@ -386,6 +592,7 @@ mod native {
         let mut original = backend.launch(&run, &path).unwrap();
         let _fixture = OwnedFixture(&backend, &run);
         hello(&mut *original);
+        configure(&mut *original, &run);
         assert!(original
             .exchange(
                 Frame {
@@ -643,6 +850,7 @@ mod native {
             let mut original = backend.launch(&run, path).unwrap();
             let _fixture = OwnedFixture(&backend, &run);
             hello(&mut *original);
+            configure(&mut *original, &run);
             assert!(rebooted.stopped_proof(&run, path).unwrap());
             assert!(path.join("helper-process.json").is_file());
             // The fake helper treats this as the loss of its parent.
@@ -1178,10 +1386,11 @@ mod native {
         result.is_ok()
     }
 
-    fn prove_stop(run: &RunRef) {
+    /// The shipped helper's proof: its launch generation and its own PID.
+    fn prove_stop(generation: Uuid) {
         fs::write(
             "framework-stopped.json",
-            serde_json::to_vec(&run.generation).unwrap(),
+            json!({"generation": generation, "helper_pid": std::process::id()}).to_string(),
         )
         .unwrap();
     }
@@ -1191,7 +1400,31 @@ mod native {
         // SAFETY: fcntl only inspects the designated descriptor number.
         assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
         let parent: u32 = std::env::args().nth(1).unwrap().parse().unwrap();
+        let generation: Uuid = std::env::args().nth(2).unwrap().parse().unwrap();
+        // The first helper launched with this marker stalls before it reads
+        // its rendezvous until the test wakes it.
+        let stalled = fs::remove_file("stall-before-rendezvous").is_ok();
+        if stalled {
+            fs::write("stalled", []).unwrap();
+            let limit = Instant::now() + Duration::from_secs(30);
+            while !Path::new("wake").exists() && Instant::now() < limit {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
         let mut record: Value = serde_json::from_slice(&fs::read("attach.json").unwrap()).unwrap();
+        let recorded: Uuid = record["generation"].as_str().unwrap().parse().unwrap();
+        // As the shipped helper does, refuse a rendezvous for any generation
+        // other than the one in its own arguments, and exit without proof.
+        if recorded != generation {
+            return;
+        }
+        if stalled {
+            // As the shipped helper does when its input ends before
+            // configuration: no guest exists, so publish stop proof.
+            while apple_protocol::read::<_, Request>(io::stdin().lock()).is_ok() {}
+            prove_stop(recorded);
+            return;
+        }
         let scenario = Scenario::current();
         let mut watched = parent;
         let ticket = record["ticket"].as_str().unwrap().parse().unwrap();
@@ -1202,23 +1435,45 @@ mod native {
         };
         assert!(matches!(hello.message, Request::Hello { .. }));
         respond(io::stdout().lock(), hello.id, Reply::Hello { version: 1 });
-        let Ok(pause) = apple_protocol::read::<_, Request>(io::stdin().lock()) else {
-            if Path::new("ignore-eof").exists() {
-                // An older helper that outlives its closed input must be
-                // killed; give up well after the driver's bound.
-                thread::sleep(Duration::from_secs(30));
+        let mut configured = false;
+        let (pause_id, run) = loop {
+            let Ok(request) = apple_protocol::read::<_, Request>(io::stdin().lock()) else {
+                if Path::new("ignore-eof").exists() {
+                    // An older helper that outlives its closed input must be
+                    // killed; give up well after the driver's bound.
+                    thread::sleep(Duration::from_secs(30));
+                }
+                return;
+            };
+            match request.message {
+                Request::Configure { run, .. } if run.generation == generation => {
+                    configured = true;
+                    respond(io::stdout().lock(), request.id, Reply::Ack);
+                }
+                Request::Stop { run } if configured && run.generation == generation => {
+                    prove_stop(generation);
+                    respond(
+                        io::stdout().lock(),
+                        request.id,
+                        Reply::Stopped {
+                            generation,
+                            outcome: StopOutcome::Stopped,
+                        },
+                    );
+                    return;
+                }
+                // The shipped helper serves its attach FIFOs only after
+                // configuration, so reattachment is only exercised then.
+                Request::Pause { run } if configured => break (request.id, run),
+                other => panic!("unexpected request over standard I/O: {other:?}"),
             }
-            return;
-        };
-        let Request::Pause { run } = pause.message else {
-            panic!("expected detach trigger");
         };
         let clock = Instant::now();
         state.detach(&mut publish);
         if Path::new("break-stdio").exists() {
             io::stdout().lock().write_all(&[0, 0, 0, 0]).unwrap();
         } else {
-            respond(io::stdout().lock(), pause.id, Reply::Ack);
+            respond(io::stdout().lock(), pause_id, Reply::Ack);
         }
         let mut input = fifo("attach.in");
         let mut output = fifo("attach.out");
@@ -1320,7 +1575,7 @@ mod native {
                     }
                     state.stop(now);
                     assert_eq!(state.control, Control::Stopped);
-                    prove_stop(&run);
+                    prove_stop(run.generation);
                     respond_fifo(
                         &mut output,
                         request.id,

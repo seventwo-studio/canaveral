@@ -53,6 +53,14 @@ pub trait Backend: Send + Sync + 'static {
     fn discard(&self, run: &RunRef) {
         self.release(run);
     }
+    /// Called under the instance lock before a new generation's launch
+    /// intent is persisted, when an earlier generation exists. A launch
+    /// reuses the instance's shared rendezvous names, so refuse it while a
+    /// helper launched for an earlier generation may still run. A refusal
+    /// changes nothing.
+    fn admit_launch(&self, _directory: &Path) -> Result<()> {
+        Ok(())
+    }
     fn probe(&self) -> Result<Probe>;
     fn now(&self) -> Result<ContinuousInstant>;
     /// Return `DriverError::Failed` only when no helper process for this
@@ -511,6 +519,8 @@ impl<B: Backend> AppleDriver<B> {
                 VmState::Stopped => {
                     sessions.remove(&run.reference.generation);
                     self.backend.release(&run.reference);
+                    // The stop proof stands; only the relaunch waits.
+                    self.backend.admit_launch(&directory)?;
                 }
                 VmState::ExitedUnverified => {
                     return Err(DriverError::Refused(

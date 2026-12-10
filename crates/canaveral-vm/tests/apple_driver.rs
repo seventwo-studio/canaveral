@@ -9,7 +9,7 @@ use canaveral_vm::{
     SupervisorToken, VmSpec, VmState,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs, io,
     path::Path,
     sync::{mpsc, Arc, Mutex},
@@ -236,6 +236,11 @@ struct FakeBackend {
     legacy_protocol: bool,
     /// Give the next launched helper this fault.
     launch_fault: Arc<Mutex<Option<Fault>>>,
+    /// Discarded helpers outlive their cleanup, as when signalling fails.
+    survive_discard: bool,
+    /// Generations whose discarded helper is still alive.
+    lingering: Arc<Mutex<HashSet<Uuid>>>,
+    admissions: Arc<Mutex<usize>>,
 }
 
 impl Backend for FakeBackend {
@@ -297,9 +302,27 @@ impl Backend for FakeBackend {
 
     /// The fake helper exits once the driver discards it unconfigured.
     fn discard(&self, run: &RunRef) {
-        if let Some(channel) = self.live.lock().unwrap().get(&run.generation) {
+        if self.survive_discard {
+            self.lingering.lock().unwrap().insert(run.generation);
+        } else if let Some(channel) = self.live.lock().unwrap().get(&run.generation) {
             channel.0.lock().unwrap().exited = true;
         }
+    }
+
+    fn admit_launch(&self, directory: &Path) -> Result<()> {
+        *self.admissions.lock().unwrap() += 1;
+        let live = self.live.lock().unwrap();
+        let lingering = self.lingering.lock().unwrap();
+        if lingering.iter().any(|generation| {
+            live.get(generation).is_some_and(|channel| {
+                directory.ends_with(channel.0.lock().unwrap().run.instance.id.to_string())
+            })
+        }) {
+            return Err(DriverError::Refused(
+                ErrorCode::InstanceStillHasALiveProcess,
+            ));
+        }
+        Ok(())
     }
 
     fn recover(&self, run: &RunRef, _: &Path, owner: Option<SupervisorToken>) -> Result<Recovery> {
@@ -971,4 +994,40 @@ fn protected_launch_refused_before_any_helper_keeps_never_launched_proof() {
     let run = recovered.start_paused(&instance).unwrap();
     assert_eq!(recovered.force_stop(&run), Ok(StopOutcome::Stopped));
     recovered.destroy(&instance).unwrap();
+}
+
+/// A helper discarded before configuration keeps its never-ran proof while
+/// it lingers, but the instance's next launch is refused until it is gone:
+/// every launch rewrites the instance's shared rendezvous names. The first
+/// launch of an instance has no earlier helper to wait for.
+#[test]
+fn relaunch_waits_until_the_previous_helper_is_gone() {
+    let mut fixture = TestFixture::new();
+    fixture.backend.survive_discard = true;
+    let driver = fixture.reopen();
+    let id = Uuid::new_v4();
+    let instance = driver.prepare(id, &fixture.spec(id)).unwrap().instance;
+    *fixture.backend.launch_fault.lock().unwrap() = Some(Fault::HangHello);
+    assert_eq!(
+        driver.start_paused(&instance),
+        Err(DriverError::Failed(ErrorCode::CannotLaunchWatchdog))
+    );
+    assert_eq!(*fixture.backend.admissions.lock().unwrap(), 0);
+    let stale = only_run(&fixture);
+    let never_ran = Observation::new(VmState::Stopped, Some(stale.generation));
+    assert_eq!(driver.observe(&instance).unwrap(), never_ran);
+    assert_eq!(
+        driver.start_paused(&instance),
+        Err(DriverError::Refused(
+            ErrorCode::InstanceStillHasALiveProcess
+        ))
+    );
+    assert_eq!(driver.observe(&instance).unwrap(), never_ran);
+    assert_eq!(only_run(&fixture), stale, "nothing was launched");
+    fixture.backend.lingering.lock().unwrap().clear();
+    let next = driver.start_paused(&instance).unwrap();
+    assert_ne!(next.generation, stale.generation);
+    assert_eq!(*fixture.backend.admissions.lock().unwrap(), 2);
+    assert_eq!(driver.force_stop(&next), Ok(StopOutcome::Stopped));
+    driver.destroy(&instance).unwrap();
 }
