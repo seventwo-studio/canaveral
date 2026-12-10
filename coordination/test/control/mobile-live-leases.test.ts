@@ -135,9 +135,13 @@ test("a view lives while its viewer renews it, expires when it does not, and clo
   const a = await acquire(h, app, 300), live = client(h, a).live;
   for (const ttlSeconds of [9, 121, 10.5]) assert.equal((await h.api("POST", `/v1/leases/${a.id}/live-views`, { id: randomUUID(), member: "primary", ttlSeconds }, a.key)).status, 400);
   // Two ten-second views of one capture: one renews as it is consumed, the other never does.
-  const kept = await watching(h, a, { ttlSeconds: 10 }), idle = await watching(h, a, { ttlSeconds: 10 }, { autoRenew: false });
+  // A view's lifetime runs from readiness, which precedes the return of watch. The kept view renews
+  // every ttl/3 while consumed, so a deadline read after waiting for segments may already be a
+  // renewed one; bound its original deadline from above here instead.
+  const kept = await watching(h, a, { ttlSeconds: 10 }), initial = Date.now() + 10_000;
+  const idle = await watching(h, a, { ttlSeconds: 10 }, { autoRenew: false });
   await until(() => media(kept.got).length >= 2 && media(idle.got).length >= 2, "segments for both viewers");
-  const initial = Date.parse((await live.inspect(kept.id)).authorizationDeadline), lapse = Date.parse((await live.inspect(idle.id)).authorizationDeadline);
+  const lapse = Date.parse((await live.inspect(idle.id)).authorizationDeadline);
   await idle.got.done;
   assert.deepEqual(idle.stream.ended, { reason: "view_expired", source: "controller" });
   stoppedWithin(t, idle.got, lapse, "an unrenewed view's deadline");
