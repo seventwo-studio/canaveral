@@ -3826,6 +3826,12 @@ coverage:
       - job: core/vm-firecracker
         tests: [firecracker_native::rejects_untrusted_agent_socket, firecracker_native::jailed_lifecycle_and_network]
   - capabilities:
+      - feature:firecracker-agent-endpoint-pinned-under-ownership-lock
+      - feature:firecracker-agent-refused-after-destroy-intent
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::retired_agent_handle_is_refused]
+  - capabilities:
       - feature:firecracker-native-fixture-requires-setup
     checks:
       - job: validate

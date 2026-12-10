@@ -82,9 +82,14 @@ the adapter and the engine. [Pinned Jailer documentation](https://github.com/fir
 The optional TAP has no addresses and lives in a private network
 namespace with no host link or routes. The TAP disappears when its
 namespace loses its last process. The guest agent listens on AF_VSOCK
-port 1024. The driver opens the expected Unix socket without following
-symlinks, verifies the peer UID and GID against the reservation, and
-performs the handshake before returning an ordered stream.
+port 1024. Under the instance lock that lifecycle operations use, the
+driver checks the handle's ownership, refuses an instance with a durable
+destroy intent, opens the expected Unix socket beneath the verified
+instance directory without following links, connects to it and verifies
+the peer UID and GID against the reservation. The connected stream stays
+bound to that listener, so a destroy and same-ID replacement after the
+lock is released cannot redirect it. The driver then performs the
+handshake before returning an ordered stream.
 
 Prepare and every mutation use `Driver::for_supervisor(&token)`.
 `start_paused` configures the microVM without executing guest

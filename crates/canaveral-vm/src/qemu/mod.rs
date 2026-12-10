@@ -483,13 +483,66 @@ impl QemuDriver {
         self.config.root.join(id.to_string())
     }
 
-    pub(crate) fn agent_endpoint(&self, instance: &InstanceHandle) -> Result<(PathBuf, u32)> {
-        let (_lock, directory, owner) = self.lock_owned(instance)?;
+    /// Connects to the agent socket of this handle's Firecracker instance.
+    ///
+    /// The instance lock is held from the ownership check through the
+    /// connect, so destroy and a replacement prepare of the same ID cannot
+    /// run in between. The socket is opened beneath the instance directory
+    /// whose device, inode and marker the owner record names, and its peer
+    /// must run as the identity reserved for this instance. The returned
+    /// stream stays bound to that listener after the lock is released.
+    pub(crate) fn connect_agent_socket(
+        &self,
+        instance: &InstanceHandle,
+        deadline: BootInstant,
+    ) -> io::Result<UnixStream> {
+        use rustix::fs::{fstat, openat2, FileType, Mode, OFlags, ResolveFlags};
+        let (_lock, dir, owner) = self.lock_owned(instance).map_err(io::Error::other)?;
+        let refused = |code| io::Error::other(DriverError::Refused(code));
         let runtime = owner
             .firecracker
+            .as_ref()
             .filter(|_| owner.spec.agent_channel)
-            .ok_or(DriverError::Refused(ErrorCode::InstanceNotOwned))?;
-        Ok((directory.join(firecracker_adapter::VSOCK), runtime.uid))
+            .ok_or_else(|| refused(ErrorCode::InstanceNotOwned))?;
+        // A durable destroy intent retires the instance before its directory
+        // is detached. Admit no new agent connection after that point.
+        if self
+            .retiring_identity(instance.id)
+            .map_err(io::Error::other)?
+        {
+            return Err(refused(ErrorCode::InstanceStopIsInProgress));
+        }
+        let expected = owner
+            .directory
+            .as_ref()
+            .ok_or_else(|| io::Error::other(owned_dir::directory_mismatch()))?;
+        let root = owned_dir::open_root(&self.config.root).map_err(|_| {
+            io::Error::other(DriverError::OutcomeUnknown(
+                ErrorCode::CannotReadOwnershipRecord,
+            ))
+        })?;
+        let name = dir.file_name().expect("instance name");
+        let directory =
+            owned_dir::open_verified(&root, name, expected).map_err(io::Error::other)?;
+        let socket = openat2(
+            &directory,
+            firecracker_adapter::VSOCK,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+        )?;
+        if FileType::from_raw_mode(fstat(&socket)?.st_mode) != FileType::Socket {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // procfs refers to the pinned socket inode, even if the jail replaces
+        // the pathname between validation and connect.
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", socket.as_raw_fd()));
+        let stream = wire::connect(&pinned, lock_deadline(deadline))?;
+        let peer = rustix::net::sockopt::socket_peercred(&stream)?;
+        if peer.uid.as_raw() != runtime.uid || peer.gid.as_raw() != runtime.gid {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(stream)
     }
 
     fn lock_owned(&self, handle: &InstanceHandle) -> Result<(File, PathBuf, Record)> {

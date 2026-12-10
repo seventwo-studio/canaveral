@@ -316,6 +316,89 @@ mod native {
         scoped.destroy(&prepared.instance).unwrap();
     }
 
+    fn driver_refusal(error: &io::Error) -> Option<&DriverError> {
+        error.get_ref()?.downcast_ref::<DriverError>()
+    }
+
+    /// A connection authenticated for one instance stays bound to that
+    /// instance's listener. After destroy and a same-ID replacement with the
+    /// same jail identity, the retired handle reaches neither the
+    /// replacement nor a new connection. A durable destroy intent also
+    /// refuses new connections.
+    fn retired_agent_handle_is_refused(
+        root: &Path,
+        driver: &FirecrackerDriver,
+        owner: &SupervisorToken,
+    ) {
+        let scoped = driver.for_supervisor(owner);
+        let id = Uuid::new_v4();
+        let spec = spec();
+        let identity = |instance: &InstanceHandle| {
+            let path = root.join(format!(".fc-identity-{}", instance.id));
+            serde_json::from_slice::<serde_json::Value>(&fs::read(path).unwrap()).unwrap()
+                ["identity"]
+                .as_u64()
+                .unwrap()
+        };
+        let launch = |prepared: &Prepared| {
+            let run = scoped.start_paused(&prepared.instance).unwrap();
+            arm(&*scoped, &run, 3 * LIMIT, 1);
+            resume(&*scoped, &run);
+            echo(driver, prepared);
+            run
+        };
+        let retired = scoped.prepare(id, &spec).unwrap();
+        let retired_identity = identity(&retired.instance);
+        let retired_run = launch(&retired);
+
+        let reservation = root.join(format!(".fc-identity-{id}"));
+        let original = fs::read(&reservation).unwrap();
+        let mut retiring: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        retiring["retiring"] = true.into();
+        fs::write(&reservation, serde_json::to_vec(&retiring).unwrap()).unwrap();
+        let error = driver.connect_agent(&retired.instance, LIMIT).unwrap_err();
+        assert_eq!(
+            driver_refusal(&error),
+            Some(&DriverError::Refused(ErrorCode::InstanceStopIsInProgress)),
+            "destroy intent admitted an agent connection: {error:?}"
+        );
+        fs::write(&reservation, &original).unwrap();
+
+        let hold = driver.hold_agent_after_connect();
+        std::thread::scope(|threads| {
+            let pending = threads.spawn(|| driver.connect_agent(&retired.instance, LIMIT));
+            assert!(hold.reached(), "agent connection did not reach the hold");
+            assert_eq!(
+                scoped.force_stop(&retired_run).unwrap(),
+                StopOutcome::Stopped
+            );
+            scoped.destroy(&retired.instance).unwrap();
+            assert_removed(root, &retired_run);
+            let replacement = scoped.prepare(id, &spec).unwrap();
+            assert_ne!(replacement.instance, retired.instance);
+            assert_eq!(identity(&replacement.instance), retired_identity);
+            let replacement_run = launch(&replacement);
+            hold.release();
+            assert!(
+                pending.join().unwrap().is_err(),
+                "a pinned connection reached the replacement instance"
+            );
+            let error = driver.connect_agent(&retired.instance, LIMIT).unwrap_err();
+            assert_eq!(
+                driver_refusal(&error),
+                Some(&DriverError::Refused(ErrorCode::InstanceNotOwned)),
+                "retired handle connected after replacement: {error:?}"
+            );
+            echo(driver, &replacement);
+            assert_eq!(
+                scoped.force_stop(&replacement_run).unwrap(),
+                StopOutcome::Stopped
+            );
+            scoped.destroy(&replacement.instance).unwrap();
+            assert_removed(root, &replacement_run);
+        });
+    }
+
     fn identities_are_isolated(root: &Path, installation: Uuid, owner: &SupervisorToken) {
         let driver = FirecrackerDriver::new(Config {
             jail_ids: FIRST_ID..=FIRST_ID + 1,
@@ -1171,6 +1254,9 @@ mod native {
         }),
         ("rejects_untrusted_agent_socket", |f| {
             rejects_untrusted_agent_socket(f.root, f.driver, f.owner)
+        }),
+        ("retired_agent_handle_is_refused", |f| {
+            retired_agent_handle_is_refused(f.root, f.driver, f.owner)
         }),
         ("identities_are_isolated", |f| {
             identities_are_isolated(f.root, f.installation, f.owner)
