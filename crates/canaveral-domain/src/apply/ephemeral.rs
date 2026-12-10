@@ -34,8 +34,9 @@ pub struct Victim {
 }
 
 /// Every index that points at a hold (the deadline index and the trigger
-/// index) stores this pair. [`resolve_hold`] is the only way to follow one,
-/// so an entry left over from an earlier hold never reaches a later one.
+/// index) stores this pair. [`resolve_hold`] is the only way a command follows
+/// one (the sweep and the invariant check use [`resolve_stored_hold`]), so an
+/// entry left over from an earlier hold never reaches a later one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HoldRef {
     node: Uuid,
@@ -51,7 +52,12 @@ impl HoldRef {
     }
 }
 
-fn recorded_hold(reader: &impl Reader, node: Uuid) -> StorageResult<Option<Hold>> {
+/// The hold row stored for a node, whether or not its expiry has passed.
+/// Only the expiry sweep, victim selection (which must not overwrite a row
+/// the sweep has yet to clear) and the invariant check read holds this way.
+/// Every command that acts through a hold uses [`active_hold`] or
+/// [`resolve_hold`].
+fn stored_hold(reader: &impl Reader, node: Uuid) -> StorageResult<Option<Hold>> {
     match reader.get(&RecordKey::EphemeralHold(node))? {
         None => Ok(None),
         Some(Record::EphemeralHold(hold)) => Ok(Some(hold)),
@@ -59,10 +65,71 @@ fn recorded_hold(reader: &impl Reader, node: Uuid) -> StorageResult<Option<Hold>
     }
 }
 
+/// The stored hold a reference names, expired or not. For the sweep and the
+/// invariant check only.
+fn resolve_stored_hold(reader: &impl Reader, reference: HoldRef) -> StorageResult<Option<Hold>> {
+    Ok(stored_hold(reader, reference.node)?.filter(|hold| hold.id() == reference.hold))
+}
+
+/// The hold in force on a node at commit time `at`. A hold is gone once its
+/// expiry is reached, even while the bounded sweep has yet to remove its row,
+/// so no command can cancel it, finish one of its notices, consume it, be
+/// excluded by it or recover it after that second.
+fn active_hold(reader: &impl Reader, node: Uuid, at: Timestamp) -> StorageResult<Option<Hold>> {
+    Ok(stored_hold(reader, node)?.filter(|hold| at < hold.expires_at))
+}
+
 /// The hold a reference names, if that hold is still the one recorded on its
-/// node.
-fn resolve_hold(reader: &impl Reader, reference: HoldRef) -> StorageResult<Option<Hold>> {
-    Ok(recorded_hold(reader, reference.node)?.filter(|hold| hold.id() == reference.hold))
+/// node and still in force at commit time `at`.
+fn resolve_hold(
+    reader: &impl Reader,
+    reference: HoldRef,
+    at: Timestamp,
+) -> StorageResult<Option<Hold>> {
+    Ok(active_hold(reader, reference.node, at)?.filter(|hold| hold.id() == reference.hold))
+}
+
+/// Whether a hold was taken for this trigger. A priority trigger is its
+/// project, request ID and generation. A failover trigger is its node actor
+/// (node and incarnation), workload ID and whole placement shape, but not the
+/// ledger revision: destroying a victim moves the revision, so a retry
+/// necessarily carries a newer one than the hold recorded. The shape and
+/// workload are compared in full, so a retry can never recover a hold taken
+/// for another workload or another shape.
+fn same_trigger(held: &EphemeralPreemption, trigger: &EphemeralPreemption) -> bool {
+    match (held, trigger) {
+        (
+            EphemeralPreemption::Failover {
+                node,
+                workload_id,
+                request,
+                expected_revision: _,
+            },
+            EphemeralPreemption::Failover {
+                node: retry_node,
+                workload_id: retry_workload,
+                request: retry_request,
+                expected_revision: _,
+            },
+        ) => node == retry_node && workload_id == retry_workload && request == retry_request,
+        (
+            EphemeralPreemption::HigherPriority {
+                project,
+                request_id,
+                generation,
+            },
+            EphemeralPreemption::HigherPriority {
+                project: retry_project,
+                request_id: retry_request,
+                generation: retry_generation,
+            },
+        ) => {
+            project == retry_project
+                && request_id == retry_request
+                && generation == retry_generation
+        }
+        _ => false,
+    }
 }
 
 /// The victim's request while it is still under this hold's notice: the same
@@ -163,8 +230,8 @@ pub(super) fn placement_allowed(
     workload: Uuid,
     request: &PlacementRequest,
 ) -> StorageResult<bool> {
-    Ok(recorded_hold(reader, node)?.is_none_or(|hold| {
-        at >= hold.expires_at || matches!(hold.trigger, EphemeralPreemption::Failover { workload_id, request: placement, .. } if workload_id == workload && placement == *request)
+    Ok(active_hold(reader, node, at)?.is_none_or(|hold| {
+        matches!(hold.trigger, EphemeralPreemption::Failover { workload_id, request: placement, .. } if workload_id == workload && placement == *request)
     }))
 }
 
@@ -174,7 +241,7 @@ pub(super) fn assignment_hold(
     at: Timestamp,
     command: &Mutation,
 ) -> Decision<Option<Hold>> {
-    let Some(hold) = recorded_hold(reader, node)?.filter(|hold| at < hold.expires_at) else {
+    let Some(hold) = active_hold(reader, node, at)? else {
         return Ok(None);
     };
     let allowed = match (&hold.trigger, command) {
@@ -714,7 +781,7 @@ pub(super) fn choose(reader: &impl Reader, at: Timestamp) -> Decision<Option<Eph
     let nodes = nodes(reader)?;
     let mut holds = BTreeMap::new();
     for (node, _) in &nodes {
-        if let Some(hold) = recorded_hold(reader, node.id)?.filter(|hold| at < hold.expires_at) {
+        if let Some(hold) = active_hold(reader, node.id, at)? {
             holds.insert(node.id, hold.trigger);
         }
     }
@@ -1012,8 +1079,8 @@ pub(super) fn explain(
     } else {
         let mut available = Vec::new();
         for (node, ledger) in nodes(reader)? {
-            let allowed = recorded_hold(reader, node.id)?
-                .is_none_or(|hold| at >= hold.expires_at || triggered_by(&hold.trigger, &value));
+            let allowed = active_hold(reader, node.id, at)?
+                .is_none_or(|hold| triggered_by(&hold.trigger, &value));
             if allowed {
                 available.push((node, ledger));
             }
@@ -1441,7 +1508,7 @@ pub(super) fn prepare(
             let lapsed = at >= value.spec.queue_deadline;
             if value.state == EphemeralState::Waiting && (cancel || lapsed) {
                 remove_waiting(&mut plan, reader, &value, queue(reader)?, false)?;
-                withdraw_request_hold(&mut plan, reader, &value)?;
+                withdraw_request_hold(&mut plan, reader, &value, at)?;
                 // The deadline wins: a cancellation applied at or after the
                 // queue deadline records the deadline, as the sweep would.
                 value.state = if lapsed {
@@ -1532,10 +1599,12 @@ pub(super) fn prepare(
                 node: node.node_id,
                 hold: *hold_id,
             };
-            // A hold that has gone, whether withdrawn, consumed or swept,
-            // leaves nothing to cancel. A later hold on the node, even for
-            // the same workload, has another ID and is left alone.
-            if let Some(hold) = resolve_hold(reader, reference)? {
+            // A hold that has gone, whether withdrawn, consumed, swept or
+            // past its expiry awaiting the sweep, leaves nothing to cancel;
+            // the sweep restores an expired hold's notices. A later hold on
+            // the node, even for the same workload, has another ID and is
+            // left alone.
+            if let Some(hold) = resolve_hold(reader, reference, at)? {
                 if !matches!(hold.trigger, EphemeralPreemption::Failover { workload_id: pending, .. } if pending == *workload_id)
                 {
                     return Err(ErrorCode::NotFound.into());
@@ -1555,13 +1624,22 @@ pub(super) fn prepare(
             // The notice must be the one this hold issued: a lease that was
             // restored and noticed again by a later hold keeps its ID and
             // generation, so only the hold ID tells the notices apart.
-            if value.state != EphemeralState::PreemptionNotice
-                || value.lease.is_none_or(|lease| {
-                    lease.id != *lease_id
-                        || lease.notice_hold != Some(*hold_id)
-                        || lease.notice_deadline.is_none_or(|deadline| at < deadline)
-                })
-            {
+            let Some(lease) = value.lease.filter(|lease| {
+                value.state == EphemeralState::PreemptionNotice
+                    && lease.id == *lease_id
+                    && lease.notice_hold == Some(*hold_id)
+                    && lease.notice_deadline.is_some_and(|deadline| at >= deadline)
+            }) else {
+                return Err(ErrorCode::EphemeralTransition.into());
+            };
+            // The hold must still be in force. Once its expiry passes, the
+            // sweep restores the notice even if it has not reached the hold
+            // yet, so a delayed finish must not end the lease first.
+            let reference = HoldRef {
+                node: lease.node.node_id,
+                hold: *hold_id,
+            };
+            if resolve_hold(reader, reference, at)?.is_none() {
                 return Err(ErrorCode::EphemeralTransition.into());
             }
             let ended = ending(&value, at, EphemeralState::Preempted)?;
@@ -1810,14 +1888,23 @@ fn victims(
             {
                 return Err(ErrorCode::AssignmentAlreadyReserved.into());
             }
-            mutation::expect_version(
-                mutation::node_ledger(reader, node.node_id)?.revision,
-                Some(*expected_revision),
-            )?;
             request.validate()?;
             if !request.failover || request.bucket != Bucket::Permanent {
                 return Err(ErrorCode::InvalidRequest.into());
             }
+            // Recover the hold this trigger already took before checking the
+            // revision a new hold needs. Destroying one of its victims moves
+            // the revision, and a caller that lost the first response must
+            // still learn the hold ID it needs to withdraw it.
+            if let Some(hold) = active_hold(reader, node.node_id, at)?
+                .filter(|hold| same_trigger(&hold.trigger, trigger))
+            {
+                return Ok(Selection::Held(node.node_id, Box::new(hold)));
+            }
+            mutation::expect_version(
+                mutation::node_ledger(reader, node.node_id)?.revision,
+                Some(*expected_revision),
+            )?;
             (request.clone(), None, Some(node.node_id))
         }
     };
@@ -1831,29 +1918,37 @@ fn victims(
             PlacementDecision::Place { .. }
         )
     };
+    // Nodes without a hold in force, and whether a new hold may be written
+    // there. A hold past its expiry no longer reserves its node, so the
+    // trigger may fit there without a hold, but its row stays until the
+    // sweep restores its notices, so no new hold may overwrite it.
     let mut available = Vec::new();
     for (node, ledger) in nodes(reader)? {
-        if let Some(hold) = recorded_hold(reader, node.id)? {
-            if at < hold.expires_at && hold.trigger == *trigger {
-                return Ok(Selection::Held(node.id, Box::new(hold)));
+        let holdable = match stored_hold(reader, node.id)? {
+            None => true,
+            Some(hold) if at < hold.expires_at => {
+                if same_trigger(&hold.trigger, trigger) {
+                    return Ok(Selection::Held(node.id, Box::new(hold)));
+                }
+                continue;
             }
-            continue;
-        }
-        available.push((node, ledger));
+            Some(_) => false,
+        };
+        available.push((node, ledger, holdable));
     }
     let nodes = available;
     if nodes
         .iter()
-        .filter(|(node, _)| target.is_none_or(|id| id == node.id))
-        .any(|(node, ledger)| fits(node, ledger))
+        .filter(|(node, _, _)| target.is_none_or(|id| id == node.id))
+        .any(|(node, ledger, _)| fits(node, ledger))
     {
         return Ok(Selection::None);
     }
     let mut best: Option<(Uuid, Vec<EphemeralRequest>)> = None;
     let mut trials = 0;
-    for (node, mut ledger) in nodes
+    for (node, mut ledger, _) in nodes
         .into_iter()
-        .filter(|(node, _)| target.is_none_or(|id| id == node.id))
+        .filter(|(node, _, holdable)| *holdable && target.is_none_or(|id| id == node.id))
     {
         let mut candidates = Vec::new();
         let assignments = ledger.reservations.keys().copied().collect::<Vec<_>>();
@@ -2065,7 +2160,8 @@ pub(super) fn maintain(tx: &mut impl Transaction, at: Timestamp) -> StorageResul
             return Err(StoreError::Corrupt);
         };
         // The deadline row and its hold are written and cleared together.
-        let Some(hold) = resolve_hold(tx, reference)?.filter(|hold| hold.deadline_key == entry)
+        let Some(hold) =
+            resolve_stored_hold(tx, reference)?.filter(|hold| hold.deadline_key == entry)
         else {
             return Err(StoreError::Corrupt);
         };
@@ -2154,7 +2250,7 @@ pub(super) fn maintain(tx: &mut impl Transaction, at: Timestamp) -> StorageResul
         if let Some((new_state, refusal)) = declined {
             let mut plan = Plan::new(Applied::Empty);
             remove_waiting(&mut plan, tx, &value, queue(tx)?, false).map_err(projection_failure)?;
-            withdraw_request_hold(&mut plan, tx, &value).map_err(projection_failure)?;
+            withdraw_request_hold(&mut plan, tx, &value, at).map_err(projection_failure)?;
             value.state = new_state;
             value.refusal = refusal;
             put_request(&mut plan, *value).map_err(projection_failure)?;
@@ -2188,6 +2284,7 @@ fn withdraw_request_hold(
     plan: &mut Plan,
     reader: &impl Reader,
     value: &EphemeralRequest,
+    at: Timestamp,
 ) -> Decision<()> {
     let key = RecordKey::EphemeralTrigger(request_object(value.project, value.id));
     let reference = match reader.get(&key)? {
@@ -2195,13 +2292,15 @@ fn withdraw_request_hold(
         Some(Record::EphemeralHoldRef(reference)) => reference,
         _ => return Err(StoreError::Corrupt.into()),
     };
-    match resolve_hold(reader, reference)? {
+    match resolve_hold(reader, reference, at)? {
         // Clearing the hold also removes this index entry.
         Some(hold) if triggered_by(&hold.trigger, value) => {
             withdraw_hold(plan, reader, reference.node, hold)
         }
-        // The entry names a hold that has gone or that an earlier generation
-        // took. It must not act on this request; drop the entry alone.
+        // The entry names a hold that has gone, one past its expiry that the
+        // sweep will clear and whose notices it will restore, or one an
+        // earlier generation took. It must not act on this request; drop the
+        // entry alone.
         _ => {
             plan.put(key, Record::Pruned);
             Ok(())
@@ -2399,7 +2498,7 @@ pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(
         let Record::EphemeralHoldRef(reference) = record else {
             return fail(format!("deadline row {row:?} holds {record:?}"));
         };
-        let hold = resolve_hold(tx, *reference).map_err(|e| format!("{e:?}"))?;
+        let hold = resolve_stored_hold(tx, *reference).map_err(|e| format!("{e:?}"))?;
         if reference.hold != row.id || hold.is_none() {
             return fail(format!("deadline row {row:?} names no recorded hold"));
         }
@@ -2408,7 +2507,7 @@ pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(
         let Record::EphemeralHoldRef(reference) = record else {
             return fail(format!("trigger row {object:?} holds {record:?}"));
         };
-        let hold = resolve_hold(tx, *reference).map_err(|e| format!("{e:?}"))?;
+        let hold = resolve_stored_hold(tx, *reference).map_err(|e| format!("{e:?}"))?;
         if !hold.is_some_and(|hold| {
             matches!(hold.trigger,
             EphemeralPreemption::HigherPriority { project, request_id, .. }
@@ -2434,7 +2533,7 @@ pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(
                 node: lease.node.node_id,
                 hold,
             };
-            if resolve_hold(tx, reference)
+            if resolve_stored_hold(tx, reference)
                 .map_err(|e| format!("{e:?}"))?
                 .is_none()
                 || noticed_by.get(&(*object, value.generation, lease.id, hold)) != Some(&1)

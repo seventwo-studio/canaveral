@@ -2901,6 +2901,23 @@ coverage:
           - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_preemption_and_fencing_are_atomic
           - command_roundtrip::command_roundtrip
   - capabilities:
+      - feature:ephemeral-failover-hold-recovery-across-revisions
+      - feature:ephemeral-unnamed-hold-expiry-restores-notices
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_failover_retry_recovers_its_hold_after_a_victim_is_destroyed
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_unnamed_failover_hold_expires_and_restores_its_notices
+  - capabilities:
+      - feature:ephemeral-expired-hold-gone-before-sweep
+      - feature:ephemeral-finish-requires-in-force-hold
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_expired_unswept_hold_is_gone_for_hold_commands
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_expired_unswept_hold_is_not_consumed_by_placement
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_expired_hold_sweep_keeps_a_replacement_index
+  - capabilities:
       - feature:ephemeral-index-reverse-invariants
       - feature:ephemeral-drop-project-history-identity
     checks:
