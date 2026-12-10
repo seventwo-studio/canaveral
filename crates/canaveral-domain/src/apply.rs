@@ -103,7 +103,7 @@ pub enum Record {
     EphemeralService(ephemeral::Service),
     EphemeralQueue(ephemeral::Queue),
     EphemeralHold(ephemeral::Hold),
-    EphemeralHoldNode(Uuid),
+    EphemeralHoldRef(ephemeral::HoldRef),
     EphemeralRank(EphemeralScope),
     EphemeralShapeCount(u32),
     EphemeralShapeId(Uuid),
@@ -731,7 +731,22 @@ pub fn apply(
     }
 }
 
-fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Outcome> {
+/// What a command's operation already settled, before any new work.
+enum Settled {
+    /// The operation committed before: its recorded outcome.
+    Replay(Outcome),
+    /// New work, authenticated and authorised, with its receipt key.
+    New {
+        identity: Identity,
+        receipt_key: Option<ReceiptKey>,
+        binding_replay: Option<Outcome>,
+    },
+}
+
+/// Authenticates and authorises a command, then resolves its operation
+/// receipt. Apply runs this first; a read runs it alone to replay a committed
+/// operation while new work is refused, so both resolve a replay the same way.
+fn settle(tx: &impl Reader, command: &CommandV2) -> Decision<Settled> {
     let identity = identify(tx, command.actor, command.at)?;
     let access = mutation_access(&command.mutation)?;
     match command.mutation {
@@ -823,7 +838,6 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         }),
         _ => None,
     };
-    let mut receipt_count = 0;
     if let Some(key) = &receipt_key {
         if let Some(record) = tx.get(&RecordKey::Receipt(key.clone()))? {
             let Record::Receipt {
@@ -837,15 +851,47 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
             if Some(fingerprint) == operation.map(|op| op.fingerprint) {
                 // A replay returns the recorded outcome unchanged, whatever
                 // has happened to the resource since.
-                return Ok(outcome);
+                return Ok(Settled::Replay(outcome));
             }
             return Err(ErrorCode::OperationConflict.into());
         }
         if matches!(&binding_replay, Some(Outcome::V1(Applied::Resource(Resource::Node(node))))
             if node.cluster.state == NodeState::Active)
         {
-            return Ok(binding_replay.expect("active enrolment replay"));
+            return Ok(Settled::Replay(
+                binding_replay.expect("active enrolment replay"),
+            ));
         }
+    }
+    Ok(Settled::New {
+        identity,
+        receipt_key,
+        binding_replay,
+    })
+}
+
+/// The committed outcome of `command`'s operation, if it has one. The daemon
+/// asks before refusing new work, so a retry of a committed operation still
+/// gets its outcome while the work itself would be refused.
+fn replay(reader: &impl Reader, command: &CommandV2) -> Decision<Option<Outcome>> {
+    Ok(match settle(reader, command)? {
+        Settled::Replay(outcome) => Some(outcome),
+        Settled::New { .. } => None,
+    })
+}
+
+fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Outcome> {
+    let (identity, receipt_key, binding_replay) = match settle(tx, command)? {
+        Settled::Replay(outcome) => return Ok(outcome),
+        Settled::New {
+            identity,
+            receipt_key,
+            binding_replay,
+        } => (identity, receipt_key, binding_replay),
+    };
+    let operation = command.operation.as_ref();
+    let mut receipt_count = 0;
+    if let Some(key) = &receipt_key {
         receipt_count = maintenance::count(tx, key.principal)?;
         if receipt_count >= maintenance::quota(key.principal) {
             return Err(ErrorCode::ReceiptQuotaExceeded.into());
@@ -1225,6 +1271,17 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
         }
         QueryKind::WatchCheckpoint(scope) => {
             View::WatchCheckpoint(check_watch(reader, identity, scope)?)
+        }
+        QueryKind::Replay(command) => {
+            // The query's actor must be the command's: a caller can replay
+            // only its own operations. Apply judges a command at the
+            // committed clock, and so does this lookup.
+            if command.actor != query.actor {
+                return Err(ErrorCode::Forbidden.into());
+            }
+            let mut command = *command;
+            command.at = at;
+            View::Replay(replay(reader, &command)?)
         }
     };
     Ok(Versioned {

@@ -6,12 +6,49 @@ const PAGE: usize = 512;
 const HOLD_SECONDS: u64 = 60;
 const REFUSALS_PER_MINUTE: u16 = 128;
 
+/// A preemption hold on one node. Its ID is the position of its deadline row,
+/// unique for the life of the installation, so a later hold on the same node
+/// or for the same trigger never shares it.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Hold {
     trigger: EphemeralPreemption,
     expires_at: Timestamp,
     deadline_key: Object,
-    victims: Vec<Object>,
+    victims: Vec<Victim>,
+}
+
+impl Hold {
+    fn id(&self) -> Uuid {
+        self.deadline_key.id
+    }
+}
+
+/// A lease a hold put under notice. A client ID can name a later request once
+/// the first is forgotten, so the victim also records the generation and the
+/// lease that received the notice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Victim {
+    object: Object,
+    generation: u64,
+    lease_id: Uuid,
+}
+
+/// Every index that points at a hold (the deadline index and the trigger
+/// index) stores this pair. [`resolve_hold`] is the only way to follow one,
+/// so an entry left over from an earlier hold never reaches a later one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HoldRef {
+    node: Uuid,
+    hold: Uuid,
+}
+
+impl HoldRef {
+    fn of(node: Uuid, hold: &Hold) -> Self {
+        Self {
+            node,
+            hold: hold.id(),
+        }
+    }
 }
 
 fn recorded_hold(reader: &impl Reader, node: Uuid) -> StorageResult<Option<Hold>> {
@@ -22,40 +59,63 @@ fn recorded_hold(reader: &impl Reader, node: Uuid) -> StorageResult<Option<Hold>
     }
 }
 
+/// The hold a reference names, if that hold is still the one recorded on its
+/// node.
+fn resolve_hold(reader: &impl Reader, reference: HoldRef) -> StorageResult<Option<Hold>> {
+    Ok(recorded_hold(reader, reference.node)?.filter(|hold| hold.id() == reference.hold))
+}
+
+/// The victim's request while it is still under this notice: the same
+/// generation, the same lease, still in notice. Anything else is a later
+/// request or a lease that has moved on, and a hold must not touch it.
+fn noticed(reader: &impl Reader, victim: &Victim) -> StorageResult<Option<EphemeralRequest>> {
+    Ok(match object_resource(reader, victim.object)? {
+        Some(Resource::Ephemeral(value))
+            if value.generation == victim.generation
+                && value.state == EphemeralState::PreemptionNotice
+                && value.lease.is_some_and(|lease| lease.id == victim.lease_id) =>
+        {
+            Some(*value)
+        }
+        _ => None,
+    })
+}
+
 fn withdraw_hold(plan: &mut Plan, reader: &impl Reader, node: Uuid, hold: Hold) -> Decision<()> {
-    for &object in &hold.victims {
-        let Some(Resource::Ephemeral(mut value)) = object_resource(reader, object)? else {
+    for victim in &hold.victims {
+        let Some(mut value) = noticed(reader, victim)? else {
             continue;
         };
-        if value.state == EphemeralState::PreemptionNotice {
-            let lease = value.lease.as_mut().ok_or(StoreError::Corrupt)?;
-            value.state = lease.notice_from.take().ok_or(StoreError::Corrupt)?;
-            lease.notice_deadline = None;
-            put_request(plan, *value)?;
-        }
+        let lease = value.lease.as_mut().ok_or(StoreError::Corrupt)?;
+        value.state = lease.notice_from.take().ok_or(StoreError::Corrupt)?;
+        lease.notice_deadline = None;
+        put_request(plan, value)?;
     }
-    clear_hold(plan, node, &hold);
+    clear_hold(plan, reader, node, &hold)?;
     Ok(())
 }
 
-fn clear_hold(plan: &mut Plan, node: Uuid, hold: &Hold) {
+/// Removes a hold and the index entries that name it. The trigger index is
+/// keyed by client ID and may already name a replacement hold for the same
+/// request, which stays.
+fn clear_hold(plan: &mut Plan, reader: &impl Reader, node: Uuid, hold: &Hold) -> StorageResult<()> {
     plan.put(
         RecordKey::Subject(Subject::Object(hold.deadline_key)),
         Record::Pruned,
     );
-    let trigger = &hold.trigger;
     plan.put(RecordKey::EphemeralHold(node), Record::Pruned);
     if let EphemeralPreemption::HigherPriority {
         project,
         request_id,
         ..
-    } = trigger
+    } = hold.trigger
     {
-        plan.put(
-            RecordKey::EphemeralTrigger(request_object(*project, *request_id)),
-            Record::Pruned,
-        );
+        let key = RecordKey::EphemeralTrigger(request_object(project, request_id));
+        if reader.get(&key)? == Some(Record::EphemeralHoldRef(HoldRef::of(node, hold))) {
+            plan.put(key, Record::Pruned);
+        }
     }
+    Ok(())
 }
 
 pub(super) fn placement_allowed(
@@ -1043,6 +1103,28 @@ impl HeldReturn {
     }
 }
 
+/// The live request that holds `lease_id`. The assignment index names the
+/// request by client ID, so the request found there must still carry this
+/// lease: a later generation under the same ID never answers for it. The
+/// entry is removed when the lease's capacity returns, so a mismatch is
+/// corruption.
+fn assigned(reader: &impl Reader, lease_id: Uuid) -> Decision<Option<EphemeralRequest>> {
+    let object = match reader.get(&RecordKey::EphemeralAssignment(lease_id))? {
+        None => return Ok(None),
+        Some(Record::EphemeralObject(object)) => object,
+        _ => return Err(StoreError::Corrupt.into()),
+    };
+    match object_resource(reader, object)? {
+        Some(Resource::Ephemeral(value))
+            if value.state != EphemeralState::Destroyed
+                && value.lease.is_some_and(|lease| lease.id == lease_id) =>
+        {
+            Ok(Some(*value))
+        }
+        _ => Err(StoreError::Corrupt.into()),
+    }
+}
+
 pub(super) fn fence_lease(
     plan: &mut Plan,
     returned: &mut HeldReturn,
@@ -1050,16 +1132,11 @@ pub(super) fn fence_lease(
     workload_id: Uuid,
     node: NodeActor,
 ) -> Decision<()> {
-    let object = match reader.get(&RecordKey::EphemeralAssignment(workload_id))? {
-        None => return Ok(()),
-        Some(Record::EphemeralObject(object)) => object,
-        _ => return Err(StoreError::Corrupt.into()),
-    };
-    let Resource::Ephemeral(mut value) = required(reader, object)? else {
-        return Err(StoreError::Corrupt.into());
+    let Some(mut value) = assigned(reader, workload_id)? else {
+        return Ok(());
     };
     let lease = value.lease.as_mut().ok_or(StoreError::Corrupt)?;
-    if lease.node != node || lease.id != workload_id {
+    if lease.node != node {
         return Err(StoreError::Corrupt.into());
     }
     lease.fenced = true;
@@ -1067,7 +1144,7 @@ pub(super) fn fence_lease(
     value.state = EphemeralState::Destroyed;
     returned.free(plan, reader, &value, workload_id)?;
     let outcome = plan.outcome.clone();
-    put_request(plan, *value)?;
+    put_request(plan, value)?;
     plan.outcome = outcome;
     Ok(())
 }
@@ -1479,39 +1556,51 @@ pub(super) fn prepare(
                     generation,
                 } = trigger
                 {
-                    let object = request_object(*project, *request_id);
                     expires_at = expires_at.min(
                         live(reader, *project, *request_id, *generation)?
                             .spec
                             .queue_deadline,
-                    );
-                    plan.put(
-                        RecordKey::EphemeralTrigger(object),
-                        Record::EphemeralHoldNode(node),
                     );
                 }
                 let mut queue = queue(reader)?;
                 let position = (u128::from(expires_at) << 64) | u128::from(queue.sequence);
                 queue.sequence = queue.sequence.checked_add(1).ok_or(StoreError::Corrupt)?;
                 plan.put(RecordKey::EphemeralQueue, Record::EphemeralQueue(queue));
-                let deadline_key =
-                    obj(Collection::EphemeralHoldDeadline, Uuid::from_u128(position));
+                let hold = Hold {
+                    trigger: trigger.clone(),
+                    expires_at,
+                    deadline_key: obj(Collection::EphemeralHoldDeadline, Uuid::from_u128(position)),
+                    victims: selected
+                        .iter()
+                        .map(|value| {
+                            Ok(Victim {
+                                object: request_object(value.project, value.id),
+                                generation: value.generation,
+                                lease_id: value.lease.ok_or(StoreError::Corrupt)?.id,
+                            })
+                        })
+                        .collect::<StorageResult<_>>()?,
+                };
+                let reference = Record::EphemeralHoldRef(HoldRef::of(node, &hold));
+                // An expired hold for the same trigger can still be recorded
+                // on another node, awaiting the sweep. The trigger index now
+                // names this hold, and clearing the old one leaves it alone.
+                if let EphemeralPreemption::HigherPriority {
+                    project,
+                    request_id,
+                    ..
+                } = trigger
+                {
+                    plan.put(
+                        RecordKey::EphemeralTrigger(request_object(*project, *request_id)),
+                        reference.clone(),
+                    );
+                }
                 plan.put(
-                    RecordKey::Subject(Subject::Object(deadline_key)),
-                    Record::EphemeralHoldNode(node),
+                    RecordKey::Subject(Subject::Object(hold.deadline_key)),
+                    reference,
                 );
-                plan.put(
-                    RecordKey::EphemeralHold(node),
-                    Record::EphemeralHold(Hold {
-                        trigger: trigger.clone(),
-                        expires_at,
-                        deadline_key,
-                        victims: selected
-                            .iter()
-                            .map(|value| request_object(value.project, value.id))
-                            .collect(),
-                    }),
-                );
+                plan.put(RecordKey::EphemeralHold(node), Record::EphemeralHold(hold));
             }
             for mut value in selected {
                 let lease = value.lease.as_mut().ok_or(StoreError::Corrupt)?;
@@ -1691,13 +1780,8 @@ fn victims(
         let mut candidates = Vec::new();
         let assignments = ledger.reservations.keys().copied().collect::<Vec<_>>();
         for id in assignments {
-            let Some(Record::EphemeralObject(object)) =
-                reader.get(&RecordKey::EphemeralAssignment(id))?
-            else {
+            let Some(value) = assigned(reader, id)? else {
                 continue;
-            };
-            let Resource::Ephemeral(value) = required(reader, object)? else {
-                return Err(StoreError::Corrupt.into());
             };
             let lease = value.lease.ok_or(StoreError::Corrupt)?;
             if lease.deadline <= at
@@ -1715,7 +1799,7 @@ fn victims(
                 && value.spec.preemptible
                 && permits_priority_preemption(priority, &value)
             {
-                candidates.push((value.spec.priority, id, *value));
+                candidates.push((value.spec.priority, id, value));
             }
         }
         if fits(&node, &ledger) {
@@ -1832,8 +1916,21 @@ fn terminal_key(position: Uuid) -> RecordKey {
     )))
 }
 
+/// The sequence a history position records. Sequences are never reused, so
+/// it names one generation of a request.
+fn position_sequence(position: Uuid) -> u64 {
+    position.as_u128() as u64
+}
+
+/// Forgets the terminal request a history entry names. The entry names the
+/// request by client ID, so the record is removed only while it is still the
+/// generation the entry recorded.
 fn forget(tx: &mut impl Transaction, position: Uuid, object: Object) -> StorageResult<()> {
-    tx.put(RecordKey::Subject(Subject::Object(object)), Record::Pruned)?;
+    if matches!(object_resource(tx, object)?,
+        Some(Resource::Ephemeral(value)) if value.sequence == position_sequence(position))
+    {
+        tx.put(RecordKey::Subject(Subject::Object(object)), Record::Pruned)?;
+    }
     tx.put(terminal_key(position), Record::Pruned)
 }
 
@@ -1886,17 +1983,16 @@ pub(super) fn maintain(tx: &mut impl Transaction, at: Timestamp) -> StorageResul
         if at < (entry.id.as_u128() >> 64) as u64 {
             break;
         }
-        let Record::EphemeralHoldNode(node) = row else {
+        let Record::EphemeralHoldRef(reference) = row else {
             return Err(StoreError::Corrupt);
         };
-        let Some(hold) = recorded_hold(tx, node)? else {
+        // The deadline row and its hold are written and cleared together.
+        let Some(hold) = resolve_hold(tx, reference)?.filter(|hold| hold.deadline_key == entry)
+        else {
             return Err(StoreError::Corrupt);
         };
-        if hold.deadline_key != entry {
-            return Err(StoreError::Corrupt);
-        }
         let mut plan = Plan::new(Applied::Empty);
-        withdraw_hold(&mut plan, tx, node, hold).map_err(projection_failure)?;
+        withdraw_hold(&mut plan, tx, reference.node, hold).map_err(projection_failure)?;
         commit_maintenance(tx, plan, at)?;
     }
     for (entry, row) in tx.objects(Collection::EphemeralTerminal, None, SWEEP_BATCH)? {
@@ -1934,8 +2030,20 @@ pub(super) fn maintain(tx: &mut impl Transaction, at: Timestamp) -> StorageResul
     let mut after = None;
     for (object, row) in batch {
         after = Some(object.id);
-        let Record::Resource(Resource::Ephemeral(mut value)) = row else {
+        let Record::Resource(Resource::Ephemeral(row)) = row else {
             return Err(StoreError::Corrupt);
+        };
+        // The sweep acts on the stored request, and only while it is the
+        // waiting generation this row was written for.
+        let mut value = match object_resource(tx, request_object(row.project, row.id))? {
+            Some(Resource::Ephemeral(value))
+                if value.generation == row.generation
+                    && value.sequence == row.sequence
+                    && value.state == EphemeralState::Waiting =>
+            {
+                value
+            }
+            _ => return Err(StoreError::Corrupt),
         };
         let declined = if at >= value.spec.queue_deadline {
             Some((EphemeralState::DeadlinePassed, None))
@@ -2003,16 +2111,24 @@ fn withdraw_request_hold(
     reader: &impl Reader,
     value: &EphemeralRequest,
 ) -> Decision<()> {
-    let trigger = RecordKey::EphemeralTrigger(request_object(value.project, value.id));
-    if let Some(Record::EphemeralHoldNode(node)) = reader.get(&trigger)? {
-        if let Some(hold) = recorded_hold(reader, node)? {
-            if triggered_by(&hold.trigger, value) {
-                withdraw_hold(plan, reader, node, hold)?;
-            }
+    let key = RecordKey::EphemeralTrigger(request_object(value.project, value.id));
+    let reference = match reader.get(&key)? {
+        None => return Ok(()),
+        Some(Record::EphemeralHoldRef(reference)) => reference,
+        _ => return Err(StoreError::Corrupt.into()),
+    };
+    match resolve_hold(reader, reference)? {
+        // Clearing the hold also removes this index entry.
+        Some(hold) if triggered_by(&hold.trigger, value) => {
+            withdraw_hold(plan, reader, reference.node, hold)
         }
-        plan.put(trigger, Record::Pruned);
+        // The entry names a hold that has gone or that an earlier generation
+        // took. It must not act on this request; drop the entry alone.
+        _ => {
+            plan.put(key, Record::Pruned);
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 fn commit_maintenance(tx: &mut impl Transaction, plan: Plan, at: Timestamp) -> StorageResult<()> {
@@ -2044,6 +2160,250 @@ pub(super) fn drop_project(
         RecordKey::EphemeralService(scope),
     ] {
         plan.put(key, Record::Pruned);
+    }
+    Ok(())
+}
+
+/// Checks every index and back-reference in the ephemeral state against the
+/// records it names. Tests run it after every applied command. Each reference
+/// that names a request, hold or lease by an identifier that can be reused
+/// must resolve to the same generation, lease or hold it was written for.
+#[cfg(test)]
+pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(), String> {
+    use std::collections::BTreeSet;
+    let fail = |what: String| Err::<(), String>(what);
+    let at = maintenance::clock(tx).map_err(|e| format!("{e:?}"))?.at;
+    let get = |key: &RecordKey| tx.get(key).map_err(|e| format!("{e:?}"));
+    let stored = |object: Object| -> Result<Option<EphemeralRequest>, String> {
+        match object_resource(tx, object).map_err(|e| format!("{e:?}"))? {
+            Some(Resource::Ephemeral(value)) => Ok(Some(*value)),
+            Some(other) => Err(format!("{object:?} holds {other:?}")),
+            None => Ok(None),
+        }
+    };
+    let mut requests = Vec::new();
+    let mut holds = Vec::new();
+    let mut triggers = Vec::new();
+    let mut deadlines = Vec::new();
+    let mut assignments = Vec::new();
+    let mut waiting_rows = BTreeSet::new();
+    let mut members = Vec::new();
+    let mut histories = Vec::new();
+    let mut terminals = Vec::new();
+    for (key, row) in tx.rows() {
+        match (key, row) {
+            (RecordKey::Subject(Subject::Object(object)), row) => match object.collection {
+                Collection::Ephemeral { .. } => {
+                    if let Record::Resource(Resource::Ephemeral(value)) = row {
+                        requests.push((*object, (**value).clone()));
+                    }
+                }
+                Collection::EphemeralHoldDeadline => deadlines.push((*object, row.clone())),
+                Collection::EphemeralWaiting => {
+                    let Record::Resource(Resource::Ephemeral(copy)) = row else {
+                        return fail(format!("waiting row {object:?} holds {row:?}"));
+                    };
+                    let current = stored(request_object(copy.project, copy.id))?;
+                    if current.as_ref() != Some(&**copy)
+                        || copy.sequence != object.id.as_u128() as u64
+                    {
+                        return fail(format!("waiting row {object:?} is not its request"));
+                    }
+                    let priority = priority_key(copy.project, copy.spec.priority, copy.sequence);
+                    if get(&priority)? != Some(row.clone()) {
+                        return fail(format!(
+                            "waiting row {object:?} has no matching priority row"
+                        ));
+                    }
+                    waiting_rows.insert(copy.sequence);
+                }
+                Collection::EphemeralShapeQueue { .. } => members.push((*object, row.clone())),
+                Collection::EphemeralTerminal => terminals.push((*object, row.clone())),
+                _ => {}
+            },
+            (RecordKey::EphemeralHold(node), Record::EphemeralHold(hold)) => {
+                holds.push((*node, hold.clone()));
+            }
+            (RecordKey::EphemeralHold(_), row) => return fail(format!("hold row {row:?}")),
+            (RecordKey::EphemeralTrigger(object), row) => triggers.push((*object, row.clone())),
+            (RecordKey::EphemeralAssignment(lease_id), row) => {
+                assignments.push((*lease_id, row.clone()));
+            }
+            (RecordKey::EphemeralHistory(project), Record::EphemeralHistory(entries)) => {
+                histories.push((*project, entries.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    // Holds and the two indexes that name them.
+    let mut noticed_by = BTreeMap::<(Object, u64, Uuid), usize>::new();
+    for (node, hold) in &holds {
+        let reference = Record::EphemeralHoldRef(HoldRef::of(*node, hold));
+        if hold.deadline_key.collection != Collection::EphemeralHoldDeadline
+            || get(&RecordKey::Subject(Subject::Object(hold.deadline_key)))? != Some(reference)
+            || (hold.id().as_u128() >> 64) as u64 != hold.expires_at
+        {
+            return fail(format!("hold on {node} has no matching deadline row"));
+        }
+        let mut seen = BTreeSet::new();
+        for victim in &hold.victims {
+            if !seen.insert(victim.object) {
+                return fail(format!("hold on {node} names {:?} twice", victim.object));
+            }
+            if noticed(tx, victim).map_err(|e| format!("{e:?}"))?.is_some() {
+                *noticed_by
+                    .entry((victim.object, victim.generation, victim.lease_id))
+                    .or_default() += 1;
+            }
+            // Only withdrawing the hold returns a victim to work, and that
+            // removes the hold in the same command.
+            if stored(victim.object)?.is_some_and(|value| {
+                value.generation == victim.generation
+                    && value.lease.is_some_and(|lease| lease.id == victim.lease_id)
+                    && matches!(
+                        value.state,
+                        EphemeralState::Admitted | EphemeralState::Ready
+                    )
+            }) {
+                return fail(format!(
+                    "hold on {node} still names restored {:?}",
+                    victim.object
+                ));
+            }
+        }
+        if let EphemeralPreemption::HigherPriority {
+            project,
+            request_id,
+            generation,
+        } = hold.trigger
+        {
+            // A hold still in force reserves its node for one waiting
+            // generation, and the trigger index names it.
+            if at < hold.expires_at {
+                let object = request_object(project, request_id);
+                if !stored(object)?.is_some_and(|value| {
+                    value.generation == generation && value.state == EphemeralState::Waiting
+                }) {
+                    return fail(format!("live hold on {node} outlived its waiting trigger"));
+                }
+                if get(&RecordKey::EphemeralTrigger(object))?
+                    != Some(Record::EphemeralHoldRef(HoldRef::of(*node, hold)))
+                {
+                    return fail(format!(
+                        "live hold on {node} is missing from the trigger index"
+                    ));
+                }
+            }
+        }
+    }
+    for (row, record) in &deadlines {
+        let Record::EphemeralHoldRef(reference) = record else {
+            return fail(format!("deadline row {row:?} holds {record:?}"));
+        };
+        let hold = resolve_hold(tx, *reference).map_err(|e| format!("{e:?}"))?;
+        if reference.hold != row.id || hold.is_none() {
+            return fail(format!("deadline row {row:?} names no recorded hold"));
+        }
+    }
+    for (object, record) in &triggers {
+        let Record::EphemeralHoldRef(reference) = record else {
+            return fail(format!("trigger row {object:?} holds {record:?}"));
+        };
+        let hold = resolve_hold(tx, *reference).map_err(|e| format!("{e:?}"))?;
+        if !hold.is_some_and(|hold| {
+            matches!(hold.trigger,
+            EphemeralPreemption::HigherPriority { project, request_id, .. }
+                if request_object(project, request_id) == *object)
+        }) {
+            return fail(format!("trigger row {object:?} names another or no hold"));
+        }
+    }
+
+    // Requests against the notice, assignment and waiting indexes.
+    let mut waiting = 0;
+    for (object, value) in &requests {
+        let lease = value.lease;
+        if value.state == EphemeralState::PreemptionNotice {
+            let lease = lease.ok_or("notice without a lease")?;
+            if noticed_by.get(&(*object, value.generation, lease.id)) != Some(&1)
+                || lease.notice_from.is_none()
+                || lease.notice_deadline.is_none()
+            {
+                return fail(format!(
+                    "{object:?} is under notice without exactly one hold"
+                ));
+            }
+        }
+        if let Some(lease) = lease.filter(|_| value.state != EphemeralState::Destroyed) {
+            if get(&RecordKey::EphemeralAssignment(lease.id))?
+                != Some(Record::EphemeralObject(*object))
+            {
+                return fail(format!(
+                    "{object:?} holds lease {} without its index",
+                    lease.id
+                ));
+            }
+        }
+        if value.state == EphemeralState::Waiting {
+            waiting += 1;
+            if !waiting_rows.contains(&value.sequence) {
+                return fail(format!("{object:?} waits without its waiting row"));
+            }
+        }
+    }
+    if waiting != waiting_rows.len()
+        || queue(tx).map_err(|e| format!("{e:?}"))?.waiting != waiting as u64
+    {
+        return fail(format!(
+            "{waiting} waiting requests, {} rows",
+            waiting_rows.len()
+        ));
+    }
+    for (lease_id, record) in &assignments {
+        let Record::EphemeralObject(object) = record else {
+            return fail(format!("assignment {lease_id} holds {record:?}"));
+        };
+        if !stored(*object)?.is_some_and(|value| {
+            value.state != EphemeralState::Destroyed
+                && value.lease.is_some_and(|lease| lease.id == *lease_id)
+        }) {
+            return fail(format!("assignment {lease_id} names another lease"));
+        }
+    }
+    for (row, record) in &members {
+        let Record::Resource(Resource::Ephemeral(copy)) = record else {
+            return fail(format!("fit member {row:?} holds {record:?}"));
+        };
+        if !stored(request_object(copy.project, copy.id))?.is_some_and(|value| {
+            value.generation == copy.generation
+                && value.sequence == copy.sequence
+                && value.state == EphemeralState::Waiting
+        }) {
+            return fail(format!("fit member {row:?} is not a waiting request"));
+        }
+    }
+
+    // Terminal history and its ordered index.
+    let mut recorded = BTreeSet::new();
+    for (project, entries) in &histories {
+        for (position, object) in entries {
+            if object.collection != (Collection::Ephemeral { project: *project })
+                || get(&terminal_key(*position))? != Some(Record::EphemeralObject(*object))
+                || !stored(*object)?
+                    .is_some_and(|value| value.sequence == position_sequence(*position))
+            {
+                return fail(format!(
+                    "history entry {position} does not name its request"
+                ));
+            }
+            recorded.insert(*position);
+        }
+    }
+    for (row, _) in &terminals {
+        if !recorded.contains(&row.id) {
+            return fail(format!("terminal row {row:?} is missing from its history"));
+        }
     }
     Ok(())
 }

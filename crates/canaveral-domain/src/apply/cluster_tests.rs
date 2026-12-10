@@ -2,6 +2,28 @@ use super::*;
 use crate::store::MemoryTransaction;
 use std::collections::{BTreeMap, BTreeSet};
 
+thread_local! {
+    static CHECK_EPHEMERAL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Applies a command, then checks the whole ephemeral state against its
+/// invariants. Every command a test applies goes through here.
+fn apply(tx: &mut MemoryTransaction, command: Command) -> StorageResult<Outcome> {
+    let outcome = super::apply(tx, command)?;
+    if CHECK_EPHEMERAL.get() {
+        if let Err(problem) = ephemeral::check_invariants(tx) {
+            panic!("ephemeral invariant broken after {outcome:?}: {problem}");
+        }
+    }
+    Ok(outcome)
+}
+
+/// Turns the per-command invariant check off for the rest of this test, for
+/// timing tests that seed partial indexes directly.
+fn skip_ephemeral_invariants() {
+    CHECK_EPHEMERAL.set(false);
+}
+
 const AT: u64 = 10;
 const CONTROL: NodeActor = NodeActor {
     node_id: Uuid::from_u128(1),

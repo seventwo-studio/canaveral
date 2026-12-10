@@ -149,6 +149,10 @@ pub enum QueryKind {
     },
     Session,
     WatchCheckpoint(WatchScope),
+    /// The recorded outcome of this command's operation, if it committed.
+    /// Runs the same authentication, authorisation and receipt lookup as
+    /// apply and changes nothing.
+    Replay(Box<crate::CommandV2>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -202,6 +206,7 @@ pub enum View {
     },
     Session(Session),
     WatchCheckpoint(WatchGrant),
+    Replay(Option<Outcome>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -267,6 +272,10 @@ pub(crate) struct MemoryTransaction {
 
 #[cfg(test)]
 impl MemoryTransaction {
+    pub(crate) fn rows(&self) -> &BTreeMap<RecordKey, Record> {
+        &self.rows
+    }
+
     /// Every row except receipts, their pruning schedule and the clock, so a
     /// test can assert that a refused or replayed command changed nothing.
     pub(crate) fn domain_rows(&self) -> BTreeMap<RecordKey, Record> {

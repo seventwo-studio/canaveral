@@ -90,6 +90,23 @@ impl<S: Store> State<S> {
         }
     }
 
+    /// The committed outcome of `command`'s operation, without proposing it.
+    /// `None` means the operation has not committed and would be new work.
+    pub async fn replay(&self, command: CommandV2) -> ApiResult<Option<Applied>> {
+        let View::Replay(outcome) = self
+            .read(command.actor, QueryKind::Replay(Box::new(command)))
+            .await?
+            .value
+        else {
+            return Err(ErrorCode::Internal.into());
+        };
+        match outcome {
+            None => Ok(None),
+            Some(Outcome::V1(Applied::Rejected(code))) => Err(code.into()),
+            Some(Outcome::V1(applied)) => Ok(Some(applied)),
+        }
+    }
+
     pub async fn owner(&self, actor: Actor) -> ApiResult<Owner> {
         match actor {
             Actor::Session(_) => match self.read(actor, QueryKind::Session).await?.value {
@@ -442,21 +459,25 @@ async fn dispatch<S: Store + 'static>(
         .await
         .map_err(|_| ErrorCode::InvalidRequest)?;
 
+    // Work that needs the logical clock is refused while the store cannot
+    // advance it. A read is refused at once. A command is refused only as new
+    // work: a retry of an operation that already committed replays its
+    // receipt first, as apply would.
     let requires_ephemeral_clock = matches!(
         endpoint,
         Endpoint::RenewEphemeral | Endpoint::ExplainEphemeral
     ) || (matches!(endpoint, Endpoint::EphemeralRequest)
         && protected);
-    if requires_ephemeral_clock
+    let clock_frozen = requires_ephemeral_clock
         && !state
             .store
             .ephemeral_clock_available()
             .await
-            .map_err(crate::ApiError::from)?
-    {
-        return Err(ErrorCode::EphemeralClockUnavailable.into());
-    }
+            .map_err(crate::ApiError::from)?;
     if expected == Method::GET {
+        if clock_frozen {
+            return Err(ErrorCode::EphemeralClockUnavailable.into());
+        }
         let mut response =
             get(&state, endpoint, &ids, credentials.actor, parts.uri.query()).await?;
         if matches!(
@@ -514,15 +535,21 @@ async fn dispatch<S: Store + 'static>(
         )
     };
     let fingerprint = input::fingerprint(&mutation, actor, if_match)?;
-    let outcome = state
-        .propose(CommandV2 {
-            actor,
-            at: now(),
-            operation: Some(Operation { id, fingerprint }),
-            if_match,
-            mutation,
-        })
-        .await?;
+    let command = CommandV2 {
+        actor,
+        at: now(),
+        operation: Some(Operation { id, fingerprint }),
+        if_match,
+        mutation,
+    };
+    let outcome = if clock_frozen {
+        state
+            .replay(command)
+            .await?
+            .ok_or(ErrorCode::EphemeralClockUnavailable)?
+    } else {
+        state.propose(command).await?
+    };
     let (outcome, expiry) = match outcome {
         Applied::Timed {
             outcome,

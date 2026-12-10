@@ -1288,6 +1288,7 @@ fn ephemeral_admission_skips_blocked_head_and_scales() {
 }
 
 fn measure_admission_at_scale(distinct: bool) {
+    skip_ephemeral_invariants();
     let (mut tx, _, _, _) = world();
     let size = 100_000u64;
     // Request `index` belongs to project `index % 1,000`, as its `k`th.
@@ -2410,6 +2411,8 @@ fn ephemeral_admission_skips_whole_nonfitting_shapes() {
             send(&mut tx, owner, 4, 10, submit(other, id(3), spec(50))),
             EphemeralState::Waiting,
         );
+        // The parked rows below are seeded without their waiting rows.
+        skip_ephemeral_invariants();
         for sequence in 3..=u64::from(waiting) + 1 {
             parked.sequence = sequence;
             parked.id = id(u128::from(sequence) + 100);
@@ -3361,4 +3364,376 @@ fn ephemeral_admission_treats_the_reservation_limit_as_no_room() {
     );
     let (admitted, _) = admit_one(&mut tx, 5, 20);
     assert_eq!((admitted.request_id, admitted.node), (id(2), HOST));
+}
+
+/// Ticks the clock to `target`, sweeping at every step as the driver does.
+fn tick_until(tx: &mut MemoryTransaction, target: Timestamp) {
+    loop {
+        let now = maintenance::clock(tx).unwrap().at;
+        if now >= target {
+            return;
+        }
+        tick(tx, now, (target - now).min(5) as u8, now);
+    }
+}
+
+/// Adds SECOND as a host with the same budgets as HOST.
+fn second_host(tx: &mut MemoryTransaction) {
+    let host = fixture_node(tx, HOST);
+    let mut second = fixture_node(tx, SECOND);
+    second.cluster.roles.host = host.cluster.roles.host.clone();
+    second.cluster.budgets = host.cluster.budgets;
+    put_node(tx, second);
+}
+
+fn admit_live(
+    tx: &mut MemoryTransaction,
+    op: u64,
+    at: Timestamp,
+    lease_id: Uuid,
+) -> EphemeralAdmission {
+    let expected = choose(tx, at).unwrap();
+    state(
+        send(
+            tx,
+            CONTROL_ACTOR,
+            op,
+            at,
+            Mutation::AdmitEphemeral { expected, lease_id },
+        ),
+        EphemeralState::Admitted,
+    );
+    expected
+}
+
+fn request_state(tx: &impl Reader, project: ProjectScope, request_id: Uuid) -> EphemeralRequest {
+    let Some(Record::Resource(Resource::Ephemeral(value))) = tx
+        .get(&RecordKey::Subject(Subject::Object(obj(
+            Collection::Ephemeral { project },
+            request_id,
+        ))))
+        .unwrap()
+    else {
+        panic!("missing request {request_id}");
+    };
+    *value
+}
+
+/// A hold names each victim by generation and lease. Once a victim is
+/// destroyed, forgotten and submitted again under the same ID, withdrawing
+/// the old hold must leave the new generation's notice from another hold.
+#[test]
+fn ephemeral_withdrawn_hold_leaves_a_successor_notice() {
+    let (mut tx, _, owner, _) = world();
+    second_host(&mut tx);
+    let victim = id(1);
+    state(
+        send(&mut tx, owner, 1, 10, submit(PROJECT, victim, blocker())),
+        EphemeralState::Waiting,
+    );
+    let first = admit_live(&mut tx, 2, 10, id(101));
+    let (held, other) = if first.node == HOST {
+        (HOST, SECOND)
+    } else {
+        (SECOND, HOST)
+    };
+    let failover = EphemeralPreemption::Failover {
+        node: held,
+        workload_id: id(900),
+        expected_revision: mutation::node_ledger(&tx, held.node_id).unwrap().revision,
+        request: PlacementRequest {
+            failover: true,
+            resources: cpu(350),
+            ..placement_request()
+        },
+    };
+    let Applied::EphemeralNotices(notices) = send(
+        &mut tx,
+        CONTROL_ACTOR,
+        3,
+        10,
+        Mutation::NoticeEphemeralPreemption { trigger: failover },
+    ) else {
+        panic!("failover notice refused");
+    };
+    assert_eq!(
+        notices
+            .iter()
+            .map(|n| (n.request_id, n.generation))
+            .collect::<Vec<_>>(),
+        vec![(victim, 1)]
+    );
+
+    // The first generation ends and is forgotten while the hold stands.
+    state(
+        send(
+            &mut tx,
+            owner,
+            4,
+            11,
+            Mutation::ReleaseEphemeral {
+                project: PROJECT,
+                request_id: victim,
+                generation: LIVE,
+            },
+        ),
+        EphemeralState::Released,
+    );
+    state(
+        send(
+            &mut tx,
+            Actor::Node(held),
+            5,
+            11,
+            Mutation::DestroyEphemeral {
+                project: PROJECT,
+                request_id: victim,
+                generation: LIVE,
+                lease_id: id(101),
+            },
+        ),
+        EphemeralState::Destroyed,
+    );
+    evict_history(&mut tx, PROJECT, 11);
+    assert_eq!(generation_of(&tx, PROJECT, victim), None);
+
+    // The same client ID returns as a new generation on the other node and
+    // receives a notice from a second hold there.
+    state(
+        send(&mut tx, owner, 6, 12, submit(PROJECT, victim, blocker())),
+        EphemeralState::Waiting,
+    );
+    let successor = generation_of(&tx, PROJECT, victim).unwrap();
+    assert!(successor > 1);
+    assert_eq!(admit_live(&mut tx, 7, 12, id(102)).node, other);
+    let urgent = id(2);
+    state(
+        send(
+            &mut tx,
+            owner,
+            8,
+            12,
+            submit(
+                PROJECT,
+                urgent,
+                EphemeralSpec {
+                    priority: 7,
+                    ..spec(400)
+                },
+            ),
+        ),
+        EphemeralState::Waiting,
+    );
+    let Applied::EphemeralNotices(notices) = send(
+        &mut tx,
+        CONTROL_ACTOR,
+        9,
+        12,
+        Mutation::NoticeEphemeralPreemption {
+            trigger: EphemeralPreemption::HigherPriority {
+                project: PROJECT,
+                request_id: urgent,
+                generation: LIVE,
+            },
+        },
+    ) else {
+        panic!("priority notice refused");
+    };
+    assert_eq!(
+        notices
+            .iter()
+            .map(|n| (n.request_id, n.generation, n.lease_id, n.node))
+            .collect::<Vec<_>>(),
+        vec![(victim, successor, id(102), other)]
+    );
+
+    // Withdrawing the first hold must not touch the successor's notice.
+    assert_eq!(
+        send(
+            &mut tx,
+            CONTROL_ACTOR,
+            10,
+            12,
+            Mutation::CancelEphemeralPreemption {
+                node: held,
+                workload_id: id(900),
+            },
+        ),
+        Applied::Empty
+    );
+    let value = request_state(&tx, PROJECT, victim);
+    assert_eq!(value.generation, successor);
+    assert_eq!(value.state, EphemeralState::PreemptionNotice);
+    assert!(value.lease.unwrap().notice_deadline.is_some());
+}
+
+/// With 33 holds expiring together the sweep clears 32 in a tick and leaves
+/// one recorded. Its trigger can take a replacement hold on another node
+/// before the next tick. Sweeping the old hold must leave the replacement's
+/// trigger index, so cancelling the request still withdraws its notices.
+#[test]
+fn ephemeral_expired_hold_sweep_keeps_a_replacement_index() {
+    let (mut tx, _, owner, account) = world();
+    let foreign = project(100, 1);
+    put_tenant(
+        &mut tx,
+        foreign,
+        &[(account, OrganisationRole::Owner, ProjectRole::Owner)],
+    );
+    let template = fixture_node(&tx, HOST);
+    let mut hosts = vec![HOST];
+    for n in 0..33u128 {
+        let mut node = template.clone();
+        node.id = id(5_000 + n);
+        put_node(&mut tx, node);
+        hosts.push(NodeActor {
+            node_id: id(5_000 + n),
+            incarnation: HOST.incarnation,
+        });
+    }
+    // Each host runs one preemptible lease that fills it: 32 from another
+    // organisation, then two that the urgent request below may preempt.
+    let mut op = 0;
+    let mut lease_nodes = BTreeMap::new();
+    for n in 0..34u128 {
+        op += 2;
+        let scope = if n < 32 { foreign } else { PROJECT };
+        state(
+            send(
+                &mut tx,
+                owner,
+                op,
+                10,
+                submit(scope, id(100 + n), blocker()),
+            ),
+            EphemeralState::Waiting,
+        );
+        let admitted = admit_live(&mut tx, op + 1, 10, id(200 + n));
+        lease_nodes.insert(id(100 + n), admitted.node);
+    }
+    op += 1;
+    let node_of = |request: u128| lease_nodes[&id(request)];
+    // Thirty-two failover holds, one per foreign host, all expiring at 70.
+    for n in 0..32u128 {
+        op += 1;
+        let node = node_of(100 + n);
+        let expected_revision = mutation::node_ledger(&tx, node.node_id).unwrap().revision;
+        let outcome = send(
+            &mut tx,
+            CONTROL_ACTOR,
+            op,
+            10,
+            Mutation::NoticeEphemeralPreemption {
+                trigger: EphemeralPreemption::Failover {
+                    node,
+                    workload_id: id(900 + n),
+                    expected_revision,
+                    request: PlacementRequest {
+                        failover: true,
+                        resources: cpu(350),
+                        ..placement_request()
+                    },
+                },
+            },
+        );
+        let Applied::EphemeralNotices(notices) = outcome else {
+            panic!("failover notice refused on {node:?}: {outcome:?}");
+        };
+        assert_eq!(notices.len(), 1, "{node:?}");
+    }
+    // The thirty-third hold, last in the deadline order, is the urgent
+    // request's own.
+    let urgent = id(2);
+    op += 1;
+    state(
+        send(
+            &mut tx,
+            owner,
+            op,
+            10,
+            submit(
+                PROJECT,
+                urgent,
+                EphemeralSpec {
+                    priority: 7,
+                    ..spec(400)
+                },
+            ),
+        ),
+        EphemeralState::Waiting,
+    );
+    let notice = |tx: &mut MemoryTransaction, op: u64, at: Timestamp| {
+        let Applied::EphemeralNotices(notices) = send(
+            tx,
+            CONTROL_ACTOR,
+            op,
+            at,
+            Mutation::NoticeEphemeralPreemption {
+                trigger: EphemeralPreemption::HigherPriority {
+                    project: PROJECT,
+                    request_id: urgent,
+                    generation: LIVE,
+                },
+            },
+        ) else {
+            panic!("priority notice refused");
+        };
+        assert_eq!(notices.len(), 1);
+        notices[0]
+    };
+    op += 1;
+    let first = notice(&mut tx, op, 10);
+    let holds = |tx: &MemoryTransaction| {
+        hosts
+            .iter()
+            .filter(|node| {
+                tx.get(&RecordKey::EphemeralHold(node.node_id))
+                    .unwrap()
+                    .is_some()
+            })
+            .count()
+    };
+    assert_eq!(holds(&tx), 33);
+
+    // One tick at the shared expiry clears 32 holds and leaves the urgent
+    // request's first hold recorded.
+    tick_until(&mut tx, 69);
+    assert_eq!(holds(&tx), 33);
+    tick(&mut tx, 69, 1, 69);
+    assert_eq!(holds(&tx), 1);
+    assert!(tx
+        .get(&RecordKey::EphemeralHold(first.node.node_id))
+        .unwrap()
+        .is_some());
+
+    // Before the next tick the request takes a replacement hold on the
+    // other host it may preempt.
+    op += 1;
+    let second = notice(&mut tx, op, 70);
+    assert_ne!(second.node, first.node);
+    assert_eq!(holds(&tx), 2);
+    tick(&mut tx, 70, 1, 70);
+    assert_eq!(holds(&tx), 1);
+
+    // Cancelling the request withdraws the replacement and its notice.
+    op += 1;
+    state(
+        send(
+            &mut tx,
+            owner,
+            op,
+            71,
+            Mutation::CancelEphemeral {
+                project: PROJECT,
+                request_id: urgent,
+                generation: LIVE,
+            },
+        ),
+        EphemeralState::Cancelled,
+    );
+    assert_eq!(holds(&tx), 0);
+    assert_eq!(
+        request_state(&tx, PROJECT, second.request_id).state,
+        EphemeralState::Admitted
+    );
 }

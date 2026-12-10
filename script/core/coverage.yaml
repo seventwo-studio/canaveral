@@ -2846,6 +2846,23 @@ coverage:
         tests:
           - http::ephemeral_api_refuses_new_work_without_a_clock_driver
           - canaveral_store::tests::clock_proposals_are_local_to_standalone_until_term_provenance_exists
+  - capabilities:
+      - query:Replay
+      - feature:ephemeral-frozen-clock-replays-receipts
+    checks:
+      - job: core/foundation
+        tests:
+          - http::ephemeral_api_replays_committed_work_while_the_clock_is_frozen
+  - capabilities:
+      - feature:ephemeral-hold-victim-identity
+      - feature:ephemeral-hold-trigger-index-identity
+      - feature:ephemeral-state-invariants
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_withdrawn_hold_leaves_a_successor_notice
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_expired_hold_sweep_keeps_a_replacement_index
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_generated_commands_track_quota_and_capacity
 
 unhosted:
   - capability: vm-native-kvm-boot

@@ -111,10 +111,15 @@ With multiple voters the clock stands still until the store can prove an
 internal proposal came from the leader of the committing term. Leases,
 sessions, setup credentials, join tokens, preemption holds and notices do not
 expire during that interval. Refusal windows do not reopen. The daemon
-returns `ephemeral_clock_unavailable` (503) for submissions, renewals and
-placement explanations while the store cannot advance time. Reading existing
-requests, cancelling and releasing work remain available when the store can
-provide its usual consistency guarantees.
+returns `ephemeral_clock_unavailable` (503) for new submissions, renewals and
+placement explanations while the store cannot advance time. A submission or
+renewal is checked against its operation receipt first, with the same
+authentication and authorisation as apply: a retry of an operation that
+committed before the clock stopped returns its recorded outcome, and reusing
+its operation ID with a different body returns `operation_conflict`. Only new
+work waits for the clock. Reading existing requests, cancelling and releasing
+work remain available when the store can provide its usual consistency
+guarantees.
 
 A host may report a failed, already-gone environment as destroyed with
 `lease.endedAs = failed`. The same command releases the ledger and quota.
@@ -179,7 +184,11 @@ The generated regression prints its seed, which can be replayed with
 Once work counters saturate, ties rotate. At each level, organisations and
 then projects within an organisation, a continuously backlogged scope whose
 head fits waits at most A − 1 admissions at that level, where A is the number
-of scopes active at that level when it was last served. Within a project, a
+of scopes active at that level when it was last served. The bound holds only
+once the parent's service floor has saturated as well. At the transition,
+while the floor still trails a saturated scope, a newly active peer accounts
+from the floor and enters below that scope, so the saturated scope can wait
+longer than A − 1 admissions. Within a project, a
 fitting request reaches priority 7 after at most 8 × (7 − p) project
 admissions, at most 56, and then waits only behind older requests at
 priority 7. A regression seeds saturated counters and fails if one scope
@@ -234,7 +243,21 @@ and ledger revision. During the hold, only that trigger may reserve on the
 node. Confirmed destruction still precedes capacity reuse.
 
 Cancelling a waiting trigger or withdrawing a named failover restores notices
-that have yet to finish. Hold expiry does the same. Notices last 15 seconds
+that have yet to finish. Hold expiry does the same.
+
+A client ID can name a new request once the old one is forgotten, so no
+ephemeral index acts on a request by client ID alone. A hold records each
+victim's generation and lease ID and restores a notice only on that lease.
+Each hold has its own ID, the position of its deadline row, and the deadline
+and trigger indexes name a hold by node and hold ID. A trigger can take a
+replacement hold on another node while its expired hold awaits the sweep;
+the trigger index then names the replacement, and clearing the old hold
+leaves it in place. The assignment index is keyed by lease ID and is followed
+only to a request that still holds that lease. A history entry records the
+request's sequence, and forgetting it removes the record only while it is
+that generation. The waiting sweep acts on the stored request only while it
+is the waiting generation its row names. Tests check all of these references
+against the whole ephemeral state after every applied command. Notices last 15 seconds
 or until the original lease deadline, whichever comes first. The assignment
 must still pass revision, quota and capacity checks.
 
