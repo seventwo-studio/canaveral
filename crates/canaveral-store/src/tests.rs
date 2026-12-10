@@ -444,9 +444,9 @@ async fn foreign_or_newer_store_refused() {
             error,
             OpenError::UnsupportedRaftFormat {
                 found_schema: schema,
-                expected_schema: 9,
+                expected_schema: database::SCHEMA_VERSION,
                 found_format: found,
-                expected_format: 6,
+                expected_format: database::RAFT_FORMAT,
             }
         );
         assert_eq!(error.to_string(), format!(
