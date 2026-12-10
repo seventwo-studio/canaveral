@@ -132,3 +132,68 @@ it("passes token authentication in the socket handshake headers", () => {
   expect(fake.connections[0]!.url.search).not.toContain("fixture");
   stop();
 });
+
+const upsert = (cursor: string) => ({
+  version: 1, type: "upsert", cursor, subject: { kind: "node", id: node.id }, resourceVersion: node.version, resource: node,
+});
+
+it.each(["throws", "rejects"] as const)("relists instead of checkpointing past an event whose callback %s", async mode => {
+  const fake = sockets();
+  const client = new CanaveralClient({ baseUrl: "https://example.test/api/v1", socket: fake.factory });
+  const relist = vi.fn(async () => "fresh-checkpoint");
+  const onCheckpoint = vi.fn();
+  const onError = vi.fn();
+  const failure = new Error("apply failed");
+  const onChange = vi.fn(() => {
+    if (mode === "throws") throw failure;
+    return Promise.reject(failure);
+  });
+  const stop = client.watchResources({ scope: "installation", cursor: "first", relist, onChange, onCheckpoint, onError });
+  const first = fake.connections[0]!;
+  first.socket.open();
+  first.socket.message(upsert("failed-event"));
+  first.socket.message({ version: 1, type: "checkpoint", cursor: "after-failed-event" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onChange).toHaveBeenCalledTimes(1);
+  expect(onError).toHaveBeenCalledWith(failure);
+  expect(onCheckpoint).not.toHaveBeenCalled();
+  expect(first.socket.closed).toBe(true);
+  await vi.advanceTimersByTimeAsync(250);
+  expect(relist).toHaveBeenCalledTimes(1);
+  expect(fake.connections[1]!.url.searchParams.get("cursor")).toBe("fresh-checkpoint");
+  stop();
+});
+
+it("holds later frames and the cursor while an async callback is pending", async () => {
+  const fake = sockets();
+  const client = new CanaveralClient({ baseUrl: "https://example.test/api/v1", socket: fake.factory });
+  const relist = vi.fn(async () => "fresh-checkpoint");
+  const onCheckpoint = vi.fn();
+  let finish!: () => void;
+  const onChange = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+  const stop = client.watchResources({ scope: "installation", cursor: "first", relist, onChange, onCheckpoint });
+  const first = fake.connections[0]!;
+  first.socket.open();
+  first.socket.message(upsert("pending-event"));
+  first.socket.message({ version: 1, type: "checkpoint", cursor: "after-pending-event" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onCheckpoint).not.toHaveBeenCalled();
+  // The stream drops while the event is still being applied: resume before it.
+  first.socket.close(1006);
+  await vi.advanceTimersByTimeAsync(250);
+  const second = fake.connections[1]!;
+  expect(second.url.searchParams.get("cursor")).toBe("first");
+  second.socket.open();
+  second.socket.message({ version: 1, type: "checkpoint", cursor: "second" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onCheckpoint).not.toHaveBeenCalled();
+  finish();
+  await vi.advanceTimersByTimeAsync(0);
+  // The old stream's queued checkpoint is discarded; the new stream's frame is applied.
+  expect(onCheckpoint.mock.calls).toEqual([["second"]]);
+  second.socket.close(1006);
+  await vi.advanceTimersByTimeAsync(250);
+  expect(fake.connections[2]!.url.searchParams.get("cursor")).toBe("second");
+  expect(relist).not.toHaveBeenCalled();
+  stop();
+});

@@ -108,7 +108,12 @@ Use `collectPages` for the first page's watch checkpoint plus all list items.
 Pass the checkpoint, a scoped `relist` callback and an `onChange` callback to
 `watchResources`. The latter returns a function that closes the connection
 and cancels pending reconnects. Compare resource versions if applying events
-directly to cached rows. The SDK calls `relist` at first start
+directly to cached rows; a frame can arrive again after a reconnect.
+The SDK delivers frames one at a time. If `onChange` or `onCheckpoint`
+returns a promise, later frames wait until it settles, and the resume cursor
+advances only after a callback completes. If a callback throws or rejects, the
+SDK reports the error to `onError`, closes the stream without advancing the
+cursor past that frame and relists before accepting another frame. The SDK calls `relist` at first start
 when no snapshot cursor was supplied and after close code 4409. Close code
 4401 surfaces `signed-out` and 4403 surfaces `access-lost`; both end the
 subscription. Store unavailability and failed handshakes reconnect with a

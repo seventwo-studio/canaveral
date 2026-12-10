@@ -26,13 +26,14 @@ export function watchView(client: CanaveralClient, options: WatchOptions) {
     stop = client.watchResources({
       ...options,
       cursor,
+      // Return the callbacks' results so the SDK holds the cursor until they complete.
       onChange(message) {
         failures = 0;
-        options.onChange(message);
+        return options.onChange(message);
       },
       onCheckpoint(cursor) {
         failures = 0;
-        options.onCheckpoint?.(cursor);
+        return options.onCheckpoint?.(cursor);
       },
       onState(state) {
         options.onState?.(state);

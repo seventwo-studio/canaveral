@@ -23,10 +23,21 @@ export type WatchOptions = WatchScope & {
   cursor?: string | null;
   /** Reload the scoped view and return the checkpoint from its first page. */
   relist(signal: AbortSignal): Promise<string | null>;
-  onChange(message: Schemas["WatchUpsert"] | Schemas["WatchDelete"]): void;
+  /**
+   * Apply one change. Frames are delivered one at a time: a returned promise holds later
+   * frames until it settles. The cursor advances only after the callback completes.
+   */
+  onChange(message: Schemas["WatchUpsert"] | Schemas["WatchDelete"]): void | PromiseLike<void>;
   onState?(state: WatchState): void;
-  onCheckpoint?(cursor: string): void;
+  onCheckpoint?(cursor: string): void | PromiseLike<void>;
+  /**
+   * A change or checkpoint callback threw or rejected. The SDK closes the stream without
+   * advancing the cursor past that frame, then relists before accepting another frame.
+   */
+  onError?(error: unknown): void;
 };
+
+type Frame = Schemas["WatchUpsert"] | Schemas["WatchDelete"] | Schemas["WatchCheckpoint"];
 
 export function startWatch(
   base: URL, options: WatchOptions,
@@ -38,6 +49,9 @@ export function startWatch(
   let cursor = options.cursor ?? null;
   let failures = 0;
   let needsRelist = options.cursor === undefined;
+  // Frames wait here while a callback is pending, so the cursor never passes an unfinished one.
+  const queue: { from: WatchSocket; message: Frame }[] = [];
+  let busy = false;
   const controller = new AbortController();
   const stopped = () => controller.signal.aborted;
   const state = (value: WatchState) => options.onState?.(value);
@@ -59,6 +73,52 @@ export function startWatch(
     // Delay even after a successful upgrade unless the stream delivered a valid frame.
     const delay = retryDelay(failures++);
     timer = setTimeout(() => void connect(), delay);
+  }
+
+  const isCurrent = (from: WatchSocket) => socket === from && !stopped();
+
+  function drain() {
+    while (!busy && queue.length) {
+      const { from, message } = queue.shift()!;
+      if (!isCurrent(from)) continue;
+      let result: void | PromiseLike<void>;
+      try {
+        result = message.type === "checkpoint" ? options.onCheckpoint?.(message.cursor) : options.onChange(message);
+      } catch (error) {
+        failed(from, error);
+        continue;
+      }
+      if (result && typeof result.then === "function") {
+        busy = true;
+        result.then(() => {
+          busy = false;
+          accept(from, message);
+          drain();
+        }, (error: unknown) => {
+          busy = false;
+          failed(from, error);
+          drain();
+        });
+        return;
+      }
+      accept(from, message);
+    }
+  }
+
+  function accept(from: WatchSocket, message: Frame) {
+    // A stream closed while its callback ran resumes from the last completed frame.
+    if (!isCurrent(from)) return;
+    failures = 0;
+    cursor = message.cursor;
+  }
+
+  function failed(from: WatchSocket, error: unknown) {
+    if (!isCurrent(from)) return;
+    socket = undefined;
+    from.close();
+    needsRelist = true;
+    options.onError?.(error);
+    later();
   }
 
   async function connect() {
@@ -105,14 +165,12 @@ export function startWatch(
       }
       // The server sends the refusal before closing. The close code drives recovery.
       if (message.type === "problem") return;
-      failures = 0;
       if (!live) {
         live = true;
         state("live");
       }
-      if (message.type === "checkpoint") options.onCheckpoint?.(message.cursor);
-      else options.onChange(message);
-      cursor = message.cursor;
+      queue.push({ from: current, message });
+      drain();
     });
     current.addEventListener("close", event => {
       if (!active()) return;
