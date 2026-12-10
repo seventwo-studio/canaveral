@@ -2653,6 +2653,324 @@ coverage:
           - canaveral_mesh::linux::program::tests::relay_expiry_mutation_has_no_unreachable_instructions
           - canaveral_mesh::linux::program::tests::renewal_commit_checks_kernel_clock_and_expected_state_before_update
 
+  - capabilities:
+      - supervisor-event:Authority
+      - supervisor-outcome:Accepted
+      - supervisor-outcome:Replay
+      - supervisor-outcome:NoOutstandingRequest
+      - supervisor-outcome:Expired
+      - feature:supervisor-send-time-replay-and-reordering
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::uses_registered_send_time_and_refuses_reordered_or_modified_requests]
+  - capabilities:
+      - supervisor-outcome:ForeignOrigin
+      - feature:supervisor-durable-challenge-before-send
+      - feature:supervisor-process-counter-recovery
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::crash_between_send_and_reply_rotates_the_durable_process_counter]
+  - capabilities:
+      - feature:supervisor-new-boot-invalidates-authority
+      - feature:supervisor-restart-placement-floors
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::restart_and_reboot_require_new_requests_and_preserve_placement_floors]
+  - capabilities:
+      - supervisor-event:Wake
+      - supervisor-outcome:StalePlacement
+      - supervisor-outcome:RevocationsMissing
+      - supervisor-outcome:StartRefused
+      - feature:supervisor-revocation-catch-up
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::wake_needs_fresh_authority_and_revocations_and_rejects_all_stale_placement_fields]
+  - capabilities:
+      - supervisor-outcome:Unmanaged
+      - feature:supervisor-protected-multi-node-only
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::unprotected_and_single_machine_workloads_are_not_armed_or_stopped]
+  - capabilities:
+      - supervisor-event:Unsupported
+      - supervisor-outcome:NotSupportedYet
+      - supervisor-unsupported-authority:Promise
+      - supervisor-unsupported-authority:Membership
+      - supervisor-unsupported-authority:Recovery
+      - supervisor-unsupported-authority:Maintenance
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::promises_membership_recovery_and_maintenance_leave_the_deadline_unchanged]
+  - capabilities:
+      - supervisor-outcome:WrongTarget
+      - supervisor-outcome:InvalidDeadline
+      - supervisor-outcome:NonForwardDeadline
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::rejects_foreign_and_unusable_grants_and_stops_on_a_shorter_renewal]
+  - capabilities:
+      - supervisor-outcome:InvalidPlacementEvidence
+      - supervisor-condition:UnexpectedExecution
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::authenticated_grant_does_not_replace_applied_placement_evidence]
+  - capabilities:
+      - supervisor-outcome:AdmissionNotCurrent
+      - feature:supervisor-admission-watermark-recovery
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::admission_and_revocation_watermarks_survive_restart]
+  - capabilities:
+      - supervisor-event:PrepareSleep
+      - supervisor-command:Pause
+      - feature:supervisor-planned-sleep-and-overdue-wake
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::planned_and_unannounced_overdue_wakes_stay_physically_fenced]
+  - capabilities:
+      - supervisor-condition:LatePause
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::late_pause_escalates_to_force_stop]
+  - capabilities:
+      - supervisor-condition:UnannouncedWake
+      - supervisor-condition:InventoryUnknown
+      - supervisor-condition:StopBoundUnproven
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::reports_unannounced_wake_unknown_inventory_and_late_halt_proof]
+  - capabilities:
+      - supervisor-command:ForceStop
+      - supervisor-completion:Stopped
+      - feature:supervisor-blocked-watchdog-expiry
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::expiry_is_enforced_by_supervisor_if_driver_timer_is_blocked]
+  - capabilities:
+      - feature:supervisor-independent-watchdog-model
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::no_daemon_or_supervisor_progress_is_needed_for_the_independent_watchdog]
+  - capabilities:
+      - supervisor-event:Tick
+      - supervisor-command:Observe
+      - supervisor-completion:Observed
+      - supervisor-condition:StopUnconfirmed
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::hung_stop_and_cross_instance_lock_never_count_as_absence]
+  - capabilities:
+      - supervisor-condition:ExitWithoutHaltProof
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::missing_helper_is_reported_as_possible_execution]
+  - capabilities:
+      - supervisor-completion:Failed
+      - supervisor-condition:DriverOperationFailed
+      - feature:supervisor-arm-acknowledgement-uncertainty
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::arm_with_unknown_ack_fences_and_cannot_replay_into_execution]
+  - capabilities:
+      - feature:supervisor-resume-acknowledgement-uncertainty
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::resume_with_unknown_ack_drops_the_pause_bound]
+  - capabilities:
+      - supervisor-event:Start
+      - supervisor-command:StartPaused
+      - supervisor-command:Arm
+      - supervisor-command:Resume
+      - supervisor-completion:Started
+      - supervisor-completion:Acknowledged
+      - feature:supervisor-arm-before-execution
+      - feature:supervisor-placement-change-fences-old-run
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::placement_change_fences_the_old_run_before_new_admission]
+  - capabilities:
+      - feature:supervisor-equal-deadline-run-and-epoch
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::equal_due_reuses_only_the_current_run_and_epoch]
+  - capabilities:
+      - supervisor-command:Persist
+      - supervisor-completion:Persisted
+      - feature:supervisor-crash-after-authority-write
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::durable_request_precedes_arming_and_survives_write_then_crash]
+  - capabilities:
+      - supervisor-outcome:ClockUncertain
+      - supervisor-outcome:DurableStateUnavailable
+      - supervisor-condition:DurableStateUnavailable
+      - supervisor-condition:ClockUncertain
+      - supervisor-command:EmergencyStop
+      - supervisor-emergency-stop:Driver
+      - feature:supervisor-store-write-failure
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::failed_durable_write_and_unreadable_clock_force_fencing]
+  - capabilities:
+      - trait:SupervisorStore.load
+      - supervisor-record-error:Io
+      - feature:supervisor-missing-record-fences
+      - feature:supervisor-foreign-record-fences
+      - feature:supervisor-first-placement-one-shot
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::file_recovery_fences_on_every_load_failure]
+  - capabilities:
+      - trait:SupervisorStore.save
+      - supervisor-record-error:Malformed
+      - supervisor-record-error:UnsupportedVersion
+      - supervisor-record-error:Checksum
+      - feature:supervisor-durable-record-atomic-replacement
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::record_roundtrip_detects_torn_older_and_corrupt_state]
+  - capabilities:
+      - supervisor-outcome:DriverTimedOut
+      - feature:supervisor-driver-timeout-isolation-and-retry
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::blocked_driver_times_out_while_the_other_instance_stops]
+  - capabilities:
+      - supervisor-emergency-stop:DriverError
+      - supervisor-emergency-stop:GenerationUnknown
+      - supervisor-emergency-stop:TimedOut
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::emergency_reports_driver_error_unknown_generation_and_timeout]
+  - capabilities:
+      - supervisor-timing-limit:fast_rate_ppm
+      - supervisor-timing-limit:max_duration_ns
+      - supervisor-timing-limit:initiation_real_ns
+      - supervisor-timing-limit:completion_host_ns
+      - supervisor-timing-limit:lost_host_ns
+      - supervisor-timing-limit:timer_quantum_ns
+      - feature:supervisor-deadline-overflow-and-rounding
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::lost_elapsed_time_and_timer_resolution_only_shorten_authority]
+  - capabilities:
+      - feature:supervisor-generated-physical-and-command-oracles
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::sequences::generated_histories_validate_physical_runs_and_commands_without_interlocks]
+  - capabilities:
+      - supervisor-record-error:ReceiptMismatch
+      - feature:supervisor-authority-record-rollback-fences
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::restored_authority_cannot_lower_the_receipt_floor]
+  - capabilities:
+      - supervisor-emergency-stop:MutationPending
+      - feature:supervisor-late-driver-generation-reconciliation
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::late_start_requires_fresh_inventory_before_a_definitive_stop]
+  - capabilities:
+      - feature:supervisor-detached-worker-blocks-replacement
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::abandoned_worker_lease_prevents_replacement_until_it_returns]
+  - capabilities:
+      - feature:supervisor-oracle-rejects-omitted-admission-stop
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::sequences::oracle_rejects_a_machine_that_omits_stop_after_admission_denial]
+  - capabilities:
+      - feature:supervisor-oracle-checks-last-execution-bound
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::sequences::oracle_checks_the_bound_after_a_resume_whose_reply_is_lost]
+  - capabilities:
+      - feature:supervisor-uncertain-start-blocks-containment-skip
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::lost_start_reply_and_failed_observation_still_contain_the_new_run]
+  - capabilities:
+      - feature:supervisor-generation-scoped-evidence
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::failed_stop_of_an_unreported_run_carries_no_stop_time_from_the_previous_run]
+  - capabilities:
+      - feature:supervisor-durable-uncertainty-before-dispatch
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::reports_persisted_between_dispatch_and_reply_admit_the_dispatched_effect]
+  - capabilities:
+      - feature:supervisor-oracle-generation-matched-evidence
+      - feature:supervisor-oracle-lost-start-reply-and-failed-observation
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::sequences::oracle_covers_a_lost_start_reply_and_a_failed_observation]
+  - capabilities:
+      - feature:supervisor-halt-time-not-before-dispatch
+    checks:
+      - job: core/host-supervisor
+        tests:
+          - canaveral_supervisor::inventory::tests::halt_and_pause_times_never_precede_the_latest_dispatch
+          - canaveral_supervisor::inventory::tests::escalated_halt_without_a_clock_carries_no_earlier_sample
+          - supervision::escalated_halt_after_a_timed_out_stop_is_not_dated_before_its_proof
+  - capabilities:
+      - supervisor-completion:StaleRun
+      - supervisor-condition:RunSuperseded
+      - feature:supervisor-stale-generation-reconciliation
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::stale_generation_refusal_on_recovery_reconciles_once_and_keeps_the_old_run_apart]
+  - capabilities:
+      - feature:supervisor-older-record-version-fences
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::earlier_records_are_refused_and_fence]
+  - capabilities:
+      - feature:supervisor-oracle-escalated-halt-time
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::sequences::oracle_dates_an_escalated_halt_no_earlier_than_the_escalation]
+  - capabilities:
+      - feature:supervisor-oracle-stale-refusal-progress
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::sequences::oracle_requires_progress_after_a_stale_generation_refusal]
+
+  - capabilities:
+      - feature:supervisor-bounded-inventory-oracle
+    checks:
+      - job: core/host-supervisor
+        tests:
+          - canaveral_supervisor::state::oracle::bounded_exhaustive_inventory_oracle
+          - canaveral_supervisor::state::oracle::seeded_inventory_soak
+  - capabilities:
+      - feature:supervisor-unnamed-observations-retain-unresolved-runs
+      - feature:supervisor-multiple-stale-refusals-end-tick
+    checks:
+      - job: core/host-supervisor
+        tests:
+          - supervision::stale_refusal_with_unnamed_observations_retains_identity_and_makes_progress
+          - canaveral_supervisor::state::oracle::second_stale_refusal_ends_the_tick_without_dropping_either_generation
+          - canaveral_supervisor::state::oracle::unknown_emergency_result_keeps_the_unproved_named_generation
+  - capabilities:
+      - feature:supervisor-same-boot-clock-floor
+      - feature:supervisor-irrevocable-execution-bound
+      - feature:supervisor-decode-checks-run-evidence
+    checks:
+      - job: core/host-supervisor
+        tests:
+          - supervision::out_of_band_resume_and_replacement_leave_no_old_execution_bound
+          - supervision::same_boot_clock_regression_cannot_date_recovered_halt
+          - supervision::inconsistent_evidence_in_checksummed_records_fences_on_recovery
+          - canaveral_supervisor::state::oracle::crash_after_resume_dispatch_uses_the_durable_same_boot_clock_floor
+          - canaveral_supervisor::state::oracle::replacing_an_untimed_emergency_run_does_not_borrow_the_old_clock_sample
+  - capabilities:
+      - feature:supervisor-operator-reset
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::manual_reset_requires_both_files_removed_and_fresh_provisioning]
+
 unhosted:
   - capability: vm-native-kvm-boot
     reason: Requires approved Linux KVM hardware and pinned native QEMU and boot inputs
@@ -2672,6 +2990,10 @@ unhosted:
     reason: Requires an authorized physical Mac, an entitled helper, and pinned Linux boot inputs
   - capability: vm-apple-native-fencing-sleep-and-failover
     reason: Requires physical host sleep, Virtualization XPC lifetime measurements, and guest and disk progress evidence from the Apple trial
+  - capability: supervisor-native-suspend-and-physical-stop
+    reason: Requires authorized hosts and measured pre-wake inhibition and watchdog stop deadlines under driver or daemon stalls
+  - capability: supervisor-native-replacement-worker-containment
+    reason: Requires daemon wiring and approved host trials proving lingering workers cannot mutate an instance after binding replacement
 
 uncovered:
   # These packages remain gated in the lease acceptance table.
