@@ -26,6 +26,10 @@ pub(super) fn private_directory(path: &Path) -> io::Result<()> {
 
 pub(super) fn lock(root: &Path, id: Uuid, deadline: BootInstant) -> io::Result<File> {
     let path = root.join(format!(".lock-{:02x}", id.as_bytes()[0]));
+    lock_path(&path, deadline)
+}
+
+pub(super) fn lock_path(path: &Path, deadline: BootInstant) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
