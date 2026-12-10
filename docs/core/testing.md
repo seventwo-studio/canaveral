@@ -70,10 +70,16 @@ the compiled Clap command tree. Register each new driver's or adapter's
 trait declaration and each state model's canonical state source when adding
 that interface. Use `feature:` for behavior that has no enumerable source.
 
+For a contract route whose server belongs to a later package, add an
+`uncovered` entry with its `api:` capability, owning `package` and `reason`.
+The checker reports these entries separately from covered capabilities.
+HTTP route parity checks that each one remains absent from the daemon.
+When the server lands, replace the entry with checks that drive the route.
+
 The checker builds the Rust test targets using the job's package and feature
 arguments and reads their libtest inventories. It runs the registered
-JavaScript tests and collects their names from Node's test events. Ignored
-Rust tests and skipped or TODO JavaScript tests cannot supply coverage. A
+JavaScript tests and collects their names from Node's test events. Rust tests skipped by their registered command and
+skipped or TODO JavaScript tests cannot supply coverage. A
 missing capability, missing test, missing or conditional job, or missing
 required dependency fails validation. An entry establishes that the named
 test runs. Reviewers check that its assertions prove the capability.
@@ -144,6 +150,11 @@ and a `: test` suffix on each name.
 On macOS, the Apple helper job inventories the built XCTest package with
 `swift test list --skip-build` and uses the same filter as its test step.
 Swift coverage IDs use `Target::Suite.testMethod`.
+For a privileged libtest harness, gate its entry points behind a dedicated
+Cargo feature and explicitly launch them in the hosted script. Register the
+script as the job command, the feature build as `inventoryCommand`, and the
+exact launched test names as `explicitIgnored`. Only those names count
+toward that job's coverage.
 
 Record hardware evidence outside CI in the map's `unhosted` list with a
 `capability` and `reason`. These entries are excluded from coverage totals.

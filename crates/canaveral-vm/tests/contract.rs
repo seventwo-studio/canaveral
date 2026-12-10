@@ -96,6 +96,7 @@ fn apple_protocol_v1_frames() {
     verify_variants!(Reply, "replies", {
             Reply::Hello { .. } => "hello",
             Reply::Ack => "ack",
+            Reply::Attached { .. } => "attached",
             Reply::Observed(_) => "observed",
             Reply::Stopped { .. } => "stopped",
             Reply::Error(_) => "error",
@@ -116,6 +117,141 @@ fn apple_protocol_v1_frames() {
     );
     let oversize = ((MAX_FRAME + 1) as u32).to_be_bytes();
     assert!(apple_protocol::read::<_, Request>(&oversize[..]).is_err());
+}
+
+#[test]
+fn apple_fifo_frames_fit_pipe_buf_and_larger_frames_are_refused() {
+    use canaveral_vm::apple_protocol::{self, Frame, Reply, Request, FIFO_FRAME_LIMIT, VERSION};
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    // PIPE_BUF on macOS: the largest write a FIFO performs atomically.
+    assert_eq!(FIFO_FRAME_LIMIT, 512);
+    let golden: Value = serde_json::from_str(include_str!("contract-v1.json")).unwrap();
+    let longest = |key: &str| {
+        golden[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .max_by_key(|value| value.as_str().unwrap().len())
+            .unwrap()
+            .clone()
+    };
+    let code: ErrorCode = serde_json::from_value(longest("error_codes")).unwrap();
+    let state: VmState = serde_json::from_value(longest("vm_states")).unwrap();
+    let outcome: StopOutcome = serde_json::from_value(longest("stop_outcomes")).unwrap();
+    let run = RunRef {
+        instance: InstanceHandle::issue(Uuid::max(), Uuid::max()),
+        generation: Uuid::max(),
+    };
+    // Every message the driver and helper exchange over the FIFOs, with the
+    // widest field values, fits in one atomic write.
+    let requests = [
+        Request::Hello {
+            versions: vec![VERSION],
+        },
+        Request::Attach {
+            run: run.clone(),
+            ticket: Uuid::max(),
+            parent_pid: u32::MAX,
+        },
+        Request::Arm {
+            run: run.clone(),
+            instant: ContinuousInstant::from_elapsed(Duration::MAX),
+            epoch: u64::MAX,
+        },
+        Request::Start { run: run.clone() },
+        Request::Pause { run: run.clone() },
+        Request::Resume { run: run.clone() },
+        Request::Stop { run: run.clone() },
+        Request::Observe { run: run.clone() },
+    ];
+    for message in requests {
+        let mut wire = Vec::new();
+        let frame = Frame {
+            id: u64::MAX,
+            session: Some(Uuid::max()),
+            message,
+        };
+        apple_protocol::write_limited(&mut wire, &frame, FIFO_FRAME_LIMIT).unwrap();
+        assert!(wire.len() <= FIFO_FRAME_LIMIT, "{} bytes", wire.len());
+        let read: Frame<Request> =
+            apple_protocol::read_limited(&wire[..], FIFO_FRAME_LIMIT).unwrap();
+        assert_eq!(read, frame);
+    }
+    let replies = [
+        Reply::Hello { version: VERSION },
+        Reply::Ack,
+        Reply::Attached {
+            session: Uuid::max(),
+        },
+        Reply::Observed(Observation::new(state, Some(Uuid::max()))),
+        Reply::Stopped {
+            generation: Uuid::max(),
+            outcome,
+        },
+        Reply::Error(DriverError::OutcomeUnknown(code)),
+    ];
+    for message in replies {
+        let mut wire = Vec::new();
+        let frame = Frame {
+            id: u64::MAX,
+            session: Some(Uuid::max()),
+            message,
+        };
+        apple_protocol::write_limited(&mut wire, &frame, FIFO_FRAME_LIMIT).unwrap();
+        assert!(wire.len() <= FIFO_FRAME_LIMIT, "{} bytes", wire.len());
+    }
+
+    // Writing: exactly the limit passes in one write; one byte more is refused
+    // before anything is written.
+    let padded = |length: usize| {
+        let empty = Frame {
+            id: 0,
+            session: None,
+            message: Value::String(String::new()),
+        };
+        let base = serde_json::to_vec(&empty).unwrap().len();
+        Frame {
+            message: Value::String("x".repeat(length - 4 - base)),
+            ..empty
+        }
+    };
+    let mut wire = Vec::new();
+    apple_protocol::write_limited(&mut wire, &padded(FIFO_FRAME_LIMIT), FIFO_FRAME_LIMIT).unwrap();
+    assert_eq!(wire.len(), FIFO_FRAME_LIMIT);
+    let mut wire = Vec::new();
+    let refused =
+        apple_protocol::write_limited(&mut wire, &padded(FIFO_FRAME_LIMIT + 1), FIFO_FRAME_LIMIT);
+    assert_eq!(refused.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    assert!(wire.is_empty());
+
+    // Reading: a body that fills the limit is accepted; a longer announced
+    // body is refused from its length prefix.
+    let body = |length: usize| {
+        let mut body = serde_json::to_vec(&Frame {
+            id: 1,
+            session: None,
+            message: Request::Start { run: run.clone() },
+        })
+        .unwrap();
+        body.resize(length, b' ');
+        let mut wire = (length as u32).to_be_bytes().to_vec();
+        wire.extend(body);
+        wire
+    };
+    let full = body(FIFO_FRAME_LIMIT - 4);
+    assert_eq!(full.len(), FIFO_FRAME_LIMIT);
+    apple_protocol::read_limited::<_, Request>(&full[..], FIFO_FRAME_LIMIT).unwrap();
+    let over = body(FIFO_FRAME_LIMIT - 3);
+    assert_eq!(
+        apple_protocol::read_limited::<_, Request>(&over[..], FIFO_FRAME_LIMIT)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    // The standard I/O channel keeps the larger cap for configure.
+    apple_protocol::read::<_, Request>(&over[..]).unwrap();
 }
 
 #[test]

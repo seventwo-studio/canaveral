@@ -35,7 +35,6 @@ public func continuousNanoseconds() -> UInt64 {
     private var epoch: UInt64?
     private var deadline: UInt64?
     private var sleeping = false
-    private var disconnected = false
     private var fenced = false
     private var transition = false
 
@@ -61,8 +60,13 @@ public func continuousNanoseconds() -> UInt64 {
         epoch = proposed
     }
 
+    public func start() async throws {
+        guard guest.state == .configured || guest.state == .running else { throw PolicyError.transition }
+        try await resume()
+    }
+
     public func resume() async throws {
-        if fenced || sleeping || disconnected || expired { throw PolicyError.expired }
+        if fenced || sleeping || expired { throw PolicyError.expired }
         if supervised && deadline == nil { throw PolicyError.unarmed }
         if transition { throw PolicyError.transition }
         transition = true
@@ -82,6 +86,7 @@ public func continuousNanoseconds() -> UInt64 {
             _ = await forceStop()
             throw PolicyError.expired
         }
+        guard guest.state == .running else { throw PolicyError.unproven }
     }
 
     public func pause() async throws {
@@ -97,6 +102,7 @@ public func continuousNanoseconds() -> UInt64 {
     }
 
     public func sleep() async -> Bool {
+        guard deadline != nil else { return true }
         sleeping = true
         if transition {
             fenced = true
@@ -111,6 +117,7 @@ public func continuousNanoseconds() -> UInt64 {
     }
 
     public func wake(acknowledged: Bool) async {
+        guard deadline != nil else { return }
         if !acknowledged || expired {
             _ = await forceStop()
         }
@@ -122,21 +129,6 @@ public func continuousNanoseconds() -> UInt64 {
         return true
     }
 
-    public func parentDied() async -> Bool {
-        await forceStop()
-    }
-
-    public func detach() async -> Bool {
-        disconnected = true
-        do {
-            try await pause()
-            return true
-        } catch {
-            return false
-        }
-    }
-
-    public func reattach() { disconnected = false }
     public var needsFence: Bool { fenced || expired }
 
     /// The caller can treat true as positive proof of halted vCPUs.
@@ -147,6 +139,10 @@ public func continuousNanoseconds() -> UInt64 {
         transition = true
         defer { transition = false }
         try? await guest.stop()
+        if expired, guest.state == .running {
+            // When force-stop fails, try to halt execution while stop remains unproved.
+            try? await guest.pause()
+        }
         return guest.state == .stopped
     }
 }

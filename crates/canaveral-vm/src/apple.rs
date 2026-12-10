@@ -29,9 +29,6 @@ pub trait Channel: Send {
     /// True when the identified helper has exited. This says nothing about
     /// the Virtualization service or the guest.
     fn reaped(&mut self) -> io::Result<bool>;
-    /// Request termination of the identified helper and check for exit within
-    /// the supplied budget.
-    fn terminate(&mut self, limit: Duration) -> io::Result<bool>;
 }
 
 pub enum Recovery {
@@ -50,6 +47,10 @@ pub trait Backend: Send + Sync + 'static {
     fn release(&self, _run: &RunRef) {}
     fn probe(&self) -> Result<Probe>;
     fn now(&self) -> Result<ContinuousInstant>;
+    /// Return `DriverError::Failed` only when no helper process for this
+    /// generation can have started, or a child exited before any request
+    /// could create a guest. The driver records that as proof that the
+    /// generation never ran. Any other doubt must be `OutcomeUnknown`.
     fn launch(&self, run: &RunRef, directory: &Path) -> Result<Box<dyn Channel>>;
     fn recover(&self, run: &RunRef, directory: &Path) -> Result<Recovery>;
     fn stopped_proof(&self, _run: &RunRef, _directory: &Path) -> Result<bool> {
@@ -83,6 +84,9 @@ struct Run {
     state: VmState,
     #[serde(default)]
     framework_stop_confirmed: bool,
+    /// The backend refused the launch before any helper could run.
+    #[serde(default)]
+    never_launched: bool,
 }
 
 struct Session {
@@ -108,6 +112,20 @@ impl Session {
         self.call_with_bound(message, RPC_BOUND)
     }
 
+    fn start(&mut self, run: &RunRef) -> Result<()> {
+        if self.call(Request::Start { run: run.clone() })? != Reply::Ack {
+            return Err(unknown());
+        }
+        match self.call(Request::Observe { run: run.clone() })? {
+            Reply::Observed(state)
+                if state.generation == Some(run.generation) && state.state == VmState::Running =>
+            {
+                Ok(())
+            }
+            _ => Err(unknown()),
+        }
+    }
+
     fn call_with_bound(&mut self, message: Request, bound: Duration) -> Result<Reply> {
         self.sequence = self.sequence.checked_add(1).ok_or_else(unknown)?;
         let frame = self
@@ -115,6 +133,7 @@ impl Session {
             .exchange(
                 Frame {
                     id: self.sequence,
+                    session: None,
                     message,
                 },
                 bound,
@@ -286,7 +305,9 @@ impl<B: Backend> AppleDriver<B> {
     fn has_stop_proof(&self, directory: &Path, run: &Run) -> Result<bool> {
         // Legacy records used Stopped for both confirmed and acknowledged exits.
         if run.state == VmState::Stopped
-            && (run.framework_stop_confirmed || self.backend.helper_exit_proves_containment())
+            && (run.framework_stop_confirmed
+                || run.never_launched
+                || self.backend.helper_exit_proves_containment())
         {
             return Ok(true);
         }
@@ -400,12 +421,7 @@ impl<B: Backend> AppleDriver<B> {
                     let session = self
                         .session(&mut sessions, &directory, &run)?
                         .ok_or_else(unknown)?;
-                    if session.call(Request::Start {
-                        run: run.reference.clone(),
-                    })? != Reply::Ack
-                    {
-                        return Err(unknown());
-                    }
+                    session.start(&run.reference)?;
                     return Ok(run.reference);
                 }
                 VmState::Running | VmState::Paused => return Ok(run.reference),
@@ -421,11 +437,15 @@ impl<B: Backend> AppleDriver<B> {
             supervised,
             state: VmState::LaunchUnknown,
             framework_stop_confirmed: false,
+            never_launched: false,
         };
         save(&directory.join("run.json"), &run)?;
         let channel = match self.backend.launch(&reference, &directory) {
             Err(error @ DriverError::Failed(_)) => {
+                // Backend contract: Failed means no helper ran for this
+                // generation, so retry and destroy need no helper identity.
                 run.state = VmState::Stopped;
+                run.never_launched = true;
                 save(&directory.join("run.json"), &run)?;
                 return Err(error);
             }
@@ -444,12 +464,8 @@ impl<B: Backend> AppleDriver<B> {
             if reply != Reply::Ack {
                 return Err(unknown());
             }
-            if !supervised
-                && session.call(Request::Start {
-                    run: reference.clone(),
-                })? != Reply::Ack
-            {
-                return Err(unknown());
+            if !supervised {
+                session.start(&reference)?;
             }
             Ok(reference.clone())
         });
@@ -480,12 +496,17 @@ impl<B: Backend> AppleDriver<B> {
                         generation,
                         outcome: StopOutcome::Stopped,
                     }) if generation == reference.generation => Ok(StopOutcome::Stopped),
-                    _ if session
-                        .channel
-                        .terminate(STOP_BOUND - RPC_BOUND)
-                        .map_err(|_| unknown())? =>
+                    Ok(Reply::Stopped {
+                        generation,
+                        outcome: StopOutcome::ExitedUnverified,
+                    }) if generation == reference.generation
+                        && session.channel.reaped().map_err(|_| unknown())? =>
                     {
                         self.helper_exit()
+                    }
+                    Err(error @ DriverError::Refused(ErrorCode::InstanceNotOwned)) => {
+                        sessions.remove(&reference.generation);
+                        return Err(error);
                     }
                     _ => {
                         return Err(DriverError::OutcomeUnknown(

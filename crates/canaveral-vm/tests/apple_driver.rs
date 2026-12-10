@@ -21,8 +21,12 @@ use uuid::Uuid;
 enum Fault {
     Hang,
     IgnoreStop,
+    GarbleStop,
+    WrongStopId,
     StaleGeneration,
     Garble,
+    /// Another controller attached: every request but hello is refused.
+    Revoked,
 }
 
 struct Guest {
@@ -54,6 +58,9 @@ impl Channel for FakeChannel {
         let guest = &mut *self.0.lock().unwrap();
         let reply = match frame.message {
             Request::Hello { versions } if versions.contains(&1) => Reply::Hello { version: 1 },
+            _ if guest.fault == Some(Fault::Revoked) => {
+                Reply::Error(DriverError::Refused(ErrorCode::InstanceNotOwned))
+            }
             Request::Configure {
                 run, supervised, ..
             } if run == guest.run => {
@@ -91,6 +98,19 @@ impl Channel for FakeChannel {
                 }
             }
             Request::Stop { run } if run == guest.run => {
+                if guest.fault == Some(Fault::GarbleStop) {
+                    return apple_protocol::read(&b"bad!"[..]);
+                }
+                if guest.fault == Some(Fault::WrongStopId) {
+                    return Ok(Frame {
+                        id: frame.id ^ 1,
+                        session: None,
+                        message: Reply::Stopped {
+                            generation: run.generation,
+                            outcome: StopOutcome::Stopped,
+                        },
+                    });
+                }
                 if guest.fault == Some(Fault::IgnoreStop) {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
@@ -129,6 +149,7 @@ impl Channel for FakeChannel {
             &mut bytes,
             &Frame {
                 id: frame.id,
+                session: None,
                 message: reply,
             },
         )?;
@@ -139,15 +160,6 @@ impl Channel for FakeChannel {
         let guest = self.0.lock().unwrap();
         Ok(guest.exited && guest.stop_cut != Some(StopCut::ObscureExit))
     }
-
-    fn terminate(&mut self, _: Duration) -> io::Result<bool> {
-        let mut guest = self.0.lock().unwrap();
-        if guest.stop_cut == Some(StopCut::ObscureExit) {
-            return Ok(false);
-        }
-        guest.exited = true;
-        Ok(true)
-    }
 }
 
 #[derive(Clone, Default)]
@@ -156,6 +168,8 @@ struct FakeBackend {
     cut: Arc<Mutex<Option<LaunchCut>>>,
     configure_gate: Arc<Mutex<Option<ConfigureGate>>>,
     helper_exit_unknown: bool,
+    /// Refuse the next launch with this error before any helper exists.
+    refuse_launch: Arc<Mutex<Option<DriverError>>>,
 }
 
 impl Backend for FakeBackend {
@@ -180,6 +194,9 @@ impl Backend for FakeBackend {
     }
 
     fn launch(&self, run: &RunRef, _: &Path) -> Result<Box<dyn Channel>> {
+        if let Some(error) = self.refuse_launch.lock().unwrap().take() {
+            return Err(error);
+        }
         let cut = self.cut.lock().unwrap().take();
         let guest = Guest {
             run: run.clone(),
@@ -301,6 +318,13 @@ impl Fixture for TestFixture {
     fn set_stop_cut(&self, run: &RunRef, cut: Option<StopCut>) {
         self.channel(run).0.lock().unwrap().stop_cut = cut;
     }
+    fn check_start_of_paused_run(&self, run: &RunRef) {
+        assert!(matches!(
+            self.reopen().start(&run.instance),
+            Err(DriverError::OutcomeUnknown(_))
+        ));
+    }
+
     fn process_has_exited(&self, run: &RunRef) -> bool {
         self.channel(run).0.lock().unwrap().exited
     }
@@ -352,6 +376,14 @@ fn helper_exit_cannot_authorize_stop_acknowledgement_or_destroy() {
     let instance = driver.prepare(id, &fixture.spec(id)).unwrap().instance;
     let run = driver.start(&instance).unwrap();
     fixture.channel(&run).0.lock().unwrap().fault = Some(Fault::IgnoreStop);
+    assert_eq!(
+        driver.force_stop(&run),
+        Err(DriverError::OutcomeUnknown(
+            ErrorCode::CannotVerifyWorkloadStop
+        ))
+    );
+    assert!(!fixture.process_has_exited(&run));
+    fixture.channel(&run).0.lock().unwrap().exited = true;
     let unknown = DriverError::OutcomeUnknown(ErrorCode::RunContainmentUnverified);
     assert_eq!(driver.force_stop(&run), Err(unknown));
     let successor = fixture.reopen();
@@ -371,6 +403,43 @@ fn helper_exit_cannot_authorize_stop_acknowledgement_or_destroy() {
 }
 
 #[test]
+fn launch_refused_before_any_helper_permits_retry_and_destroy() {
+    let mut fixture = TestFixture::new();
+    // Like Virtualization: helper exit never proves containment.
+    fixture.backend.helper_exit_unknown = true;
+    let driver = fixture.reopen();
+    let id = Uuid::new_v4();
+    let instance = driver.prepare(id, &fixture.spec(id)).unwrap().instance;
+    let refused = DriverError::Failed(ErrorCode::CannotLaunchWatchdog);
+    *fixture.backend.refuse_launch.lock().unwrap() = Some(refused);
+    assert_eq!(driver.start(&instance), Err(refused));
+    let successor = fixture.reopen();
+    assert_eq!(
+        successor.observe(&instance).unwrap().state,
+        VmState::Stopped
+    );
+    // A retry reaches the backend again instead of reporting uncertainty.
+    *fixture.backend.refuse_launch.lock().unwrap() = Some(refused);
+    assert_eq!(successor.start_paused(&instance), Err(refused));
+    let run = successor.start(&instance).unwrap();
+    assert_eq!(successor.force_stop(&run), Ok(StopOutcome::Stopped));
+    *fixture.backend.refuse_launch.lock().unwrap() = Some(refused);
+    assert_eq!(successor.start(&instance), Err(refused));
+    successor.destroy(&instance).unwrap();
+
+    // A launch that may have started a helper stays uncertain.
+    let id = Uuid::new_v4();
+    let instance = driver.prepare(id, &fixture.spec(id)).unwrap().instance;
+    let interrupted = DriverError::OutcomeUnknown(ErrorCode::InterruptedLaunch);
+    *fixture.backend.refuse_launch.lock().unwrap() = Some(interrupted);
+    assert_eq!(driver.start(&instance), Err(interrupted));
+    let unknown = DriverError::OutcomeUnknown(ErrorCode::CannotObserveHypervisorState);
+    assert_eq!(successor.observe(&instance), Err(unknown));
+    assert_eq!(successor.start(&instance), Err(unknown));
+    assert_eq!(successor.destroy(&instance), Err(unknown));
+}
+
+#[test]
 fn faults_cannot_confirm_a_running_or_stale_guest_stopped() {
     for fault in [
         Fault::Hang,
@@ -385,8 +454,11 @@ fn faults_cannot_confirm_a_running_or_stale_guest_stopped() {
         let run = driver.start(&prepared.instance).unwrap();
         fixture.channel(&run).0.lock().unwrap().fault = Some(fault);
         if fault == Fault::IgnoreStop {
-            assert_eq!(driver.force_stop(&run), Ok(StopOutcome::ExitedUnverified));
-            assert!(fixture.process_has_exited(&run));
+            assert!(matches!(
+                driver.force_stop(&run),
+                Err(DriverError::OutcomeUnknown(_))
+            ));
+            assert!(!fixture.process_has_exited(&run));
         } else {
             assert!(matches!(
                 fixture.reopen().observe(&prepared.instance),
@@ -394,6 +466,43 @@ fn faults_cannot_confirm_a_running_or_stale_guest_stopped() {
             ));
             assert!(!fixture.process_has_exited(&run));
         }
+    }
+}
+
+/// A controller whose session was revoked no longer owns the run. Stop,
+/// pause, observe and destroy are refused as not owned without signalling
+/// the helper or recording anything. A stop without a reply stays uncertain.
+#[test]
+fn a_channel_without_control_never_signals_the_helper() {
+    let fixture = TestFixture::new();
+    let id = Uuid::new_v4();
+    let driver = fixture.reopen();
+    let instance = driver.prepare(id, &fixture.spec(id)).unwrap().instance;
+    let run = driver.start(&instance).unwrap();
+    let run_file = fixture.root.path().join(id.to_string()).join("run.json");
+    let recorded = fs::read(&run_file).unwrap();
+    let not_owned = DriverError::Refused(ErrorCode::InstanceNotOwned);
+
+    fixture.channel(&run).0.lock().unwrap().fault = Some(Fault::Revoked);
+    assert_eq!(driver.force_stop(&run), Err(not_owned));
+    assert_eq!(driver.pause(&run), Err(not_owned));
+    assert_eq!(driver.resume(&run), Err(not_owned));
+    assert_eq!(driver.observe(&instance), Err(not_owned));
+    assert_eq!(driver.destroy(&instance), Err(not_owned));
+    assert!(!fixture.process_has_exited(&run));
+    assert_eq!(fs::read(&run_file).unwrap(), recorded);
+    assert!(fixture.root.path().join(id.to_string()).is_dir());
+
+    for fault in [Fault::IgnoreStop, Fault::GarbleStop, Fault::WrongStopId] {
+        fixture.channel(&run).0.lock().unwrap().fault = Some(fault);
+        assert_eq!(
+            driver.force_stop(&run),
+            Err(DriverError::OutcomeUnknown(
+                ErrorCode::CannotVerifyWorkloadStop
+            ))
+        );
+        assert!(!fixture.process_has_exited(&run));
+        assert_eq!(fs::read(&run_file).unwrap(), recorded);
     }
 }
 
@@ -516,4 +625,22 @@ fn prepare_refuses_unsupported_boot_specs_and_conflicting_owners() {
             ErrorCode::InstanceOwnershipOrSpecDiffers
         ))
     );
+}
+
+#[test]
+fn start_requires_a_running_guest_after_ack() {
+    let fixture = TestFixture::new();
+    let driver = fixture.reopen();
+    let id = Uuid::new_v4();
+    let instance = driver.prepare(id, &fixture.spec(id)).unwrap().instance;
+    let run = driver.start(&instance).unwrap();
+    driver.pause(&run).unwrap();
+    // An older helper could acknowledge Start while leaving the guest paused.
+    assert!(matches!(
+        driver.start(&instance),
+        Err(DriverError::OutcomeUnknown(_))
+    ));
+    assert_eq!(driver.observe(&instance).unwrap().state, VmState::Paused);
+    driver.resume(&run).unwrap();
+    assert_eq!(driver.start(&instance).unwrap(), run);
 }
