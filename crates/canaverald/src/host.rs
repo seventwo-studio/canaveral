@@ -200,11 +200,11 @@ impl NodeIdentity {
     }
 }
 
-async fn inventory(directory: &Path, probes: bool) -> ApiResult<NodeInventory> {
+pub async fn inventory(directory: &Path, probes: bool) -> Result<NodeInventory, ErrorCode> {
     let path = directory.to_owned();
     tokio::task::spawn_blocking(move || probe(&path, probes))
         .await
-        .map_err(|_| ErrorCode::Internal.into())
+        .map_err(|_| ErrorCode::Internal)
 }
 
 fn output(command: &mut Process) -> Option<String> {

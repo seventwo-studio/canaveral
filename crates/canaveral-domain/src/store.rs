@@ -116,6 +116,7 @@ pub enum QueryKind {
     LocalNode {
         node_id: Uuid,
     },
+    LocalCluster,
     NodeDefaults,
     CapacityLedger {
         node: crate::NodeActor,
@@ -156,6 +157,10 @@ pub enum View {
     Resource(Resource),
     Me(Me),
     SetupUsable,
+    LocalCluster {
+        installation_id: Uuid,
+        nodes: Vec<crate::Node>,
+    },
     CapacityLedger(crate::CapacityLedger),
     LocalInstallationStatus {
         name: String,
