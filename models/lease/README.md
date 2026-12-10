@@ -80,7 +80,9 @@ on two schedules. `CommitPrefix` counts the leader's recorded
 replication matches, so commit alone says nothing about current contact.
 `Apply` sends a grant only under `FreshMajority`: a majority, counting
 the leader, has acknowledged a round the leader sent at its current
-clock reading, which is necessarily after the heartbeat arrived.
+clock reading. In the checked schedules that round is sent after the
+heartbeat arrived; no check distinguishes an acknowledgement of a round
+sent before the heartbeat within the same reading.
 Acknowledgements of rounds sent at an earlier reading never count.
 Without that contact the entry still applies and records its cutoff,
 but no grant is sent and the host must retry. The guard is defined at
@@ -112,8 +114,9 @@ stop before a two-voter grant. `OrdinaryRenewal` still takes commit and
 apply as trusted inputs. The freshness bound (D30) and discarding
 acknowledgements after an observed loss of contact are implementation
 requirements in the [signing contract](refinement.md#commit-and-signing),
-not model checks. In the checked schedules `Guarantee` does not rest on
-the guard.
+not model checks. `Guarantee` is shown not to rest on the guard in two
+cases only: `StaleGrant` with the guard removed (`stale-sign`), and
+`SameTickGrant`, where the guard passes despite isolation.
 
 D31 now scopes a pin to the subject of the loss. One replica can
 retain several `(index, subject)` pins across conflicting splices.
@@ -502,11 +505,13 @@ It took 0.46 s wall locally. The mutation checks remove send-time
 deadlines, ignore the effective-configuration refusal, or allow signing
 entries without a current-term applied barrier and renewal. The
 reachability checks queue an expired grant while a newer lease is live,
-reach out-of-order delivery, inherit an uncommitted entry, retain an
+leave an older reply queued behind a newer one (`NoReorder`; the witness
+does not require its later delivery), inherit an uncommitted entry, retain an
 applied entry during a crash before reply, and issue one request in two
 terms. Other witnesses reach joint or learner changes with an applied
-grant in flight, including restart and the return to a matching view
-after overwrite. The model assumes authentication, fixed request
+grant entry or a restored configuration, including restart and the
+return to a matching view after overwrite; none requires a grant reply
+to be in flight during the change. The model assumes authentication, fixed request
 identities, and Raft election and commit/apply notifications. It leaves
 wire integration, host reboot and sleep, and per-replica time-origin
 persistence to the named implementation tests.

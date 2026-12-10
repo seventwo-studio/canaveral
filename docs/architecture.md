@@ -325,10 +325,11 @@ finite bounds. D30 and D31 remain the timing and cut-off decisions.
   isolated leader signing), the freshness bound itself, discarding
   acknowledgements after an observed loss of contact, and freshness in
   the ordinary-renewal model. The signing contract makes these
-  implementation requirements with tests. On the checked schedules the
-  guarantee does not rest on freshness, including when the isolated
-  grant is delivered, since deadlines run from the heartbeat's send
-  time.
+  implementation requirements with tests. The guarantee is shown not to
+  rest on freshness in two checked cases only: the stale-contact
+  schedule with the guard removed, where the isolated grant is
+  delivered, and the same-reading cut, where the guard passes despite
+  isolation. In both, deadlines run from the heartbeat's send time.
 - **Armed only where it matters.** Self-stop applies only to
   failover-protected workloads in an installation with at least one other
   node. A single machine never stops its workloads because its daemon restarted.
