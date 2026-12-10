@@ -2025,15 +2025,23 @@ fn drift_closes(a: &MacosAdapter, label: &str, drift: impl FnOnce()) {
 /// withdraws the utun passes of the grant the drift closed, moving the
 /// filter epoch each time; a grant decided across either is refused at its
 /// commit. The daemon renews once that has settled; so does the fixture,
-/// within a bound: a passing check, and no utun pass left loaded.
+/// within a bound: a passing check, then one more completed check. Passes
+/// run one after another, so by then the first pass's withdrawal is done,
+/// with or without the pf-keep-pass mutation (which keeps the passes).
 fn grant_when_verified(a: &mut MacosAdapter, label: &str) {
+    let passing = |a: &MacosAdapter| {
+        a.packet_filter().last == Some(Ok(())) && a.shared.watched_epoch().is_some()
+    };
     until(
-        &format!("{label}: a passing watcher check and the closed grant withdrawn"),
+        &format!("{label}: a passing watcher check"),
         Duration::from_secs(5),
-        || {
-            let status = a.packet_filter();
-            status.last == Some(Ok(())) && !status.utun_pass && a.shared.watched_epoch().is_some()
-        },
+        || passing(a),
+    );
+    let checks = a.packet_filter().checks;
+    until(
+        &format!("{label}: one more passing watcher check"),
+        Duration::from_secs(5),
+        || a.packet_filter().checks > checks && passing(a),
     );
     grant(a, 1, 60_000);
 }
