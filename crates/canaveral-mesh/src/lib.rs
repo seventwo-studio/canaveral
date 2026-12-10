@@ -6,6 +6,10 @@ mod journal;
 pub mod linux;
 #[cfg(not(any(target_os = "linux", test)))]
 pub mod linux {}
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+pub mod macos;
+#[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), test)))]
+pub mod macos {}
 pub mod memory;
 mod path;
 mod relay;
@@ -14,7 +18,8 @@ pub use journal::{FileRevisionStore, RevisionState, RevisionStore, RotationRecor
 pub use path::{Path, PathEvidence, DIRECT_FRESHNESS, PATH_HOLD_DOWN};
 pub use relay::{
     Direction, Pair, Quota, Registration, Relay, RelayAuthority, RelayDatagram, RelayError,
-    RelayLimits, MAX_DATAGRAM_BYTES, MAX_REGISTRATIONS, MAX_REGISTRATION_TTL, MAX_SOURCES,
+    RelayLimits, RelayReceipt, MAX_DATAGRAM_BYTES, MAX_REGISTRATIONS, MAX_REGISTRATION_TTL,
+    MAX_SOURCES,
 };
 
 use serde::{Deserialize, Serialize};
@@ -84,10 +89,32 @@ pub(crate) fn continuous_grant(
     admits(now, stamp, previous) && admits(now, stamp, next)
 }
 
+/// A WireGuard private key that is overwritten with zeroes when dropped. It
+/// has no `Copy`, `Clone` or revealing `Debug`, so the configuration
+/// holds the one copy the caller handed over.
+pub struct PrivateKey(zeroize::Zeroizing<[u8; 32]>);
+
+impl PrivateKey {
+    pub fn new(bytes: [u8; 32]) -> Self {
+        Self(zeroize::Zeroizing::new(bytes))
+    }
+
+    /// Borrow the key bytes. Adapters pass them to the native tunnel only.
+    pub fn expose(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for PrivateKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PrivateKey(redacted)")
+    }
+}
+
 pub struct InterfaceConfig {
     pub scope: Scope,
     pub node: NodeId,
-    pub private_key: [u8; 32],
+    pub private_key: PrivateKey,
     pub overlay_addresses: BTreeSet<IpAddr>,
     pub listen: SocketAddr,
 }
@@ -175,7 +202,69 @@ pub struct PeerStats {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AdapterCapabilities {
     pub receive_only_key_overlap: bool,
+    /// True when the kernel enforces the grant deadline at the last release
+    /// point without the daemon, so a stalled or dead daemon cannot send
+    /// after it. When false, the userspace packet driver checks the deadline
+    /// before each send: a driver that is not scheduled sends nothing, but a
+    /// stall between that check and the send syscall can let one datagram per
+    /// in-flight send leave after the deadline. Receivers that have applied
+    /// the revocation reject it. For such a node, the lease model's network
+    /// exclusion therefore rests on every other node having applied the
+    /// revocation or run out of lease, never on this node's own deadline.
     pub deadline_in_kernel: bool,
+}
+
+/// A running userspace packet thread started by [`Adapter::packet_driver`].
+/// Dropping the handle stops the thread and waits for it.
+pub struct PacketDriver {
+    stop: Option<Box<dyn FnOnce() + Send>>,
+    thread: Option<std::thread::JoinHandle<io::Result<()>>>,
+}
+
+impl PacketDriver {
+    /// Run `run` on a new named thread. `stop` must make `run` return promptly.
+    pub fn spawn(
+        name: &str,
+        stop: impl FnOnce() + Send + 'static,
+        run: impl FnOnce() -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
+        let thread = std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(run)?;
+        Ok(Self {
+            stop: Some(Box::new(stop)),
+            thread: Some(thread),
+        })
+    }
+
+    /// True once the thread has returned, after an error or a panic included.
+    pub fn is_finished(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+
+    /// Stop the thread and report how it ended. A panic is reported as an error.
+    pub fn stop(mut self) -> io::Result<()> {
+        self.finish()
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if let Some(stop) = self.stop.take() {
+            stop();
+        }
+        match self.thread.take().map(std::thread::JoinHandle::join) {
+            None => Ok(()),
+            Some(Ok(result)) => result,
+            Some(Err(_)) => Err(io::Error::other("mesh packet driver panicked")),
+        }
+    }
+}
+
+impl Drop for PacketDriver {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
 }
 
 /// The native adapter owns the interface, packet gate and final relay egress.
@@ -200,9 +289,20 @@ pub trait Adapter {
     ) -> io::Result<Option<(usize, SocketAddr)>>;
     fn revoke_relay(&mut self, pair: Pair) -> io::Result<()>;
     fn send_relay(&mut self, packet: RelayDatagram<'_>) -> io::Result<bool>;
+    /// The admission generation: it changes whenever admission closes or a
+    /// fresh admission opens, and never on an in-place renewal. A relay
+    /// receipt carries the value from its read.
+    fn admission(&self) -> u64;
     /// Close admission and remove owned native resources, including after a
     /// prior teardown was interrupted.
     fn uninstall(&mut self) -> io::Result<()>;
+    /// Start the thread that moves packets when the adapter does so in
+    /// userspace. Encryption and release happen only on that thread. Returns
+    /// `None` when the kernel moves packets. A driver that fails or panics
+    /// closes admission before it returns.
+    fn packet_driver(&mut self) -> io::Result<Option<PacketDriver>> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug)]
@@ -406,14 +506,31 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
             .map_err(MeshError::Adapter)
     }
 
+    /// Read one relay datagram into `buffer`, admitted under the current
+    /// grant. The receipt names the admission it was read under;
+    /// `Relay::forward` drops it once that admission has ended.
     pub fn receive_relay(
         &self,
         listener: SocketAddr,
         buffer: &mut [u8],
-    ) -> Result<Option<(usize, SocketAddr)>, MeshError> {
-        self.adapter
+    ) -> Result<Option<RelayReceipt>, MeshError> {
+        let admission = self.adapter.admission();
+        let read = self
+            .adapter
             .receive_relay(listener, buffer)
-            .map_err(MeshError::Adapter)
+            .map_err(MeshError::Adapter)?;
+        Ok(read.map(|(size, source)| RelayReceipt {
+            listener,
+            source,
+            size,
+            admission,
+        }))
+    }
+
+    /// Start the adapter's userspace packet thread, if it has one. The daemon
+    /// holds the handle for as long as the mesh runs.
+    pub fn packet_driver(&mut self) -> Result<Option<PacketDriver>, MeshError> {
+        self.adapter.packet_driver().map_err(MeshError::Adapter)
     }
 
     pub fn uninstall(&mut self) -> Result<(), MeshError> {
