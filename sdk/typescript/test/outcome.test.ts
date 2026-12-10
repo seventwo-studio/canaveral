@@ -83,7 +83,13 @@ describe("a refused same-ID retry", () => {
     [409, "operation_conflict", true],
     [409, "already_exists", true],
     [412, "version_conflict", true],
-    [422, "budget_cpu_exceeded", true],
+    [428, "precondition_required", true],
+    [409, "last_owner", true],
+    // A cluster guard rejects a stale incarnation before the receipt lookup.
+    [409, "stale_incarnation", false],
+    [409, "untrusted_certificate_issuer", false],
+    [409, "node_not_active", false],
+    [422, "budget_cpu_exceeded", false],
     [400, "invalid_request", false],
     [403, "forbidden", false],
     [404, "not_found", false],
@@ -111,6 +117,38 @@ describe("a refused same-ID retry", () => {
   });
 });
 
+describe("a replay that cannot be prepared", () => {
+  const lostAfterCommit = () => daemon(dispatch => {
+    if (dispatch === 1) throw new TypeError("Connection lost after the commit");
+    return created();
+  });
+
+  it.each([
+    ["a cookie client", { kind: "cookie" } as const, "renewed"],
+    ["an anonymous client", { kind: "anonymous" } as const, "renewed"],
+    ["a malformed bearer token", { kind: "bearer", token: "session" } as const, "bad\ntoken"],
+    ["an empty project key", { kind: "projectKey", token: "key" } as const, ""],
+  ])("keeps the outcome unknown for %s", async (_, credentials, token) => {
+    const fake = lostAfterCommit();
+    vi.stubGlobal("location", { origin: "http://127.0.0.1" });
+    const client = new CanaveralClient({ baseUrl, fetch: fake.fetch, credentials, mutationRetries: 0 });
+    vi.unstubAllGlobals();
+    const { error } = await settle(create(client)) as { error: UncertainMutationError };
+    expect(error).toBeInstanceOf(UncertainMutationError);
+    const { error: replayed } = await settle(error.retry(undefined, { token })) as { error: UncertainMutationError };
+    expect(replayed).toBeInstanceOf(UncertainMutationError);
+    expect(replayed).toMatchObject({
+      operationId: error.operationId, reason: error.reason, retryAt: error.retryAt, apiError: error.apiError, canRetry: true,
+    });
+    expect(replayed.cause).toBeInstanceOf(TypeError);
+    expect(fake.dispatches).toHaveLength(1);
+    // The same replay still works once it can be prepared.
+    await vi.advanceTimersByTimeAsync(Math.max(0, error.retryAt - Date.now()));
+    await expect(replayed.retry()).resolves.toMatchObject({ data: project });
+    expect(fake.dispatches.map(d => d.operationId)).toEqual([error.operationId, error.operationId]);
+  });
+});
+
 it("keeps the last 503 and its absolute Retry-After deadline through an abort during the delay", async () => {
   const fake = daemon(dispatch => dispatch === 1 ? problem(503, "unavailable", { "Retry-After": "60" }) : created());
   const client = new CanaveralClient({ baseUrl, fetch: fake.fetch, mutationRetries: 3 });
@@ -131,11 +169,30 @@ it("keeps the last 503 and its absolute Retry-After deadline through an abort du
   expect(fake.dispatches[1]!.at).toBe(started + 60_000);
 });
 
-// Property: random sequences of lost replies, 408, 5xx, 503 with Retry-After, 401, aborts,
-// success receipts and conflicts never turn an unknown outcome into a definite error, and
-// every dispatch repeats the same operation ID, URL and body no earlier than Retry-After.
-type Event = "lost" | "lost-committed" | "408" | "500" | "503" | "401" | "hang" | "success" | "conflict";
-const events: Event[] = ["lost", "lost-committed", "408", "500", "503", "401", "hang", "success", "conflict"];
+// Property: a fake daemon with a receipt store, pre-receipt guards and lost requests and
+// replies. Over random sequences, the SDK never reports a definite result that differs from
+// the operation's recorded outcome, never turns an unknown outcome into a definite error,
+// and repeats the same operation ID, URL and body no earlier than Retry-After.
+//
+// Each dispatch is one of:
+// - lost-before: the request never reaches the daemon.
+// - lost-after: the daemon processes it (commit or recorded rejection) and the reply is lost.
+// - guard: a check before the receipt lookup refuses it; nothing is recorded.
+// - 408 / 500: the daemon may or may not process it before failing.
+// - 503: the daemon refuses it before proposing, with Retry-After.
+// - process: the daemon processes it and replies (the recorded outcome on a replay).
+// - hang: the reply never arrives and the caller aborts.
+type Event = "lost-before" | "lost-after" | "guard" | "408" | "500" | "503" | "process" | "hang";
+const events: Event[] = ["lost-before", "lost-after", "guard", "408", "500", "503", "process", "hang"];
+
+/** Problems a daemon returns before the receipt lookup. The SDK must not treat them as established. */
+const guards = [
+  [401, "unauthenticated"], [401, "invalid_credentials"], [403, "forbidden"], [404, "not_found"],
+  [400, "invalid_request"], [409, "stale_incarnation"], [409, "untrusted_certificate_issuer"],
+  [409, "node_not_active"], [429, "rate_limited"], [429, "receipt_quota_exceeded"],
+] as const;
+/** Application rejections the daemon records in the receipt. */
+const rejections = [[409, "already_exists"], [412, "version_conflict"], [409, "last_owner"]] as const;
 
 function random(seed: number) {
   let state = seed >>> 0;
@@ -148,40 +205,56 @@ function random(seed: number) {
   };
 }
 
+type Recorded = { kind: "success" } | { kind: "rejected"; status: number; code: string };
+
 async function scenario(seed: number) {
   const next = random(seed);
   const pick = <T>(items: readonly T[]) => items[Math.floor(next() * items.length)]!;
   const script = Array.from({ length: 1 + Math.floor(next() * 8) }, () => pick(events));
-  let model: "not-sent" | "unknown" | "established" = "not-sent";
+  // The daemon's state for this operation ID: its receipt, once one is recorded.
+  let receipt: Recorded | undefined;
   let lastProblem: number | undefined;
   let notBefore = 0;
   let controller = new AbortController();
   let token = 0;
   const early: number[] = [];
+  /** The daemon looks up the receipt and, without one, decides and records the outcome. */
+  const processed = (): Recorded => {
+    receipt ??= next() < 0.7 ? { kind: "success" } : { kind: "rejected", ...(([status, code]) => ({ status, code }))(pick(rejections)) };
+    return receipt;
+  };
+  const reply = (outcome: Recorded) => outcome.kind === "success" ? created() : problem(outcome.status, outcome.code);
   const fake = daemon((dispatch, signal) => {
     // An assertion thrown here would reach the SDK as a transport failure, so record it.
     if (Date.now() < notBefore) early.push(dispatch);
-    const event = script[dispatch - 1] ?? "success";
-    const before = model;
-    model = event === "success" || event === "conflict" || (event === "401" && before === "not-sent") ? "established" : "unknown";
+    const event = script[dispatch - 1] ?? "process";
     switch (event) {
-      case "lost": case "lost-committed": throw new TypeError("Connection lost");
-      case "408": lastProblem = 408; return problem(408, "request_timeout");
-      case "500": lastProblem = 500; return problem(500, "internal");
+      case "lost-before": throw new TypeError("Connection lost before the request arrived");
+      case "lost-after": processed(); throw new TypeError("Connection lost after the commit");
+      case "guard": {
+        const [status, code] = pick(guards);
+        lastProblem = status;
+        return problem(status, code);
+      }
+      case "408": if (next() < 0.5) processed(); lastProblem = 408; return problem(408, "request_timeout");
+      case "500": if (next() < 0.5) processed(); lastProblem = 500; return problem(500, "internal");
       case "503": {
         const seconds = 1 + Math.floor(next() * 60);
         notBefore = Date.now() + seconds * 1000;
         lastProblem = 503;
         return problem(503, "unavailable", { "Retry-After": String(seconds) });
       }
-      case "401": lastProblem = 401; return problem(401, "unauthenticated");
+      case "process": {
+        const outcome = processed();
+        if (outcome.kind === "rejected") lastProblem = outcome.status;
+        return reply(outcome);
+      }
       case "hang": {
+        if (next() < 0.5) processed();
         const abort = controller;
         setTimeout(() => abort.abort(), Math.floor(next() * 1000));
         return new Promise<Response>((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason)));
       }
-      case "success": return created();
-      case "conflict": return problem(409, "operation_conflict");
     }
   });
   const client = new CanaveralClient({
@@ -205,7 +278,7 @@ async function scenario(seed: number) {
     }
     const { value, error } = outcome!;
     if (error instanceof UncertainMutationError) {
-      expect(model, label).toBe("unknown");
+      expect(fake.dispatches.length, label).toBeGreaterThan(0);
       expect(error.operationId, label).toBe(first!.operationId);
       expect(error.status, label).toBe(lastProblem);
       expect(error.retryAt, label).toBeGreaterThanOrEqual(notBefore);
@@ -217,13 +290,18 @@ async function scenario(seed: number) {
       continue;
     }
     if (error instanceof ApiError) {
-      expect(model, label).toBe("established");
-      expect([409, 401], label).toContain(error.status);
+      // A definite refusal must be the recorded outcome, or the only dispatch's refusal
+      // when nothing was recorded at all.
+      if (receipt) {
+        expect(receipt, label).toEqual({ kind: "rejected", status: error.status, code: error.code });
+      } else {
+        expect(fake.dispatches.length, label).toBe(1);
+      }
     } else if (error !== undefined) {
-      expect(model, label).toBe("not-sent");
+      expect(fake.dispatches, label).toEqual([]);
       expect((error as Error).name, label).toBe("AbortError");
     } else {
-      expect(model, label).toBe("established");
+      expect(receipt, label).toEqual({ kind: "success" });
       expect(value, label).toMatchObject({ data: project });
     }
     return;

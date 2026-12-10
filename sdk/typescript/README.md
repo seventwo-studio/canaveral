@@ -51,17 +51,21 @@ recent API problem for that operation as `apiError` (its `status` is also on the
 error; a later abort or transport failure keeps it), the earliest replay time as
 `retryAt` and the underlying failure as `cause`.
 
-The daemon checks authentication and authorization before it looks up an
-operation's receipt. A refusal of a same-ID retry therefore says nothing about
-the earlier dispatch. Each response class either establishes the outcome or
-leaves it unknown:
+The daemon checks authentication, authorization and the cluster guards (such
+as 409 `stale_incarnation`) before it looks up an operation's receipt. A refusal
+of a same-ID retry from those checks says nothing about the earlier dispatch.
+Only the codes listed under `x-canaveral-establishes-outcome` on `ErrorCode` in
+the OpenAPI description establish an outcome; the daemon returns them only from
+the receipt lookup or as a rejection it records in the receipt, and its
+`receipt_codes` test fails if one becomes reachable earlier. Every other code,
+including any code added later, leaves the outcome unknown:
 
 | Response to a dispatch | No earlier dispatch is unknown | An earlier dispatch is unknown |
 | --- | --- | --- |
 | 2xx, a fresh commit or a replayed receipt | resolves | resolves |
 | 409 `operation_conflict` | `ApiError` | `ApiError`: the ID is bound to a different request |
-| A committed application rejection, such as 409 `already_exists`, 412 `version_conflict` or 422 budget and placement codes | `ApiError` | `ApiError`: the daemon recorded it under the operation ID |
-| 401, 403, 404, 400 `invalid_request`, 428, 413, 415 and other refusals issued before the receipt lookup | `ApiError` | uncertain, `refused`, no automatic retry |
+| Another listed code: a recorded application rejection, such as 409 `already_exists`, 412 `version_conflict`, 428 `precondition_required` or 409 `last_owner` | `ApiError` | `ApiError`: the daemon recorded it under the operation ID |
+| 401, 403, 404, 400 `invalid_request`, 409 `stale_incarnation`, 413, 415, 422 budget and placement codes and every other unlisted code | `ApiError` | uncertain, `refused`, no automatic retry |
 | 429 `rate_limited` or `receipt_quota_exceeded` | `ApiError` | uncertain, `refused`; `retryAt` honours `Retry-After` |
 | 408, with or without a problem | uncertain, `timeout` | uncertain, `timeout` |
 | 5xx from the daemon or a proxy, including 503 `unavailable` | uncertain, `server` | uncertain, `server` |
@@ -90,7 +94,11 @@ also after an abort during a delay, and continues the backoff. After a
 same account as `error.retry(signal, { token })`; receipts belong to the
 account, not the session. The SDK replays only inside the 24-hour receipt
 window. After it, `retry` rejects with an `UncertainMutationError` whose
-`canRetry` is false.
+`canRetry` is false. If the replay cannot be prepared, for example because a
+cookie or anonymous client passes replacement credentials or the token cannot
+be sent as a header, `retry` rejects with an `UncertainMutationError` for the
+same operation, reason, `apiError` and `retryAt`, with the preparation error as
+its `cause`. Nothing was sent, and that error can be retried in turn.
 
 Sign-in, setup redemption and sign-out return or revoke a credential, so the
 daemon keeps no replayable receipt: they are never retried and `canRetry` is
@@ -141,7 +149,13 @@ recovery waits for that callback to settle. Nothing from an earlier connection
 touches the view after recovery starts, and memory stays bounded.
 
 If `onChange` or `onCheckpoint` returns a promise, later frames wait until it
-settles, and the resume cursor advances only after a callback completes. If a
+settles, and the resume cursor advances only after a callback completes, to
+the cursor the SDK received in that frame. `onChange` receives a frozen copy of
+the frame, so a callback cannot move the resume point. A callback that never
+settles holds the stream and its recovery, by design, because skipping it would
+break the one-at-a-time order. Pass `onStall` to be told when a callback
+(`onChange`, `onCheckpoint` or `relist`) is still pending after `stallAfterMs`
+(default 30 seconds); it reports once per callback and changes nothing. If a
 callback throws or rejects, also after its socket closed, the SDK reports the
 error to `onError`, closes the stream without advancing the cursor past that
 frame and relists before accepting another frame. When a stream closes, the SDK

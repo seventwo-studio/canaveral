@@ -14,12 +14,16 @@
  *                           +----+   408, 5xx, transport failure, abort, or a refusal
  *                                    issued before the daemon looked up the receipt
  *
- * The daemon checks authentication and authorization before it looks up an operation's
- * receipt, so such a refusal of a same-ID retry says nothing about the earlier dispatch.
- * `establishesOutcome` lists which responses do establish it. An abort before the first
- * dispatch leaves the state "not-sent" and rejects with the signal's reason.
+ * The daemon checks authentication, authorization and the cluster guards before it looks up
+ * an operation's receipt, so such a refusal of a same-ID retry says nothing about the
+ * earlier dispatch. `establishesOutcome` decides which responses establish it; a code is
+ * non-establishing unless it is listed. An abort before the first dispatch leaves the state
+ * "not-sent" and rejects with the signal's reason. A replay that cannot be prepared, for
+ * example with a malformed replacement token, rejects with `UncertainMutationError` for the
+ * same operation and outcome, with the preparation error as its cause.
  */
 import { retryAfterDelay, retryDelay, waitForRetry } from "./backoff.js";
+import { establishingCodes } from "./outcomes.js";
 import { routes } from "./routes.js";
 import type { components, operations } from "./schema.js";
 import { startWatch } from "./watch.js";
@@ -99,73 +103,16 @@ export class TransportError extends Error {
 }
 
 /**
- * Whether a problem returned for a dispatch establishes the outcome of its operation ID.
- * `true`: the daemon returns this code only after it looked up the operation's receipt,
- * either as the recorded result or as a rejection it records in a new receipt, so a later
- * dispatch with the same ID gets the same answer. `false`: the daemon or a proxy can return
- * it before the receipt lookup (authentication, authorization, request parsing, rate and
- * quota limits, timeouts, store failures), or the code is ambiguous, such as a `not_found`
- * that hides an inaccessible resource. A new code must be classified here.
+ * Codes that establish the outcome of an operation ID when they answer a dispatch: the
+ * daemon returns them only from the receipt lookup (`operation_conflict`) or as a rejection
+ * it records in the receipt, so every later dispatch with that ID gets the same answer.
+ * Every other code, including any code added later, does not: the daemon or a proxy can
+ * return it before the receipt lookup (authentication, authorization, the cluster guards
+ * such as `stale_incarnation`, request parsing, rate and quota limits, timeouts and store
+ * failures). The list is generated from OpenAPI, and the daemon's `receipt_codes` test fails
+ * if a listed code becomes reachable before the receipt lookup.
  */
-const establishedByCode: Record<Schemas["ErrorCode"], boolean> = {
-  operation_conflict: true,
-  already_exists: true,
-  first_owner_setup_complete: true,
-  parent_not_empty: true,
-  membership_fanout_exceeded: true,
-  last_owner: true,
-  version_conflict: true,
-  certificate_change_forbidden: true,
-  node_identity_in_use: true,
-  role_has_reservations: true,
-  assignment_already_reserved: true,
-  reservation_limit_exceeded: true,
-  stale_incarnation: true,
-  last_control_node: true,
-  node_has_reservations: true,
-  no_eligible_node: true,
-  node_affinity_mismatch: true,
-  node_excluded: true,
-  node_fenced: true,
-  node_draining: true,
-  node_over_committed: true,
-  node_tenancy_mismatch: true,
-  platform_mismatch: true,
-  macos_guest_limit: true,
-  preemption_required: true,
-  no_role: true,
-  architecture_mismatch: true,
-  insufficient_cpu: true,
-  insufficient_memory: true,
-  insufficient_disk: true,
-  insufficient_gpu_memory: true,
-  insufficient_failover_reserve: true,
-  failover_reserve_occupied: true,
-  budget_cpu_exceeded: true,
-  budget_memory_exceeded: true,
-  budget_disk_exceeded: true,
-  budget_gpu_memory_exceeded: true,
-  invalid_failover_reserve: true,
-  invalid_request: false,
-  unauthenticated: false,
-  invalid_credentials: false,
-  forbidden: false,
-  origin_rejected: false,
-  not_found: false,
-  method_not_allowed: false,
-  request_timeout: false,
-  payload_too_large: false,
-  unsupported_media_type: false,
-  upgrade_required: false,
-  precondition_required: false,
-  receipt_quota_exceeded: false,
-  rate_limited: false,
-  cursor_expired: false,
-  untrusted_certificate_issuer: false,
-  node_not_active: false,
-  internal: false,
-  unavailable: false,
-};
+const establishing: ReadonlySet<string> = new Set(establishingCodes);
 
 /**
  * Whether a problem answering a same-ID retry, after an earlier dispatch left the outcome
@@ -173,7 +120,7 @@ const establishedByCode: Record<Schemas["ErrorCode"], boolean> = {
  */
 export function establishesOutcome(error: ApiError): boolean {
   if ([401, 403, 404, 408, 429].includes(error.status) || error.status >= 500) return false;
-  return establishedByCode[error.code] === true;
+  return establishing.has(error.code);
 }
 
 /**
@@ -405,10 +352,19 @@ export class CanaveralClient {
     const { operationId, replayable, deadline } = request;
     if (!operationId) return this.read<T>(request, signal);
     // The only way out while the outcome is unknown. The replay resumes from the same state.
-    const uncertain = (outcome: Unknown, { failures, retryAt }: Progress, cause: unknown = outcome.cause) => {
+    const uncertain = (outcome: Unknown, { failures, retryAt }: Progress, cause: unknown = outcome.cause): UncertainMutationError<T> => {
       const state: Progress = { outcome, failures, retryAt };
       const replay = replayable && Math.max(retryAt, Date.now()) < deadline
-        ? (next?: AbortSignal, credentials?: ReplayCredentials) => this.send<T>(reauthenticate(request, credentials), next, state)
+        ? async (next?: AbortSignal, credentials?: ReplayCredentials) => {
+          let prepared: PreparedRequest;
+          try {
+            prepared = reauthenticate(request, credentials);
+          } catch (error) {
+            // Nothing was dispatched, so the outcome is still the one this error reports.
+            throw uncertain(outcome, state, error);
+          }
+          return this.send<T>(prepared, next, state);
+        }
         : undefined;
       return new UncertainMutationError<T>(operationId, outcome.reason, outcome.apiError, replay, { cause, retryAt });
     };
@@ -508,12 +464,18 @@ type Exchange<T> =
   | { kind: "unknown"; reason: "timeout" | "server" | "transport"; apiError?: ApiError; retryAfter: number; cause: unknown }
   | { kind: "aborted"; cause: unknown };
 
-/** The same prepared request, with a new token of the original scheme. */
+/**
+ * The same prepared request, with a new token of the original scheme. Throws, before any
+ * dispatch, for a cookie or anonymous request or a token that cannot be sent as a header.
+ */
 function reauthenticate(request: PreparedRequest, credentials?: ReplayCredentials): PreparedRequest {
   if (!credentials) return request;
   const headers = new Headers(request.init.headers);
   const scheme = headers.get("Authorization")?.split(" ")[0];
   if (!scheme) throw new TypeError("Only a token-authenticated mutation takes replacement credentials.");
+  if (typeof credentials.token !== "string" || !/^[\x21-\x7e]+$/.test(credentials.token)) {
+    throw new TypeError("Expected a replacement token of visible ASCII characters.");
+  }
   headers.set("Authorization", `${scheme} ${credentials.token}`);
   return { ...request, init: { ...request.init, headers } };
 }
