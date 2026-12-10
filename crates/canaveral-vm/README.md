@@ -43,13 +43,51 @@ peer credentials must match that process. The driver reports a mismatched PID
 namespace as unknown. Startup failure records carry a generation, a stable
 code and a short fixed detail.
 
+The watchdog holds the instance lock from before it reads the launch intent
+until it has authorized QEMU to execute. It then releases the lock, writes
+one byte to its standard output, a socket that only the launching start holds,
+and shuts down its side, so the start sees end of file even if that byte is
+lost. The watchdog's exit closes that socket instead. The launching start waits
+for that byte or that end of file and for nothing else.
+
+The startup deadline is set five seconds ahead when the start builds the
+launch intent and is stored in it, so writing the intent durably and spawning
+the watchdog use up part of the window. The watchdog checks the stored deadline
+when it reads the intent and before it spawns the bootstrap. After it has
+durably recorded the process identity, it reads the intent again and checks the
+deadline immediately before it writes the bootstrap's one-byte authorization.
+On expiry it kills and reaps the unauthorized bootstrap and records that
+generation as stopped. The bootstrap checks the deadline again after its last
+blocking step, just before exec, and exits on expiry. Its recorded identity
+then leaves the run `ExitedUnverified`. Only scheduling delay after a final
+check and the exec call itself are not covered.
+
+The deadline caps the start's waits after it has launched the watchdog: the
+handover, the instance lock and QMP. After each wait an expired deadline yields
+`OutcomeUnknown(LaunchNotConfirmedWithinStartupWindow)`. It does not bound the
+time `start` takes to return. Earlier lock waits, hashing the base, the
+synchronous intent write and the watchdog spawn are outside it. After the
+handover the start takes the instance lock with the ordinary 250 ms timeout.
+Any other holder, including an instance whose ID shares the lock file's first
+byte, or any lock error,
+yields `OutcomeUnknown(InstanceLockUnavailable)` without a retry. Only the
+generation this start recorded can succeed. A different current generation
+yields `Failed(LaunchWasCancelled)`. An ordinary start succeeds only after QMP
+reports that generation running, and a halted or suspended report yields
+`Failed(HypervisorDidNotChangeState)`. A start that adopts another call's run
+returns it without resuming a paused or suspended guest.
+
 Force-stop has a two-second caller budget. A timeout yields uncertainty and a
 stop worker may still be finishing. A finite QMP attempt requests halt, queries
 status, then requests quit. Independent signal escalation proceeds if QMP or
 its filesystem lookup stalls. SIGTERM, SIGKILL and optional `cgroup.kill`
 follow as needed. The driver records any halt proof after issuing escalation
 and establishing containment. A blocked or interrupted record write cannot
-keep vCPUs running. A QMP S3 report is exposed as `Suspended`.
+keep vCPUs running. The watchdog's deadline stop can take the instance lock
+late. It rereads the launch intent under that lock and writes end and halt
+records only while its generation is still current, so it cannot replace a
+newer generation's records. Its escalation against its own pinned process does
+not depend on that check. A QMP S3 report is exposed as `Suspended`.
 
 Without a delegated cgroup, the watchdog signals the process group while its
 unreaped child pins the group's identity. Other callers can use pidfd group

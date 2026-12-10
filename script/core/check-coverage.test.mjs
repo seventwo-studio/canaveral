@@ -4,7 +4,7 @@ import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFile
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, configLimits, leaseInventories, parseLeaseInventory, repositoryWorkflows, selectRustTests, swiftTestNames, triggerIssues } from './check-coverage.mjs';
+import { checkRegistry, checkSkippedTests, configLimits, leaseInventories, parseLeaseInventory, repositoryWorkflows, rustMembers, selectRustTests, swiftTestNames, triggerIssues } from './check-coverage.mjs';
 import { concurrencyGroup, condition, coreJobsInput, coreResultsOutput, gateEnv, gateName } from './ci-plan.mjs';
 
 test('Swift inventory selects the workflow filter within the registered target', () => {
@@ -324,4 +324,19 @@ test('no workflow runs on pull_request_target or workflow_run', () => {
     'Workflow b.yaml must not run on workflow_run',
     'Workflow c.yaml must not run on pull_request_target',
   ]);
+});
+
+test('supervisor registration derives the Rust surface and requires mapped proofs', async () => {
+  const { derive } = await import('./supervisor.coverage.mjs');
+  const sources = {};
+  derive((kind, names) => {
+    sources[kind] = names.map(name => `${kind}:${name}`);
+  }, rustMembers);
+  assert.ok(sources['supervisor-command'].includes('supervisor-command:Arm'));
+  assert.ok(sources['supervisor-outcome'].includes('supervisor-outcome:DriverTimedOut'));
+  assert.ok(sources['supervisor-record-error'].includes('supervisor-record-error:UnsupportedVersion'));
+  assert.ok(sources.trait.includes('trait:SupervisorStore.load'));
+  const data = fixture();
+  data.sources = { ...data.sources, ...sources };
+  assert.throws(() => checkRegistry(data), /Missing capability supervisor-command:Arm/);
 });

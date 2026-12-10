@@ -54,6 +54,7 @@ fn actors() -> Vec<Actor> {
             Principal::ProjectKey {
                 in_project: true,
                 project_read: true,
+                ephemeral_use: true,
             },
         ),
         (
@@ -61,6 +62,7 @@ fn actors() -> Vec<Actor> {
             Principal::ProjectKey {
                 in_project: false,
                 project_read: true,
+                ephemeral_use: true,
             },
         ),
         (
@@ -68,6 +70,7 @@ fn actors() -> Vec<Actor> {
             Principal::ProjectKey {
                 in_project: true,
                 project_read: false,
+                ephemeral_use: false,
             },
         ),
         ("unauthenticated", Principal::Anonymous),
@@ -580,6 +583,15 @@ fn resource_event_and_problem_samples_match_the_contract() {
                     value.id,
                 ),
             ),
+            Resource::Ephemeral(value) => (
+                "EphemeralRequest",
+                object(
+                    Collection::Ephemeral {
+                        project: value.project,
+                    },
+                    value.id,
+                ),
+            ),
             Resource::SetupAudit(value) => (
                 "SetupAudit",
                 object(
@@ -650,6 +662,7 @@ fn resource_event_and_problem_samples_match_the_contract() {
     assert_eq!(
         seen,
         BTreeSet::from([
+            "EphemeralRequest",
             "Installation",
             "Node",
             "NodeDefaults",

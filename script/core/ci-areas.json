@@ -46,6 +46,7 @@
       "script/core/build-firecracker-fixture.sh",
       "script/core/run-firecracker-fixture.sh"
     ],
+    "supervisor": [],
     "images": [
       "Dockerfile",
       ".dockerignore",
@@ -116,7 +117,8 @@
         "canaveral-store",
         "canaverald",
         "canaveral-vm",
-        "canaveral-mesh"
+        "canaveral-mesh",
+        "canaveral-supervisor"
       ]
     },
     "images": {
@@ -164,6 +166,11 @@
       ],
       "prefixes": [
         "canaveral-vm-"
+      ]
+    },
+    "supervisor": {
+      "packages": [
+        "canaveral-supervisor"
       ]
     },
     "foundation": {
@@ -225,6 +232,12 @@
       "vm",
       "swift"
     ],
+    "core/host-supervisor": [
+      "supervisor"
+    ],
+    "core/macos-mesh-wire": [
+      "mesh"
+    ],
     "core/lease-proofs": [
       "lease-model"
     ],
@@ -284,9 +297,6 @@
   "optionalJobs": {
     "core/lab": [
       "lab"
-    ],
-    "core/macos-mesh-wire": [
-      "mesh"
     ]
   },
   "sharedInputs": [

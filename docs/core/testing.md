@@ -470,7 +470,7 @@ the PR. A ready event added 23 runner jobs, the full count of the workflows at
 `b2239d96`, so 30 ready events added 690.
 
 A ready event uses no draft proof. With the workflows after `main` at
-`1aa50e9a` it schedules 36 runner jobs, counted the same way: each matrix
+`7d57a79a` it schedules 39 runner jobs, counted the same way: each matrix
 runner and the jobs of each called workflow, with the detector and the gate,
 and without the on-demand TLS job.
 
@@ -482,16 +482,17 @@ and without the on-demand TLS job.
 | Rust execution (Linux, macOS, Windows) | 3 |
 | Core foundation (Linux, macOS) | 2 |
 | Core VM driver and mesh control (3 platforms each) | 6 |
-| Core Linux capabilities, Linux VM, Linux mesh wire, Apple helper | 4 |
+| Core Linux capabilities, Linux VM, Linux mesh wire, macOS mesh wire, Apple helper | 5 |
+| Core host supervisor (Linux, macOS) | 2 |
 | Core lease proofs, projection, mutations and witnesses | 4 |
 | Legacy validation, dashboard, model, runner and Apple satellite conformance | 5 |
 | Native compile (Linux, macOS) | 2 |
 | Container images | 1 |
-| Total | 36 |
+| Total | 39 |
 
-The 13 runners beyond the projection are the core jobs that landed on `main`
-after it: VM driver, Linux VM, mesh control, Linux mesh wire, Apple helper and
-the four lease model jobs.
+The 16 runners beyond the projection are the core jobs that landed on `main`
+after it: VM driver, Linux VM, mesh control, Linux mesh wire, macOS mesh wire,
+Apple helper, host supervisor and the four lease model jobs.
 
 The replay was computed before three later selection changes and has not been
 re-run: formatting moved to the always-run `validate` job, every `Cargo.lock`

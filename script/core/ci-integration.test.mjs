@@ -631,6 +631,7 @@ test('core jobs from main run only when their own inputs change', () => {
   const cargo = new Map([
     ['crates/canaveral-vm/', new Set(['vm'])],
     ['crates/canaveral-mesh/', new Set(['mesh'])],
+    ['crates/canaveral-supervisor/', new Set(['supervisor'])],
   ]);
   const selectedCore = paths => {
     const plan = planJobs(classify(paths, cargo), validate, core);
@@ -638,19 +639,19 @@ test('core jobs from main run only when their own inputs change', () => {
     return Object.keys(plan.core).filter(id => plan.core[id]).sort();
   };
   assert.deepEqual(selectedCore(['crates/canaveral-vm/src/lib.rs']), ['apple-helper', 'linux-capabilities', 'vm-driver', 'vm-linux']);
-  assert.deepEqual(selectedCore(['crates/canaveral-mesh/src/relay.rs']), ['linux-capabilities', 'linux-mesh-wire', 'mesh-control']);
-  assert.deepEqual(selectedCore(['script/test_mesh_linux.sh']), ['linux-capabilities', 'linux-mesh-wire', 'mesh-control']);
-  assert.deepEqual(selectedCore(['script/core/linux-mesh-fixture.test.mjs']), ['linux-capabilities', 'linux-mesh-wire', 'mesh-control']);
+  assert.deepEqual(selectedCore(['crates/canaveral-mesh/src/relay.rs']), ['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']);
+  assert.deepEqual(selectedCore(['script/test_mesh_linux.sh']), ['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']);
+  assert.deepEqual(selectedCore(['script/core/linux-mesh-fixture.test.mjs']), ['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']);
+  assert.deepEqual(selectedCore(['crates/canaveral-supervisor/src/lib.rs']), ['host-supervisor', 'linux-capabilities']);
   assert.deepEqual(selectedCore(['VirtualMachines/Sources/CanaveralVMHelper/Wire.swift']), ['apple-helper']);
   assert.deepEqual(selectedCore(['models/lease/RaftLease.tla']), ['lease-mutations', 'lease-projection', 'lease-proofs', 'lease-witnesses']);
   assert.deepEqual(selectedCore(['dashboard/src/app.tsx']), []);
   // Quarantine entries are read by every inventory, including the platform jobs.
   const quarantine = selectedCore(['script/core/quarantine.yaml']);
   for (const id of ['foundation', 'vm-driver', 'vm-linux', 'mesh-control', 'linux-mesh-wire', 'apple-helper']) assert.ok(quarantine.includes(id), id);
-  // The macOS mesh wire job is registered before it lands.
-  assert.deepEqual(config.optionalJobs['core/macos-mesh-wire'], ['mesh']);
-  const withMacos = { ...core, jobs: { ...core.jobs, 'macos-mesh-wire': { if: condition('core/macos-mesh-wire') } } };
-  const plan = planJobs(classify(['script/test_mesh_macos.sh'], cargo), validate, withMacos);
+  // The macOS mesh wire job runs for mesh changes.
+  assert.deepEqual(config.jobs['core/macos-mesh-wire'], ['mesh']);
+  const plan = planJobs(classify(['script/test_mesh_macos.sh'], cargo), validate, core);
   assert.equal(plan.core['macos-mesh-wire'], true);
   assert.equal(plan.core['vm-driver'], false);
 });
