@@ -1,9 +1,10 @@
 use super::wire::BootInstant;
+pub(super) use crate::qemu_owner::BaseStamp;
 use rustix::{
     fs::{flock, FlockOperation, OFlags},
     process::geteuid,
 };
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -25,6 +26,10 @@ pub(super) fn private_directory(path: &Path) -> io::Result<()> {
 
 pub(super) fn lock(root: &Path, id: Uuid, deadline: BootInstant) -> io::Result<File> {
     let path = root.join(format!(".lock-{:02x}", id.as_bytes()[0]));
+    lock_path(&path, deadline)
+}
+
+pub(super) fn lock_path(path: &Path, deadline: BootInstant) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -66,15 +71,6 @@ pub(super) fn write<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
 
 pub(super) fn sync(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct BaseStamp {
-    device: u64,
-    inode: u64,
-    pub(super) size: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
 }
 
 impl BaseStamp {

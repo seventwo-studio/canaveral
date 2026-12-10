@@ -68,6 +68,14 @@ route!(
     [ReadNode]
 );
 route!(
+    EXPLAIN_PLACEMENT,
+    "GET",
+    "/placement",
+    "explainPlacement",
+    "QueryKind::ExplainPlacement",
+    [ReadNode]
+);
+route!(
     GET_NODE,
     "GET",
     "/nodes/{nodeId}",
@@ -356,7 +364,134 @@ route!(
     "NodeLocal::InstallationDiagnostics",
     [ReadInstallationDiagnostics]
 );
+route!(
+    LIST_EPHEMERAL,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests",
+    "listEphemeral",
+    "QueryKind::List(Ephemeral)",
+    [ReadEphemeral]
+);
+route!(
+    GET_EPHEMERAL,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}",
+    "getEphemeral",
+    "QueryKind::Get(Ephemeral)",
+    [ReadEphemeral]
+);
+route!(
+    SUBMIT_EPHEMERAL,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}",
+    "submitEphemeral",
+    "Mutation::SubmitEphemeral",
+    [UseEphemeral]
+);
+route!(
+    CANCEL_EPHEMERAL,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/cancel",
+    "cancelEphemeral",
+    "Mutation::CancelEphemeral",
+    [UseEphemeral]
+);
+route!(
+    RENEW_EPHEMERAL,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/renew",
+    "renewEphemeral",
+    "Mutation::RenewEphemeral",
+    [UseEphemeral]
+);
+route!(
+    RELEASE_EPHEMERAL,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/release",
+    "releaseEphemeral",
+    "Mutation::ReleaseEphemeral",
+    [UseEphemeral]
+);
+route!(
+    EXPLAIN_EPHEMERAL,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/placement",
+    "explainEphemeral",
+    "QueryKind::ExplainEphemeral",
+    [ReadEphemeral]
+);
+route!(
+    GET_ORG_EPHEMERAL_POLICY,
+    "GET",
+    "/organisations/{organisationId}/ephemeral-policy",
+    "getOrganisationEphemeralPolicy",
+    "QueryKind::EphemeralPolicy",
+    [ManageOrganisationEphemeral]
+);
+route!(
+    SET_ORG_EPHEMERAL_POLICY,
+    "PUT",
+    "/organisations/{organisationId}/ephemeral-policy",
+    "setOrganisationEphemeralPolicy",
+    "Mutation::SetEphemeralPolicy",
+    [ManageOrganisationEphemeral]
+);
+route!(
+    GET_PROJECT_EPHEMERAL_POLICY,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-policy",
+    "getProjectEphemeralPolicy",
+    "QueryKind::EphemeralPolicy",
+    [ManageProjectEphemeral]
+);
+route!(
+    SET_PROJECT_EPHEMERAL_POLICY,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-policy",
+    "setProjectEphemeralPolicy",
+    "Mutation::SetEphemeralPolicy",
+    [ManageProjectEphemeral]
+);
+route!(
+    GET_EPHEMERAL_QUEUE,
+    "GET",
+    "/ephemeral-queue",
+    "getEphemeralQueue",
+    "QueryKind::EphemeralQueue",
+    [ReadNode]
+);
+route!(
+    GET_ORG_EPHEMERAL_CEILING,
+    "GET",
+    "/organisations/{organisationId}/ephemeral-ceiling",
+    "getOrganisationEphemeralCeiling",
+    "QueryKind::EphemeralCeiling",
+    [EditOrganisation]
+);
+route!(
+    SET_ORG_EPHEMERAL_CEILING,
+    "PUT",
+    "/organisations/{organisationId}/ephemeral-ceiling",
+    "setOrganisationEphemeralCeiling",
+    "Mutation::SetEphemeralCeiling",
+    [EditOrganisation]
+);
 pub const HTTP_ROUTES: &[HttpRoute] = &[
+    GET_ORG_EPHEMERAL_CEILING,
+    SET_ORG_EPHEMERAL_CEILING,
+    LIST_EPHEMERAL,
+    GET_EPHEMERAL,
+    SUBMIT_EPHEMERAL,
+    CANCEL_EPHEMERAL,
+    RENEW_EPHEMERAL,
+    RELEASE_EPHEMERAL,
+    EXPLAIN_EPHEMERAL,
+    GET_ORG_EPHEMERAL_POLICY,
+    SET_ORG_EPHEMERAL_POLICY,
+    GET_PROJECT_EPHEMERAL_POLICY,
+    SET_PROJECT_EPHEMERAL_POLICY,
+    GET_EPHEMERAL_QUEUE,
+    EXPLAIN_PLACEMENT,
     DELETE_NODE,
     ROTATE_NODE_IDENTITY,
     GET_NODE_DEFAULTS,

@@ -258,18 +258,24 @@ test("a launch that left only its intent is recovered automatically from the sup
 });
 
 test("a guest that reaches the host loopback is fenced and never handed out", { skip, timeout: 120000 }, async t => {
-  const h = await harness(t, 1, { guest: "leaky" }), app = await h.application();
+  const h = await harness(t, 1, { guest: "leaky", captureCleanup: ["lease-fenced.json", "lease-isolation.json", "lease-stopped.json", "readiness-refused.json"] }), app = await h.application();
   const { id } = await acquire(h, app, 60, false);
   let machineId = "";
   await until(async () => { const lease = (await h.api("GET", `/v1/leases/${id}`, undefined, app)).body; machineId = lease.members?.[0]?.machineId ?? ""; return !!machineId; }, "admitted member");
-  const fenced = watchReceipt(t, join(h.storage(machineId), "lease-fenced.json"));
   const views: string[] = [];
   await until(async () => { const lease = (await h.api("GET", `/v1/leases/${id}`, undefined, app)).body; views.push(lease.state); return lease.state === "failed"; }, "failed lease", 30000);
   assert.ok(!views.includes("ready"), "the lease never became ready");
   assert.equal((await h.api("POST", `/v1/leases/${id}/credential`, {}, app)).status >= 400, true);
-  await until(() => fenced() !== undefined, "the supervisor stopped the leaky guest");
-  assert.equal(existsSync(join(h.storage(machineId), "lease-isolation.json")), false);
   await cleaned(h, app, id);
+  // The runner verifies stop before removing storage. Inspect the records captured at that boundary.
+  const refusal = h.cleanupRecord(machineId, "readiness-refused.json");
+  const fence = h.cleanupRecord(machineId, "lease-fenced.json");
+  const stop = h.cleanupRecord(machineId, "lease-stopped.json");
+  assert.match(refusal?.detail ?? "", /guest reached a host loopback service/);
+  assert.ok(fence && stop, "the native supervisor published both fence and stop receipts");
+  assert.deepEqual([fence.machineId, fence.leaseId, fence.bootId, fence.reason], [machineId, id, refusal.bootId, "fenced"]);
+  assert.deepEqual([stop.machineId, stop.leaseId, stop.bootId, stop.reason, stop.groupAbsent], [machineId, id, refusal.bootId, "fenced", true]);
+  assert.equal(h.cleanupRecord(machineId, "lease-isolation.json"), undefined);
   assert.deepEqual(await h.reserved(), { cpu: 0, memoryMiB: 0, diskGiB: 0 });
 });
 

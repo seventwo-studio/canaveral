@@ -6,8 +6,10 @@ mod apply;
 mod authorization;
 mod cluster;
 mod credentials;
+mod ephemeral;
 mod model;
 mod routes;
+mod scheduler;
 mod store;
 mod wire;
 
@@ -19,8 +21,10 @@ pub use apply::{
 pub use authorization::*;
 pub use cluster::*;
 pub use credentials::*;
+pub use ephemeral::*;
 pub use model::*;
 pub use routes::{HttpRoute, HTTP_ROUTES};
+pub use scheduler::*;
 pub use store::*;
 pub use wire::{WatchMessage, WatchRefusal};
 

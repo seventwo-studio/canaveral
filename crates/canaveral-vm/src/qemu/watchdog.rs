@@ -31,6 +31,14 @@ use std::{
 };
 use uuid::Uuid;
 
+struct KillWorkload(File);
+
+impl Drop for KillWorkload {
+    fn drop(&mut self) {
+        let _ = (&self.0).write_all(b"1");
+    }
+}
+
 pub(super) const WATCH: &str = "__canaveral-qemu-watch";
 const BOOTSTRAP: &str = "__canaveral-qemu-exec";
 const IPC_TIMEOUT: Duration = Duration::from_millis(40);
@@ -73,6 +81,7 @@ pub fn run_helper(arguments: &[OsString]) -> Option<io::Result<()>> {
             result
         })()),
         BOOTSTRAP => Some(bootstrap(&arguments[1..])),
+        super::firecracker_adapter::ENTRY => Some(super::firecracker_adapter::run(&arguments[1..])),
         _ => None,
     }
 }
@@ -108,7 +117,8 @@ fn record_unclassified_failure(dir: &Path, generation: Uuid) {
 }
 
 fn bootstrap(arguments: &[OsString]) -> io::Result<()> {
-    let [cgroup, fd, stamp, generation, binary, arguments @ ..] = arguments else {
+    let [cgroup, fd, stamp, generation, startup_deadline, binary, arguments @ ..] = arguments
+    else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
     let base = process::take_inherited_base(fd)?;
@@ -116,6 +126,11 @@ fn bootstrap(arguments: &[OsString]) -> io::Result<()> {
     let generation = generation
         .to_str()
         .and_then(|value| value.parse().ok())
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let startup_deadline = startup_deadline
+        .to_str()
+        .and_then(|value| value.parse().ok())
+        .map(BootInstant::from_nanos)
         .ok_or(io::ErrorKind::InvalidInput)?;
     if !cgroup.is_empty() {
         // "0" moves only this process. A numeric PID supplied by the
@@ -137,6 +152,11 @@ fn bootstrap(arguments: &[OsString]) -> io::Result<()> {
     if go != [1] {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    #[cfg(feature = "testing")]
+    hold_for_fixture(
+        Path::new("fixture-block-exec"),
+        Path::new("fixture-exec-held"),
+    )?;
     os_process::umask(Mode::from_raw_mode(0o077));
     let mut command = quiet_command(Path::new(binary));
     command.args(arguments).env(PROCESS_TOKEN_ENV, token);
@@ -158,6 +178,18 @@ fn bootstrap(arguments: &[OsString]) -> io::Result<()> {
             error,
         )
     })?;
+    // Opening and checking the executable and base can block. The watchdog
+    // authorized this exec within the startup window, so never start the
+    // workload after it: the launching start may already have given up.
+    if startup_deadline.expired() {
+        return Err(record_failure(
+            Path::new("."),
+            generation,
+            ErrorCode::LaunchNotConfirmedWithinStartupWindow,
+            "startup window ended before exec",
+            io::ErrorKind::TimedOut.into(),
+        ));
+    }
     let error = executable.exec();
     drop(base);
     Err(record_failure(
@@ -167,6 +199,20 @@ fn bootstrap(arguments: &[OsString]) -> io::Result<()> {
         "cannot execute workload",
         error,
     ))
+}
+
+/// Block while `marker` exists, after creating `held`. Bounded so a failed
+/// test cannot leave the process behind.
+#[cfg(feature = "testing")]
+fn hold_for_fixture(marker: &Path, held: &Path) -> io::Result<()> {
+    if marker.exists() {
+        fs::write(held, b"")?;
+        let limit = BootInstant::after(Duration::from_secs(15));
+        while marker.exists() && !limit.expired() {
+            limit.sleep_slice();
+        }
+    }
+    Ok(())
 }
 
 fn record_failure(
@@ -190,7 +236,7 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
     disk::private_directory(root)?;
     let lock = disk::lock(root, id, BootInstant::after(super::START_TIMEOUT))?;
     disk::private_directory(dir)?;
-    let owner: super::Record = disk::read(&dir.join(RECORD))?;
+    let owner = super::read_owner(&dir.join(RECORD))?;
     let mut run: super::Run = disk::read(&dir.join(RUN))?;
     let boot = current_boot()?;
     super::validate_namespace(&run).map_err(io::Error::other)?;
@@ -198,6 +244,9 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
         || owner.handle.id != id
         || run.boot != boot
         || run.identity.is_some()
+        || (owner.supervisor_verifier.is_some() && !run.supervised)
+        || (owner.firecracker.is_some()
+            && (owner.supervisor_verifier.is_none() || run.cgroup_subtree.is_none()))
         || super::halt_recorded(dir, &run).map_err(io::Error::other)?
         || BootInstant::from_nanos(run.startup_deadline_ns).expired()
     {
@@ -226,13 +275,21 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
             error,
         )
     })?;
-    let arguments = args::build(
-        &owner.spec,
-        dir,
-        run.software,
-        owner.firmware_code.as_deref(),
-        base.as_raw_fd(),
-    )?;
+    let arguments = if owner.firecracker.is_some() {
+        vec![
+            super::firecracker_adapter::ENTRY.to_owned(),
+            generation.to_string(),
+            base.as_raw_fd().to_string(),
+        ]
+    } else {
+        args::build(
+            &owner.spec,
+            dir,
+            run.software,
+            owner.firmware_code.as_deref(),
+            base.as_raw_fd(),
+        )?
+    };
     for path in [
         dir.join(QMP_SOCKET),
         dir.join(WATCH_SOCKET),
@@ -279,12 +336,24 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
         fs::create_dir(&watchdog).map_err(delegation)?;
         fs::write(watchdog.join("cgroup.procs"), b"0").map_err(delegation)?;
     }
-    if let Some(path) = &cgroup {
+    let kill_workload = if let Some(path) = &cgroup {
         fs::create_dir(path).map_err(delegation)?;
-        fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .write(true)
             .open(path.join("cgroup.kill"))
             .map_err(kill_interface)?;
+        Some(KillWorkload(file))
+    } else {
+        None
+    };
+    // Everything since the intent was read can block. Never spawn a workload
+    // bootstrap once the window has ended.
+    if BootInstant::from_nanos(run.startup_deadline_ns).expired() {
+        return Err(window_ended(
+            dir,
+            generation,
+            "startup window ended before spawn",
+        ));
     }
     let token = Uuid::new_v4();
     let mut command = quiet_command(&run.helper);
@@ -298,12 +367,25 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
         .arg(base.as_raw_fd().to_string())
         .arg(serde_json::to_string(&run.base_stamp)?)
         .arg(generation.to_string())
+        .arg(run.startup_deadline_ns.to_string())
         .arg(&run.qemu)
         .args(arguments)
         .current_dir(dir)
         .env(PROCESS_TOKEN_ENV, token.to_string())
         .stdin(Stdio::piped());
-    process::configure_child(&mut command);
+    if owner.firecracker.is_none() && owner.spec.serial_log {
+        command.stdout(Stdio::piped());
+    }
+    if owner.firecracker.is_some() {
+        // SAFETY: this single-purpose watchdog creates one workload child.
+        // unshare affects only the PID namespace of subsequently created children.
+        if unsafe { libc::unshare(libc::CLONE_NEWPID) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        process::configure_namespace_init(&mut command);
+    } else {
+        process::configure_child(&mut command);
+    }
     let mut child = process::spawn_with_base(&mut command, Some(base), false).map_err(|error| {
         if error.raw_os_error() == Some(process::CLOSE_RANGE_FAILURE) {
             record_failure(
@@ -332,21 +414,76 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
         std::process::exit(1);
     }
 
+    if let Some(stdout) = child.stdout.take() {
+        super::serial::collect(stdout, &dir.join(super::SERIAL_LOG));
+    }
     let process = match permit_exec(dir, &mut run, &mut child, token, cgroup.as_deref()) {
         Ok(process) => process,
         Err(error) => {
             drop(child.stdin.take());
             let _ = child.kill();
-            let _ = child.wait();
+            // The bootstrap never received the exec byte, and once reaped it
+            // cannot receive it. Its generation is stopped. Without a reap
+            // the run stays unverified. The lock is still held. Write the
+            // records only while the intent names this generation and no
+            // process other than this bootstrap.
+            if child.wait().is_ok()
+                && super::read_run(dir).ok().flatten().is_some_and(|current| {
+                    current.generation == generation
+                        && current
+                            .identity
+                            .as_ref()
+                            .is_none_or(|identity| identity.token == token)
+                })
+            {
+                let _ = super::record_end(dir, &run);
+                let _ = super::persist_halt(dir, &run);
+            }
             return Err(error);
         }
     };
     drop(lock);
+    hand_over();
     if let Err(error) = supervise(dir, root, id, &run, &process, &mut child, &listener) {
-        let _ = process.signal(Signal::KILL);
+        drop(kill_workload);
+        #[cfg(feature = "testing")]
+        if dir.join("fixture-watchdog-error").exists() {
+            let _ = fs::write(dir.join("fixture-watchdog-error-parked"), b"");
+            let limit = BootInstant::after(Duration::from_secs(20));
+            while dir.join("fixture-watchdog-error").exists() && !limit.expired() {
+                limit.sleep_slice();
+            }
+        }
+        process.signal_group(Signal::KILL, true);
+        let _ = child.wait();
         return Err(error);
     }
     Ok(())
+}
+
+/// Tell the launching start that the launch is recorded and the instance
+/// lock is released. Standard output is the start's end of a socket pair,
+/// and exiting closes it instead. Never block or raise SIGPIPE here.
+fn hand_over() {
+    // SAFETY: descriptor 1 stays open for the life of this process.
+    let output = unsafe { rustix::fd::BorrowedFd::borrow_raw(1) };
+    while let Err(rustix::io::Errno::INTR) = rustix::net::send(
+        output,
+        &[1],
+        rustix::net::SendFlags::NOSIGNAL | rustix::net::SendFlags::DONTWAIT,
+    ) {}
+    // End of file also reports the handover, even if the byte was not sent.
+    let _ = rustix::net::shutdown(output, rustix::net::Shutdown::Write);
+}
+
+fn window_ended(dir: &Path, generation: Uuid, detail: &'static str) -> io::Error {
+    record_failure(
+        dir,
+        generation,
+        ErrorCode::LaunchNotConfirmedWithinStartupWindow,
+        detail,
+        io::ErrorKind::TimedOut.into(),
+    )
 }
 
 fn permit_exec(
@@ -364,7 +501,28 @@ fn permit_exec(
     if run.cut == Some(crate::testing::LaunchCut::AfterIdentityBeforeExec) {
         std::process::exit(1);
     }
+    #[cfg(feature = "testing")]
+    hold_for_fixture(
+        &dir.join("fixture-block-identity-write"),
+        &dir.join("fixture-identity-write-held"),
+    )?;
     let mut gate = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    // The durable write above can stall past the window that the launching
+    // start waits for. Recheck the persisted intent last: only a clock read
+    // and a one-byte write to an empty pipe follow it.
+    let current: super::Run = disk::read(&dir.join(RUN))?;
+    if current.generation != run.generation
+        || current.identity.as_ref().map(|identity| identity.token) != Some(token)
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if BootInstant::from_nanos(current.startup_deadline_ns).expired() {
+        return Err(window_ended(
+            dir,
+            run.generation,
+            "startup window ended before authorization",
+        ));
+    }
     gate.write_all(&[1])?;
     Ok(process)
 }
@@ -382,6 +540,10 @@ fn supervise(
     let mut deadline = Deadline::default();
     let mut enforcing = false;
     loop {
+        #[cfg(feature = "testing")]
+        if dir.join("fixture-watchdog-error").exists() {
+            return Err(io::Error::other("injected watchdog error"));
+        }
         if process.exited()? {
             process.signal_group(Signal::KILL, true);
             let containment = empty_cgroup(id, run).is_ok();
@@ -395,6 +557,14 @@ fn supervise(
                         {
                             let _ = super::record_end(dir, run);
                         }
+                    }
+                }
+                #[cfg(feature = "testing")]
+                if dir.join("fixture-watchdog-exit").exists() {
+                    fs::write(dir.join("fixture-watchdog-exit-parked"), b"")?;
+                    let limit = BootInstant::after(Duration::from_secs(20));
+                    while dir.join("fixture-watchdog-exit").exists() && !limit.expired() {
+                        limit.sleep_slice();
                     }
                 }
                 let _ = child.wait();
@@ -570,10 +740,26 @@ fn require_separate_subtree(subtree: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn remove_empty_watch_group(id: Uuid, run: &super::Run) {
+pub(super) fn remove_watch_group(id: Uuid, run: &super::Run) -> Result<()> {
     if let Some(path) = run.watch_cgroup(id) {
-        let _ = fs::remove_dir(path);
+        // The launcher that would normally reap the watchdog may be gone.
+        // Wait for the watchdog to leave before forgetting this generation.
+        // The watchdog's post-exit instance lock attempt is nonblocking.
+        let deadline = BootInstant::after(super::STOP_BOUND);
+        loop {
+            match cgroup_empty(&path) {
+                Ok(true) => break,
+                Ok(false) if !deadline.expired() => deadline.sleep_slice(),
+                _ => {
+                    return Err(DriverError::OutcomeUnknown(
+                        ErrorCode::CannotVerifyEmptyInstanceCgroup,
+                    ))
+                }
+            }
+        }
+        remove_empty_cgroup(&path)?;
     }
+    Ok(())
 }
 
 pub(super) fn validate_cgroup(path: &Path) -> io::Result<()> {
@@ -639,17 +825,19 @@ pub(super) fn verify_empty(id: Uuid, run: &super::Run) -> Result<()> {
 
 pub(super) fn remove_cgroup(id: Uuid, run: &super::Run) -> Result<()> {
     if let Some(path) = run.cgroup(id) {
-        match fs::remove_dir(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => {
-                return Err(DriverError::Failed(
-                    ErrorCode::CannotRemoveEmptyInstanceCgroup,
-                ))
-            }
-        }
+        remove_empty_cgroup(&path)?;
     }
     Ok(())
+}
+
+fn remove_empty_cgroup(path: &Path) -> Result<()> {
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(DriverError::Failed(
+            ErrorCode::CannotRemoveEmptyInstanceCgroup,
+        )),
+    }
 }
 
 pub(super) fn stop(
@@ -675,6 +863,13 @@ fn stop_inner(
     let qmp_process = process.clone();
     let qmp_dir = dir.to_owned();
     let root = watchdog_root.map(Path::to_owned);
+    #[cfg(feature = "testing")]
+    if root.is_some() {
+        let _ = hold_for_fixture(
+            &dir.join("fixture-block-watchdog-stop"),
+            &dir.join("fixture-watchdog-stop-held"),
+        );
+    }
     let qmp_end = BootInstant::after(2 * QMP_TIMEOUT);
     // Disk access (even Unix socket path resolution) can block. Signals
     // are issued by this thread without waiting indefinitely for QMP.
@@ -721,7 +916,16 @@ fn stop_inner(
         return Err(unknown());
     }
     let (halted, lock) = confirmation.unwrap_or((false, None));
-    if exclusive || lock.is_some() {
+    // A caller with `exclusive` holds the lock and has matched the run. The
+    // watchdog's lock can come late, after this run was stopped and another
+    // generation started or ended. Its records must never replace those.
+    let current = exclusive
+        || (lock.is_some()
+            && super::read_run(dir)
+                .ok()
+                .flatten()
+                .is_some_and(|current| current.generation == run.generation));
+    if current {
         let _ = super::record_end(dir, run);
         if halted {
             #[cfg(feature = "testing")]

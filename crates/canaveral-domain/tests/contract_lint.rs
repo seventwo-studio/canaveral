@@ -54,6 +54,7 @@ fn actors() -> Vec<Actor> {
             Principal::ProjectKey {
                 in_project: true,
                 project_read: true,
+                ephemeral_use: true,
             },
         ),
         (
@@ -61,6 +62,7 @@ fn actors() -> Vec<Actor> {
             Principal::ProjectKey {
                 in_project: false,
                 project_read: true,
+                ephemeral_use: true,
             },
         ),
         (
@@ -68,6 +70,7 @@ fn actors() -> Vec<Actor> {
             Principal::ProjectKey {
                 in_project: true,
                 project_read: false,
+                ephemeral_use: false,
             },
         ),
         ("unauthenticated", Principal::Anonymous),
@@ -118,7 +121,18 @@ fn string_set(value: &Value) -> BTreeSet<&str> {
 fn internal_problem(code: ErrorCode) -> Option<&'static str> {
     match code {
         ErrorCode::UntrustedCertificateIssuer => Some("EnrolmentProblem"),
-        ErrorCode::NoRole
+        ErrorCode::ReservationLimitExceeded
+        | ErrorCode::NodeOverCommitted
+        | ErrorCode::NodeTenancyMismatch
+        | ErrorCode::PlatformMismatch
+        | ErrorCode::MacosGuestLimit
+        | ErrorCode::PreemptionRequired
+        | ErrorCode::NoEligibleNode
+        | ErrorCode::NodeAffinityMismatch
+        | ErrorCode::NodeExcluded
+        | ErrorCode::NodeFenced
+        | ErrorCode::NodeDraining
+        | ErrorCode::NoRole
         | ErrorCode::ArchitectureMismatch
         | ErrorCode::InsufficientCpu
         | ErrorCode::InsufficientMemory
@@ -569,6 +583,15 @@ fn resource_event_and_problem_samples_match_the_contract() {
                     value.id,
                 ),
             ),
+            Resource::Ephemeral(value) => (
+                "EphemeralRequest",
+                object(
+                    Collection::Ephemeral {
+                        project: value.project,
+                    },
+                    value.id,
+                ),
+            ),
             Resource::SetupAudit(value) => (
                 "SetupAudit",
                 object(
@@ -639,6 +662,7 @@ fn resource_event_and_problem_samples_match_the_contract() {
     assert_eq!(
         seen,
         BTreeSet::from([
+            "EphemeralRequest",
             "Installation",
             "Node",
             "NodeDefaults",

@@ -4,8 +4,15 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf, time::Duration};
 use uuid::Uuid;
 
+#[cfg(any(target_os = "macos", feature = "testing"))]
+pub mod apple;
+pub mod apple_protocol;
+mod engine_store;
+pub mod firecracker;
 #[cfg(target_os = "linux")]
 pub mod qemu;
+#[cfg(any(test, target_os = "linux"))]
+mod qemu_owner;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
@@ -36,7 +43,14 @@ pub enum Boot {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Network {
     None,
+    Isolated,
     NamedAttachment(String),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum AdditionalDevice {
+    Graphics,
+    UsbController,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -49,6 +63,8 @@ pub struct VmSpec {
     pub network: Network,
     pub serial_log: bool,
     pub agent_channel: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_devices: Vec<AdditionalDevice>,
 }
 
 #[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
@@ -193,6 +209,9 @@ pub type Result<T> = std::result::Result<T, DriverError>;
 /// fencing epoch may extend the deadline, while a lower epoch never does.
 /// Use the same host clock origin for the entire run.
 pub trait Driver: Send + Sync {
+    /// Scope a new handle to this supervisor. Preparing through it creates
+    /// a protected instance. Observation and inventory remain unrestricted.
+    fn for_supervisor(&self, owner: &SupervisorToken) -> Box<dyn Driver + '_>;
     fn probe(&self) -> Result<Probe>;
     fn list(&self) -> Result<Vec<Prepared>>;
     fn prepare(&self, id: Uuid, spec: &VmSpec) -> Result<Prepared>;
@@ -217,10 +236,92 @@ pub trait Driver: Send + Sync {
     fn stop_bound(&self) -> Duration;
 }
 
+/// Secret capability issued and durably held by the supervisor. Serialize
+/// only into the supervisor's private record or its private helper channel.
+#[derive(Clone, Copy, Deserialize, Eq, Serialize)]
+pub struct SupervisorToken([Uuid; 2]);
+
+impl PartialEq for SupervisorToken {
+    fn eq(&self, other: &Self) -> bool {
+        use subtle::ConstantTimeEq;
+        bool::from(
+            self.0[0].as_bytes().ct_eq(other.0[0].as_bytes())
+                & self.0[1].as_bytes().ct_eq(other.0[1].as_bytes()),
+        )
+    }
+}
+
+impl SupervisorToken {
+    pub fn issue() -> Self {
+        Self([Uuid::new_v4(), Uuid::new_v4()])
+    }
+
+    fn verifier(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(self.0[0].as_bytes());
+        hash.update(self.0[1].as_bytes());
+        hash.finalize().into()
+    }
+}
+
+impl std::fmt::Debug for SupervisorToken {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("SupervisorToken([redacted])")
+    }
+}
+
+fn authorize_supervisor(expected: Option<[u8; 32]>, owner: Option<SupervisorToken>) -> Result<()> {
+    use subtle::ConstantTimeEq;
+    match (expected, owner) {
+        (None, None) => Ok(()),
+        (Some(expected), Some(owner)) if bool::from(expected.ct_eq(&owner.verifier())) => Ok(()),
+        (Some(_), None) => Err(DriverError::Refused(ErrorCode::SupervisorTokenRequired)),
+        _ => Err(DriverError::Refused(ErrorCode::SupervisorTokenMismatch)),
+    }
+}
+
+// Protected records use a distinct shape so a pre-ownership driver cannot
+// silently interpret them as ordinary records after a downgrade.
+#[cfg(any(target_os = "linux", target_os = "macos", feature = "testing"))]
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum OwnerFile<T> {
+    Protected { protected_owner_v1: T },
+    Ordinary(T),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", feature = "testing"))]
+impl<T> OwnerFile<T> {
+    fn new(record: T, protected: bool) -> Self {
+        if protected {
+            Self::Protected {
+                protected_owner_v1: record,
+            }
+        } else {
+            Self::Ordinary(record)
+        }
+    }
+
+    fn into_record(self, has_verifier: impl FnOnce(&T) -> bool) -> std::io::Result<T> {
+        let (record, protected) = match self {
+            Self::Protected { protected_owner_v1 } => (protected_owner_v1, true),
+            Self::Ordinary(record) => (record, false),
+        };
+        if has_verifier(&record) == protected {
+            Ok(record)
+        } else {
+            Err(std::io::ErrorKind::InvalidData.into())
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ErrorCode {
+    SupervisorTokenRequired,
+    SupervisorTokenMismatch,
     BaseImageVerificationFailed,
     CgroupDelegationUnavailable,
     CgroupKillUnavailable,
@@ -251,7 +352,15 @@ pub enum ErrorCode {
     DeadlineOrLaunchGenerationExpired,
     DeadlineRequired,
     DeadlineUnsupported,
+    ProtectedHelperProtocolUnsupported,
     ExitNotAcknowledgeable,
+    FirecrackerEngineUnverified,
+    FirecrackerIdentityExhausted,
+    FirecrackerIdentityRangeInvalid,
+    FirecrackerIdentityInUse,
+    FirecrackerIdentityLookupFailed,
+    LegacyIsolatedAttachment,
+    SandboxHostCredentialsNotAccepted,
     HypervisorDidNotChangeState,
     InstanceAlreadyRunning,
     InstanceDirectoryIsNotPrivate,
@@ -285,4 +394,21 @@ pub enum ErrorCode {
     WatchdogAcknowledgementUnavailable,
     #[serde(other)]
     Unknown,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supervisor_token_verifier_matches_shared_apple_golden() {
+        let wire: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/apple-protocol-v2.json")).unwrap();
+        let configure = &wire["requests"][2];
+        let token: SupervisorToken = serde_json::from_value(configure["owner"].clone()).unwrap();
+        let verifier: [u8; 32] =
+            serde_json::from_value(configure["message"]["body"]["supervisor_verifier"].clone())
+                .unwrap();
+        assert_eq!(token.verifier(), verifier);
+    }
 }

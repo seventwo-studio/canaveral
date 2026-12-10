@@ -69,13 +69,12 @@ fn uncovered_operations() -> &'static BTreeSet<String> {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .map(|entry| {
+            .filter_map(|entry| {
                 entry["capability"]
                     .as_str()
                     .unwrap()
                     .strip_prefix("api:")
-                    .unwrap()
-                    .to_owned()
+                    .map(str::to_owned)
             })
             .collect()
     })
@@ -160,6 +159,7 @@ impl Reply {
         }
         if let Some(headers) = response.get("headers").and_then(Value::as_object) {
             for (name, spec) in headers {
+                let spec = deref(spec);
                 if let Some(value) = self.headers.get(name) {
                     let value = value.to_str().unwrap();
                     let value = if spec["schema"]["type"] == "integer" {
@@ -174,6 +174,9 @@ impl Reply {
                     );
                 } else {
                     let optional = name == "Set-Cookie"
+                        || (method == Method::PUT
+                            && template == "/organisations/{organisationId}"
+                            && name.starts_with("Canaveral-"))
                         || (name == "Retry-After"
                             && self.json()["code"] == "receipt_quota_exceeded");
                     assert!(optional, "required response header {name} absent");
@@ -185,6 +188,11 @@ impl Reply {
     fn identical_missing(&self, other: &Self) {
         self.code(ErrorCode::NotFound);
         other.code(ErrorCode::NotFound);
+        self.identical_problem(other);
+    }
+
+    fn identical_problem(&self, other: &Self) {
+        assert_eq!(self.status, other.status);
         for name in [
             "content-type",
             "cache-control",
@@ -768,6 +776,7 @@ impl Fixture {
         auth.insert("revoked_session", revoked.auth);
         let clock = time();
         let expired_setup = seat(&s, owner.actor, org, 7, clock + 1, clock).await;
+        testing::tick_to(&*s, clock + 2).await;
         proposal(
             &s,
             Actor::Node(canaveral_domain::NodeActor {
@@ -813,7 +822,14 @@ impl Fixture {
             time(),
         )
         .await;
-        let key = key(&s, actors[0], primary, 70, vec![KeyAction::ProjectRead]).await;
+        let key = key(
+            &s,
+            actors[0],
+            primary,
+            70,
+            vec![KeyAction::ProjectRead, KeyAction::EphemeralUse],
+        )
+        .await;
         let lacking = self::key(&s, actors[0], primary, 71, vec![]).await;
         let other_key = self::key(&s, foreign.actor, other, 70, vec![KeyAction::ProjectRead]).await;
         auth.insert("expired_setup", Auth::setup(&expired_setup));
@@ -879,6 +895,150 @@ struct Case {
     version: Option<u64>,
 }
 
+fn ephemeral_spec() -> EphemeralSpec {
+    EphemeralSpec {
+        kind: EphemeralKind::LinuxSandbox,
+        image: "fixture:1".into(),
+        image_source: ImageSource::Installation,
+        architecture: std::env::consts::ARCH.into(),
+        workload_kind: WorkloadKind::General,
+        resources: Resources {
+            cpu_millicores: 1,
+            ..Default::default()
+        },
+        duration_seconds: 600,
+        access: BTreeSet::new(),
+        priority: 1,
+        preemptible: true,
+        queue_deadline: time() + 1800,
+    }
+}
+
+fn ephemeral_request_id(actor: &str) -> Uuid {
+    id(match actor {
+        "member" => 931,
+        "project_key" => 932,
+        "multi_org_member" => 933,
+        _ => 930,
+    })
+}
+
+/// The seed submits one request per role in this order, so each role's
+/// request has the project's generation at its position, counting from 1.
+fn ephemeral_generation(actor: &str) -> u64 {
+    match actor {
+        "member" => 2,
+        "project_key" => 3,
+        "multi_org_member" => 4,
+        _ => 1,
+    }
+}
+
+async fn seed_ephemeral_matrix(f: &Fixture, operation: &str) {
+    if !matches!(
+        operation,
+        "submitEphemeral"
+            | "getEphemeral"
+            | "explainEphemeral"
+            | "cancelEphemeral"
+            | "renewEphemeral"
+            | "releaseEphemeral"
+    ) {
+        return;
+    }
+    let View::Resource(Resource::Node(local)) =
+        f.s.read(Query {
+            actor: Actor::Internal,
+            at: time(),
+            kind: QueryKind::LocalNode { node_id: f.node },
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("missing local node")
+    };
+    let node = NodeActor {
+        node_id: f.node,
+        incarnation: local.cluster.incarnation,
+    };
+    proposal(
+        &f.s,
+        f.operator,
+        Mutation::ConfigureNode {
+            node,
+            name: None,
+            tenancy: None,
+            roles: Some(NodeRoles {
+                control: true,
+                host: BTreeSet::from([HostRole::Vm]),
+            }),
+            budgets: Some(NodeBudgets {
+                ephemeral: Resources {
+                    cpu_millicores: 10,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        },
+        Some(local.version),
+        time(),
+    )
+    .await;
+    if operation == "submitEphemeral" {
+        return;
+    }
+    let token = f
+        .auth("project_owner")
+        .0
+        .as_deref()
+        .unwrap()
+        .strip_prefix("Bearer ")
+        .unwrap();
+    let owner = Actor::Session(verifier(CredentialKind::Session, token));
+    for role in ["project_owner", "member", "project_key", "multi_org_member"] {
+        proposal(
+            &f.s,
+            owner,
+            Mutation::SubmitEphemeral {
+                project: f.project,
+                request_id: ephemeral_request_id(role),
+                spec: ephemeral_spec(),
+            },
+            None,
+            time(),
+        )
+        .await;
+        if matches!(operation, "renewEphemeral" | "releaseEphemeral") {
+            let View::EphemeralAdmission(Some(expected)) =
+                f.s.read(Query {
+                    actor: Actor::Node(node),
+                    at: time(),
+                    kind: QueryKind::PlanEphemeralAdmission,
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+            else {
+                panic!("fixture could not place ephemeral")
+            };
+            proposal(
+                &f.s,
+                Actor::Node(node),
+                Mutation::AdmitEphemeral {
+                    expected,
+                    lease_id: Uuid::new_v4(),
+                },
+                None,
+                time(),
+            )
+            .await;
+        }
+    }
+}
+
 fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case {
     let mut ids = HashMap::from([
         ("nodeId", f.node),
@@ -889,15 +1049,36 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
         ("projectMemberId", id(53)),
         ("keyId", id(70)),
         ("sessionId", Uuid::new_v4()),
+        ("requestId", ephemeral_request_id(actor)),
+        (
+            "joinTokenId",
+            id(if actor == "operator_member" { 920 } else { 921 }),
+        ),
     ]);
     let setup = || {
         json!({
-            "id": id(901), "token": credential(CredentialKind::Setup), "expiresAt": time() + 1800,
+            "id": id(901), "token": credential(CredentialKind::Setup), "ttlSeconds": 1800,
         })
     };
     let name = || json!({"name": "Changed"});
     let body = match operation {
-        "editInstallation" | "editNode" | "editProject" => Some(name()),
+        "editInstallation" | "editProject" => Some(name()),
+        "editNode" => Some(json!({
+            "name": "Changed", "roles": {"control": true, "host": ["vm"]},
+            "budgets": NodeBudgets::default(),
+        })),
+        "setNodeDefaults" => Some(json!({
+            "roles": NodeDefaults::default().roles, "budgets": NodeBudgets::default(),
+        })),
+        "rotateNodeIdentity" => Some(json!({"meshPublicKey": "fixture-key", "endpoints": []})),
+        "createJoinToken" => Some(json!({"token": credential(CredentialKind::Join)})),
+        "removeNode" => {
+            ids.insert(
+                "nodeId",
+                id(if actor == "operator_member" { 922 } else { 923 }),
+            );
+            None
+        }
         "createOrganisation" => {
             ids.insert(
                 "organisationId",
@@ -917,7 +1098,7 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
         "issueSetupCredential" => {
             ids.insert("setupId", id(904));
             Some(
-                json!({"memberId": id(8), "token": credential(CredentialKind::Setup), "expiresAt": time() + 1800}),
+                json!({"memberId": id(8), "token": credential(CredentialKind::Setup), "ttlSeconds": 1800}),
             )
         }
         "issueFirstOwnerSetup" => {
@@ -927,7 +1108,7 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
             Some(json!({
                 "id": if actor == "operator_member" { id(905) } else { id(906) },
                 "token": credential(CredentialKind::Setup),
-                "expiresAt": time() + 1800
+                "ttlSeconds": 1800
             }))
         }
         "createProject" => {
@@ -949,6 +1130,21 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
                 json!({"name": "New key", "actions": ["project:read"], "token": credential(CredentialKind::ProjectKey)}),
             )
         }
+        "submitEphemeral" => {
+            let mut spec = json!(ephemeral_spec());
+            spec.as_object_mut().unwrap().remove("queueDeadline");
+            spec["queueTtlSeconds"] = json!(1800);
+            Some(spec)
+        }
+        "renewEphemeral" => {
+            Some(json!({"ttlSeconds": 4000, "generation": ephemeral_generation(actor)}))
+        }
+        "cancelEphemeral" | "releaseEphemeral" => {
+            Some(json!({"generation": ephemeral_generation(actor)}))
+        }
+        "setOrganisationEphemeralPolicy"
+        | "setProjectEphemeralPolicy"
+        | "setOrganisationEphemeralCeiling" => Some(json!(EphemeralPolicy::default())),
         "editMe" => Some(json!({"displayName": "New name"})),
         "redeemSetup" => {
             let unknown;
@@ -1167,6 +1363,9 @@ async fn membership_fanout_boundary_rejects_without_partial_rename() {
         // receipt quota fills. No real-time wait is needed for either expiry.
         if count % 200 == 0 {
             at += 2 * RECEIPT_REPLAY_WINDOW;
+            for _ in 0..16 {
+                testing::advance_memory_fixture_clock(&f.s, at);
+            }
             let token = credential(CredentialKind::Session);
             let session = verifier(CredentialKind::Session, &token);
             proposal(
@@ -1258,7 +1457,7 @@ async fn first_owner_setup_receipt_replays_after_redemption() {
     let operator = f.auth("operator");
     let token = credential(CredentialKind::Setup);
     let body = json!({
-        "id": id(905), "token": token, "expiresAt": time() + 1800, "note": "Replacement",
+        "id": id(905), "token": token, "ttlSeconds": 1800, "note": "Replacement",
     });
     let operation = Uuid::new_v4();
 
@@ -1314,9 +1513,60 @@ async fn tenant_matrix() {
             continue;
         }
         let f = Fixture::build().await;
+        let name = operation["operationId"].as_str().unwrap();
+        if matches!(name, "removeNode" | "revokeJoinToken") {
+            let View::Resource(Resource::Node(local)) =
+                f.s.read(Query {
+                    actor: Actor::Internal,
+                    at: time(),
+                    kind: QueryKind::LocalNode { node_id: f.node },
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+            else {
+                panic!("missing local node")
+            };
+            for (token_id, node_id) in [(id(920), id(922)), (id(921), id(923))] {
+                let token = verifier(CredentialKind::Join, &credential(CredentialKind::Join));
+                proposal(
+                    &f.s,
+                    f.operator,
+                    Mutation::CreateJoinToken {
+                        id: token_id,
+                        verifier: token,
+                        ttl_seconds: None,
+                        name: None,
+                        roles: None,
+                    },
+                    None,
+                    time(),
+                )
+                .await;
+                if name == "removeNode" {
+                    proposal(
+                        &f.s,
+                        Actor::Join(token),
+                        Mutation::EnrolNode {
+                            node_id,
+                            previous_incarnation: None,
+                            name: "Joining node".into(),
+                            inventory: local.inventory.clone(),
+                            mesh_public_key: format!("fixture-{node_id}"),
+                            enrolment_public_key: None,
+                            endpoints: vec![],
+                        },
+                        None,
+                        time(),
+                    )
+                    .await;
+                }
+            }
+        }
+        seed_ephemeral_matrix(&f, name).await;
         let server = f.serve().await;
         let method = Method::from_bytes(method.to_ascii_uppercase().as_bytes()).unwrap();
-        let name = operation["operationId"].as_str().unwrap();
         let signup = if name == "redeemSetup" {
             let org = id(12);
             Some((org, organisation(&f.s, f.operator, org, id(1)).await))
@@ -1339,6 +1589,9 @@ async fn tenant_matrix() {
             actors.sort_by_key(|actor| (is_allowed(*actor), *actor));
             for (index, actor) in actors.into_iter().enumerate() {
                 let mut case = route_case(template, name, actor, &f);
+                if name == "explainPlacement" {
+                    case.path.push_str("?architecture=aarch64&role=vm&bucket=permanent&cpuMillicores=1&memoryBytes=0&diskBytes=0&gpuMemoryBytes=0");
+                }
                 for param in operation["parameters"].as_array().into_iter().flatten() {
                     if param["in"] == "query"
                         && param["required"] == true
@@ -1370,16 +1623,21 @@ async fn tenant_matrix() {
                     // Confirm the current version independently using the correct
                     // actor to avoid baking state changes into the matrix.
                     let reader = match name {
-                        "editInstallation" | "editNode" | "editOrganisation" => f.auth("operator"),
+                        "editInstallation" | "editNode" | "editOrganisation" | "removeNode"
+                        | "rotateNodeIdentity" | "setNodeDefaults" => f.auth("operator"),
                         "editProjectMember" | "deleteProjectMember" | "deleteProjectKey" => {
                             f.auth("project_owner")
                         }
                         "editMe" => f.auth(actor),
                         _ => f.auth("organisation_owner"),
                     };
-                    if is_allowed(actor) {
+                    if name == "revokeJoinToken" {
+                        case.version = Some(1);
+                    } else if is_allowed(actor) {
+                        let current_path =
+                            case.path.strip_suffix("/identity").unwrap_or(&case.path);
                         let current = server
-                            .send(Method::GET, &case.path, reader, None, None)
+                            .send(Method::GET, current_path, reader, None, None)
                             .await;
                         current.assert_status(200);
                         case.version = Some(if name == "editMe" {
@@ -1446,10 +1704,81 @@ async fn tenant_matrix() {
                     policy["scope"],
                     reply.status,
                 );
-                if matches!(name, "getInstallationDiagnostics" | "listGrantCandidates")
-                    && !is_allowed(actor)
+                if matches!(
+                    name,
+                    "getInstallationDiagnostics"
+                        | "listGrantCandidates"
+                        | "removeNode"
+                        | "rotateNodeIdentity"
+                        | "getNodeDefaults"
+                        | "setNodeDefaults"
+                        | "listJoinTokens"
+                        | "createJoinToken"
+                        | "revokeJoinToken"
+                ) && !is_allowed(actor)
                 {
                     reply.code(ErrorCode::NotFound);
+                }
+                if !is_allowed(actor) && matches!(name, "getNodeDefaults" | "listJoinTokens") {
+                    // These routes have no addressable resource ID. Compare
+                    // their denial to an actual missing node on the same API.
+                    let missing = server
+                        .send(
+                            Method::GET,
+                            &format!("/nodes/{}", id(9999)),
+                            f.auth("operator"),
+                            None,
+                            None,
+                        )
+                        .await;
+                    reply.identical_missing(&missing);
+                }
+                if !is_allowed(actor)
+                    && matches!(
+                        name,
+                        "listNodes"
+                            | "getNode"
+                            | "editNode"
+                            | "removeNode"
+                            | "rotateNodeIdentity"
+                            | "setNodeDefaults"
+                            | "createJoinToken"
+                            | "revokeJoinToken"
+                    )
+                {
+                    let missing = match name {
+                        "rotateNodeIdentity" | "setNodeDefaults" => {
+                            format!("/nodes/{}/identity", id(9999))
+                        }
+                        "listNodes" | "getNode" | "editNode" | "removeNode" => {
+                            format!("/nodes/{}", id(9999))
+                        }
+                        "createJoinToken" | "revokeJoinToken" => {
+                            format!("/join-tokens/{}", id(9999))
+                        }
+                        _ => unreachable!(),
+                    };
+                    let operation_id = Uuid::new_v4();
+                    let mut request = server
+                        .request(method.clone(), &missing, f.auth(actor))
+                        .header("Operation-Id", operation_id.to_string());
+                    if let Some(version) = case.version {
+                        request = request.header("If-Match", format!("\"{version}\""));
+                    }
+                    if name == "setNodeDefaults" {
+                        // The singleton has no missing ID. Exercise the
+                        // operator-only identity PATCH against a missing node.
+                        request =
+                            request.json(&json!({"meshPublicKey": "fixture-key", "endpoints": []}));
+                    } else if let Some(body) = &case.body {
+                        request = request.json(body);
+                    }
+                    let missing = collect(request.send().await.unwrap()).await;
+                    if matches!(name, "listNodes" | "getNode" | "editNode") {
+                        reply.identical_problem(&missing);
+                    } else {
+                        reply.identical_missing(&missing);
+                    }
                 }
                 if name == "issueFirstOwnerSetup" {
                     if is_allowed(actor) {
@@ -1626,7 +1955,7 @@ async fn member_rename_and_invitation_note_follow_watch_visibility() {
     let audit = format!("/organisations/{}/setup-credentials", f.org);
     let invitation = format!("{audit}/{}", id(904));
     let mut input = json!({
-        "memberId": id(8), "token": credential(CredentialKind::Setup), "expiresAt": time() + 1800,
+        "memberId": id(8), "token": credential(CredentialKind::Setup), "ttlSeconds": 1800,
     });
     for bad_note in [" ", CredentialKind::Session.prefix()] {
         input["note"] = json!(bad_note);
@@ -2720,7 +3049,7 @@ async fn existing_account_accepts_invitation() {
             owner,
             Some(json!({
                 "role": "member",
-                "setup": {"id": id(101), "token": token, "expiresAt": time() + 1800}
+                "setup": {"id": id(101), "token": token, "ttlSeconds": 1800}
             })),
             None,
         )
@@ -2911,6 +3240,9 @@ struct ObservedStore {
     refuse_watch: bool,
     delay_installation: bool,
     installation_error: Option<StoreError>,
+    /// Whether the store can advance the ephemeral clock. Off by default, as
+    /// for a member of a multi-voter installation.
+    clock: std::sync::atomic::AtomicBool,
 }
 
 impl ObservedStore {
@@ -2921,11 +3253,16 @@ impl ObservedStore {
             refuse_watch: false,
             delay_installation: false,
             installation_error: None,
+            clock: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
 
 impl Store for ObservedStore {
+    async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
+        Ok(self.clock.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     async fn read(&self, query: Query) -> ReadResult<Versioned<View>> {
         if self.refuse_watch && matches!(query.kind, QueryKind::WatchCheckpoint(_)) {
             return Err(StoreError::Unavailable);
@@ -3472,6 +3809,13 @@ async fn edit_node_budget_refusal_matches_contract() {
     let operator = f.auth("operator");
     let before = server.send(Method::GET, &path, operator, None, None).await;
     before.assert_status(200);
+    assert_eq!(
+        before.json()["cluster"]["reservationLimit"],
+        MAX_NODE_RESERVATIONS
+    );
+    assert!(before.json()["cluster"]
+        .get("failoverReservationSlots")
+        .is_none());
     let version = before.json()["version"].as_u64().unwrap();
     let zero = Resources::default();
     let cases = [
@@ -3544,8 +3888,19 @@ async fn edit_node_budget_refusal_matches_contract() {
     assert_eq!(unchanged.bytes, before.bytes);
     assert_eq!(unchanged.headers["etag"], before.headers["etag"]);
 
-    let updated = server.send(Method::PATCH, &path, operator,
-        Some(json!({"budgets": NodeBudgets::default(), "roles": {"control": true, "host": ["vm"]}})), Some(version)).await;
+    let updated = server
+        .send(
+            Method::PATCH,
+            &path,
+            operator,
+            Some(json!({
+                "budgets": NodeBudgets::default(),
+                "roles": {"control": true, "host": ["vm"]},
+                "tenancy": {"kind": "dedicated", "organisationId": f.org}
+            })),
+            Some(version),
+        )
+        .await;
     updated.assert_status(200);
     assert_eq!(
         updated.json()["cluster"]["roles"],
@@ -3555,5 +3910,513 @@ async fn edit_node_budget_refusal_matches_contract() {
         updated.json()["cluster"]["budgets"],
         serde_json::to_value(NodeBudgets::default()).unwrap()
     );
+    let body = updated.json();
+    assert_eq!(
+        body["cluster"]["tenancy"],
+        json!({"kind": "dedicated", "organisationId": f.org})
+    );
+    let architecture = body["inventory"]["architecture"].as_str().unwrap();
+    let preview = format!(
+        "/placement?architecture={architecture}&role=vm&bucket=permanent&cpuMillicores=1&memoryBytes=0&diskBytes=0&gpuMemoryBytes=0&organisationId={}",
+        f.foreign_org
+    );
+    let blocked = server
+        .send(Method::GET, &preview, operator, None, None)
+        .await;
+    blocked.assert_status(200);
+    check_schema(
+        "explainPlacement/200".to_owned(),
+        &contract()["components"]["schemas"]["PlacementExplanation"],
+        &blocked.json(),
+    );
+    assert_eq!(
+        blocked.json()["decision"]["reason"],
+        "node_tenancy_mismatch"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn ephemeral_http_hides_foreign_requests_and_reservations() {
+    let f = Fixture::build().await;
+    seed_ephemeral_matrix(&f, "releaseEphemeral").await;
+    let read_only_key = key(
+        &f.s,
+        Actor::Session(verifier(
+            CredentialKind::Session,
+            f.auth("project_owner")
+                .0
+                .as_deref()
+                .unwrap()
+                .strip_prefix("Bearer ")
+                .unwrap(),
+        )),
+        f.project,
+        934,
+        vec![KeyAction::ProjectRead],
+    )
+    .await;
+    let server = f.serve().await;
+    let list = format!("{}/ephemeral-requests", f.project_path());
+    let present = format!("{list}/{}", ephemeral_request_id("project_owner"));
+    let absent = format!("{list}/{}", id(999));
+    for auth in [
+        f.auth("foreign_organisation_owner"),
+        f.auth("foreign_project_key"),
+        &Auth::key(&read_only_key),
+    ] {
+        for suffix in ["", "/placement"] {
+            let denied = server
+                .send(Method::GET, &format!("{present}{suffix}"), auth, None, None)
+                .await;
+            let missing = server
+                .send(Method::GET, &format!("{absent}{suffix}"), auth, None, None)
+                .await;
+            denied.identical_missing(&missing);
+        }
+    }
+    let allowed = server
+        .send(Method::GET, &present, f.auth("project_key"), None, None)
+        .await;
+    allowed.assert_status(200);
+    let value = allowed.json();
+    assert_eq!(value["state"], "admitted");
+    assert!(value["lease"].get("node").is_none());
+    assert!(value.get("sequence").is_none());
+    assert!(value.get("submittedTurn").is_none());
+    let queue = server
+        .send(
+            Method::GET,
+            "/ephemeral-queue",
+            f.auth("operator"),
+            None,
+            None,
+        )
+        .await;
+    queue.assert_status(200);
+    assert_eq!(queue.json(), json!({"waiting": 0}));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn relative_lifetimes_after_downtime() {
+    let store = Arc::new(MemoryStore::default());
+    let at = time() - 7_200;
+    let node_id = canaverald::NodeIdentity::TRANSIENT_NODE_ID;
+    let node = NodeActor {
+        node_id,
+        incarnation: 1,
+    };
+    let bootstrap = credential(CredentialKind::Setup);
+    proposal(
+        &store,
+        Actor::Internal,
+        Mutation::Initialise {
+            installation_id: id(1001),
+            node_id,
+            installation_name: "Clock fixture".into(),
+            node_name: "Clock fixture".into(),
+            inventory: NodeInventory {
+                platform: HostPlatform::Linux,
+                architecture: std::env::consts::ARCH.into(),
+                logical_cpus: 1,
+                memory_bytes: 4096,
+                gpu_memory_bytes: None,
+                reported_at: at,
+                disk: None,
+                os_name: None,
+                os_version: None,
+                virtualisation: None,
+                health: None,
+            },
+            operator_setup: grant(1002, &bootstrap, at + MAX_SETUP_LIFETIME),
+        },
+        None,
+        at,
+    )
+    .await;
+    let server = Server::start(Arc::clone(&store), None).await;
+    macro_rules! put {
+        ($path:expr, $auth:expr, $json:expr $(,)?) => {
+            server.send(Method::PUT, $path, $auth, Some($json), None)
+        };
+    }
+    let assert_timing = |reply: &Reply, issued: u64, lifetime: u64| {
+        assert_eq!(reply.headers["canaveral-logical-time"], issued.to_string());
+        assert_eq!(
+            reply.headers["canaveral-expires-at"],
+            (issued + lifetime).to_string()
+        );
+        assert_eq!(
+            reply.headers["canaveral-remaining-seconds"],
+            lifetime.to_string()
+        );
+    };
+    let operator = person(&store, &bootstrap).await;
+    let session = put!(
+        &format!("/auth/sessions/{}", id(1000)),
+        &Auth::default(),
+        login_body(operator.account, PASSWORD),
+    )
+    .await;
+    assert_timing(&session, at, MAX_SESSION_LIFETIME);
+
+    let work = tempfile::tempdir().unwrap();
+    let session_path = work.path().join("operator");
+    let operator_token = operator
+        .auth
+        .0
+        .as_deref()
+        .unwrap()
+        .strip_prefix("Bearer ")
+        .unwrap();
+    private_test_file(
+        &session_path,
+        &json!({"token": operator_token, "origin": server.base}).to_string(),
+    );
+    let created = cli(&server, &session_path, &["org", "create", "Clock fixture"]).await;
+    let org = created["organisation"]["id"].as_str().unwrap();
+    let organisation_path = format!("/organisations/{org}");
+    let setup_path = format!("{organisation_path}/first-owner-setup");
+    let replacement = credential(CredentialKind::Setup);
+    let replaced = put!(
+        &setup_path,
+        &operator.auth,
+        json!({"id": id(1003), "token": replacement, "ttlSeconds": 110}),
+    )
+    .await;
+    assert_eq!(replaced.status, 204);
+    assert_timing(&replaced, at, 110);
+    let owner = person(&store, &replacement).await;
+    let org_id = Uuid::parse_str(org).unwrap();
+    let member_path = format!("{organisation_path}/members/{}", id(1004));
+    let invitation = credential(CredentialKind::Setup);
+    let setup = json!({"id": id(1005), "token": invitation, "ttlSeconds": 120});
+    let member = put!(
+        &member_path,
+        &owner.auth,
+        json!({"role": "member", "setup": setup}),
+    )
+    .await;
+    assert_eq!(member.status, 201);
+    assert_timing(&member, at, 120);
+    let issue_path = format!("{organisation_path}/setup-credentials/{}", id(1006));
+    let new_token = credential(CredentialKind::Setup);
+    let old = put!(
+        &issue_path,
+        &owner.auth,
+        json!({"memberId": id(1004), "token": new_token, "expiresAt": time() + 120}),
+    )
+    .await;
+    old.code(ErrorCode::InvalidRequest);
+    let issued = put!(
+        &issue_path,
+        &owner.auth,
+        json!({"memberId": id(1004), "token": new_token}),
+    )
+    .await;
+    assert_eq!(issued.status, 204);
+    assert_timing(&issued, at, MAX_SETUP_LIFETIME);
+    let join_path = format!("/join-tokens/{}", id(1007));
+    let join = put!(
+        &join_path,
+        &operator.auth,
+        json!({"token": credential(CredentialKind::Join), "ttlSeconds": 90}),
+    )
+    .await;
+    assert_eq!(join.status, 201);
+    assert_timing(&join, at, 90);
+
+    proposal(
+        &store,
+        operator.actor,
+        Mutation::ConfigureNode {
+            node,
+            name: None,
+            tenancy: None,
+            roles: Some(NodeRoles {
+                control: true,
+                host: BTreeSet::from([HostRole::Vm]),
+            }),
+            budgets: Some(NodeBudgets {
+                ephemeral: Resources {
+                    cpu_millicores: 100,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        },
+        Some(1),
+        time(),
+    )
+    .await;
+    let scope = project(&store, owner.actor, org_id, 1008).await;
+    let project_token = credential(CredentialKind::ProjectKey);
+    let key_path = format!(
+        "{organisation_path}/projects/{}/keys/{}",
+        scope.project_id,
+        id(1009)
+    );
+    let created_key = put!(
+        &key_path,
+        &owner.auth,
+        json!({"name": "Clock fixture", "token": project_token, "actions": ["ephemeral:use"]})
+    )
+    .await;
+    assert_eq!(created_key.status, 201);
+    assert!(!created_key.headers.contains_key("canaveral-expires-at"));
+    let key_auth = Auth::key(&project_token);
+    let path = format!(
+        "{organisation_path}/projects/{}/ephemeral-requests/{}",
+        scope.project_id,
+        id(1010)
+    );
+    let mut request = json!(ephemeral_spec());
+    request.as_object_mut().unwrap().remove("queueDeadline");
+    request["queueTtlSeconds"] = json!(720);
+    let mut absolute_request = request.clone();
+    absolute_request["queueDeadline"] = json!(time() + 720);
+    put!(&path, &key_auth, absolute_request)
+        .await
+        .code(ErrorCode::InvalidRequest);
+    let waiting = put!(&path, &key_auth, request).await;
+    assert_eq!(waiting.json()["state"], "waiting");
+    assert_eq!(waiting.json()["spec"]["queueDeadline"], at + 720);
+    assert_timing(&waiting, at, 720);
+
+    let View::EphemeralAdmission(Some(expected)) = store
+        .read(Query {
+            actor: Actor::Node(node),
+            at: time(),
+            kind: QueryKind::PlanEphemeralAdmission,
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("request could not be admitted");
+    };
+    proposal(
+        &store,
+        Actor::Node(node),
+        Mutation::AdmitEphemeral {
+            expected,
+            lease_id: id(1011),
+        },
+        None,
+        time(),
+    )
+    .await;
+    testing::tick_to(&*store, at + 5).await;
+    let renew_path = format!("{path}/renew");
+    put!(&renew_path, &key_auth, json!({"deadline": time() + 300}))
+        .await
+        .code(ErrorCode::InvalidRequest);
+    let generation = waiting.json()["generation"].clone();
+    assert_eq!(generation, 1);
+    put!(&renew_path, &key_auth, json!({"ttlSeconds": 900}))
+        .await
+        .code(ErrorCode::InvalidRequest);
+    put!(
+        &renew_path,
+        &key_auth,
+        json!({"ttlSeconds": 900, "generation": 2})
+    )
+    .await
+    .code(ErrorCode::EphemeralTransition);
+    let renewed = put!(
+        &renew_path,
+        &key_auth,
+        json!({"ttlSeconds": 900, "generation": generation})
+    )
+    .await;
+    assert_eq!(renewed.status, 200);
+    assert_timing(&renewed, at + 5, 900);
+    assert_eq!(renewed.json()["lease"]["deadline"], at + 905);
+    server.stop().await;
+}
+
+fn relative_submission() -> Value {
+    let mut request = json!(ephemeral_spec());
+    request.as_object_mut().unwrap().remove("queueDeadline");
+    request["queueTtlSeconds"] = json!(720);
+    request
+}
+
+#[tokio::test]
+async fn ephemeral_api_refuses_new_work_without_a_clock_driver() {
+    let fixture = Fixture::build().await;
+    seed_ephemeral_matrix(&fixture, "renewEphemeral").await;
+    let server = Server::start_with(
+        Arc::new(ObservedStore::new(&fixture)),
+        ListenConfig {
+            bind: ([127, 0, 0, 1], 0).into(),
+            ..ListenConfig::default()
+        },
+    )
+    .await;
+    let path = format!("{}/ephemeral-requests/{}", fixture.project_path(), id(1012));
+    server
+        .send(
+            Method::PUT,
+            &path,
+            fixture.auth("project_owner"),
+            Some(relative_submission()),
+            None,
+        )
+        .await
+        .code(ErrorCode::EphemeralClockUnavailable);
+    let held = format!(
+        "{}/ephemeral-requests/{}",
+        fixture.project_path(),
+        ephemeral_request_id("project_owner")
+    );
+    server
+        .send(
+            Method::PUT,
+            &format!("{held}/renew"),
+            fixture.auth("project_owner"),
+            Some(json!({
+                "ttlSeconds": 900,
+                "generation": ephemeral_generation("project_owner"),
+            })),
+            None,
+        )
+        .await
+        .code(ErrorCode::EphemeralClockUnavailable);
+    server
+        .send(
+            Method::GET,
+            &format!("{held}/placement"),
+            fixture.auth("project_owner"),
+            None,
+            None,
+        )
+        .await
+        .code(ErrorCode::EphemeralClockUnavailable);
+    server.stop().await;
+}
+
+/// A submission or renewal that committed before the clock froze replays its
+/// receipt under the same operation ID. Only new work waits for the clock.
+#[tokio::test]
+async fn ephemeral_api_replays_committed_work_while_the_clock_is_frozen() {
+    let fixture = Fixture::build().await;
+    seed_ephemeral_matrix(&fixture, "renewEphemeral").await;
+    let store = Arc::new(ObservedStore::new(&fixture));
+    store.clock.store(true, std::sync::atomic::Ordering::SeqCst);
+    let server = Server::start_with(
+        Arc::clone(&store),
+        ListenConfig {
+            bind: ([127, 0, 0, 1], 0).into(),
+            ..ListenConfig::default()
+        },
+    )
+    .await;
+    let auth = fixture.auth("project_owner");
+    let held = format!(
+        "{}/ephemeral-requests/{}",
+        fixture.project_path(),
+        ephemeral_request_id("project_owner")
+    );
+    let renew = format!("{held}/renew");
+    let renewal = json!({
+        "ttlSeconds": 900,
+        "generation": ephemeral_generation("project_owner"),
+    });
+    let submit = format!("{}/ephemeral-requests/{}", fixture.project_path(), id(1013));
+    let (renew_op, submit_op) = (id(1014), id(1015));
+
+    // Both commit, and their responses are lost.
+    let renewed = server
+        .send_id(
+            Method::PUT,
+            &renew,
+            auth,
+            Some(renewal.clone()),
+            None,
+            renew_op,
+        )
+        .await;
+    renewed.assert_status(200);
+    let submitted = server
+        .send_id(
+            Method::PUT,
+            &submit,
+            auth,
+            Some(relative_submission()),
+            None,
+            submit_op,
+        )
+        .await;
+    submitted.assert_status(201);
+
+    // The installation enters the clock freeze, and the client retries.
+    store
+        .clock
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let replayed = server
+        .send_id(
+            Method::PUT,
+            &renew,
+            auth,
+            Some(renewal.clone()),
+            None,
+            renew_op,
+        )
+        .await;
+    replayed.assert_status(200);
+    assert_eq!(replayed.json(), renewed.json());
+    let replayed = server
+        .send_id(
+            Method::PUT,
+            &submit,
+            auth,
+            Some(relative_submission()),
+            None,
+            submit_op,
+        )
+        .await;
+    replayed.assert_status(201);
+    assert_eq!(replayed.json(), submitted.json());
+
+    // The receipt also decides a conflicting reuse of the operation ID.
+    let mut longer = renewal.clone();
+    longer["ttlSeconds"] = json!(1_200);
+    server
+        .send_id(Method::PUT, &renew, auth, Some(longer), None, renew_op)
+        .await
+        .code(ErrorCode::OperationConflict);
+    // New work under a new operation ID is refused until the clock returns.
+    server
+        .send(Method::PUT, &renew, auth, Some(renewal), None)
+        .await
+        .code(ErrorCode::EphemeralClockUnavailable);
+    server
+        .send(
+            Method::PUT,
+            &format!("{}/ephemeral-requests/{}", fixture.project_path(), id(1016)),
+            auth,
+            Some(relative_submission()),
+            None,
+        )
+        .await
+        .code(ErrorCode::EphemeralClockUnavailable);
+    // A caller cannot read another principal's receipt.
+    server
+        .send_id(
+            Method::PUT,
+            &renew,
+            fixture.auth("member"),
+            Some(json!({
+                "ttlSeconds": 900,
+                "generation": ephemeral_generation("project_owner"),
+            })),
+            None,
+            renew_op,
+        )
+        .await
+        .code(ErrorCode::EphemeralClockUnavailable);
     server.stop().await;
 }

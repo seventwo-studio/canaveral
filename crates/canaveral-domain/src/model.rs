@@ -1,6 +1,8 @@
 use crate::{
-    ControlCaIssuer, Fingerprint, JoinToken, NodeActor, NodeBudgets, NodeCluster, NodeDefaults,
-    NodeRoles, PasswordHash, PublicControlCa, PublicNodeIdentity, ReservationRequest, Verifier,
+    ControlCaIssuer, EphemeralAdmission, EphemeralPolicy, EphemeralPreemption, EphemeralRequest,
+    EphemeralScope, EphemeralSpec, Fingerprint, JoinToken, NodeActor, NodeBudgets, NodeCluster,
+    NodeDefaults, NodeRoles, NodeTenancy, PasswordHash, PlacementHold, PlacementRequest,
+    PublicControlCa, PublicNodeIdentity, Verifier,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -24,6 +26,14 @@ pub struct ProjectScope {
 pub enum Collection {
     Nodes,
     JoinTokens,
+    Ephemeral { project: ProjectScope },
+    EphemeralWaiting,
+    EphemeralTerminal,
+    EphemeralHoldDeadline,
+    EphemeralRank { organisation_id: Option<Uuid> },
+    EphemeralShapes { project: ProjectScope },
+    EphemeralShapeQueue { project: ProjectScope, shape: Uuid },
+    EphemeralPriority { project: ProjectScope, priority: u8 },
     Organisations,
     OrganisationMembers { organisation_id: Uuid },
     Projects { organisation_id: Uuid },
@@ -58,6 +68,8 @@ pub enum ProjectRole {
 pub enum KeyAction {
     #[serde(rename = "project:read")]
     ProjectRead,
+    #[serde(rename = "ephemeral:use")]
+    EphemeralUse,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -279,6 +291,7 @@ pub enum Resource {
     Node(Node),
     NodeDefaults(NodeDefaults),
     JoinToken(JoinToken),
+    Ephemeral(Box<EphemeralRequest>),
     Organisation(Organisation),
     OrganisationMember(OrganisationMember),
     Project(Project),
@@ -295,6 +308,7 @@ impl Resource {
             Self::Node(value) => value.version,
             Self::NodeDefaults(value) => value.version,
             Self::JoinToken(value) => value.version,
+            Self::Ephemeral(value) => value.version,
             Self::Organisation(value) => value.version,
             Self::OrganisationMember(value) => value.version,
             Self::Project(value) => value.version,
@@ -311,6 +325,7 @@ impl Resource {
             Self::Node(value) => value.version = version,
             Self::NodeDefaults(value) => value.version = version,
             Self::JoinToken(value) => value.version = version,
+            Self::Ephemeral(value) => value.version = version,
             Self::Organisation(value) => value.version = version,
             Self::OrganisationMember(value) => value.version = version,
             Self::Project(value) => value.version = version,
@@ -405,6 +420,14 @@ pub struct SetupGrant {
     rename_all_fields = "camelCase"
 )]
 pub enum Mutation {
+    RelativeTime {
+        seconds: Option<u32>,
+        mutation: Box<Mutation>,
+    },
+    AdvanceClock {
+        expected_at: Timestamp,
+        elapsed_seconds: u8,
+    },
     Initialise {
         installation_id: Uuid,
         node_id: Uuid,
@@ -426,6 +449,7 @@ pub enum Mutation {
         name: Option<String>,
         roles: Option<NodeRoles>,
         budgets: Option<NodeBudgets>,
+        tenancy: Option<NodeTenancy>,
     },
     SetNodeDefaults {
         roles: NodeRoles,
@@ -447,6 +471,8 @@ pub enum Mutation {
         name: String,
         inventory: NodeInventory,
         mesh_public_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enrolment_public_key: Option<String>,
         endpoints: Vec<String>,
     },
     ActivateNode {
@@ -459,6 +485,11 @@ pub enum Mutation {
         node: NodeActor,
         ca: PublicControlCa,
     },
+    ReplaceNodeEnrolmentKey {
+        node: NodeActor,
+        previous_key: String,
+        replacement_key: String,
+    },
     RemoveNode {
         node: NodeActor,
         force: bool,
@@ -467,12 +498,18 @@ pub enum Mutation {
         node: NodeActor,
         identity: PublicNodeIdentity,
     },
-    Reserve {
+    Assign {
         node: NodeActor,
         expected_revision: Version,
-        request: ReservationRequest,
+        workload_id: Uuid,
+        request: PlacementRequest,
     },
-    Release {
+    SetPlacementHold {
+        node: NodeActor,
+        expected_revision: Version,
+        hold: PlacementHold,
+    },
+    Unassign {
         node: NodeActor,
         expected_revision: Version,
         workload_id: Uuid,
@@ -568,6 +605,82 @@ pub enum Mutation {
         expires_at: Timestamp,
     },
     SignOut,
+    SetEphemeralCeiling {
+        organisation_id: Uuid,
+        policy: EphemeralPolicy,
+    },
+    SetEphemeralPolicy {
+        scope: EphemeralScope,
+        policy: EphemeralPolicy,
+    },
+    SubmitEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+        spec: EphemeralSpec,
+    },
+    CancelEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+        generation: u64,
+    },
+    AdmitEphemeral {
+        expected: EphemeralAdmission,
+        lease_id: Uuid,
+    },
+    ReadyEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+        generation: u64,
+        lease_id: Uuid,
+    },
+    RenewEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+        generation: u64,
+        deadline: Timestamp,
+    },
+    ReleaseEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+        generation: u64,
+    },
+    ExpireEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+        generation: u64,
+    },
+    NoticeEphemeralPreemption {
+        trigger: EphemeralPreemption,
+    },
+    /// Withdraws the failover hold `hold_id` on `node`. A hold that has
+    /// already gone leaves the node alone, even if a later hold for the same
+    /// workload stands there.
+    CancelEphemeralPreemption {
+        node: NodeActor,
+        workload_id: Uuid,
+        hold_id: Uuid,
+    },
+    /// Ends the lease under the notice that hold `hold_id` issued, and only
+    /// while that notice is still the current one.
+    FinishEphemeralPreemption {
+        project: ProjectScope,
+        request_id: Uuid,
+        generation: u64,
+        lease_id: Uuid,
+        hold_id: Uuid,
+    },
+    FailEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+        generation: u64,
+        lease_id: Uuid,
+    },
+    DestroyEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+        generation: u64,
+        lease_id: Uuid,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -599,6 +712,17 @@ pub enum Command {
 pub enum Applied {
     Resource(Resource),
     Session(Session),
+    /// The hold a preemption command took or found for its trigger, or none
+    /// when the trigger fits without one or no node can be freed for it.
+    EphemeralHold(Option<crate::EphemeralHoldGrant>),
+    Timed {
+        outcome: Box<Applied>,
+        expires_at: Timestamp,
+    },
+    EphemeralPolicyChanged {
+        waiting: u32,
+        held: u32,
+    },
     Empty,
     Rejected(ErrorCode),
 }
@@ -650,6 +774,7 @@ errors! {
     UntrustedCertificateIssuer => ("untrusted_certificate_issuer", 409, "Issuing control node CA is not in the trust bundle"),
     NodeIdentityInUse => ("node_identity_in_use", 409, "Public identity already used by another node"),
     RoleHasReservations => ("role_has_reservations", 409, "Host role still has reservations"),
+    ReservationLimitExceeded => ("reservation_limit_exceeded", 409, "Node reservation limit reached"),
     AssignmentAlreadyReserved => ("assignment_already_reserved", 409, "Assignment is reserved on another node"),
     StaleIncarnation => ("stale_incarnation", 409, "Node incarnation changed"),
     LastControlNode => ("last_control_node", 409, "At least one control node is required"),
@@ -661,12 +786,30 @@ errors! {
     InsufficientMemory => ("insufficient_memory", 409, "Insufficient memory"),
     InsufficientDisk => ("insufficient_disk", 409, "Insufficient disk"),
     InsufficientGpuMemory => ("insufficient_gpu_memory", 409, "Insufficient GPU memory"),
+    NoEligibleNode => ("no_eligible_node", 409, "No node is available for placement"),
+    NodeAffinityMismatch => ("node_affinity_mismatch", 409, "Node does not match required affinity"),
+    NodeExcluded => ("node_excluded", 409, "Node is excluded from placement"),
+    NodeFenced => ("node_fenced", 409, "Node is fenced"),
+    NodeOverCommitted => ("node_over_committed", 409, "Node usage exceeds current capacity or budgets"),
+    NodeTenancyMismatch => ("node_tenancy_mismatch", 409, "Node does not serve this organisation or workload kind"),
+    PlatformMismatch => ("platform_mismatch", 409, "Node platform does not support this workload"),
+    MacosGuestLimit => ("macos_guest_limit", 409, "Mac already has two macOS guests reserved"),
+    PreemptionRequired => ("preemption_required", 409, "Placement requires preempting ephemeral reservations"),
+    NodeDraining => ("node_draining", 409, "Node is draining"),
     InsufficientFailoverReserve => ("insufficient_failover_reserve", 409, "Insufficient failover reserve"),
+    FailoverReserveOccupied => ("failover_reserve_occupied", 409, "Non-preemptible usage would occupy the failover reserve"),
     BudgetCpuExceeded => ("budget_cpu_exceeded", 422, "Budget and headroom exceed node CPU"),
     BudgetMemoryExceeded => ("budget_memory_exceeded", 422, "Budget and headroom exceed node memory"),
     BudgetDiskExceeded => ("budget_disk_exceeded", 422, "Budget and headroom exceed node disk"),
     BudgetGpuMemoryExceeded => ("budget_gpu_memory_exceeded", 422, "Budget and headroom exceed node GPU memory"),
     InvalidFailoverReserve => ("invalid_failover_reserve", 422, "Failover reserve exceeds the ephemeral budget"),
+    EphemeralIntentConflict => ("ephemeral_intent_conflict", 409, "Request ID already has a different intent"),
+    EphemeralTransition => ("ephemeral_transition", 409, "Request or lease transition is invalid"),
+    EphemeralQuota => ("ephemeral_quota", 409, "Ephemeral quota exceeded"),
+    EphemeralClockUnavailable => ("ephemeral_clock_unavailable", 503, "Ephemeral clock unavailable"),
+    EphemeralPolicyDenied => ("ephemeral_policy_denied", 409, "Request is outside ephemeral policy"),
+    EphemeralUnsatisfiable => ("ephemeral_unsatisfiable", 409, "No configured node can fit an empty placement"),
+    EphemeralAdmissionChanged => ("ephemeral_admission_changed", 409, "Fair admission candidate or revision changed"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
 }

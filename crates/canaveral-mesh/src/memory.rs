@@ -1,11 +1,11 @@
 //! Deterministic adapter for portable simulations. A handle represents its
 //! independently running data plane, including while the controller applies.
 use crate::{
-    admits, Adapter, AppliedRevision, ContinuousClock, Enforcement, Gate, InterfaceConfig, NodeId,
-    Pair, Path, PeerIdentity, PeerStats, PublicKey, RelayDatagram,
+    admits, Adapter, AdapterCapabilities, AppliedRevision, ContinuousClock, Enforcement, Gate,
+    InterfaceConfig, NodeId, Pair, Path, PeerIdentity, PeerStats, PublicKey, RelayDatagram,
 };
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
@@ -49,10 +49,14 @@ struct State {
     native: Option<Enforcement>,
     gate: Option<Gate>,
     generation: u64,
-    paths: BTreeMap<NodeId, Path>,
+    paths: BTreeMap<NodeId, (PublicKey, Path)>,
+    listeners: BTreeSet<SocketAddr>,
+    overlap_disabled: bool,
     stats: BTreeMap<PublicKey, PeerStats>,
     fault: Option<Fault>,
     last_relay: Option<RelayedPacket>,
+    /// Datagrams waiting at bound relay listeners: listener, source, bytes.
+    relay_inbox: std::collections::VecDeque<(SocketAddr, SocketAddr, Vec<u8>)>,
     bad_readback: bool,
 }
 
@@ -97,7 +101,11 @@ impl<C: ContinuousClock + Clone> MemoryHandle<C> {
     }
 
     pub fn path(&self, node: NodeId) -> Option<Path> {
-        self.state.borrow().paths.get(&node).copied()
+        self.state.borrow().paths.get(&node).map(|(_, path)| *path)
+    }
+
+    pub fn disable_receive_overlap(&self) {
+        self.state.borrow_mut().overlap_disabled = true;
     }
 
     pub fn release_overlay(&self, packet: OverlayPacket) -> bool {
@@ -153,19 +161,38 @@ impl<C: ContinuousClock + Clone> MemoryHandle<C> {
             && self.release_overlay(queued.packet)
     }
 
+    /// A datagram arrives at a relay listener. Nothing listens on an
+    /// unbound address, so the datagram is lost there.
+    pub fn deliver_relay(&self, listener: SocketAddr, source: SocketAddr, payload: &[u8]) {
+        let mut state = self.state.borrow_mut();
+        if state.listeners.contains(&listener) {
+            state
+                .relay_inbox
+                .push_back((listener, source, payload.to_vec()));
+        }
+    }
+
     pub fn take_relay(&self) -> Option<RelayedPacket> {
         self.state.borrow_mut().last_relay.take()
     }
 }
 
 impl<C: ContinuousClock> Adapter for MemoryAdapter<C> {
+    fn capabilities(&self) -> AdapterCapabilities {
+        AdapterCapabilities {
+            receive_only_key_overlap: !self.handle.state.borrow().overlap_disabled,
+            deadline_in_kernel: false,
+        }
+    }
+
     fn configure(&mut self, _config: &InterfaceConfig) -> io::Result<()> {
         self.set_gate(None)
     }
 
     fn set_gate(&mut self, gate: Option<Gate>) -> io::Result<()> {
         let mut state = self.handle.state.borrow_mut();
-        if gate.is_none() {
+        let stamp = state.native.as_ref().map(|state| state.stamp);
+        if !crate::continuous_grant(self.handle.clock.now(), stamp, state.gate, gate) {
             state.generation += 1;
         }
         state.gate = gate;
@@ -257,10 +284,72 @@ impl<C: ContinuousClock> Adapter for MemoryAdapter<C> {
             return Err(io::Error::other("peer path is outside the enforced plan"));
         }
         if let Some(path) = path {
-            state.paths.insert(peer.node, path);
+            state.paths.insert(peer.node, (peer.public_key, path));
         } else {
             state.paths.remove(&peer.node);
         }
+        Ok(())
+    }
+
+    fn kernel_endpoints(&self) -> io::Result<BTreeMap<PublicKey, Option<SocketAddr>>> {
+        let state = self.handle.state.borrow();
+        let mut endpoints: BTreeMap<_, _> = state
+            .native
+            .iter()
+            .flat_map(|enforcement| enforcement.peers.keys().map(|&key| (key, None)))
+            .collect();
+        for &(key, path) in state.paths.values() {
+            let endpoint = match path {
+                Path::Direct(endpoint) | Path::Relay { endpoint, .. } => endpoint,
+            };
+            endpoints.insert(key, Some(endpoint));
+        }
+        Ok(endpoints)
+    }
+
+    fn bind_relay(&mut self, listener: SocketAddr) -> io::Result<()> {
+        self.handle.state.borrow_mut().listeners.insert(listener);
+        Ok(())
+    }
+
+    fn receive_relay(
+        &self,
+        listener: SocketAddr,
+        buffer: &mut [u8],
+    ) -> io::Result<Option<(usize, SocketAddr)>> {
+        let mut state = self.handle.state.borrow_mut();
+        if buffer.len() <= crate::MAX_DATAGRAM_BYTES || !state.listeners.contains(&listener) {
+            return Err(io::Error::other("invalid simulated relay receive"));
+        }
+        let Some(position) = state
+            .relay_inbox
+            .iter()
+            .position(|(to, _, _)| *to == listener)
+        else {
+            return Ok(None);
+        };
+        let (_, source, payload) = state.relay_inbox.remove(position).unwrap();
+        // Empty and oversized datagrams are read and dropped, as from a socket.
+        if !(1..=crate::MAX_DATAGRAM_BYTES).contains(&payload.len()) {
+            return Ok(None);
+        }
+        buffer[..payload.len()].copy_from_slice(&payload);
+        Ok(Some((payload.len(), source)))
+    }
+
+    fn admission(&self) -> u64 {
+        self.handle.state.borrow().generation
+    }
+
+    fn uninstall(&mut self) -> io::Result<()> {
+        self.set_gate(None)?;
+        let mut state = self.handle.state.borrow_mut();
+        state.native = None;
+        state.paths.clear();
+        state.listeners.clear();
+        state.relay_inbox.clear();
+        state.stats.clear();
+        state.last_relay = None;
         Ok(())
     }
 

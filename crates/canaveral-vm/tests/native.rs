@@ -85,6 +85,7 @@ fn real_qemu_kvm_boot() {
         network: Network::None,
         serial_log: true,
         agent_channel: true,
+        additional_devices: Vec::new(),
     };
     let prepared = driver.prepare(id, &spec).unwrap();
     let serial = prepared.serial_log.unwrap();

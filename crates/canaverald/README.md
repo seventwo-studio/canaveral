@@ -198,3 +198,131 @@ Apache-2.0).
 
 To measure sequential read and write round trips on a warm connection, run
 `cargo test -p canaverald --release --test durable durable_request_latency -- --ignored --nocapture`.
+
+## Enrol an inventory-only member
+
+Start the control daemon with `serve --enrolment-bind ADDRESS:PORT` to
+enable the dedicated TLS listener. The tenant API still uses its own
+listener and authentication. Choose an address the member can reach.
+For a control node with a usable join listener, the operator runs
+`canaverald join-token create --endpoint ADDRESS:PORT`. The output contains
+metadata and the complete join string. Protect that string like a setup
+credential. The list returns metadata without the secret.
+
+The joining machine reads the string from standard input or
+`canaverald join --offer-file PATH --state-dir PATH`. The offer file must be
+user-only. Run `canaverald serve --state-dir PATH` on that machine after join
+succeeds. It reads the saved node identity and reports inventory over mTLS.
+It runs without a tenant API or replica. Join can resume an incomplete
+attempt with the original join string, also after the token has expired
+once the token has bound this node's key: the resumed request proves
+possession of that key. A new claim needs an unexpired token. To enrol a removed ID with a fresh
+token, use `join --node-id UUID --previous-incarnation N` in a fresh state
+directory. The recovery path for previous workloads and data is separate.
+
+The version-one join string is `cnv1.` followed by unpadded base64url JSON.
+It carries `installationId`, `endpoints`, `authorities` (public CA
+certificates and SHA-256 DER fingerprints), and the one-time `token`.
+Node messages use four-byte big-endian lengths followed by UTF-8 JSON.
+The joining client authenticates the server with the pinned authorities
+before sending the token. It sends a PKCS#10 request and a P-256 signature
+over the TLS 1.3 exporter and the SHA-256 hash of the JSON request with its
+proof field empty. This covers the CSR and all claim fields. The control node validates the
+claim in the domain, activates it once and returns a node certificate
+and the current public trust bundle. Inventory and renewal use the
+enrolled certificate with mutual TLS. Fresh connections verify the
+current bundle and node record. The control node does not enable TLS
+resumption for enrolment or member connections. The listener caches its
+server certificate and trust snapshot, rebuilds the trust view on committed
+changes, and checks committed identity again before accepting a report.
+
+A member whose certificate expired or whose issuer was removed opens
+server-authenticated TLS using an authority it already pins. A
+`reanchor` request includes the installation, node and incarnation, a
+CSR for the enrolled signing key, and the same exporter-bound request
+proof. The control node checks the active record and returns a fresh
+certificate and trust view. If the member cannot authenticate any
+reachable control node using a stored authority, the operator must
+restore access to an already trusted control or remove the node and
+issue a new offer for re-enrolment in a fresh state directory.
+
+Control CA keys and member signing keys use ECDSA P-256 from the daemon's
+ring provider. The control CA has zero subordinate CA depth. Member leaves
+support client and server authentication and cannot issue certificates.
+The default leaf lifetime is 12 hours to limit the time an offline cert can
+be used. Members request renewal two hours early to tolerate interruptions.
+Set `--node-certificate-seconds` on the control daemon and
+`--node-renew-before-seconds` on members to override those defaults.
+Set the renewal window below the configured lifetime for normal operation.
+Keep clocks synchronised within 60 seconds. A certificate outside its
+validity interval produces a clock-synchronisation diagnostic.
+
+The logical clock driver requires a standalone Raft voter. With multiple
+voters the clock stands still until the store can prove the issuing node
+led the term that committed the tick. Leases, sessions, setup credentials,
+join tokens, preemption holds and notices do not expire while it stands
+still. Refusal windows do not reopen. The daemon refuses new ephemeral
+submissions, renewals and placement explanations with
+`ephemeral_clock_unavailable` (503) when the store cannot advance time. A
+retried submission or renewal whose operation already committed still
+returns its recorded outcome: the receipt is looked up before the clock
+check.
+
+The listener permits up to 32 simultaneous TLS handshakes, four per IPv4
+/24 or IPv6 /64, with a two-second deadline. It then allows up to six
+seconds for a 16 KiB request and 128 KiB reply. The post-handshake pools
+allow 16 visitors and 512 authenticated
+members. Join requests have a per-minute budget of 30 per IPv4 /24 or
+IPv6 /64 and 512 across all sources. Before verifying a re-anchoring proof,
+the listener applies a separate budget of 64 per prefix and 256 across all
+sources per second. At 64 requests per window, 512 attempts from one
+prefix consume eight one-second windows of quota. Actual recovery time
+also depends on handshake capacity and retry timing.
+Invalid proofs spend only that visitor budget. Reports and valid re-anchoring
+requests share a separate budget of eight per node per five seconds.
+Members behind one NAT address share the four-handshake and 64-re-anchor
+limits with the rest of the prefix. A fifth simultaneous handshake can
+be refused even when the global pool has spare slots. An unsuccessful
+contact can wait until the member's next 15-second inventory tick.
+One busy prefix can also occupy all 16 shared visitor slots and delay
+re-anchoring from another prefix. Distributed traffic can fill the
+global handshake pool, and a network-level flood can fill the shared TCP
+accept backlog before the daemon can apply its limits.
+Enrolment bind, accept and local CA failures are retried independently
+of the tenant API.
+
+Private keys stay in owner-only files with mode 0600. The control node
+keeps `control-ca.json` in the state directory and publishes only the
+public certificate. Removing or demoting that node clears its trust
+entry and the local supervisor removes its key when it observes the
+committed change. The member persists `node-enrolment.json` before making
+the first request and atomically replaces it on activation and renewal.
+The pending record has a stable operation ID, node ID and key. It carries
+no copy of the token. Only one daemon or join operation can own the state
+directory at a time. The daemon checks the state directory and its parents
+for trusted ownership and refuses symlink traversal through the data tree.
+Whole-directory backups include private keys. Exclude `control-ca.json`,
+`node-enrolment.json` and any protected join offer or bootstrap credential
+files from backups intended to contain cluster state only.
+
+Replication can read the current installation ID, node records and
+trusted public CA entries with `QueryKind::LocalCluster`. A
+`ChangeSignal::subscribe()` receiver marks the trust view stale after a
+committed change. Use the persisted local identity and replace TLS roots
+from a fresh snapshot before a new connection. A contact returns the
+trust bundle and advertised endpoints from the same committed snapshot.
+A member cannot yet verify that the cluster committed a change to the
+bundle or the control endpoints: a removed control keeps its CA key and can
+claim any revision. The member therefore fails closed. It keeps the
+authorities and endpoints from its join string, refuses any differing
+view, verifies issued certificates against its own pins and logs one
+warning per refusal streak. It still renews through any control it pins.
+As a result it does not drop a removed control's CA either, and it learns
+no new control until re-enrolled. Accepting committed changes needs a proof
+that the member can verify from the authorities it already pins, bound to
+the installation, committed log position, control membership and exact
+bundle and endpoints. The architecture does not yet define that proof.
+Store replication, workload recovery, setting
+up WireGuard, and the proof-authorized TLS key replacement exchange are
+separate. The domain supports deliberate replacement of the enrolled TLS
+key independently from ordinary renewal.

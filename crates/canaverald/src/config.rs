@@ -2,9 +2,11 @@ use crate::{
     cli::{Failure, Output},
     local,
     local_status::{self, Monitor},
-    private_file,
+    node_enrolment, private_file,
 };
-use canaveral_domain::ErrorCode;
+use canaveral_domain::{
+    Actor, Command, CommandV2, ErrorCode, Mutation, Query, QueryKind, Store, View,
+};
 use canaveral_store::{OpenError, OpenOptions, SnapshotLimits, SqliteStore, StoreMarker};
 use canaverald::{
     initialise_durable, serve_with_diagnostics, BoundListener, Diagnostics, Limits, ListenConfig,
@@ -26,6 +28,12 @@ const CORE: &str = "canaveral-core";
 pub struct Settings {
     #[arg(long, env = "CANAVERAL_CORE_BIND")]
     pub bind: Option<SocketAddr>,
+    #[arg(long, env = "CANAVERAL_CORE_ENROLMENT_BIND")]
+    pub enrolment_bind: Option<SocketAddr>,
+    #[arg(long, env = "CANAVERAL_CORE_NODE_CERTIFICATE_SECONDS")]
+    pub node_certificate_seconds: Option<u64>,
+    #[arg(long, env = "CANAVERAL_CORE_NODE_RENEW_BEFORE_SECONDS")]
+    pub node_renew_before_seconds: Option<u64>,
     #[arg(long, env = "CANAVERAL_CORE_ORIGIN")]
     pub origin: Option<String>,
     #[arg(long, env = "CANAVERAL_CORE_TLS_CERT")]
@@ -164,6 +172,13 @@ pub fn session_path() -> Result<PathBuf, Failure> {
     Ok(paths(false)?.state.join("session.json"))
 }
 
+pub(crate) fn state_path(system: bool, path: Option<PathBuf>) -> Result<PathBuf, Failure> {
+    match path {
+        Some(path) => Ok(path),
+        None => Ok(paths(system)?.state),
+    }
+}
+
 impl Serve {
     pub async fn run(self, output: Output) -> Result<(), Failure> {
         let started = Instant::now();
@@ -174,6 +189,18 @@ impl Serve {
         let snapshot_limits = flags.snapshot_limits(&file);
         let control = flags.control.or(file.control).unwrap_or(true);
         let host = flags.host.or(file.host).unwrap_or(true);
+        let state = flags.state_dir.or(file.state_dir).unwrap_or(paths.state);
+        let _state_lock = node_enrolment::lock_state(&state)?;
+        let renewal = flags
+            .node_renew_before_seconds
+            .or(file.node_renew_before_seconds)
+            .unwrap_or(node_enrolment::RENEW_BEFORE_SECONDS);
+        if !(15..=86_400).contains(&renewal) {
+            return Err(local("invalid node certificate renewal interval"));
+        }
+        if let Some(member) = node_enrolment::MemberState::read(&state)? {
+            return node_enrolment::run_member(member, &state, renewal, signals.wait()).await;
+        }
         if !control && !host {
             return Err(local("enable at least one role"));
         }
@@ -225,13 +252,22 @@ impl Serve {
             None
         };
         let change_signal = listener.as_ref().map(BoundListener::change_signal);
-        let state = flags.state_dir.or(file.state_dir).unwrap_or(paths.state);
+        let enrolment_address = flags.enrolment_bind.or(file.enrolment_bind);
+        if enrolment_address.is_some() && !control {
+            return Err(local("the enrolment listener requires the control role"));
+        }
+        let certificate_seconds = flags
+            .node_certificate_seconds
+            .or(file.node_certificate_seconds)
+            .unwrap_or(node_enrolment::CERTIFICATE_SECONDS);
+        if !(60..=86_400).contains(&certificate_seconds) {
+            return Err(local("invalid node certificate lifetime"));
+        }
         let runtime = flags
             .runtime_dir
             .or(file.runtime_dir)
             .or(paths.runtime)
             .unwrap_or_else(|| state.join("runtime"));
-        private_file::private_dir(&state).map_err(|_| local("could not create state directory"))?;
         private_file::private_dir(&runtime)
             .map_err(|_| local("could not create runtime directory"))?;
         let monitor = Monitor::start(&state, &runtime)?;
@@ -262,6 +298,11 @@ impl Serve {
             )
             .await
             .map_err(Failure::Api)?;
+            let mut enrolment = node_enrolment::Listener::new(enrolment_address);
+            enrolment.bind().await;
+            let (stop_enrolment, stop_receiver) = tokio::sync::watch::channel(());
+            let transport = node_enrolment::listen(enrolment, Arc::clone(&store), &state, control,
+                certificate_seconds, change_signal.clone(), stop_receiver);
             if !self.system && bootstrap.setup_credential.is_some() {
                 match output {
                     Output::Json => {
@@ -273,7 +314,7 @@ impl Serve {
 
             let inventory = async {
                 if host {
-                    bootstrap.node.report(&*store, &state, change_signal).await;
+                    bootstrap.node.report(&*store, &state, change_signal.clone()).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
@@ -298,11 +339,18 @@ impl Serve {
                 }
                 Ok(())
             };
-            tokio::select! {
-                _ = monitor.run(&store, Some(path.as_path())) => Err(local("local status monitor stopped")),
-                result = control_plane => result,
-                _ = inventory => Err(local("host role stopped")),
-            }
+            let run = async {
+                let result = tokio::select! {
+                    _ = monitor.run(&store, Some(path.as_path())) => Err(local("local status monitor stopped")),
+                    result = control_plane => result,
+                    _ = inventory => Err(local("host role stopped")),
+                    () = drive_clock(&*store, change_signal.as_ref()), if control => Err(local("clock driver stopped")),
+                };
+                let _ = stop_enrolment.send(());
+                result
+            };
+            let (result, ()) = tokio::join!(run, transport);
+            result
         }
         .await;
 
@@ -313,6 +361,70 @@ impl Serve {
             .map_err(|_| local("could not close the durable store"));
         result.and(close)
     }
+}
+
+async fn drive_clock(store: &impl Store, signal: Option<&canaverald::ChangeSignal>) {
+    // The durable store in this branch has one voter. A future multi-voter
+    // driver must start this interval only after acquiring leadership.
+    let mut previous = tokio::time::Instant::now();
+    loop {
+        tokio::time::sleep_until(previous + std::time::Duration::from_secs(1)).await;
+        let Some(elapsed_seconds) = clock_step(&mut previous, tokio::time::Instant::now()) else {
+            continue;
+        };
+        if !matches!(store.ephemeral_clock_available().await, Ok(true)) {
+            continue;
+        }
+        if let Ok(Ok(reply)) = store
+            .read(Query {
+                actor: Actor::Internal,
+                at: 0,
+                kind: QueryKind::Clock,
+            })
+            .await
+        {
+            if let View::Clock(expected_at) = reply.value {
+                let result = store
+                    .propose(Command::V2(CommandV2 {
+                        actor: Actor::Internal,
+                        at: 0,
+                        if_match: None,
+                        operation: None,
+                        mutation: Mutation::AdvanceClock {
+                            expected_at,
+                            elapsed_seconds,
+                        },
+                    }))
+                    .await;
+                if result.is_ok() {
+                    if let Ok(Ok(after)) = store
+                        .read(Query {
+                            actor: Actor::Internal,
+                            at: 0,
+                            kind: QueryKind::Clock,
+                        })
+                        .await
+                    {
+                        if after.cursor != reply.cursor {
+                            if let Some(signal) = signal {
+                                signal.notify();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn clock_step(previous: &mut tokio::time::Instant, observed: tokio::time::Instant) -> Option<u8> {
+    let elapsed = observed.duration_since(*previous).as_secs();
+    if elapsed == 0 {
+        return None;
+    }
+    // Consume this interval even if the caller cannot commit the tick.
+    *previous += std::time::Duration::from_secs(elapsed);
+    Some(elapsed.min(5) as u8)
 }
 
 fn read_settings(path: Option<PathBuf>, default: &Path) -> Result<Settings, Failure> {
@@ -442,6 +554,23 @@ impl Signals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_step_consumes_elapsed_time_even_when_a_tick_fails() {
+        use std::time::Duration;
+        let start = tokio::time::Instant::now();
+        let observed = |ms| start + Duration::from_millis(ms);
+        let mut baseline = start;
+        assert_eq!(clock_step(&mut baseline, observed(999)), None);
+        // The first proposal fails; no later proposal can reuse its second.
+        assert_eq!(clock_step(&mut baseline, observed(1_000)), Some(1));
+        assert_eq!(clock_step(&mut baseline, observed(1_999)), None);
+        // A stall consumes all seven intervening seconds but contributes five.
+        assert_eq!(clock_step(&mut baseline, observed(8_125)), Some(5));
+        assert_eq!(clock_step(&mut baseline, observed(8_999)), None);
+        assert_eq!(clock_step(&mut baseline, observed(9_000)), Some(1));
+        assert_eq!(baseline, observed(9_000));
+    }
 
     #[tokio::test]
     async fn daemon_reapplies_snapshot_limits_on_startup() {

@@ -182,7 +182,7 @@ code that is already on `main` or in a release tag:
 
 Both use only the job's `GITHUB_TOKEN`, with `contents: read` and
 `actions: read`. Reviewers should still require code-owner review for
-qualification changes. See the proposed CODEOWNERS entry below.
+qualification changes. See the CODEOWNERS entries below.
 
 ## Derivation
 
@@ -239,15 +239,14 @@ checks run there too. The release gate validates the records themselves.
 - **Pushes to `main`, nightly and manual dispatch:** `verify --all`, which is
   trusted.
 
-The repository has no CODEOWNERS file. The proposed entry is:
-
-```text
-/qualification/                                    @seventwo-studio/maintainers
-/script/qualification*.mjs                         @seventwo-studio/maintainers
-/.github/workflows/qualification.yaml              @seventwo-studio/maintainers
-/crates/model-execution/src/runtime-qualified.json @seventwo-studio/maintainers
-/coordination/src/host-runtimes/qualified-pins.ts  @seventwo-studio/maintainers
-```
+[`.github/CODEOWNERS`](../.github/CODEOWNERS) assigns owners to the
+qualification inputs: `/qualification/`, `/script/qualification*.mjs`,
+`/crates/model-execution/src/runtime-qualified.json` and
+`/coordination/src/host-runtimes/qualified-pins.ts`. Its
+`/.github/workflows/` entry covers `qualification.yaml`. The file does not
+enforce review on its own. GitHub requires code-owner approval only when the
+branch protection or ruleset for `main` turns on "Require review from Code
+Owners", and that setting is not enabled yet.
 
 `npm run test:tools` in the validation workflow also runs the tool's tests,
 including `check` against the committed state.
