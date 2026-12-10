@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { run } from 'node:test';
@@ -50,8 +50,8 @@ const nodeRuns = [
   ...packages.flatMap(pkg => pkg.nodeRuns ?? []),
 ];
 const swiftRuns = packages.flatMap(pkg => pkg.swiftRuns ?? []);
-// A web run names every job that executes its command; the inventory is
-// collected once and credited to each of them.
+// A web run names every job that executes its command. A platform web run
+// is inventoried by each of those jobs on its own runners.
 const webRuns = packages.flatMap(pkg => (pkg.webRuns ?? []).flatMap(({ jobs, ...run }) =>
   jobs.map(job => ({ ...run, job }))));
 
@@ -118,14 +118,33 @@ function deriveCapabilities(contract, cli) {
   return sources;
 }
 
-function workflowCommands(job) {
-  return (job?.steps ?? [])
-    .filter(step => !step.if && !step['continue-on-error'])
-    .flatMap(step => (step.run ?? '').split('\n').map(line => ({
-      command: line.trim(),
-      cwd: step['working-directory'] ?? job.defaults?.run?.['working-directory'] ?? '.',
-    })));
+// Shells that run a step's script with errexit, so a single command's failure fails the step.
+const failingShells = new Set([undefined, 'bash', 'sh']);
+
+// A command is evidence only as a plain command line: no lists, pipes,
+// conditionals, substitutions, subshells, redirections or comments. Single
+// quotes may hold such characters as data.
+export function simpleCommand(command) {
+  return typeof command === 'string' && command.length > 0
+    && !/[\r\n;&|<>`$(){}\\#!*?[\]~"']/.test(command.replace(/'[^'\r\n]*'/g, ''));
 }
+
+// Commands that run unconditionally: each must be a whole step of its own,
+// so no guard, `||`, `&&` or conditional around it can hide its failure.
+function workflowCommands(job) {
+  if (!failingShells.has(job?.defaults?.run?.shell)) return [];
+  return (job?.steps ?? [])
+    .filter(step => typeof step.run === 'string' && !Object.hasOwn(step, 'if')
+      && !step['continue-on-error'] && failingShells.has(step.shell))
+    .map(step => ({
+      command: step.run.trim(),
+      cwd: step['working-directory'] ?? job.defaults?.run?.['working-directory'] ?? '.',
+    }))
+    .filter(({ command }) => simpleCommand(command));
+}
+
+const runsIn = (job, command, cwd = '.') => workflowCommands(job)
+  .some(step => step.command === command && resolve(root, step.cwd) === resolve(root, cwd));
 
 export function checkRegistry({ map, sources, inventories, validate, core, selectedJob }) {
   const issues = [];
@@ -142,8 +161,7 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
   for (const [job, suite] of Object.entries(inventories)) {
     const expected = suite.commands.map(command => typeof command === 'string' ? { command, cwd: '.' } : command);
     if (suite.deferred && (!selectedJob || job === selectedJob)) expected.push({ command: `node script/core/check-coverage.mjs --job ${job}`, cwd: '.' });
-    if (!expected.every(({ command, cwd }) => workflowCommands(workflows[job])
-      .some(step => step.command === command && resolve(root, step.cwd) === resolve(root, cwd)))) {
+    if (!expected.every(({ command, cwd }) => runsIn(workflows[job], command, cwd))) {
       issues.push(`A test command is absent or conditional in hosted job ${job}`);
     }
   }
@@ -177,7 +195,7 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
       checkJob(job);
       if (!tests?.length && !commands?.length) issues.push(`Hosted job ${job} has no tests for ${group.capabilities[0]}`);
       for (const command of commands ?? []) {
-        if (!workflowCommands(workflows[job]).some(step => step.command === command)) {
+        if (!runsIn(workflows[job], command)) {
           issues.push(`Proof command ${command} is absent or conditional in hosted job ${job}`);
         }
       }
@@ -372,7 +390,10 @@ function webRunInventory({ command, target, format }) {
     if (format === 'playwright') args.push('--list');
     let report;
     try {
-      report = JSON.parse(invoke('npm', args));
+      // Windows runs npm through its command shim, which Node starts only via a shell.
+      report = JSON.parse(process.platform === 'win32'
+        ? execSync(['npm', ...args].join(' '), { cwd: root, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'inherit'], timeout: 12 * 60 * 1000 })
+        : invoke('npm', args));
     } catch {
       // Do not echo runner output that could include an assertion's sensitive input.
       throw new Error(`Could not collect the ${format} inventory for ${command}`);

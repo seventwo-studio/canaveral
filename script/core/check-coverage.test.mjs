@@ -4,8 +4,8 @@ import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFile
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, configLimits, leaseInventories, parseLeaseInventory, selectRustTests, swiftTestNames, webInventory } from './check-coverage.mjs';
-import { sdkCapabilities } from './foundation-web.coverage.mjs';
+import { checkRegistry, checkSkippedTests, configLimits, leaseInventories, parseLeaseInventory, selectRustTests, simpleCommand, swiftTestNames, webInventory } from './check-coverage.mjs';
+import { sdkCapabilities, webRuns } from './foundation-web.coverage.mjs';
 
 test('Swift inventory selects the workflow filter within the registered target', () => {
   const inventory = [
@@ -284,4 +284,84 @@ test('platform inventory must run in its job and rejects missing tests there', (
   assert.throws(() => checkRegistry({ ...data, selectedJob: 'core/foundation' }), /Unknown or ignored test http::verified/);
   suite.tests.add('http::verified');
   assert.doesNotThrow(() => checkRegistry({ ...data, selectedJob: 'core/foundation' }));
+});
+
+// Each shape keeps the command text in the step while hiding its failure or skipping it.
+const maskedSteps = command => [
+  { run: `if false; then\n  ${command}\nfi` },
+  { run: `${command} || true` },
+  { run: `false && ${command}` },
+  { run: `test -f missing && ${command}` },
+  { run: `(${command}) || :` },
+  { run: `echo start\n${command}` },
+  { run: `${command} # proof` },
+  { run: `x=$(false) ${command}` },
+  { run: command, if: "github.event_name == 'push'" },
+  { run: command, if: true },
+  { run: command, 'continue-on-error': true },
+  { run: command, shell: 'bash {0} || true' },
+  { run: command, shell: 'pwsh' },
+];
+
+test('a registered test command counts only as a whole unconditional step', () => {
+  for (const step of maskedSteps('cargo test --locked')) {
+    const data = fixture();
+    data.core.jobs.foundation.steps = [step];
+    assert.throws(() => checkRegistry(data), /A test command is absent or conditional/, JSON.stringify(step));
+  }
+  const data = fixture();
+  data.core.jobs.foundation.defaults = { run: { shell: 'bash {0} || true' } };
+  assert.throws(() => checkRegistry(data), /A test command is absent or conditional/);
+});
+
+test('a proof command counts only as a whole unconditional step in the root directory', () => {
+  const command = 'npm --prefix sdk/typescript run check:generated';
+  const proof = () => {
+    const data = fixture();
+    data.map.coverage[0].checks.push({ job: 'core/foundation', commands: [command] });
+    return data;
+  };
+  for (const step of maskedSteps(command)) {
+    const data = proof();
+    data.core.jobs.foundation.steps.push(step);
+    assert.throws(() => checkRegistry(data), /Proof command .* is absent or conditional/, JSON.stringify(step));
+  }
+  const data = proof();
+  data.core.jobs.foundation.steps.push({ run: `  ${command}\n` });
+  assert.doesNotThrow(() => checkRegistry(data));
+  data.core.jobs.foundation.steps.at(-1)['working-directory'] = 'sdk/typescript';
+  assert.throws(() => checkRegistry(data), /Proof command .* is absent or conditional/);
+});
+
+test('simple commands may quote shell characters as data', () => {
+  assert.ok(simpleCommand("swift test --filter 'SupervisorTests|ProtocolTests'"));
+  assert.ok(simpleCommand('npm --prefix dashboard/foundation run test:browser'));
+  for (const command of ["swift test --filter 'unterminated", 'npm test; true', 'npm test | tee log', 'npm test > log', 'echo "$(npm test)"', '! npm test', '']) {
+    assert.equal(simpleCommand(command), false, command);
+  }
+});
+
+test('web suites are inventoried by each job on its own runners', () => {
+  assert.ok(webRuns.length > 0);
+  for (const run of webRuns) assert.equal(run.platformJob, true, run.command);
+  // A Linux inventory is never credited to another runner: centrally the
+  // portable job is deferred, and on each runner its own results decide.
+  const job = 'core/foundation-web-portable';
+  const command = 'npm --prefix sdk/typescript test';
+  const data = fixture();
+  data.core.jobs['foundation-web-portable'] = { steps: [{ run: command }, { run: `node script/core/check-coverage.mjs --job ${job}` }] };
+  data.inventories[job] = { commands: [command], tests: new Set(), deferred: true };
+  data.map.coverage.push({ capabilities: ['feature:sdk.portable'], checks: [{ job, tests: ['sdk-unit::skipped on windows'] }] });
+  assert.doesNotThrow(() => checkRegistry(data));
+  data.core.jobs['foundation-web-portable'].steps.pop();
+  assert.throws(() => checkRegistry(data), new RegExp(`A test command is absent or conditional in hosted job ${job}`));
+  data.core.jobs['foundation-web-portable'].steps.push({ run: `node script/core/check-coverage.mjs --job ${job}` });
+  const windows = webInventory({ success: true, testResults: [{ assertionResults: [
+    { fullName: 'skipped on windows', status: 'skipped' },
+    { fullName: 'portable', status: 'passed' },
+  ] }] }, 'vitest', 'sdk-unit');
+  data.inventories[job].tests = windows.names;
+  assert.throws(() => checkRegistry({ ...data, selectedJob: job }), /Unknown or ignored test sdk-unit::skipped on windows/);
+  assert.throws(() => checkSkippedTests({ quarantine: [], extended: [] }, windows.skipped, '2026-12-10'),
+    /Undeclared skipped test sdk-unit::skipped on windows/);
 });

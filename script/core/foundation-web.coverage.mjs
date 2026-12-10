@@ -1,9 +1,11 @@
 const webJobs = ['core/foundation-web', 'core/foundation-web-portable'];
 
+// Each job inventories its own results on every runner in its matrix, so a
+// test skipped on one platform is never credited there from another.
 export const webRuns = [
-  { jobs: webJobs, command: 'npm --prefix sdk/typescript test', target: 'sdk-unit', format: 'vitest' },
-  { jobs: webJobs, command: 'npm --prefix dashboard/foundation test', target: 'dashboard-unit', format: 'vitest' },
-  { jobs: ['core/foundation-browser'], command: 'npm --prefix dashboard/foundation run test:browser', format: 'playwright' },
+  { jobs: webJobs, command: 'npm --prefix sdk/typescript test', target: 'sdk-unit', format: 'vitest', platformJob: true },
+  { jobs: webJobs, command: 'npm --prefix dashboard/foundation test', target: 'dashboard-unit', format: 'vitest', platformJob: true },
+  { jobs: ['core/foundation-browser'], command: 'npm --prefix dashboard/foundation run test:browser', format: 'playwright', platformJob: true },
 ];
 
 function operations(contract) {

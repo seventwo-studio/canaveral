@@ -41,9 +41,10 @@ jobs:
       - name: Check the daemon with an embedded dashboard fixture
         env:
           CANAVERAL_DASHBOARD_DIST: ${{ github.workspace }}/crates/canaverald/tests/fixtures/dashboard
-        run: |
-          cargo clippy -p canaverald --all-targets --features embedded-dashboard --locked -- -D warnings
-          cargo test -p canaverald --features embedded-dashboard --locked
+        run: cargo clippy -p canaverald --all-targets --features embedded-dashboard --locked -- -D warnings
+      - env:
+          CANAVERAL_DASHBOARD_DIST: ${{ github.workspace }}/crates/canaverald/tests/fixtures/dashboard
+        run: cargo test -p canaverald --features embedded-dashboard --locked
       - name: Install checksum-pinned cargo-deny
         env:
           DENY_TARGET: ${{ matrix.deny-target }}
@@ -220,21 +221,21 @@ jobs:
           cache-dependency-path: |
             sdk/typescript/package-lock.json
             dashboard/foundation/package-lock.json
-      - name: Check and build the TypeScript SDK
-        run: |
-          npm --prefix sdk/typescript ci --ignore-scripts --no-audit --no-fund
-          npm --prefix sdk/typescript run check:generated
-          npm --prefix sdk/typescript run typecheck
-          npm --prefix sdk/typescript test
-          npm --prefix sdk/typescript run build
-          npm --prefix sdk/typescript run docs:api
-      - name: Check and build the dashboard, including bundled licences and size
-        run: |
-          npm --prefix dashboard/foundation ci --ignore-scripts --no-audit --no-fund
-          npm --prefix dashboard/foundation run typecheck
-          npm --prefix dashboard/foundation test
-          npm --prefix dashboard/foundation run build
-          npm --prefix dashboard/foundation run size
+      # Evidence commands run as standalone steps so the coverage checker can
+      # prove that nothing guards or masks them.
+      - run: npm --prefix sdk/typescript ci --ignore-scripts --no-audit --no-fund
+      - run: npm --prefix sdk/typescript run check:generated
+      - run: npm --prefix sdk/typescript run typecheck
+      - run: npm --prefix sdk/typescript test
+      - run: npm --prefix sdk/typescript run build
+      - run: npm --prefix sdk/typescript run docs:api
+      - run: npm --prefix dashboard/foundation ci --ignore-scripts --no-audit --no-fund
+      - run: npm --prefix dashboard/foundation run typecheck
+      - run: npm --prefix dashboard/foundation test
+      - run: npm --prefix dashboard/foundation run build
+      - run: npm --prefix dashboard/foundation run size
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: node script/core/check-coverage.mjs --job core/foundation-web
   foundation-web-portable:
     name: Foundation web tests (${{ matrix.os }})
     strategy:
@@ -244,6 +245,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -256,21 +260,18 @@ jobs:
           cache-dependency-path: |
             sdk/typescript/package-lock.json
             dashboard/foundation/package-lock.json
-      - name: Test and build the TypeScript SDK
-        shell: bash
-        run: |
-          npm --prefix sdk/typescript ci --ignore-scripts --no-audit --no-fund
-          npm --prefix sdk/typescript run typecheck
-          npm --prefix sdk/typescript test
-          npm --prefix sdk/typescript run build
-      - name: Test and build the dashboard
-        shell: bash
-        run: |
-          npm --prefix dashboard/foundation ci --ignore-scripts --no-audit --no-fund
-          npm --prefix dashboard/foundation run typecheck
-          npm --prefix dashboard/foundation test
-          npm --prefix dashboard/foundation run build
-          npm --prefix dashboard/foundation run size
+      - run: npm --prefix sdk/typescript ci --ignore-scripts --no-audit --no-fund
+      - run: npm --prefix sdk/typescript run typecheck
+      - run: npm --prefix sdk/typescript test
+      - run: npm --prefix sdk/typescript run build
+      - run: npm --prefix dashboard/foundation ci --ignore-scripts --no-audit --no-fund
+      - run: npm --prefix dashboard/foundation run typecheck
+      - run: npm --prefix dashboard/foundation test
+      - run: npm --prefix dashboard/foundation run build
+      - run: npm --prefix dashboard/foundation run size
+      # Inventory this runner's own results: a skip here is not covered here.
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: node script/core/check-coverage.mjs --job core/foundation-web-portable
   foundation-browser:
     name: Foundation browser (${{ matrix.os }})
     strategy:
@@ -299,19 +300,16 @@ jobs:
             ~/.cargo/git
             target
           key: foundation-browser-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - name: Build the TypeScript SDK
-        run: |
-          npm --prefix sdk/typescript ci --ignore-scripts --no-audit --no-fund
-          npm --prefix sdk/typescript run build
-      - name: Build the static dashboard and install locked Chromium
-        run: |
-          npm --prefix dashboard/foundation ci --ignore-scripts --no-audit --no-fund
-          npm --prefix dashboard/foundation run build
-          if [ "$RUNNER_OS" = Linux ]; then
-            npm --prefix dashboard/foundation exec --offline -- playwright install --with-deps chromium
-          else
-            npm --prefix dashboard/foundation exec --offline -- playwright install chromium
-          fi
+      - run: npm --prefix sdk/typescript ci --ignore-scripts --no-audit --no-fund
+      - run: npm --prefix sdk/typescript run build
+      - run: npm --prefix dashboard/foundation ci --ignore-scripts --no-audit --no-fund
+      - run: npm --prefix dashboard/foundation run build
+      - name: Install locked Chromium with its Linux dependencies
+        if: runner.os == 'Linux'
+        run: npm --prefix dashboard/foundation exec --offline -- playwright install --with-deps chromium
+      - name: Install locked Chromium
+        if: runner.os != 'Linux'
+        run: npm --prefix dashboard/foundation exec --offline -- playwright install chromium
       - name: Build the daemon with the production dashboard embedded
         env:
           CANAVERAL_DASHBOARD_DIST: ${{ github.workspace }}/dashboard/foundation/dist
@@ -333,6 +331,8 @@ jobs:
           path: ${{ runner.temp }}/foundation-browser/*/*.png
           retention-days: 3
           if-no-files-found: ignore
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: node script/core/check-coverage.mjs --job core/foundation-browser
 
   # Add package-group jobs here. The reusable workflow's caller is required
   # by ci-required, so new mandatory jobs need no change to validate.yaml.

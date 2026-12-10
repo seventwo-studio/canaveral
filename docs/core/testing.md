@@ -97,7 +97,13 @@ target is named `browser-<project>` and the required browser job executes
 every listed project. The CI reporter rejects tests skipped during execution.
 Commands such as generated-client drift and embedded smoke checks can also
 provide evidence through a check's `commands` when they run unconditionally
-in a mandatory job. Rust tests skipped by their registered command and
+in a mandatory job. A registered test command or proof command counts only
+as a whole workflow step of its own, in the registered working directory.
+The step has no `if:` or `continue-on-error`, uses the default shell, `bash`
+or `sh`, and its command has no lists, pipes, conditionals, substitutions,
+subshells, redirections or comments. Single quotes may hold such characters
+as data. A command inside a multi-line script does not count, because a
+guard or `||` around it could hide its failure. Rust tests skipped by their registered command and
 skipped or TODO JavaScript tests cannot supply coverage. A
 missing capability, missing test, missing or conditional job, or missing
 required dependency fails validation. An entry establishes that the named
@@ -111,12 +117,13 @@ Run locally from the repository root.
 
 ```sh
 npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
-npm --prefix sdk/typescript ci --ignore-scripts --no-audit --no-fund
-npm --prefix sdk/typescript run build
-npm --prefix dashboard/foundation ci --ignore-scripts --no-audit --no-fund
 node --test script/core/check-coverage.test.mjs
 node script/core/check-coverage.mjs
 ```
+
+To check a web job's inventory, install and build the SDK and dashboard as
+that job does, then run, for example,
+`node script/core/check-coverage.mjs --job core/foundation-web`.
 
 ## Time, seeds and flakes
 
@@ -179,9 +186,10 @@ Register package-specific sources and suites in a file ending in
 after its tests. The central check verifies that the required job has both
 commands. The job inventories its own tests on each runner in its matrix.
 Register a command's checkout-relative `cwd` if it runs below the root.
-Register Vitest and Playwright suites as `webRuns` with a `format` and
-the `jobs` that run the command. The checker collects each inventory once
-and credits it to every listed job. `foundation-web.coverage.mjs` also
+Register Vitest and Playwright suites as `webRuns` with a `format`, the
+`jobs` that run the command and `platformJob: true`. Each listed job then
+inventories its own results on every runner in its matrix, so a test skipped
+on one platform is never credited there from another. `foundation-web.coverage.mjs` also
 derives an `sdk-method` capability for every OpenAPI operation.
 Custom Rust harnesses list their executed cases with `--list --format terse`
 and a `: test` suffix on each name.
