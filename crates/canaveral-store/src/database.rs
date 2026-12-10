@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 6;
-const RAFT_FORMAT: u32 = 3;
+pub(crate) const SCHEMA_VERSION: u32 = 7;
+const RAFT_FORMAT: u32 = 4;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -689,6 +689,12 @@ fn migrate(
                     .map_err(open_sql)?;
             }
             5 => {}
+            6 => {
+                tx.execute("UPDATE identity SET raft_format = 3", [])
+                    .map_err(open_sql)?;
+            }
+            // Placement holds, assignment commands, the scheduler receipt queue
+            // and assignment tenancy change the replicated values: Raft format 4.
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;
