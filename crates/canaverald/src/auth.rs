@@ -375,7 +375,7 @@ pub(crate) async fn sign_in<S: Store + 'static>(
     let at = now();
     let expires_at = at + MAX_SESSION_LIFETIME;
     let result = state
-        .propose(CommandV1 {
+        .propose(CommandV2 {
             actor: Actor::Internal,
             at,
             operation: Some(Operation {
@@ -463,7 +463,7 @@ mod tests {
         .await
         .unwrap();
         state
-            .propose(CommandV1 {
+            .propose(CommandV2 {
                 actor: Actor::Setup(verifier),
                 at: now(),
                 operation: Some(Operation {

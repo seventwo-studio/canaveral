@@ -1,10 +1,34 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, leaseInventories, parseLeaseInventory } from './check-coverage.mjs';
+import { checkRegistry, checkSkippedTests, configLimits, leaseInventories, parseLeaseInventory, selectRustTests, swiftTestNames } from './check-coverage.mjs';
+
+test('Swift inventory selects the workflow filter within the registered target', () => {
+  const inventory = [
+    'CanaveralVMHelperTests.ProtocolTests/testWire',
+    'CanaveralVMHelperTests.WatchdogProcessTests/testProcess',
+    'CanaveralVMHelperTests.UnselectedTests/testAbsent',
+    'OtherTarget.ProtocolTests/testOtherTarget',
+    'warning: SwiftPM diagnostic',
+  ].join('\n');
+  assert.deepEqual(swiftTestNames(inventory, 'CanaveralVMHelperTests', 'ProtocolTests|WatchdogProcessTests'), [
+    'CanaveralVMHelperTests::ProtocolTests.testWire',
+    'CanaveralVMHelperTests::WatchdogProcessTests.testProcess',
+  ]);
+});
+
+test('privileged inventory selects only its explicitly launched ignored cases', () => {
+  const all = ['portable', 'preflight', 'wire', 'unrelated'];
+  const ignored = ['preflight', 'wire', 'unrelated'];
+  assert.deepEqual(selectRustTests(all, ignored, ['preflight', 'wire']), {
+    names: ['preflight', 'wire'], skipped: [],
+  });
+  assert.throws(() => selectRustTests(all, ignored, ['missing']), /Missing explicit ignored test/);
+  assert.throws(() => selectRustTests(all, ignored, ['portable']), /Missing explicit ignored test/);
+});
 
 function fixture() {
   const command = 'cargo test --locked';
@@ -28,6 +52,32 @@ test('missing derived capability fails', () => {
   const data = fixture();
   data.map.coverage.pop();
   assert.throws(() => checkRegistry(data), /Missing capability api:list/);
+});
+
+test('snapshot receiver and compaction limits are derived from Rust', () => {
+  const limits = configLimits();
+  assert.ok(limits.includes('snapshot_total_bytes'));
+  assert.ok(limits.includes('snapshot_frame_bytes'));
+  assert.ok(limits.includes('compaction.entries'));
+  assert.ok(limits.includes('compaction.bytes'));
+  assert.ok(limits.includes('compaction.retained_entries'));
+});
+
+test('unserved API route can be declared uncovered with an owner and reason', () => {
+  const data = fixture();
+  data.sources.api.push('api:future');
+  data.map.uncovered = [{ capability: 'api:future', package: 'Node enrolment', reason: 'Route not served' }];
+  assert.doesNotThrow(() => checkRegistry(data));
+
+  data.map.uncovered[0].reason = '';
+  assert.throws(() => checkRegistry(data), /needs a package and reason/);
+
+  data.map.uncovered = [{ capability: 'api:list', package: 'Node enrolment', reason: 'Route not served' }];
+  assert.throws(() => checkRegistry(data), /Duplicate capability api:list/);
+
+  data.sources.error = ['error:missing'];
+  data.map.uncovered[0].capability = 'error:missing';
+  assert.throws(() => checkRegistry(data), /Unknown or non-API uncovered capability error:missing/);
 });
 
 test('missing or ignored test fails', () => {
@@ -99,30 +149,30 @@ test('lease inventory rejects a missing configuration before starting TLC', () =
   }
 });
 
+test('lease inventory rejects a configuration that drops a pinned property', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lease-declarations-'));
+  try {
+    const source = new URL('../../models/lease/', import.meta.url);
+    for (const file of readdirSync(source)) {
+      if (/\.(cfg|tla|sh)$/.test(file)) copyFileSync(new URL(file, source), join(directory, file));
+    }
+    const config = join(directory, 'RaftProjectionPairSix.cfg');
+    const original = readFileSync(config, 'utf8');
+    assert.match(original, /^PROPERTY ProjectionStep$/m);
+    assert.equal(spawnSync('sh', [join(directory, 'check.sh'), 'inventory'], { encoding: 'utf8' }).status, 0);
+    writeFileSync(config, original.replace(/^PROPERTY ProjectionStep\n/m, ''));
+    const result = spawnSync('sh', [join(directory, 'check.sh'), 'inventory'], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /^Configuration RaftProjectionPairSix\.cfg declares ".*", pinned ".*prop:ProjectionStep.*"\n$/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('removing a mapped lease mutation fails coverage', () => {
   const data = leaseFixture();
   data.inventories['core/lease-mutations'].tests.delete(leaseChecks[2]);
   assert.throws(() => checkRegistry(data), /Unknown or ignored test .*volatile-pin/);
-});
-
-test('lease inventory rejects a positive check with a deleted property', () => {
-  const directory = mkdtempSync(join(tmpdir(), 'lease-properties-'));
-  try {
-    const source = new URL('../../models/lease/', import.meta.url);
-    const runner = join(directory, 'check.sh');
-    copyFileSync(new URL('check.sh', source), runner);
-    const empty = spawnSync('sh', [runner, 'inventory'], { encoding: 'utf8' });
-    const [, first, module] = /^Missing TLC configuration or module: (\w+)\.cfg \/ (\w+)\.tla/m.exec(empty.stderr);
-    copyFileSync(new URL('expected-properties.txt', source), join(directory, 'expected-properties.txt'));
-    writeFileSync(join(directory, `${module}.tla`), '');
-    writeFileSync(join(directory, `${first}.cfg`),
-      readFileSync(new URL(`${first}.cfg`, source), 'utf8').replace(/^(?:INVARIANTS?|PROPERT(?:Y|IES)) .*$/gm, ''));
-    const result = spawnSync('sh', [runner, 'inventory'], { encoding: 'utf8' });
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /missing expected (?:invariant|property):/);
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
 });
 
 test('a hosted lease check without a capability mapping fails coverage', () => {
@@ -156,4 +206,28 @@ test('expired quarantine fails', () => {
   };
   assert.throws(() => checkSkippedTests(declared, new Set(['http::quarantined']), '2026-12-01'),
     /Invalid or expired quarantine for http::quarantined/);
+});
+
+test('test commands match their effective checkout-relative working directory', () => {
+  const data = fixture();
+  const runner = data.core.jobs.foundation;
+  runner.defaults = { run: { 'working-directory': 'crates/package' } };
+  data.inventories['core/foundation'].commands = [{ command: runner.steps[0].run, cwd: './crates/package' }];
+  assert.doesNotThrow(() => checkRegistry(data));
+  runner.steps[0]['working-directory'] = '.';
+  assert.throws(() => checkRegistry(data), /A test command is absent or conditional/);
+});
+
+test('platform inventory must run in its job and rejects missing tests there', () => {
+  const data = fixture();
+  const suite = data.inventories['core/foundation'];
+  const runner = data.core.jobs.foundation;
+  suite.deferred = true;
+  suite.tests = new Set(['http::other']);
+  assert.throws(() => checkRegistry(data), /A test command is absent or conditional/);
+  runner.steps.push({ run: 'node script/core/check-coverage.mjs --job core/foundation' });
+  assert.doesNotThrow(() => checkRegistry(data));
+  assert.throws(() => checkRegistry({ ...data, selectedJob: 'core/foundation' }), /Unknown or ignored test http::verified/);
+  suite.tests.add('http::verified');
+  assert.doesNotThrow(() => checkRegistry({ ...data, selectedJob: 'core/foundation' }));
 });
