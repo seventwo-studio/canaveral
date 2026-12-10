@@ -1,4 +1,5 @@
 use crate::{AppliedPlacement, Deadline, EmergencyStopResult, Placement, Report, Request, Target};
+use canaveral_vm::SupervisorToken;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -9,12 +10,16 @@ use std::{
 
 const MAGIC: &[u8; 4] = b"CNVS";
 // Version 4 stores displaced runs as a set and derives execution bounds from halt proof.
-const VERSION: u8 = 4;
+// Version 5 adds the supervisor token that scopes every driver mutation.
+const VERSION: u8 = 5;
 const HEADER: usize = MAGIC.len() + 1 + 32;
 const MAX_SIZE: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Record {
+    /// Secret capability for this workload's protected VM instance. It is
+    /// issued at first placement and carried unchanged by every update.
+    pub supervisor_token: SupervisorToken,
     pub target: Target,
     pub placement: Placement,
     pub admitted: bool,
@@ -62,6 +67,21 @@ impl Record {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
+        let record: Self = serde_json::from_slice(Self::checksummed(bytes)?)
+            .map_err(|_| RecordError::Malformed)?;
+        if !record.valid() {
+            return Err(RecordError::Malformed);
+        }
+        Ok(record)
+    }
+
+    /// Read only the target and token of a current-version record whose
+    /// checksum matches, without any evidence or rollback check.
+    pub fn containment(bytes: &[u8]) -> Result<Containment, RecordError> {
+        serde_json::from_slice(Self::checksummed(bytes)?).map_err(|_| RecordError::Malformed)
+    }
+
+    fn checksummed(bytes: &[u8]) -> Result<&[u8], RecordError> {
         if bytes.len() < HEADER || bytes.len() > MAX_SIZE || !bytes.starts_with(MAGIC) {
             return Err(RecordError::Malformed);
         }
@@ -73,11 +93,7 @@ impl Record {
         if Sha256::digest(payload)[..] != header[MAGIC.len() + 1..] {
             return Err(RecordError::Checksum);
         }
-        let record: Self = serde_json::from_slice(payload).map_err(|_| RecordError::Malformed)?;
-        if !record.valid() {
-            return Err(RecordError::Malformed);
-        }
-        Ok(record)
+        Ok(payload)
     }
 
     pub(crate) fn valid(&self) -> bool {
@@ -113,24 +129,49 @@ impl Record {
     }
 }
 
+/// The part of a record the binding may use to contain a surviving run when
+/// `Store::load` refuses the record.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+pub struct Containment {
+    pub target: Target,
+    pub supervisor_token: SupervisorToken,
+}
+
 /// A successful save means the new record is durable, including its name.
 /// A single supervisor owns the trusted directory and is the only writer.
 pub trait Store {
     fn load(&self) -> Result<Record, RecordError>;
     fn save(&mut self, record: &Record) -> Result<(), RecordError>;
+    /// Read the target and token of the current record without the rollback
+    /// and evidence checks of `load`; the format version and checksum still
+    /// apply. The token never changes after provisioning, so the binding may
+    /// use it to observe, pause and stop a surviving run when `load` refuses
+    /// the record. It never grants authority from it.
+    fn containment(&self) -> Result<Containment, RecordError> {
+        self.load().map(|record| Containment {
+            target: record.target,
+            supervisor_token: record.supervisor_token,
+        })
+    }
 }
 
 /// One-use capability issued by the placement path for a newly placed workload.
 /// Recreating it for an existing placement requires operator reprovisioning.
-pub struct FirstPlacement(AppliedPlacement);
+/// The placement path issues the token, provisions this record, and only then
+/// prepares the VM through `Driver::for_supervisor` with the same token.
+pub struct FirstPlacement(AppliedPlacement, SupervisorToken);
 
 impl FirstPlacement {
-    pub fn from_verified_new_placement(placement: AppliedPlacement) -> Self {
-        Self(placement)
+    pub fn from_verified_new_placement(
+        placement: AppliedPlacement,
+        owner: SupervisorToken,
+    ) -> Self {
+        Self(placement, owner)
     }
 
     pub fn initial_record(self) -> Record {
         Record {
+            supervisor_token: self.1,
             target: self.0.target,
             placement: self.0.placement,
             admitted: true,
@@ -201,12 +242,23 @@ impl FileStore {
     }
 }
 
-impl Store for FileStore {
-    fn load(&self) -> Result<Record, RecordError> {
+impl FileStore {
+    fn read(&self) -> Result<Vec<u8>, RecordError> {
         let mut bytes = Vec::new();
         File::open(&self.path)?
             .take((MAX_SIZE + 1) as u64)
             .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+impl Store for FileStore {
+    fn containment(&self) -> Result<Containment, RecordError> {
+        Record::containment(&self.read()?)
+    }
+
+    fn load(&self) -> Result<Record, RecordError> {
+        let bytes = self.read()?;
         let record = Record::decode(&bytes)?;
         let mut receipt = Vec::new();
         File::open(self.receipt())?
@@ -221,6 +273,7 @@ impl Store for FileStore {
     fn save(&mut self, record: &Record) -> Result<(), RecordError> {
         let previous = self.load()?;
         if record.target != previous.target
+            || record.supervisor_token != previous.supervisor_token
             || record.placement.epoch < previous.placement.epoch
             || record.placement.incarnation < previous.placement.incarnation
             || record.placement.generation < previous.placement.generation

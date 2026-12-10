@@ -2,10 +2,11 @@
 //! The lifecycle and wire layer can be exercised with a portable backend.
 
 use crate::{
-    apple_protocol::{Frame, Reply, Request, VERSION},
+    apple_protocol::{Frame, Reply, Request, LEGACY_VERSION, VERSION},
     Boot, ContinuousInstant, Driver, DriverError, ErrorCode, InstanceHandle, Observation, Prepared,
     Probe, Result, RunRef, StopOutcome, VmSpec, VmState,
 };
+use crate::{authorize_supervisor, OwnerFile, SupervisorToken};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -45,6 +46,21 @@ pub trait Backend: Send + Sync + 'static {
     }
     /// Drop resources once the caller has confirmed a stop or helper exit.
     fn release(&self, _run: &RunRef) {}
+    /// The driver never configured this generation, so its helper holds no
+    /// guest. End a helper this process launched, reaping it within a short
+    /// bound or in the background, and drop the generation's resources. The
+    /// driver's stop proof does not depend on the helper exiting.
+    fn discard(&self, run: &RunRef) {
+        self.release(run);
+    }
+    /// Called under the instance lock before a new generation's launch
+    /// intent is persisted, when an earlier generation exists. A launch
+    /// reuses the instance's shared rendezvous names, so refuse it while a
+    /// helper launched for an earlier generation may still run. A refusal
+    /// changes nothing.
+    fn admit_launch(&self, _directory: &Path) -> Result<()> {
+        Ok(())
+    }
     fn probe(&self) -> Result<Probe>;
     fn now(&self) -> Result<ContinuousInstant>;
     /// Return `DriverError::Failed` only when no helper process for this
@@ -52,14 +68,117 @@ pub trait Backend: Send + Sync + 'static {
     /// could create a guest. The driver records that as proof that the
     /// generation never ran. Any other doubt must be `OutcomeUnknown`.
     fn launch(&self, run: &RunRef, directory: &Path) -> Result<Box<dyn Channel>>;
-    fn recover(&self, run: &RunRef, directory: &Path) -> Result<Recovery>;
+    /// Reattach to a surviving helper. A protected run's attach carries the
+    /// supervisor token, because an accepted attach revokes the current
+    /// controller; ordinary handles pass `None`.
+    fn recover(
+        &self,
+        run: &RunRef,
+        directory: &Path,
+        owner: Option<SupervisorToken>,
+    ) -> Result<Recovery>;
     fn stopped_proof(&self, _run: &RunRef, _directory: &Path) -> Result<bool> {
         Ok(false)
     }
+    /// True when stop evidence in a format this build no longer accepts
+    /// names the run. It is never stop proof; `upgrade_preflight` reports it.
+    fn legacy_stop_proof(&self, _run: &RunRef, _directory: &Path) -> Result<bool> {
+        Ok(false)
+    }
+    /// For the upgrade preflight: true when the backend's stop evidence does
+    /// not establish the run stopped and legacy proof names it. Instead of
+    /// failing, names the evidence that could not be read or parsed.
+    fn legacy_proof_only(
+        &self,
+        run: &RunRef,
+        directory: &Path,
+    ) -> std::result::Result<bool, UnreadableEvidence> {
+        let unreadable = |file| UnreadableEvidence {
+            file,
+            fault: EvidenceFault::Unreadable,
+        };
+        if self
+            .stopped_proof(run, directory)
+            .map_err(|_| unreadable(EvidenceFile::StopProof))?
+        {
+            return Ok(false);
+        }
+        self.legacy_stop_proof(run, directory)
+            .map_err(|_| unreadable(EvidenceFile::LegacyStopProof))
+    }
+}
+
+/// An instance the upgrade preflight reports, with the reason.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeFinding {
+    /// The instance ID, which names its directory under the driver root.
+    pub instance: Uuid,
+    /// The current run, when the run record could be read.
+    pub run: Option<RunRef>,
+    pub state: UpgradeState,
+}
+
+/// Why the upgrade preflight reports an instance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UpgradeState {
+    /// The run's only stop evidence is a proof written by an earlier helper
+    /// build, which this build does not accept because a stale helper could
+    /// have written it. On the same host boot the run stays uncertain, and
+    /// stop, exit acknowledgement and destroy cannot settle it. After a host
+    /// reboot the earlier-boot rule establishes the stop. See the Apple
+    /// helper README section on upgrading.
+    LegacyStopProofOnly,
+    /// Evidence the preflight needs could not be read or parsed, so it
+    /// cannot tell whether the run is stopped. The instance is not safe to
+    /// treat as stopped; repair or restore the named file.
+    UnreadableEvidence(UnreadableEvidence),
+}
+
+/// Evidence the upgrade preflight could not use, and why.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnreadableEvidence {
+    pub file: EvidenceFile,
+    pub fault: EvidenceFault,
+}
+
+/// A piece of instance evidence. Each names a file in the instance
+/// directory, except the instance lock, which could not be taken, and the
+/// host's current boot session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvidenceFile {
+    /// `owner.json`.
+    Owner,
+    /// `instance.lock`.
+    InstanceLock,
+    /// `run.json`.
+    Run,
+    /// `attach.json`.
+    Rendezvous,
+    /// `helper-process.json`.
+    HelperProcess,
+    /// `framework-stopped-<generation>.json`.
+    StopProof,
+    /// `framework-stopped.json`, from an earlier helper build.
+    LegacyStopProof,
+    /// The host's current boot session (`kern.bootsessionuuid`).
+    BootSession,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvidenceFault {
+    /// It exists but could not be opened or read.
+    Unreadable,
+    /// It was read but is not valid.
+    Malformed,
+    /// It is not an owner-only regular file of the service user in an
+    /// owner-only directory.
+    NotPrivate,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supervisor_verifier: Option<[u8; 32]>,
     instance: InstanceHandle,
     spec: VmSpec,
 }
@@ -84,14 +203,29 @@ struct Run {
     state: VmState,
     #[serde(default)]
     framework_stop_confirmed: bool,
-    /// The backend refused the launch before any helper could run.
+    /// No guest exists for this generation: the backend refused the launch
+    /// before any helper could run, or the driver released the helper without
+    /// configuring it.
     #[serde(default)]
     never_launched: bool,
+}
+
+impl Run {
+    fn unconfigured(reference: &RunRef, supervised: bool) -> Self {
+        Self {
+            reference: reference.clone(),
+            supervised,
+            state: VmState::Stopped,
+            framework_stop_confirmed: false,
+            never_launched: true,
+        }
+    }
 }
 
 struct Session {
     channel: Box<dyn Channel>,
     sequence: u64,
+    version: u16,
 }
 
 impl Session {
@@ -99,17 +233,23 @@ impl Session {
         let mut session = Self {
             channel,
             sequence: Uuid::new_v4().as_u64_pair().0 >> 1,
+            version: LEGACY_VERSION,
         };
         match session.call(Request::Hello {
-            versions: vec![VERSION],
+            versions: vec![VERSION, LEGACY_VERSION],
         })? {
-            Reply::Hello { version: VERSION } => Ok(session),
+            Reply::Hello {
+                version: version @ (VERSION | LEGACY_VERSION),
+            } => {
+                session.version = version;
+                Ok(session)
+            }
             _ => Err(unknown()),
         }
     }
 
     fn call(&mut self, message: Request) -> Result<Reply> {
-        self.call_with_bound(message, RPC_BOUND)
+        self.call_with_bound(message, RPC_BOUND, None)
     }
 
     fn start(&mut self, run: &RunRef) -> Result<()> {
@@ -126,7 +266,17 @@ impl Session {
         }
     }
 
-    fn call_with_bound(&mut self, message: Request, bound: Duration) -> Result<Reply> {
+    fn call_with_bound(
+        &mut self,
+        message: Request,
+        bound: Duration,
+        owner: Option<SupervisorToken>,
+    ) -> Result<Reply> {
+        if owner.is_some() && self.version != VERSION {
+            return Err(DriverError::Refused(
+                ErrorCode::ProtectedHelperProtocolUnsupported,
+            ));
+        }
         self.sequence = self.sequence.checked_add(1).ok_or_else(unknown)?;
         let frame = self
             .channel
@@ -134,6 +284,7 @@ impl Session {
                 Frame {
                     id: self.sequence,
                     session: None,
+                    owner,
                     message,
                 },
                 bound,
@@ -152,7 +303,16 @@ impl Session {
 
 type Sessions = Arc<Mutex<HashMap<Uuid, Session>>>;
 
+enum Attached<'a> {
+    Live(&'a mut Session),
+    Reaped,
+    /// The helper speaks only v1 to a protected run, which the driver never
+    /// configures; the run is now durably stopped.
+    NeverConfigured,
+}
+
 pub struct AppleDriver<B> {
+    supervisor: Option<SupervisorToken>,
     root: PathBuf,
     installation: Uuid,
     backend: Arc<B>,
@@ -166,6 +326,7 @@ impl<B> Clone for AppleDriver<B> {
             installation: self.installation,
             backend: self.backend.clone(),
             sessions: self.sessions.clone(),
+            supervisor: self.supervisor,
         }
     }
 }
@@ -175,13 +336,37 @@ fn unknown() -> DriverError {
 }
 
 fn load<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    read_evidence(path).map_err(|_| unknown())
+}
+
+/// Like `load`, but says why a present file could not be used.
+fn read_evidence<T: DeserializeOwned>(
+    path: &Path,
+) -> std::result::Result<Option<T>, EvidenceFault> {
     match File::open(path) {
-        Ok(file) => serde_json::from_reader(file)
-            .map(Some)
-            .map_err(|_| unknown()),
+        Ok(file) => serde_json::from_reader(file).map(Some).map_err(json_fault),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(unknown()),
+        Err(_) => Err(EvidenceFault::Unreadable),
     }
+}
+
+fn json_fault(error: serde_json::Error) -> EvidenceFault {
+    if error.is_io() {
+        EvidenceFault::Unreadable
+    } else {
+        EvidenceFault::Malformed
+    }
+}
+
+fn load_owner(directory: &Path) -> Result<Option<Record>> {
+    read_owner(directory).map_err(|_| unknown())
+}
+
+fn read_owner(directory: &Path) -> std::result::Result<Option<Record>, EvidenceFault> {
+    read_evidence::<OwnerFile<Record>>(&directory.join("owner.json"))?
+        .map(|file| file.into_record(|record| record.supervisor_verifier.is_some()))
+        .transpose()
+        .map_err(|_| EvidenceFault::Malformed)
 }
 
 fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -223,6 +408,7 @@ impl<B: Backend> AppleDriver<B> {
             installation,
             backend: Arc::new(backend),
             sessions: Arc::default(),
+            supervisor: None,
         })
     }
 
@@ -303,15 +489,32 @@ impl<B: Backend> AppleDriver<B> {
     }
 
     fn has_stop_proof(&self, directory: &Path, run: &Run) -> Result<bool> {
-        // Legacy records used Stopped for both confirmed and acknowledged exits.
-        if run.state == VmState::Stopped
-            && (run.framework_stop_confirmed
-                || run.never_launched
-                || self.backend.helper_exit_proves_containment())
-        {
+        if self.recorded_stop(run) {
             return Ok(true);
         }
         self.backend.stopped_proof(&run.reference, directory)
+    }
+
+    /// The run record alone establishes the stop.
+    fn recorded_stop(&self, run: &Run) -> bool {
+        // Legacy records used Stopped for both confirmed and acknowledged exits.
+        run.state == VmState::Stopped
+            && (run.framework_stop_confirmed
+                || run.never_launched
+                || self.backend.helper_exit_proves_containment())
+    }
+
+    /// Every exit between persisting a launch intent and sending
+    /// configuration ends here. No configuration reached the helper, so no
+    /// guest exists for the generation: record that durably, then release the
+    /// helper. Callers drop the session first and never cache it.
+    fn settle_unconfigured(&self, directory: &Path, run: &Run) -> Result<()> {
+        let saved = save(
+            &directory.join("run.json"),
+            &Run::unconfigured(&run.reference, run.supervised),
+        );
+        self.backend.discard(&run.reference);
+        saved
     }
 
     fn directory(&self, id: Uuid) -> PathBuf {
@@ -320,7 +523,7 @@ impl<B: Backend> AppleDriver<B> {
 
     fn owned(&self, instance: &InstanceHandle) -> Result<(PathBuf, Record)> {
         let directory = self.directory(instance.id);
-        let record = load::<Record>(&directory.join("owner.json"))?
+        let record = load_owner(&directory)?
             .filter(|record| {
                 record.instance == *instance && instance.installation == self.installation
             })
@@ -329,7 +532,8 @@ impl<B: Backend> AppleDriver<B> {
     }
 
     fn lock_matching(&self, reference: &RunRef) -> Result<(File, PathBuf, Run)> {
-        let (lock, directory, _) = self.lock_owned(&reference.instance)?;
+        let (lock, directory, owner) = self.lock_owned(&reference.instance)?;
+        authorize_supervisor(owner.supervisor_verifier, self.supervisor)?;
         let run = load::<Run>(&directory.join("run.json"))?
             .filter(|run| run.reference == *reference)
             .ok_or(DriverError::Refused(ErrorCode::StaleRun))?;
@@ -341,7 +545,7 @@ impl<B: Backend> AppleDriver<B> {
         sessions: &'a mut HashMap<Uuid, Session>,
         directory: &Path,
         run: &Run,
-    ) -> Result<Option<&'a mut Session>> {
+    ) -> Result<Attached<'a>> {
         use std::collections::hash_map::Entry;
         if sessions
             .get(&run.reference.generation)
@@ -350,14 +554,26 @@ impl<B: Backend> AppleDriver<B> {
             sessions.remove(&run.reference.generation);
         }
         let entry = match sessions.entry(run.reference.generation) {
-            Entry::Occupied(entry) => return Ok(Some(entry.into_mut())),
+            Entry::Occupied(entry) => return Ok(Attached::Live(entry.into_mut())),
             Entry::Vacant(entry) => entry,
         };
-        match self.backend.recover(&run.reference, directory)? {
-            Recovery::Connected(channel) => Ok(Some(entry.insert(Session::open(channel)?))),
-            Recovery::Reaped => Ok(None),
-            Recovery::Unknown => Err(unknown()),
+        let session = match self
+            .backend
+            .recover(&run.reference, directory, self.supervisor)?
+        {
+            Recovery::Connected(channel) => Session::open(channel)?,
+            Recovery::Reaped => return Ok(Attached::Reaped),
+            Recovery::Unknown => return Err(unknown()),
+        };
+        // A protected run's configuration is only ever sent over v2, so a
+        // helper reached over v1 was never configured. This closes a launch
+        // interrupted between negotiation and recording that refusal.
+        if self.supervisor.is_some() && session.version != VERSION {
+            drop(session);
+            self.settle_unconfigured(directory, run)?;
+            return Ok(Attached::NeverConfigured);
         }
+        Ok(Attached::Live(entry.insert(session)))
     }
 
     fn observe_run(
@@ -374,9 +590,13 @@ impl<B: Backend> AppleDriver<B> {
         if run.state == VmState::ExitedUnverified {
             return self.helper_exit().map(|_| VmState::ExitedUnverified);
         }
-        let Some(session) = self.session(sessions, directory, run)? else {
-            self.backend.release(&run.reference);
-            return self.helper_exit().map(|_| VmState::ExitedUnverified);
+        let session = match self.session(sessions, directory, run)? {
+            Attached::Live(session) => session,
+            Attached::Reaped => {
+                self.backend.release(&run.reference);
+                return self.helper_exit().map(|_| VmState::ExitedUnverified);
+            }
+            Attached::NeverConfigured => return Ok(VmState::Stopped),
         };
         if session.channel.reaped().map_err(|_| unknown())? {
             sessions.remove(&run.reference.generation);
@@ -401,6 +621,11 @@ impl<B: Backend> AppleDriver<B> {
 
     fn start_inner(&self, instance: &InstanceHandle, supervised: bool) -> Result<RunRef> {
         let (_lock, directory, owner) = self.lock_owned(instance)?;
+        authorize_supervisor(owner.supervisor_verifier, self.supervisor)?;
+        // A protected instance runs only through paused start, arm and resume.
+        if owner.supervisor_verifier.is_some() && !supervised {
+            return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
+        }
         let cache = self.instance_sessions(instance.id)?;
         let mut sessions = cache.lock().map_err(|_| unknown())?;
         if let Some(run) = load::<Run>(&directory.join("run.json"))? {
@@ -408,6 +633,8 @@ impl<B: Backend> AppleDriver<B> {
                 VmState::Stopped => {
                     sessions.remove(&run.reference.generation);
                     self.backend.release(&run.reference);
+                    // The stop proof stands; only the relaunch waits.
+                    self.backend.admit_launch(&directory)?;
                 }
                 VmState::ExitedUnverified => {
                     return Err(DriverError::Refused(
@@ -418,9 +645,10 @@ impl<B: Backend> AppleDriver<B> {
                     return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
                 }
                 VmState::Paused if !supervised => {
-                    let session = self
-                        .session(&mut sessions, &directory, &run)?
-                        .ok_or_else(unknown)?;
+                    let Attached::Live(session) = self.session(&mut sessions, &directory, &run)?
+                    else {
+                        return Err(unknown());
+                    };
                     session.start(&run.reference)?;
                     return Ok(run.reference);
                 }
@@ -432,7 +660,7 @@ impl<B: Backend> AppleDriver<B> {
             instance: instance.clone(),
             generation: Uuid::new_v4(),
         };
-        let mut run = Run {
+        let run = Run {
             reference: reference.clone(),
             supervised,
             state: VmState::LaunchUnknown,
@@ -444,22 +672,50 @@ impl<B: Backend> AppleDriver<B> {
             Err(error @ DriverError::Failed(_)) => {
                 // Backend contract: Failed means no helper ran for this
                 // generation, so retry and destroy need no helper identity.
-                run.state = VmState::Stopped;
-                run.never_launched = true;
-                save(&directory.join("run.json"), &run)?;
+                save(
+                    &directory.join("run.json"),
+                    &Run::unconfigured(&reference, supervised),
+                )?;
                 return Err(error);
             }
             result => result?,
         };
-        let mut session = Session::open(channel)?;
+        // Until configuration is sent, every exit releases the helper and
+        // leaves durable proof that the generation never held a guest.
+        let mut session = match Session::open(channel) {
+            Ok(session) => session,
+            Err(_) => {
+                self.settle_unconfigured(&directory, &run)?;
+                return Err(DriverError::Failed(ErrorCode::CannotLaunchWatchdog));
+            }
+        };
+        if self.supervisor.is_some() && session.version != VERSION {
+            drop(session);
+            self.settle_unconfigured(&directory, &run)?;
+            return Err(DriverError::Refused(
+                ErrorCode::ProtectedHelperProtocolUnsupported,
+            ));
+        }
         let configured = session.call_with_bound(
             Request::Configure {
                 run: reference.clone(),
-                spec: owner.spec,
+                spec: Box::new(owner.spec),
                 supervised,
+                supervisor_verifier: owner.supervisor_verifier,
             },
             Duration::from_secs(120),
+            self.supervisor,
         );
+        // A refused or failed configuration created no guest; only an
+        // uncertain one keeps the session for observation and stop.
+        let configured = match configured {
+            Err(error @ (DriverError::Refused(_) | DriverError::Failed(_))) => {
+                drop(session);
+                self.settle_unconfigured(&directory, &run)?;
+                return Err(error);
+            }
+            configured => configured,
+        };
         let result = configured.and_then(|reply| {
             if reply != Reply::Ack {
                 return Err(unknown());
@@ -485,13 +741,21 @@ impl<B: Backend> AppleDriver<B> {
         if run.state == VmState::ExitedUnverified {
             return self.helper_exit();
         }
-        let result = if let Some(session) = self.session(&mut sessions, &directory, &run)? {
+        let attached = self.session(&mut sessions, &directory, &run)?;
+        if matches!(attached, Attached::NeverConfigured) {
+            return Ok(StopOutcome::Stopped);
+        }
+        let result = if let Attached::Live(session) = attached {
             if session.channel.reaped().map_err(|_| unknown())? {
                 self.helper_exit()
             } else {
-                match session.call(Request::Stop {
-                    run: reference.clone(),
-                }) {
+                match session.call_with_bound(
+                    Request::Stop {
+                        run: reference.clone(),
+                    },
+                    RPC_BOUND,
+                    self.supervisor,
+                ) {
                     Ok(Reply::Stopped {
                         generation,
                         outcome: StopOutcome::Stopped,
@@ -530,14 +794,101 @@ impl<B: Backend> AppleDriver<B> {
         save(&directory.join("run.json"), &run)?;
         Ok(result)
     }
+    /// Run once after upgrading the driver, and again after any helper
+    /// launched by an earlier build exits. Reports every instance whose
+    /// current run has no stop evidence this build accepts and whose only
+    /// stop evidence is an earlier helper build's proof. A stop already
+    /// confirmed in the run record, a never-launched record and an earlier
+    /// boot each still count, so such runs are not reported. Every instance
+    /// is scanned: one whose evidence cannot be read or parsed is reported
+    /// as `UpgradeState::UnreadableEvidence`, never as stopped. Only failing
+    /// to list the instances or to take the root namespace lock fails the
+    /// call. Changes nothing.
+    pub fn upgrade_preflight(&self) -> Result<Vec<UpgradeFinding>> {
+        let mut findings = Vec::new();
+        for (id, directory) in self.instance_directories()? {
+            findings.extend(self.preflight_instance(id, &directory)?);
+        }
+        Ok(findings)
+    }
+
+    /// One instance of the preflight. Only a failure to take the namespace
+    /// lock, which every instance needs, is an error.
+    fn preflight_instance(&self, id: Uuid, directory: &Path) -> Result<Option<UpgradeFinding>> {
+        let finding = |run, state| {
+            Ok(Some(UpgradeFinding {
+                instance: id,
+                run,
+                state,
+            }))
+        };
+        let unreadable = |run, file, fault| {
+            finding(
+                run,
+                UpgradeState::UnreadableEvidence(UnreadableEvidence { file, fault }),
+            )
+        };
+        let owner = {
+            let _namespace = self.lock_namespace(std::time::Instant::now() + LOCK_BOUND)?;
+            read_owner(directory)
+        };
+        let owner = match owner {
+            Ok(Some(owner)) if owner.instance.installation == self.installation => owner,
+            Ok(_) => return Ok(None),
+            Err(fault) => return unreadable(None, EvidenceFile::Owner, fault),
+        };
+        let _lock = match self.lock_owned(&owner.instance) {
+            Ok((lock, _, _)) => lock,
+            // Destroyed since it was listed.
+            Err(DriverError::Refused(ErrorCode::InstanceNotOwned)) => return Ok(None),
+            Err(_) => {
+                return unreadable(None, EvidenceFile::InstanceLock, EvidenceFault::Unreadable)
+            }
+        };
+        let run = match read_evidence::<Run>(&directory.join("run.json")) {
+            Ok(Some(run)) => run,
+            Ok(None) => return Ok(None),
+            Err(fault) => return unreadable(None, EvidenceFile::Run, fault),
+        };
+        if self.recorded_stop(&run) {
+            return Ok(None);
+        }
+        match self.backend.legacy_proof_only(&run.reference, directory) {
+            Ok(true) => finding(Some(run.reference), UpgradeState::LegacyStopProofOnly),
+            Ok(false) => Ok(None),
+            Err(evidence) => finding(
+                Some(run.reference),
+                UpgradeState::UnreadableEvidence(evidence),
+            ),
+        }
+    }
+
+    /// Every directory under the root named by an instance ID. Failing to
+    /// read the root fails the listing.
+    fn instance_directories(&self) -> Result<Vec<(Uuid, PathBuf)>> {
+        let mut directories = Vec::new();
+        for entry in fs::read_dir(&self.root).map_err(|_| unknown())? {
+            let path = entry.map_err(|_| unknown())?.path();
+            if let Some(id) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.parse::<Uuid>().ok())
+            {
+                directories.push((id, path));
+            }
+        }
+        directories.sort_by_key(|(id, _)| *id);
+        Ok(directories)
+    }
+
     fn mutate(&self, reference: &RunRef, command: Request) -> Result<()> {
         let (_lock, directory, run) = self.lock_matching(reference)?;
         let cache = self.instance_sessions(reference.instance.id)?;
         let mut sessions = cache.lock().map_err(|_| unknown())?;
-        let session = self
-            .session(&mut sessions, &directory, &run)?
-            .ok_or(DriverError::Refused(ErrorCode::InstanceIsStopped))?;
-        match session.call(command)? {
+        let Attached::Live(session) = self.session(&mut sessions, &directory, &run)? else {
+            return Err(DriverError::Refused(ErrorCode::InstanceIsStopped));
+        };
+        match session.call_with_bound(command, RPC_BOUND, self.supervisor)? {
             Reply::Ack => Ok(()),
             _ => Err(unknown()),
         }
@@ -545,22 +896,19 @@ impl<B: Backend> AppleDriver<B> {
 }
 
 impl<B: Backend> Driver for AppleDriver<B> {
+    fn for_supervisor(&self, owner: &SupervisorToken) -> Box<dyn Driver + '_> {
+        let mut driver = self.clone();
+        driver.supervisor = Some(*owner);
+        Box::new(driver)
+    }
     fn probe(&self) -> Result<Probe> {
         self.backend.probe()
     }
     fn list(&self) -> Result<Vec<Prepared>> {
         let mut owned = Vec::new();
-        for entry in fs::read_dir(&self.root).map_err(|_| unknown())? {
-            let path = entry.map_err(|_| unknown())?.path();
-            if !path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.parse::<Uuid>().is_ok())
-            {
-                continue;
-            }
+        for (_, path) in self.instance_directories()? {
             let _namespace = self.lock_namespace(std::time::Instant::now() + LOCK_BOUND)?;
-            if let Some(record) = load::<Record>(&path.join("owner.json"))? {
+            if let Some(record) = load_owner(&path)? {
                 if record.instance.installation == self.installation {
                     owned.push(record.prepared(&path));
                 }
@@ -573,10 +921,11 @@ impl<B: Backend> Driver for AppleDriver<B> {
         let directory = self.directory(id);
         let existing = {
             let _namespace = self.lock_namespace(std::time::Instant::now() + LOCK_BOUND)?;
-            load::<Record>(&directory.join("owner.json"))?
+            load_owner(&directory)?
         };
         if let Some(record) = existing {
             if record.instance.installation == self.installation && record.spec == *spec {
+                authorize_supervisor(record.supervisor_verifier, self.supervisor)?;
                 sync_directory(&self.root)?;
                 return Ok(record.prepared(&directory));
             }
@@ -605,17 +954,22 @@ impl<B: Backend> Driver for AppleDriver<B> {
         }
         let stage = builder.tempdir_in(&self.root).map_err(|_| unknown())?;
         let record = Record {
+            supervisor_verifier: self.supervisor.as_ref().map(SupervisorToken::verifier),
             instance: InstanceHandle::issue(self.installation, id),
             spec: spec.clone(),
         };
-        save(&stage.path().join("owner.json"), &record)?;
+        save(
+            &stage.path().join("owner.json"),
+            &OwnerFile::new(&record, record.supervisor_verifier.is_some()),
+        )?;
         // A competing preparer cannot replace an already populated directory.
         let namespace = self.lock_namespace(std::time::Instant::now() + LOCK_BOUND)?;
         if fs::rename(stage.path(), &directory).is_err() {
-            let existing = load::<Record>(&directory.join("owner.json"))?;
+            let existing = load_owner(&directory)?;
             drop(namespace);
             if let Some(existing) = existing {
                 if existing.instance.installation == self.installation && existing.spec == *spec {
+                    authorize_supervisor(existing.supervisor_verifier, self.supervisor)?;
                     sync_directory(&self.root)?;
                     return Ok(existing.prepared(&directory));
                 }
@@ -670,20 +1024,45 @@ impl<B: Backend> Driver for AppleDriver<B> {
     }
 
     fn observe(&self, instance: &InstanceHandle) -> Result<Observation> {
-        let (_lock, directory, _) = match self.lock_owned(instance) {
+        let (_lock, directory, owner) = match self.lock_owned(instance) {
             Ok(owned) => owned,
             Err(DriverError::Refused(ErrorCode::InstanceNotOwned)) => {
                 return Ok(Observation::new(VmState::NotOwned, None))
             }
             Err(error) => return Err(error),
         };
-        let cache = self.instance_sessions(instance.id)?;
-        let mut sessions = cache.lock().map_err(|_| unknown())?;
         match load::<Run>(&directory.join("run.json"))? {
-            Some(run) => Ok(Observation::new(
-                self.observe_run(&mut sessions, &directory, &run)?,
-                Some(run.reference.generation),
-            )),
+            Some(run) => {
+                // Reattaching revokes the helper's current controller, so an
+                // ordinary handle reads only durable stop proof of a
+                // protected run and reports anything else as unknown.
+                let state = if owner.supervisor_verifier.is_some()
+                    && authorize_supervisor(owner.supervisor_verifier, self.supervisor).is_err()
+                {
+                    if self.has_stop_proof(&directory, &run)? {
+                        VmState::Stopped
+                    } else {
+                        VmState::Unknown
+                    }
+                } else {
+                    // An unprotected instance's helper accepts no token.
+                    let ordinary;
+                    let driver = if owner.supervisor_verifier.is_none() && self.supervisor.is_some()
+                    {
+                        ordinary = Self {
+                            supervisor: None,
+                            ..self.clone()
+                        };
+                        &ordinary
+                    } else {
+                        self
+                    };
+                    let cache = self.instance_sessions(instance.id)?;
+                    let mut sessions = cache.lock().map_err(|_| unknown())?;
+                    driver.observe_run(&mut sessions, &directory, &run)?
+                };
+                Ok(Observation::new(state, Some(run.reference.generation)))
+            }
             None => Ok(Observation::new(VmState::Stopped, None)),
         }
     }
@@ -701,7 +1080,8 @@ impl<B: Backend> Driver for AppleDriver<B> {
         }
     }
     fn destroy(&self, instance: &InstanceHandle) -> Result<()> {
-        let (lock, directory, _) = self.lock_owned(instance)?;
+        let (lock, directory, owner) = self.lock_owned(instance)?;
+        authorize_supervisor(owner.supervisor_verifier, self.supervisor)?;
         let cache = self.instance_sessions(instance.id)?;
         let mut sessions = cache.lock().map_err(|_| unknown())?;
         if let Some(run) = load::<Run>(&directory.join("run.json"))? {
@@ -746,6 +1126,13 @@ pub use native::NativeBackend;
 mod tests {
     use super::*;
 
+    #[test]
+    fn apple_owner_record_roundtrips_with_legacy_compatibility() {
+        crate::testing::assert_owner_golden::<Record>("apple", |record| {
+            record.supervisor_verifier.is_some()
+        });
+    }
+
     struct NoHelper;
 
     impl Backend for NoHelper {
@@ -758,7 +1145,7 @@ mod tests {
         fn launch(&self, _: &RunRef, _: &Path) -> Result<Box<dyn Channel>> {
             unreachable!()
         }
-        fn recover(&self, _: &RunRef, _: &Path) -> Result<Recovery> {
+        fn recover(&self, _: &RunRef, _: &Path, _: Option<SupervisorToken>) -> Result<Recovery> {
             unreachable!()
         }
     }
