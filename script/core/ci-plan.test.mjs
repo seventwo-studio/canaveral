@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { changedCoverageJobs, changedLockPackages, changedMembers, packageKey, workflowJobs } from './ci-inputs.mjs';
 import { jobCommands } from './check-coverage.mjs';
-import { classify, commandScopeIssues, diffPaths, lexShell, lockAreas, planJobs, processCalls, rustAreas } from './ci-plan.mjs';
+import { classify, commandScopeIssues, declaredInputJobs, diffPaths, lexShell, lockAreas, planJobs, processCalls, rustAreas } from './ci-plan.mjs';
 
 const cwd = '/repo';
 const packageAt = (name, source = null) => ({ id: name, name, version: '1', source, manifest_path: `/repo/crates/${name}/Cargo.toml` });
@@ -62,6 +62,18 @@ for (const [label, paths, enabled, full, inputs] of [
   assert.equal(result.full, full);
   const selected = Object.keys(result.areas).filter(area => result.areas[area]);
   assert.deepEqual(selected.sort(), (full ? Object.keys(result.areas) : enabled).sort());
+});
+
+test('served dashboard assets select the controller shard and enter its fingerprint inputs', () => {
+  const validate = { jobs: { 'typescript-parallel-1': {}, 'typescript-parallel-2': {} } };
+  const core = { jobs: {} };
+  const path = 'canaveral/web/index.html';
+  const scope = classify([path], cargo);
+  const plan = planJobs(scope, validate, core);
+  assert.equal(scope.full, false);
+  assert.equal(plan.validate['typescript-parallel-1'], true);
+  assert.equal(plan.validate['typescript-parallel-2'], false);
+  assert.ok(declaredInputJobs(validate, core, cargo, new Map())(path).includes('typescript-parallel-1'));
 });
 
 test('checker helpers and tests select inventory jobs and no product-only jobs', () => {

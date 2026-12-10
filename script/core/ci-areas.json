@@ -188,6 +188,7 @@
     "typescript-parallel-1": [
       "typescript",
       "sdk",
+      "dashboard",
       "swift",
       "worker-smoke"
     ],
@@ -510,9 +511,11 @@
     },
     "script/package_checks.test.mjs": {
       "areas": [
-        "typescript"
+        "typescript",
+        "sdk",
+        "dashboard"
       ],
-      "reason": "Its run() helper starts Node on the coordination/dist build and on files of the staged npm package, npm pack with --ignore-scripts and tar. None starts Cargo."
+      "reason": "Its run() helper starts Node on the coordination/dist build, the lease lifecycle example and files of the staged npm package. It also packs the bundled web assets with npm pack --ignore-scripts and reads the archive with tar. None starts Cargo."
     },
     "script/check_dashboard_audit.mjs": {
       "areas": [
