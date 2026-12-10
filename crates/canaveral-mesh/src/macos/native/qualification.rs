@@ -1360,7 +1360,9 @@ fn adapter_socket(adapter: &MacosAdapter) -> UdpSocket {
 /// UDP socket sends, so "the peer saw nothing" cannot hide a send. The window
 /// is tied to the driver: it ends once the driver has read three of the test
 /// datagrams and then finished another full pass. A failed driver reads
-/// nothing, so then the window is the fixed one.
+/// nothing, and while pf holds no utun pass for the adapter (no grant, or a
+/// lapsed one the watcher withdrew) pf drops the datagrams before they
+/// reach the utun, so then the window is the fixed one.
 fn silent(
     a: &MacosAdapter,
     socket: &UdpSocket,
@@ -1370,14 +1372,21 @@ fn silent(
     label: &str,
 ) {
     let capture = Capture::start(Capture::port(socket), &mut control_from(socket));
-    let seen = if a.shared.failed.load(Ordering::SeqCst) {
+    let filtered = || !a.packet_filter().utun_pass;
+    let seen = if a.shared.failed.load(Ordering::SeqCst) || filtered() {
+        println!("STEP {label}: fixed window (failed driver or no utun pass)");
         watch_egress(app, peer, far, false).ok()
     } else {
         let payload = next_payload();
         let observed = a.shared.test.observed.load(Ordering::SeqCst);
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut last_send = None;
+        let mut withdrawn = false;
         while a.shared.test.observed.load(Ordering::SeqCst) < observed + 3 {
+            if filtered() {
+                withdrawn = true;
+                break;
+            }
             // A timeout is not evidence of egress: it fails the fixture.
             assert!(
                 Instant::now() < deadline,
@@ -1389,8 +1398,13 @@ fn silent(
             }
             thread::sleep(Duration::from_millis(1));
         }
-        driver_pass(&a.shared);
-        plaintext_seen(peer, &payload)
+        if withdrawn {
+            println!("STEP {label}: the utun pass was withdrawn; fixed window for the rest");
+            plaintext_seen(peer, &payload).or_else(|| watch_egress(app, peer, far, false).ok())
+        } else {
+            driver_pass(&a.shared);
+            plaintext_seen(peer, &payload)
+        }
     };
     require_silence(capture, &mut control_from(socket), label, seen);
 }

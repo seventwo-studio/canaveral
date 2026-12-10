@@ -907,7 +907,11 @@ backed by a `tcpdump` capture on `lo0` of everything the watched UDP socket
 sends. Control datagrams sent from that same socket open and close the window,
 and the capture must record both, so its filter is shown to match the socket's
 sends at each end. In-process windows end on an observed event: the driver
-has read three of the test datagrams and finished another full pass. When the
+has read three of the test datagrams and finished another full pass. While pf
+holds no utun pass for the adapter (before a grant, or once the watcher has
+withdrawn a lapsed one), pf drops the datagrams before the utun and the
+driver never reads them, so those windows, like a failed driver's, are fixed
+in length. When the
 runner permits it, the same fixture provisions an IPv6 reject route and utun
 address and checks both directions over IPv6. It skips IPv6 only when the
 runner refuses it with `EPERM`, `EACCES` or `EOPNOTSUPP`, and prints
