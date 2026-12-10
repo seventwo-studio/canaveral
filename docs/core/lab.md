@@ -247,11 +247,12 @@ binary to serve the production bundle through the same guest API listener.
 
 ## Rehearse Apple virtualisation
 
-**Requires a compatible ref that main does not yet provide.** The rehearsal
-builds against the `SupervisorToken` type in `canaveral-vm`, and the macOS
-examples also against its `MacOs*` restore and installation types. Neither
-is on main. The command checks REF for them before building, signing or
-writing evidence.
+The rehearsal builds against the `SupervisorToken` type in `canaveral-vm`,
+which main has had since #195; building it against main is unverified. The
+**macOS examples require a compatible ref that main does not yet provide**:
+they also build against the `MacOs*` restore and installation types, which
+are not on main. The command checks REF for these types before building,
+signing or writing evidence.
 
 Run `script/lab/apple /path/to/worktree REF /path/to/private-evidence [MODE]`
 as a non-root user in an operator-approved macOS login session. Supply

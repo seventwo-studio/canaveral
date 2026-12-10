@@ -130,7 +130,8 @@ if ! $fetch_restore; then
   source_tree=$(cd "$1" && pwd -P)
   ref=$(git -C "$source_tree" rev-parse --verify --end-of-options "$2^{commit}")
   # Check that the ref has the driver types these examples build against
-  # before anything is built, signed or written. Main does not yet have them.
+  # before anything is built, signed or written. Main does not yet have the
+  # macOS types.
   required=(SupervisorToken)
   if [[ ${modes[0]} == macos ]]; then required+=(MacOsInstallation MacOsRestoreImage MacOsRestoreStaging); fi
   missing=()
@@ -141,7 +142,7 @@ if ! $fetch_restore; then
       missing+=("$type in crates/canaveral-vm/src")
   done
   (( ${#missing[@]} == 0 )) ||
-    fail "REF $2 lacks: ${missing[*]}. These examples need a compatible ref; main does not yet provide it."
+    fail "REF $2 lacks: ${missing[*]}. These examples need a compatible ref; main does not yet provide the macOS types."
 fi
 [[ -d $evidence_arg && ! -L $evidence_arg ]] || fail 'create a private evidence directory outside the repository'
 evidence=$(cd "$evidence_arg" && pwd -P)

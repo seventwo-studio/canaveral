@@ -999,7 +999,7 @@ test('Apple rehearsal refuses a ref without the VM driver types before building'
   const main = commitFixture(lab, { 'crates/canaveral-vm/Cargo.toml': '', 'crates/canaveral-vm/src/lib.rs': 'pub struct VmSpec;\n' });
   const linux = rehearse(main.worktree, main.ref);
   assert.equal(linux.status, 1);
-  assert.match(linux.stderr, /lacks: SupervisorToken in crates\/canaveral-vm\/src\. These examples need a compatible ref; main does not yet provide it/);
+  assert.match(linux.stderr, /lacks: SupervisorToken in crates\/canaveral-vm\/src\. These examples need a compatible ref/);
   const macos = rehearse(main.worktree, main.ref, ['macos', join(lab.root, 'restore.ipsw'), 'a'.repeat(64)]);
   assert.match(macos.stderr, /SupervisorToken.*MacOsInstallation.*MacOsRestoreImage.*MacOsRestoreStaging/);
   const bare = commitFixture(lab, {});
