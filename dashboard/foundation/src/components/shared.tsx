@@ -40,6 +40,7 @@ export function problem(error: unknown): string {
     }
   }
   if (error instanceof InputError) return error.message;
+  if (error instanceof UncertainMutationError) return "The response was lost, so the change may already have been applied. Reload to check before trying again.";
   return "Could not reach Canaveral. Check the connection and try again.";
 }
 

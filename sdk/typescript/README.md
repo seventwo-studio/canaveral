@@ -31,24 +31,48 @@ In a browser use `delivery: "cookie"`.
 Each operation has a method named after its OpenAPI operation ID. Pass nested
 path fields by name and JSON input under `body`. HTTP methods return
 `{ data, version }`. A 204 has undefined data. When editing or deleting,
-pass the numeric resource `version` (use the response's parsed ETag for
-organisations). `ApiError` exposes the status, stable code and Retry-After.
+pass the numeric resource `version`. An organisation has no `version` field:
+use the list item's `version` or the parsed ETag of an organisation response.
+`ApiError` exposes the status, stable code and Retry-After.
 
 Generated resource and operation IDs stay fixed across automatic retries.
-On `UncertainMutationError`, check `error.canRetry` and call
-`await error.retry(signal)` with the original authenticated account. The
-error keeps the full prepared request, including generated IDs, preconditions
-and serialized input, in a private closure. The SDK protects the 24-hour
-receipt window and delays retries with capped exponential backoff and jitter.
-On 5xx it also honours `Retry-After` (seconds or an HTTP date). The original
-API problem is available as `error.apiError` when supplied. A 408
-`request_timeout` replays the same prepared mutation. Reads retry a timeout
-once without adding an operation ID.
 
-Sign-in, setup redemption and sign-out have different recovery rules. A new
-sign-in requires fresh IDs. For setup of a new account, derive the login ID
-with `setupAccountId` and try signing in. Check memberships after uncertain
-invitation acceptance and check `getMe` after uncertain sign-out.
+### Uncertain mutations
+
+A mutation whose outcome is unknown always rejects with
+`UncertainMutationError`. The daemon may already have committed it. The error
+carries the `operationId`, a `reason`, the original API problem as `apiError`
+when one arrived (its `status` is also on the error) and the underlying failure
+as `cause`. Definite refusals, such as 4xx problems other than 408, stay
+`ApiError`.
+
+| Cause | `reason` | `apiError` | Automatic retry |
+| --- | --- | --- | --- |
+| 408 response, with or without a problem | `timeout` | the 408 problem, when present | replayable operations |
+| 5xx response, from the daemon or a proxy | `server` | the problem, when present | replayable operations, honouring `Retry-After` |
+| Network failure after sending, a non-problem error response or a cut or unreadable response body | `transport` | none | replayable operations |
+| The caller's signal aborts after the request was sent, including during a retry delay | `aborted` | none | never |
+
+An abort before the first request is sent rejects with the signal's reason,
+because nothing reached the daemon. Reads never report an uncertain outcome:
+they retry a 408 `request_timeout` once without an operation ID, then reject
+with `ApiError` or `TransportError`, and an abort rejects with the signal's
+reason.
+
+Check `error.canRetry` and call `await error.retry(signal)` with the original
+authenticated account. The replay sends the full prepared request again,
+including the operation ID, generated IDs, preconditions and serialized
+input, which the error keeps in a private closure. The SDK protects the
+24-hour receipt window and delays retries with capped exponential backoff and
+jitter. `mutationRetries` (default one) sets how many automatic retries a
+replayable mutation gets before the error reaches the caller.
+
+Sign-in, setup redemption and sign-out return or revoke a credential, so the
+daemon keeps no replayable receipt: they are never retried and `canRetry` is
+false. Re-read state to learn what happened. A new sign-in requires fresh IDs.
+For setup of a new account, derive the login ID with `setupAccountId` and try
+signing in. Check memberships after uncertain invitation acceptance and check
+`getMe` after uncertain sign-out.
 
 ## First-owner invitations
 

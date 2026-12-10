@@ -91,7 +91,9 @@ it("redeems setup with a password, signs in with an account ID, and signs out", 
   validated.assertValid();
 });
 
-it("recovers a lost setup response and checks authentication after a lost sign-out", async () => {
+it.each(["drop", "timeout"] as const)("recovers a lost setup response and checks authentication after a lost sign-out (%s)", async loss => {
+  // Each mutation commits, then the reply is lost in transit or replaced by a 408.
+  const lost = (reply: FakeReply): FakeReply => loss === "drop" ? { ...reply, drop: true } : issue(408, "request_timeout");
   const token = generateCredential("setup");
   let signedIn = false;
   let tries = 0;
@@ -100,18 +102,19 @@ it("recovers a lost setup response and checks authentication after a lost sign-o
   const { user, button, validated } = workspace(call => {
     if (call.operation === "getMe") return signedIn
       ? ok({ account: recovered, memberships: [] }) : issue(401, "unauthenticated");
-    if (call.operation === "redeemSetup") return { ...created(recovered), drop: true };
+    if (call.operation === "redeemSetup") return lost(created(recovered));
     if (call.operation === "signIn") {
       tries++;
       signedIn = tries > 1;
-      return {
+      const reply = {
         ...created({ session: { ...session, accountId: recoveredId, expiresAt: Math.floor(Date.now() / 1000) + 360 }, delivery: "cookie" }),
-        headers: { "Cache-Control": "no-store" }, drop: !signedIn,
+        headers: { "Cache-Control": "no-store" },
       };
+      return signedIn ? reply : lost(reply);
     }
     if (call.operation === "signOut") {
       signedIn = false;
-      return { ...noContent, drop: true };
+      return lost(noContent);
     }
     return baseline(call);
   });
@@ -128,13 +131,17 @@ it("recovers a lost setup response and checks authentication after a lost sign-o
   await user.click(button("Sign in"));
   await user.click(await screen.findByRole("button", { name: "Sign out" }));
   expect(await screen.findByRole("heading", { name: "Sign in" })).toBeTruthy();
+  // The dashboard re-reads the session before claiming sign-out.
+  const signOut = validated.calls.findIndex(call => call.operation === "signOut");
+  expect(validated.calls.slice(signOut + 1).some(call => call.operation === "getMe")).toBe(true);
+  expect(validated.calls.filter(call => call.operation === "signOut")).toHaveLength(1);
   const attempts = validated.calls.filter(call => call.operation === "signIn");
   expect(attempts).toHaveLength(2);
   expect(attempts[0]!.headers.get("Operation-Id")).not.toBe(attempts[1]!.headers.get("Operation-Id"));
   validated.assertValid();
 });
 
-it.each([false, true])("shows a joined organisation after sign-in invitation acceptance (lost response: %s)", async drop => {
+it.each(["none", "drop", "timeout"] as const)("shows a joined organisation after sign-in invitation acceptance (lost response: %s)", async loss => {
   const otherOrg = { ...organisation, id: id(22), name: "Voyager" };
   const membership = { ...orgMember, organisationId: otherOrg.id, id: id(23), role: "member" };
   let joined = false;
@@ -142,7 +149,8 @@ it.each([false, true])("shows a joined organisation after sign-in invitation acc
     if (call.operation === "redeemSetup") {
       expect(Object.keys(call.body as object)).toEqual(["token"]);
       joined = true;
-      return { ...created(account), drop };
+      if (loss === "timeout") return issue(408, "request_timeout");
+      return { ...created(account), drop: loss === "drop" };
     }
     if (call.operation === "getMe" && joined) return ok({ ...me, memberships: [...me.memberships, membership] });
     if (call.operation === "getOrganisation" && call.params.organisationId === otherOrg.id) return ok(otherOrg);
@@ -152,7 +160,7 @@ it.each([false, true])("shows a joined organisation after sign-in invitation acc
   await user.click(await screen.findByRole("button", { name: "Accept invitation" }));
   await user.type(screen.getByLabelText("Invitation credential"), generateCredential("setup"));
   await user.click(dialogButton("Accept invitation"));
-  if (drop) {
+  if (loss !== "none") {
     expect(await screen.findByText(/Check your memberships before submitting the invitation again/)).toBeTruthy();
     await user.click(dialogButton("Cancel"));
   }

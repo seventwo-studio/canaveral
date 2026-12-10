@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { CanaveralClient, generateCredential, UncertainMutationError } from "../src/index.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError, CanaveralClient, generateCredential, UncertainMutationError } from "../src/index.js";
 import { validatedFetch } from "./contract.js";
 import { issue, project, scope } from "./fixtures.js";
 
@@ -123,7 +123,7 @@ it("retries a timed-out read once and preserves the 408 problem if it fails agai
   fake.assertValid();
 });
 
-it("does not automatically retry timed-out authentication operations", async () => {
+it("reports timed-out authentication operations as uncertain without automatic or manual replay", async () => {
   const fake = validatedFetch(() => issue(408, "request_timeout"));
   const client = new CanaveralClient({ baseUrl, fetch: fake.fetch });
   for (const response of [
@@ -131,9 +131,132 @@ it("does not automatically retry timed-out authentication operations", async () 
     client.redeemSetup({ body: { token: generateCredential("setup") } }),
     client.signOut(),
   ]) {
-    await expect(response).rejects.toMatchObject({ status: 408, code: "request_timeout" });
+    const error = await response.catch((failure: unknown) => failure);
+    expect(error).toBeInstanceOf(UncertainMutationError);
+    expect(error).toMatchObject({ reason: "timeout", status: 408, canRetry: false, apiError: { code: "request_timeout" } });
+    expect((error as UncertainMutationError).apiError).toBeInstanceOf(ApiError);
   }
   await vi.advanceTimersByTimeAsync(30_000);
   expect(fake.calls).toHaveLength(3);
   fake.assertValid();
+});
+
+/** A fetch that records each request and answers with the handler's Response, honoring the abort signal. */
+function rawFetch(handler: (attempt: number, signal: AbortSignal | undefined) => Promise<Response>) {
+  const calls: { url: string; method: string; headers: Headers; body: unknown }[] = [];
+  const fetcher: typeof fetch = async (input, init) => {
+    calls.push({ url: String(input), method: init!.method!, headers: new Headers(init!.headers), body: init!.body });
+    init?.signal?.throwIfAborted();
+    const signal = init?.signal ?? undefined;
+    return await new Promise<Response>((resolve, reject) => {
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      handler(calls.length, signal).then(resolve, reject);
+    });
+  };
+  return { calls, fetch: fetcher };
+}
+const never = () => new Promise<Response>(() => {});
+const problemResponse = (status: number, code: string) => new Response(JSON.stringify({
+  status, code, type: `urn:canaveral:problem:${code}`, title: "Test response",
+}), { status, headers: { "Content-Type": "application/problem+json" } });
+const cutBody = () => new Response(new ReadableStream({
+  start(controller) {
+    controller.enqueue(new TextEncoder().encode('{"id":'));
+    controller.error(new TypeError("Connection reset"));
+  },
+}), { status: 201, headers: { "Content-Type": "application/json" } });
+
+describe("every unknown mutation outcome is one UncertainMutationError", () => {
+  const causes: [string, (signal: AbortSignal | undefined) => Promise<Response>, string, number | undefined][] = [
+    ["a 408 request_timeout problem", async () => problemResponse(408, "request_timeout"), "timeout", 408],
+    ["a 408 without a problem body", async () => new Response("timeout", { status: 408 }), "timeout", undefined],
+    ["a 5xx problem", async () => problemResponse(503, "unavailable"), "server", 503],
+    ["a proxy 502 without a problem body", async () => new Response("<html>Bad gateway</html>", {
+      status: 502, headers: { "Content-Type": "text/html" },
+    }), "server", undefined],
+    ["a network error after sending", async () => { throw new TypeError("Connection lost"); }, "transport", undefined],
+    ["a success response whose body stream is cut", async () => cutBody(), "transport", undefined],
+  ];
+  for (const [label, reply, reason, status] of causes) {
+    it(`after ${label}, with the same prepared replay`, async () => {
+      const fake = rawFetch((attempt, signal) => attempt === 1 ? reply(signal) : Promise.resolve(new Response(JSON.stringify(project), {
+        status: 201, headers: { "Content-Type": "application/json" },
+      })));
+      const client = new CanaveralClient({ baseUrl, fetch: fake.fetch, mutationRetries: 0 });
+      const error = await createProject(client).catch((failure: unknown) => failure);
+      expect(error).toBeInstanceOf(UncertainMutationError);
+      const uncertain = error as UncertainMutationError;
+      expect(uncertain).toMatchObject({ reason, canRetry: true, operationId: fake.calls[0]!.headers.get("Operation-Id") });
+      expect(uncertain.status).toBe(status);
+      expect(uncertain.apiError?.status).toBe(status);
+      const replay = uncertain.retry();
+      await vi.advanceTimersByTimeAsync(30_000);
+      await expect(replay).resolves.toMatchObject({ data: project });
+      expect(fake.calls[1]).toEqual(fake.calls[0]);
+    });
+  }
+
+  it("after the caller aborts a dispatched request, keeping its operation ID for replay", async () => {
+    const fake = rawFetch(attempt => attempt === 1 ? never() : Promise.resolve(new Response(JSON.stringify(project), {
+      status: 201, headers: { "Content-Type": "application/json" },
+    })));
+    const client = new CanaveralClient({ baseUrl, fetch: fake.fetch });
+    const controller = new AbortController();
+    const request = client.createProject({ organisationId: scope.organisationId, body: { name: project.name }, signal: controller.signal })
+      .catch((failure: unknown) => failure);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fake.calls).toHaveLength(1);
+    controller.abort();
+    const error = await request as UncertainMutationError;
+    expect(error).toBeInstanceOf(UncertainMutationError);
+    expect(error).toMatchObject({ reason: "aborted", canRetry: true, operationId: fake.calls[0]!.headers.get("Operation-Id") });
+    expect((error.cause as Error).name).toBe("AbortError");
+    await expect(error.retry()).resolves.toMatchObject({ data: project });
+    expect(fake.calls[1]).toEqual(fake.calls[0]);
+  });
+
+  it("after the caller aborts during an automatic retry delay", async () => {
+    const fake = rawFetch(async () => problemResponse(503, "unavailable"));
+    const client = new CanaveralClient({ baseUrl, fetch: fake.fetch, mutationRetries: 3 });
+    const controller = new AbortController();
+    const request = client.createProject({ organisationId: scope.organisationId, body: { name: project.name }, signal: controller.signal })
+      .catch((failure: unknown) => failure);
+    await vi.advanceTimersByTimeAsync(100);
+    controller.abort();
+    expect(await request).toMatchObject({ name: "UncertainMutationError", reason: "aborted", canRetry: true });
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it("after an aborted sign-out, without a replay", async () => {
+    const fake = rawFetch(never);
+    const client = new CanaveralClient({ baseUrl, fetch: fake.fetch });
+    const controller = new AbortController();
+    const request = client.signOut({ signal: controller.signal }).catch((failure: unknown) => failure);
+    await vi.advanceTimersByTimeAsync(0);
+    controller.abort();
+    expect(await request).toMatchObject({ name: "UncertainMutationError", reason: "aborted", canRetry: false });
+  });
+
+  it("but not when the abort happens before dispatch, or for reads", async () => {
+    const fake = rawFetch(never);
+    const client = new CanaveralClient({ baseUrl, fetch: fake.fetch });
+    const before = AbortSignal.abort();
+    const mutation = await client.createProject({ organisationId: scope.organisationId, body: { name: project.name }, signal: before })
+      .catch((failure: unknown) => failure);
+    expect(mutation).toBe(before.reason);
+    expect(fake.calls).toHaveLength(0);
+    const controller = new AbortController();
+    const read = client.getProject({ ...scope, signal: controller.signal }).catch((failure: unknown) => failure);
+    await vi.advanceTimersByTimeAsync(0);
+    controller.abort();
+    expect(await read).toBe(controller.signal.reason);
+  });
+
+  it("but not for a definite API refusal", async () => {
+    const fake = rawFetch(async () => problemResponse(409, "operation_conflict"));
+    const client = new CanaveralClient({ baseUrl, fetch: fake.fetch });
+    const error = await createProject(client).catch((failure: unknown) => failure);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ status: 409, code: "operation_conflict" });
+  });
 });
