@@ -393,9 +393,15 @@ impl LinuxAdapter {
     }
 
     fn create_wireguard(&mut self) -> io::Result<u32> {
+        // The nonce is the positive ownership evidence for an interrupted
+        // creation: it is durable in the intent before the link exists and
+        // the kernel registers the link with it already set.
+        let nonce = context(creation_nonce(), "draw WireGuard creation nonce")?;
         let intent = intent_path(&self.config);
         let mut file = tempfile::NamedTempFile::new_in(&self.config.runtime)?;
-        file.write_all(intent_contents(&self.config, &self.clock).as_bytes())?;
+        file.write_all(
+            wire::creation_intent(self.clock.boot_id(), &self.config.wireguard, nonce).as_bytes(),
+        )?;
         file.as_file().sync_all()?;
         file.persist(&intent).map_err(|error| error.error)?;
         File::open(&self.config.runtime)?.sync_all()?;
@@ -403,7 +409,7 @@ impl LinuxAdapter {
         let replies = match route.request(
             wire::NEW_LINK,
             wire::CREATE_EXCLUSIVE | wire::ECHO,
-            &wire::create_link(&self.config.wireguard),
+            &wire::create_link(&self.config.wireguard, nonce),
         ) {
             Err(error) if netlink::code(&error) == Some(libc::EEXIST) => {
                 remove_intent(&self.config)?;
@@ -416,6 +422,7 @@ impl LinuxAdapter {
             || created.kind != "wireguard"
             || created.index == 0
             || !created.owner.is_empty()
+            || created.group != Some(nonce)
             || created.up
         {
             return Err(invalid(
@@ -423,6 +430,11 @@ impl LinuxAdapter {
             ));
         }
         let index = created.index;
+        #[cfg(all(test, feature = "linux-wire-tests"))]
+        if std::env::var_os("MESH_FIXTURE_ABORT_AFTER_CREATE").is_some() {
+            // Interrupt the adapter's own creation before it marks the link.
+            std::process::abort();
+        }
         let result = (|| {
             mark_wireguard(&self.config.wireguard, &self.owner, index)?;
             protect_overlay(&mut self.gate, index)?;
@@ -641,13 +653,11 @@ impl Adapter for LinuxAdapter {
                 0,
                 &wire::set_link_mtu(index, crate::MESH_MTU.into()),
             )?;
-            // The request carries the private key; clear our copy after sending.
-            let device = zeroize::Zeroizing::new(wire::set_device(
+            self.wg(&wire::set_device(
                 index,
                 config.private_key.expose(),
                 config.listen.port(),
-            ));
-            self.wg(&device)?;
+            ))?;
             self.reconcile_addresses(index, &config.overlay_addresses)?;
             set_link_state(index, true)?;
             let frames =
@@ -983,8 +993,25 @@ fn intent_path(config: &LinuxConfig) -> PathBuf {
         .join(format!("{}.create", config.owner_directory()))
 }
 
-fn intent_contents(config: &LinuxConfig, clock: &LinuxClock) -> String {
-    format!("{}\n{}\n", clock.boot_id(), config.wireguard)
+fn creation_nonce() -> io::Result<u32> {
+    loop {
+        let mut bytes = [0u8; 4];
+        // SAFETY: bytes is writable for its full length.
+        let read = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
+        if read < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        // Zero is the kernel's default group, which any other link has.
+        // A positive i32 reads back the same in iproute2's signed output.
+        let nonce = u32::from_ne_bytes(bytes) & wire::MAX_CREATION_NONCE;
+        if read as usize == bytes.len() && nonce != 0 {
+            return Ok(nonce);
+        }
+    }
 }
 
 fn remove_intent(config: &LinuxConfig) -> io::Result<()> {
@@ -1016,19 +1043,28 @@ fn recover_wireguard(
         netlink::link(&config.wireguard),
         format_args!("look up WireGuard interface {}", config.wireguard),
     )?;
-    let intent = match fs::read_to_string(intent_path(config)) {
-        Ok(intent) => intent == intent_contents(config, clock),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+    let nonce = match fs::read_to_string(intent_path(config)) {
+        Ok(intent) => wire::intent_nonce(&intent, clock.boot_id(), &config.wireguard),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
     if let Some(link) = link {
-        if intent && link.owner.is_empty() && link.kind == "wireguard" && !link.up {
+        // Adopt only the link this adapter created: it carries the nonce of
+        // the matching intent. Any other unmarked link, even an inert one
+        // with the configured name, is refused below and left untouched,
+        // and the intent stays until the name is free or owned again.
+        if nonce.is_some()
+            && link.group == nonce
+            && link.owner.is_empty()
+            && link.kind == "wireguard"
+            && !link.up
+        {
             let frames =
                 netlink::generic()?.request(family, wire::DUMP, &wire::get_peers(link.index))?;
             if wire::inert_unmarked(
                 &link,
                 &config.wireguard,
-                intent,
+                nonce,
                 &wire::device(link.index, &frames)?,
             ) && wire::peers(link.index, frames.iter())?.is_empty()
             {

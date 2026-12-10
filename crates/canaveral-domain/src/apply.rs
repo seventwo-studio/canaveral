@@ -14,6 +14,11 @@ use mutation::{mutation_access, prepare, Plan};
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum RecordKey {
+    CapacityLedger(Uuid),
+    AssignmentNode(Uuid),
+    NodeDefaults,
+    JoinVerifier(Verifier),
+    JoinBinding(Uuid),
     Subject(Subject),
     OrganisationGrant(Uuid, Uuid),
     ProjectGrant(ProjectScope, Uuid),
@@ -38,6 +43,9 @@ pub enum RecordKey {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ReceiptPrincipal {
+    Internal,
+    Node(NodeActor),
+    Join(Verifier),
     Account(Uuid),
     Session(Verifier),
     Setup(Verifier),
@@ -64,6 +72,9 @@ pub struct SetupRecord {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Record {
+    CapacityLedger(CapacityLedger),
+    AssignmentNode(Uuid),
+    JoinBinding(Node),
     Resource(Resource),
     Tombstone,
     Pruned,
@@ -146,6 +157,7 @@ pub fn validate_setup_note(note: &str) -> Result<(), ErrorCode> {
     if mutation::name(note).is_err()
         || [
             CredentialKind::Setup,
+            CredentialKind::Join,
             CredentialKind::Session,
             CredentialKind::ProjectKey,
         ]
@@ -168,6 +180,8 @@ fn read_result<T>(result: Decision<T>) -> ReadResult<T> {
 #[derive(Clone, Copy)]
 enum Identity {
     Anonymous,
+    Node(NodeActor),
+    Join(Verifier),
     Revoked,
     Internal,
     Setup { verifier: Verifier, usable: bool },
@@ -191,7 +205,7 @@ fn obj(collection: Collection, id: Uuid) -> Object {
 impl Collection {
     pub fn organisation(self) -> Option<Uuid> {
         match self {
-            Self::Nodes | Self::Organisations => None,
+            Self::Nodes | Self::Organisations | Self::JoinTokens => None,
             Self::OrganisationMembers { organisation_id }
             | Self::Projects { organisation_id }
             | Self::SetupCredentials { organisation_id } => Some(organisation_id),
@@ -221,6 +235,7 @@ impl Collection {
     fn read_action(self) -> Action {
         match self {
             Self::Nodes => GET_NODE,
+            Self::JoinTokens => LIST_JOIN_TOKENS,
             Self::Organisations => GET_ORGANISATION,
             Self::OrganisationMembers { .. } => GET_ORGANISATION_MEMBER,
             Self::Projects { .. } => GET_PROJECT,
@@ -234,6 +249,7 @@ impl Collection {
     fn list_action(self) -> Action {
         match self {
             Self::Nodes => LIST_NODES,
+            Self::JoinTokens => LIST_JOIN_TOKENS,
             Self::Organisations => LIST_ORGANISATIONS,
             Self::OrganisationMembers { .. } => LIST_ORGANISATION_MEMBERS,
             Self::Projects { .. } => LIST_PROJECTS,
@@ -333,6 +349,8 @@ fn setup_usable(
 fn identify(reader: &impl Reader, actor: Actor, at: Timestamp) -> StorageResult<Identity> {
     Ok(match actor {
         Actor::Anonymous => Identity::Anonymous,
+        Actor::Node(node) => Identity::Node(node),
+        Actor::Join(verifier) => Identity::Join(verifier),
         Actor::Internal => Identity::Internal,
         Actor::Setup(verifier) => {
             let usable = match reader.get(&RecordKey::Setup(verifier))? {
@@ -459,7 +477,8 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
     let (org, project) = target.scopes();
     let mut visible = matches!(target, Target::Public | Target::Installation);
     let principal = match identity {
-        Identity::Anonymous => Principal::Anonymous,
+        Identity::Anonymous | Identity::Join(_) => Principal::Anonymous,
+        Identity::Node(_) => Principal::Node,
         Identity::Revoked => Principal::RevokedSession,
         Identity::Internal => Principal::Internal,
         Identity::Setup { usable, .. } => Principal::Setup { usable },
@@ -534,7 +553,7 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
                                 | Collection::ProjectKeys { .. } => {
                                     project_role == Some(ProjectRole::Owner)
                                 }
-                                Collection::Nodes => false,
+                                Collection::Nodes | Collection::JoinTokens => false,
                             },
                             _ => false,
                         };
@@ -571,7 +590,7 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
 
 pub fn apply(
     tx: &mut impl Transaction,
-    Command::V1(mut command): Command,
+    Command::V2(mut command): Command,
 ) -> StorageResult<Outcome> {
     command.at = maintenance::advance(tx, command.at)?;
     let decision = apply_command(tx, &command);
@@ -582,7 +601,7 @@ pub fn apply(
     }
 }
 
-fn apply_command(tx: &mut impl Transaction, command: &CommandV1) -> Decision<Outcome> {
+fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Outcome> {
     let identity = identify(tx, command.actor, command.at)?;
     let access = mutation_access(&command.mutation)?;
     match command.mutation {
@@ -601,7 +620,16 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV1) -> Decision<Out
         }
         _ => {}
     }
-    check(tx, identity, access.action, access.target)?;
+    let binding_replay = mutation::cluster_guard(tx, identity, command)?;
+    if access.method != Some("INTERNAL")
+        && !matches!(command.mutation, Mutation::ReportInventory { .. })
+        && !matches!(
+            (&command.mutation, identity),
+            (Mutation::RotateNodeIdentity { .. }, Identity::Node(_))
+        )
+    {
+        check(tx, identity, access.action, access.target)?;
+    }
     let operation = command.operation.as_ref();
     if access.method.is_some() && operation.is_none() {
         return Err(ErrorCode::InvalidRequest.into());
@@ -625,6 +653,24 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV1) -> Decision<Out
             path: access.path,
             operation_id: operation.id,
         }),
+        (Some(method), identity @ (Identity::Node(_) | Identity::Join(_)), Some(operation)) => {
+            Some(ReceiptKey {
+                principal: match identity {
+                    Identity::Node(node) => ReceiptPrincipal::Node(node),
+                    Identity::Join(verifier) => ReceiptPrincipal::Join(verifier),
+                    _ => return Err(ErrorCode::Unauthenticated.into()),
+                },
+                method: method.to_owned(),
+                path: access.path,
+                operation_id: operation.id,
+            })
+        }
+        (Some("INTERNAL"), Identity::Internal, Some(operation)) => Some(ReceiptKey {
+            principal: ReceiptPrincipal::Internal,
+            method: "INTERNAL".to_owned(),
+            path: access.path,
+            operation_id: operation.id,
+        }),
         _ => None,
     };
     let mut receipt_count = 0;
@@ -645,15 +691,23 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV1) -> Decision<Out
             }
             return Err(ErrorCode::OperationConflict.into());
         }
+        if matches!(&binding_replay, Some(Outcome::V1(Applied::Resource(Resource::Node(node))))
+            if node.cluster.state == NodeState::Active)
+        {
+            return Ok(binding_replay.expect("active enrolment replay"));
+        }
         receipt_count = maintenance::count(tx, key.principal)?;
         if receipt_count >= RECEIPT_QUOTA {
             return Err(ErrorCode::ReceiptQuotaExceeded.into());
         }
     }
-    let plan = match prepare(tx, identity, command) {
-        Ok(plan) => plan,
-        Err(Failure::Rejected(code)) => Plan::new(Applied::Rejected(code)),
-        Err(error) => return Err(error),
+    let plan = match binding_replay {
+        Some(Outcome::V1(applied)) => Plan::new(applied),
+        None => match prepare(tx, identity, command) {
+            Ok(plan) => plan,
+            Err(Failure::Rejected(code)) => Plan::new(Applied::Rejected(code)),
+            Err(error) => return Err(error),
+        },
     };
     let mut applied = plan.outcome;
     if !plan.events.is_empty() {
@@ -763,22 +817,56 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
             collection,
             after,
             limit,
-        } => View::Page(list(reader, identity, collection, after, limit)?),
+        } => View::Page(list(reader, identity, collection, after, limit, at)?),
         QueryKind::GrantCandidates {
             project,
             after,
             limit,
         } => View::GrantCandidates(grant_candidates(reader, identity, project, after, limit)?),
-        QueryKind::LocalNode => {
+        QueryKind::LocalNode { node_id } => {
             check(reader, identity, Action::Internal, Target::Public)?;
-            let nodes = reader.objects(Collection::Nodes, None, 2)?;
-            match nodes.as_slice() {
-                [(_, Record::Resource(Resource::Node(node)))] => {
-                    View::Resource(Resource::Node(node.clone()))
+            View::Resource(required(reader, obj(Collection::Nodes, node_id))?)
+        }
+        QueryKind::LocalCluster => {
+            check(reader, identity, Action::Internal, Target::Public)?;
+            let Some(Resource::Installation(installation)) =
+                resource(reader, Subject::Installation)?
+            else {
+                return Err(ErrorCode::NotFound.into());
+            };
+            let mut nodes = Vec::new();
+            let mut after = None;
+            loop {
+                let rows = reader.objects(Collection::Nodes, after, MAX_PAGE_SIZE.into())?;
+                let done = rows.len() < MAX_PAGE_SIZE.into();
+                for (object, record) in rows {
+                    after = Some(object.id);
+                    if let Record::Resource(Resource::Node(node)) = record {
+                        nodes.push(node);
+                    }
                 }
-                [] => return Err(ErrorCode::NotFound.into()),
-                _ => return Err(StoreError::Corrupt.into()),
+                if done {
+                    break;
+                }
             }
+            View::LocalCluster {
+                installation_id: installation.id,
+                nodes,
+            }
+        }
+        QueryKind::NodeDefaults => {
+            check(
+                reader,
+                identity,
+                GET_NODE_DEFAULTS.action(),
+                Target::Installation,
+            )?;
+            View::Resource(Resource::NodeDefaults(mutation::node_defaults(reader)?))
+        }
+        QueryKind::CapacityLedger { node } => {
+            check(reader, identity, Action::Internal, Target::Public)?;
+            mutation::current_node(reader, node)?;
+            View::CapacityLedger(mutation::node_ledger(reader, node.node_id)?)
         }
         QueryKind::LocalInstallationStatus { setup } => {
             check(reader, identity, Action::Internal, Target::Public)?;
@@ -866,6 +954,7 @@ fn list(
     collection: Collection,
     after: Option<Uuid>,
     limit: u16,
+    at: Timestamp,
 ) -> Decision<Page> {
     let limit = page_size(limit)?;
     check(
@@ -882,6 +971,7 @@ fn list(
 
     let watch = match collection {
         Collection::Nodes => Some(WatchScope::Installation),
+        Collection::JoinTokens => None,
         Collection::Organisations
             if matches!(identity, Identity::Person { operator: true, .. }) =>
         {
@@ -934,6 +1024,11 @@ fn list(
             }
             last = Some(object.id);
             project_member_name(reader, &mut value).map_err(projection_failure)?;
+            if let Resource::JoinToken(token) = &mut value {
+                if token.state == JoinTokenState::Available && at >= token.expires_at {
+                    token.state = JoinTokenState::Expired;
+                }
+            }
             items.push(value);
         }
         if done {
@@ -1146,3 +1241,6 @@ fn watch_target(watch: WatchScope, subject: Subject) -> Option<(Action, Target)>
         }
     }
 }
+
+#[cfg(test)]
+mod cluster_tests;

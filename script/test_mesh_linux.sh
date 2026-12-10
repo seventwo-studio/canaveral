@@ -475,16 +475,45 @@ ip -n "$a" link del mesh-wg
 ip -n "$a" link add other-wg type wireguard
 ip -n "$a" link set other-wg alias foreign-fixture
 
-stage "crash intent adopts only an inert link"
-# An abandoned marked request may be retried, but an active unmarked VPN must stay untouched.
+stage "crash intent refuses an independently created link"
+# A matching create intent is not ownership evidence on its own. A link someone
+# else created under the configured name, active or inert, must stay untouched.
 intent="$scratch/1/$installation-00000000-0000-0000-0000-000000000001.create"
-printf '%s\nmesh-wg\n' "$(cat /proc/sys/kernel/random/boot_id)" >"$intent"
+intent_nonce=5eed0001
+printf '%s\nmesh-wg\n%s\n' "$(cat /proc/sys/kernel/random/boot_id)" "$intent_nonce" >"$intent"
 ip -n "$a" link add mesh-wg type wireguard
 ip -n "$a" link set mesh-wg up
 (invoke "$a" 1 11 MESH_EXPECT_FOREIGN=1) >"$scratch/foreign-active.log" 2>&1
 grep -q '^OK foreign$' "$scratch/foreign-active.log"
 ip -n "$a" link del mesh-wg
 ip -n "$a" link add mesh-wg type wireguard
+independent_index=$(ip -n "$a" -o link show mesh-wg | awk -F: '{print $1}')
+(invoke "$a" 1 11 MESH_EXPECT_FOREIGN=1) >"$scratch/foreign-inert.log" 2>&1
+grep -q '^OK foreign$' "$scratch/foreign-inert.log"
+[[ $(ip -n "$a" -o link show mesh-wg | awk -F: '{print $1}') == "$independent_index" ]]
+if ip -n "$a" -d link show mesh-wg | grep -q 'alias '; then
+  echo "Adapter adopted an independently created WireGuard link" >&2
+  exit 1
+fi
+[[ -e $intent ]]
+ip -n "$a" link del mesh-wg
+
+stage "interrupted creation recovers only the adapter's own link"
+# The adapter aborts after its exclusive creation and before marking the link.
+# Restart adopts that link through the nonce it recorded before creating it.
+if (invoke "$a" 1 11 MESH_FIXTURE_ABORT_AFTER_CREATE=1) >"$scratch/abort-create.log" 2>&1; then
+  echo "Adapter did not stop at the creation failpoint" >&2
+  exit 1
+fi
+[[ -e $intent ]]
+recorded_nonce=$(sed -n 3p "$intent")
+[[ $recorded_nonce =~ ^[0-9a-f]{8}$ && $recorded_nonce != "$intent_nonce" ]]
+ip -n "$a" -d link show mesh-wg >"$scratch/abort-create-link.log"
+grep -Eq "group $((16#$recorded_nonce))( |\$)" "$scratch/abort-create-link.log"
+if grep -q 'alias ' "$scratch/abort-create-link.log"; then
+  echo "Interrupted creation left a marked link" >&2
+  exit 1
+fi
 created_index=$(ip -n "$a" -o link show mesh-wg | awk -F: '{print $1}')
 start "$a" 1 11
 [[ $(ip -n "$a" -o link show mesh-wg | awk -F: '{print $1}') == "$created_index" ]]

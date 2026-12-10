@@ -17,6 +17,7 @@ const packages = await Promise.all(readdirSync(new URL('.', import.meta.url))
   .filter(name => name.endsWith('.coverage.mjs'))
   .sort()
   .map(name => import(new URL(name, import.meta.url))));
+const store = 'crates/canaveral-store/src';
 const rustRuns = [
   {
     job: foundation,
@@ -57,6 +58,14 @@ function rustMembers(path, declaration, memberPattern) {
   return members;
 }
 
+export function configLimits() {
+  return [
+    ...rustMembers(`${daemon}/config.rs`, 'pub struct Settings', /^    pub ((?:max_|watch_|snapshot_|node_certificate_|node_renew_)\w+):/gm),
+    ...rustMembers(`${store}/lib.rs`, 'pub struct CompactionOptions', /^    pub (\w+):/gm)
+      .map(name => `compaction.${name}`),
+  ];
+}
+
 function deriveCapabilities(contract, cli) {
   const sources = {};
   const add = (kind, names) => {
@@ -85,7 +94,7 @@ function deriveCapabilities(contract, cli) {
   add('watch-refusal', rustMembers(`${domain}/wire.rs`, 'pub enum WatchRefusal', variant));
   add('cli', cli);
   add('limit', rustMembers(`${daemon}/limits.rs`, 'pub struct Limits', /^    pub (\w+):/gm));
-  add('config-limit', rustMembers(`${daemon}/config.rs`, 'pub struct Settings', /^    pub ((?:max_|watch_)\w+):/gm));
+  add('config-limit', configLimits());
   const traits = [
     [`${domain}/store.rs`, 'Store'],
     [`${domain}/apply.rs`, 'Reader'],
@@ -173,8 +182,21 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
       issues.push(`Invalid or also-covered unhosted capability ${entry.capability}`);
     }
   }
+  const uncovered = new Set();
+  for (const { capability, package: owner, reason } of map.uncovered ?? []) {
+    if (!capability?.startsWith('api:') || (!selectedJob && !known.has(capability))) {
+      issues.push(`Unknown or non-API uncovered capability ${capability}`);
+    }
+    if (typeof owner !== 'string' || !owner.trim() || typeof reason !== 'string' || !reason.trim()) {
+      issues.push(`Uncovered capability ${capability} needs a package and reason`);
+    }
+    if (seen.has(capability) || uncovered.has(capability)) {
+      issues.push(`Duplicate capability ${capability}`);
+    }
+    uncovered.add(capability);
+  }
   for (const capability of known) {
-    if (!seen.has(capability)) issues.push(`Missing capability ${capability}`);
+    if (!seen.has(capability) && !uncovered.has(capability)) issues.push(`Missing capability ${capability}`);
   }
   if (issues.length) throw new Error([...new Set(issues)].join('\n'));
 }
@@ -332,7 +354,10 @@ async function main() {
     return;
   }
   const total = map.coverage.reduce((count, group) => count + group.capabilities.length, 0);
-  console.log(`Core coverage verified for ${total} capabilities (${counts.join(', ')})`);
+  console.log(`Core coverage verified for ${total} capabilities. Derived inventory: ${counts.join(', ')}`);
+  for (const { capability, package: owner, reason } of map.uncovered ?? []) {
+    console.log(`Core capability not covered: ${capability} | ${owner} | ${reason}`);
+  }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

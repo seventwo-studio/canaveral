@@ -847,10 +847,17 @@ pin layout or a state pin lost while boundary pins remain requires reprovisionin
 with the veth down. Detected missing or changed admission hooks put the owned
 tunnel and inside veth down on grant update. The runtime lock also protects a
 boot-bound create intent written before the exclusive WireGuard creation
-transaction. Restart adopts an unmarked link only when that intent matches
-and the link is down with no key, peers, listen port or mark. The alias is a
-public marker that any administrator with `CAP_NET_ADMIN` in the namespace
-can copy. Uninstall deletes the owned WireGuard link and veth pair before
+transaction. The intent records a random creation nonce, and the creation
+request sets that nonce as the link's device group, which the kernel applies
+before it registers the link. Restart adopts an unmarked link only when the
+intent matches, the link carries that nonce and it is down with no key, peers,
+listen port or mark. Any other link with the configured name, including an
+inert one someone else created, is refused and left untouched, and the intent
+stays until the name is free. The alias and the group are public markers that
+any administrator with `CAP_NET_ADMIN` in the namespace can copy; the nonce
+only proves the adapter's own creation against links made without reading the
+private intent. Buffers that carry the WireGuard private key, the set-device
+request and device dumps, are scrubbed after use. Uninstall deletes the owned WireGuard link and veth pair before
 removing the pins. `LinuxAdapter::resume_uninstall` can finish pin removal
 after an interrupted cleanup once the configured names are absent. The
 installer owns cleanup of surrounding bridges and the namespace.
@@ -863,7 +870,8 @@ drop-on-death using independent link lifetimes. The short eBPF program is
 assembled from the Linux UAPI in Rust and loaded directly with `BPF_PROG_LOAD`.
 There is no prebuilt object or extra compiler. It uses MIT-compatible helpers
 and links no WireGuard implementation. The `libc` dependency
-provides socket, clock and syscall bindings.
+provides socket, clock and syscall bindings, and `zeroize` (MIT or
+Apache-2.0, already in the workspace graph) scrubs key-bearing buffers.
 [Linux BPF UAPI](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/bpf.h)
 
 The Linux adapter accepts **zero receive-only key overlap**. WireGuard has one
@@ -902,7 +910,9 @@ renewals with traffic in both directions, removal and rotation, refusal to
 reopen after drift, a stopped and killed daemon, restart, relayed UDP, deadline
 and generation drops with an ordinary WireGuard datagram held in netem, a
 renewal that stalls past the old deadline with such a datagram held, refusal of
-a downstream qdisc, missing admission pins, ownership and uninstall.
+a downstream qdisc, missing admission pins, ownership (refusing an
+independently created link that matches a create intent, and recovering the
+adapter's own creation interrupted before marking) and uninstall.
 Far-uplink captures check fenced egress independently of the reply path. Each
 probe opens its own capture after the transition it tests, including the drift
 acknowledgement and process reap. The restart capture starts before the new

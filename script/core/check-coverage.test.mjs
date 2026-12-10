@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, selectRustTests } from './check-coverage.mjs';
+import { checkRegistry, checkSkippedTests, configLimits, selectRustTests } from './check-coverage.mjs';
 
 test('privileged inventory selects only its explicitly launched ignored cases', () => {
   const all = ['portable', 'preflight', 'wire', 'unrelated'];
@@ -34,6 +34,32 @@ test('missing derived capability fails', () => {
   const data = fixture();
   data.map.coverage.pop();
   assert.throws(() => checkRegistry(data), /Missing capability api:list/);
+});
+
+test('snapshot receiver and compaction limits are derived from Rust', () => {
+  const limits = configLimits();
+  assert.ok(limits.includes('snapshot_total_bytes'));
+  assert.ok(limits.includes('snapshot_frame_bytes'));
+  assert.ok(limits.includes('compaction.entries'));
+  assert.ok(limits.includes('compaction.bytes'));
+  assert.ok(limits.includes('compaction.retained_entries'));
+});
+
+test('unserved API route can be declared uncovered with an owner and reason', () => {
+  const data = fixture();
+  data.sources.api.push('api:future');
+  data.map.uncovered = [{ capability: 'api:future', package: 'Node enrolment', reason: 'Route not served' }];
+  assert.doesNotThrow(() => checkRegistry(data));
+
+  data.map.uncovered[0].reason = '';
+  assert.throws(() => checkRegistry(data), /needs a package and reason/);
+
+  data.map.uncovered = [{ capability: 'api:list', package: 'Node enrolment', reason: 'Route not served' }];
+  assert.throws(() => checkRegistry(data), /Duplicate capability api:list/);
+
+  data.sources.error = ['error:missing'];
+  data.map.uncovered[0].capability = 'error:missing';
+  assert.throws(() => checkRegistry(data), /Unknown or non-API uncovered capability error:missing/);
 });
 
 test('missing or ignored test fails', () => {

@@ -1,5 +1,7 @@
 # Foundation contract
 
+Phase 1 node and capacity contracts are in [Cluster domain contract](cluster.md).
+
 Phase 0 runs one Canaveral node with both roles. The control role owns the API
 and state. The host role reports inventory. The installation ID and node ID
 are set once when the store is first initialised. An internal-only local-node
@@ -290,7 +292,7 @@ Backend tests can enable the domain's `testing` feature and
 `await canaveral_domain::testing::store_conformance(&store)` with a fresh store.
 Use `store_conformance_at(&store, initial_time)` to choose the fixture clock.
 A real backend still needs restart, crash, durability and native acceptance
-tests. The version 1 command and outcome fixture in `tests/command_v1.json`
+tests. The version 2 command and version 1 outcome fixture in `tests/command_v2.json`
 guards the replicated wire format.
 
 ## Remaining phase 0 work

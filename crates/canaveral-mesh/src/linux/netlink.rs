@@ -12,12 +12,6 @@ use zeroize::{Zeroize, Zeroizing};
 const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(5);
 const BATCH_BYTES: usize = 24 * 1024;
 const BATCH_ACKS: usize = 64;
-const RECEIVE_BYTES: usize = 65536;
-
-/// Netlink replies. Generic netlink WireGuard GET always includes the
-/// device private key, and the kernel has no flag to leave it out, so every
-/// reply is wiped when dropped.
-pub type Replies = Zeroizing<Vec<Vec<u8>>>;
 
 pub struct Socket {
     fd: OwnedFd,
@@ -77,10 +71,13 @@ impl Socket {
         commands: impl IntoIterator<Item = (u16, u16, &'a [u8])>,
     ) -> io::Result<()> {
         let until = Instant::now() + TRANSACTION_TIMEOUT;
-        let mut requests = Zeroizing::new(Vec::new());
+        // Request frames can carry the WireGuard private key. Reserve the
+        // batch size up front and scrub on reuse and drop, so no copy is
+        // left behind in a freed or reallocated buffer.
+        let mut requests = Zeroizing::new(Vec::with_capacity(BATCH_BYTES));
         let mut expected = BTreeMap::new();
         for (kind, flags, body) in commands {
-            let frame = self.frame(kind, flags | wire::ACK, body)?;
+            let frame = Zeroizing::new(self.frame(kind, flags | wire::ACK, body)?);
             // Route requests are small, but each ACK uses its own receive
             // skb. Bound the outstanding ACKs independently of request bytes.
             if expected.len() == BATCH_ACKS
@@ -91,7 +88,7 @@ impl Socket {
                 requests.zeroize();
             }
             expected.insert(wire::u32_at(&frame, 8)?, frame[..16].try_into().unwrap());
-            wire::append_wiped(&mut requests, &frame);
+            requests.extend_from_slice(&frame);
         }
         if !requests.is_empty() {
             self.write(&requests, until)?;
@@ -105,7 +102,7 @@ impl Socket {
         expected: &mut BTreeMap<u32, [u8; 16]>,
         until: Instant,
     ) -> io::Result<()> {
-        let mut buffer = Zeroizing::new(vec![0; RECEIVE_BYTES]);
+        let mut buffer = vec![0; 65536];
         while !expected.is_empty() {
             let size = self.read(&mut buffer, until)?;
             for message in wire::messages(&buffer[..size])? {
@@ -121,11 +118,18 @@ impl Socket {
         Ok(())
     }
 
-    pub fn request(&self, kind: u16, flags: u16, body: &[u8]) -> io::Result<Replies> {
+    /// Replies are scrubbed on drop: a WireGuard device dump includes the
+    /// private key for a privileged caller.
+    pub fn request(
+        &self,
+        kind: u16,
+        flags: u16,
+        body: &[u8],
+    ) -> io::Result<Zeroizing<Vec<Vec<u8>>>> {
         let dump = flags & wire::DUMP == wire::DUMP && flags & wire::ECHO == 0;
         let flags = if dump { flags } else { flags | wire::ACK };
         let until = Instant::now() + TRANSACTION_TIMEOUT;
-        let frame = self.frame(kind, flags, body)?;
+        let frame = Zeroizing::new(self.frame(kind, flags, body)?);
         let header = frame[..16].try_into().unwrap();
         let sequence = wire::u32_at(&frame, 8)?;
         let response_kind = match (self.protocol, kind) {
@@ -135,8 +139,8 @@ impl Socket {
             _ => kind,
         };
         self.write(&frame, until)?;
-        let mut buffer = Zeroizing::new(vec![0; RECEIVE_BYTES]);
-        let mut replies = Replies::default();
+        let mut buffer = Zeroizing::new(vec![0; 65536]);
+        let mut replies = Zeroizing::new(Vec::new());
         let mut total = 0;
         loop {
             let size = self.read(&mut buffer, until)?;
@@ -169,14 +173,14 @@ impl Socket {
         }
     }
 
-    fn frame(&self, kind: u16, flags: u16, body: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+    fn frame(&self, kind: u16, flags: u16, body: &[u8]) -> io::Result<Vec<u8>> {
         let sequence = self
             .sequence
             .get()
             .checked_add(1)
             .ok_or_else(wire::malformed)?;
         self.sequence.set(sequence);
-        Ok(Zeroizing::new(wire::request(kind, flags, sequence, body)))
+        Ok(wire::request(kind, flags, sequence, body))
     }
 
     fn write(&self, request: &[u8], until: Instant) -> io::Result<()> {

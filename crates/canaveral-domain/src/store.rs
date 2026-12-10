@@ -58,6 +58,10 @@ pub enum Subject {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the public change payload inline and avoid allocating for every upsert"
+)]
 pub enum Change {
     Upsert {
         resource: Resource,
@@ -109,7 +113,14 @@ pub enum QueryKind {
     /// Validate an Actor::Setup credential before preparing a redemption.
     CheckSetup,
     /// Phase 0 has exactly one local node. Only internal actors may query it.
-    LocalNode,
+    LocalNode {
+        node_id: Uuid,
+    },
+    LocalCluster,
+    NodeDefaults,
+    CapacityLedger {
+        node: crate::NodeActor,
+    },
     /// Local status and bootstrap cleanup, available only to the daemon.
     LocalInstallationStatus {
         setup: Option<crate::Verifier>,
@@ -146,6 +157,11 @@ pub enum View {
     Resource(Resource),
     Me(Me),
     SetupUsable,
+    LocalCluster {
+        installation_id: Uuid,
+        nodes: Vec<crate::Node>,
+    },
+    CapacityLedger(crate::CapacityLedger),
     LocalInstallationStatus {
         name: String,
         setup_active: bool,
@@ -210,7 +226,7 @@ pub struct MemoryStore {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct MemoryTransaction {
+pub(crate) struct MemoryTransaction {
     rows: BTreeMap<RecordKey, Record>,
     changes: VecDeque<ChangeRecord>,
     cursor: Cursor,
@@ -303,7 +319,7 @@ impl Store for MemoryStore {
 mod tests {
     use super::*;
     use crate::{
-        CommandV1, CredentialKind, HostPlatform, Maintenance, Mutation, NodeInventory, SetupGrant,
+        CommandV2, CredentialKind, HostPlatform, Maintenance, Mutation, NodeInventory, SetupGrant,
     };
     use std::task::{Context, Poll, Waker};
 
@@ -325,7 +341,7 @@ mod tests {
         };
         let kind = CredentialKind::Setup;
         let verifier = kind.verifier(&kind.generate().unwrap()).unwrap();
-        let command = Command::V1(CommandV1 {
+        let command = Command::V2(CommandV2 {
             actor: Actor::Internal,
             at: 2,
             operation: None,
@@ -340,6 +356,7 @@ mod tests {
                     architecture: "aarch64".into(),
                     logical_cpus: 1,
                     memory_bytes: 4096,
+                    gpu_memory_bytes: None,
                     reported_at: 2,
                     disk: None,
                     os_name: None,
