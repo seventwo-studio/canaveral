@@ -1846,7 +1846,10 @@ fn macos_logs_are_private_and_removed_with_service() {
 #[cfg(not(unix))]
 #[test]
 fn native_entry_points_report_unsupported() {
-    assert!(matches!(install_current("1.0.0"), Err(Error::Unsupported)));
+    assert!(matches!(
+        install_current("1.0.0", format(1)),
+        Err(Error::Unsupported)
+    ));
     assert!(matches!(
         uninstall_current(Removal::KeepState),
         Err(Error::Unsupported)
