@@ -2886,13 +2886,19 @@ coverage:
           - canaveral_mesh::macos::filter::tests::a_dual_stack_grant_verifies_the_pass_anchor_pf_reordered
           - canaveral_mesh::macos::native::qualification::macos_wire_fixture
   - capabilities:
-      - feature:macos-mesh-packet-filter-emptied-earlier-anchor-allowed-filled-one-refused
+      - feature:macos-mesh-packet-filter-listed-earlier-anchor-refused-even-when-emptied
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::filter::tests::pfctl_output_is_parsed_strictly
+          - canaveral_mesh::macos::filter::tests::a_listed_earlier_anchor_refuses_even_when_emptied
+          - canaveral_mesh::macos::native::qualification::macos_foreign_anchor_fixture
+  - capabilities:
       - feature:macos-mesh-packet-filter-shared-reference-release-parsed
     checks:
       - job: core/macos-mesh-wire
         tests:
           - canaveral_mesh::macos::filter::tests::pfctl_output_is_parsed_strictly
-          - canaveral_mesh::macos::filter::tests::an_emptied_earlier_anchor_verifies_and_a_filled_one_refuses
           - canaveral_mesh::macos::native::qualification::macos_wire_fixture
           - canaveral_mesh::macos::native::qualification::macos_packet_filter_fixture
   - capabilities:

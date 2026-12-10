@@ -650,10 +650,7 @@ fn rules_text(rules: &[String]) -> String {
 
 /// The adapter's sibling check against the runner's pf.
 fn siblings_clear() -> Result<(), filter::FilterRefusal> {
-    filter::check_siblings(
-        &pfctl(&["-a", "com.apple", "-s", "Anchors"], None),
-        |anchor| Ok(pfctl(&["-a", anchor, "-s", "rules"], None)),
-    )
+    filter::check_siblings(&pfctl(&["-a", "com.apple", "-s", "Anchors"], None))
 }
 
 fn pass_anchor(node: u8) -> String {
@@ -818,8 +815,7 @@ impl Provisioned {
         filter::check_main(&main)
             .expect("the runner's main ruleset evaluates anchor \"com.apple/*\" first");
         pfctl(&["-s", "nat"], None);
-        siblings_clear()
-            .expect("no anchor under com.apple with a rule sorts before the block anchor");
+        siblings_clear().expect("no anchor under com.apple sorts before the block anchor");
         // The survey's flush leaves the block anchor present and empty:
         // pf keeps a flushed anchor. Either way it holds nothing yet.
         assert_eq!(
@@ -2122,14 +2118,8 @@ fn macos_packet_filter_fixture() {
     restored(&a, "flushed-block-restored", before + 1);
     grant_when_verified(&mut a, "flushed-block-restored");
 
-    drift_closes(&a, "earlier-anchor", || {
-        let rule = "block drop quick inet from any to 192.0.2.99\n";
-        assert!(pfctl(&["-a", "com.apple/000.early", "-f", "-"], Some(rule)).success);
-    });
-    degraded(&a, "earlier-anchor");
-    assert!(a.set_gate(Some(gate(&a, 1, 60_000))).is_err());
-    assert!(pfctl(&["-a", "com.apple/000.early", "-F", "rules"], None).success);
-    grant_when_verified(&mut a, "earlier-anchor");
+    // An earlier foreign anchor stays listed until the runner is gone, so it
+    // has a fixture of its own: `macos_foreign_anchor_fixture`, run last.
 
     drift_closes(&a, "anchor-detached", || {
         let detached: String = pf
@@ -2231,6 +2221,94 @@ fn macos_packet_filter_fixture() {
     assert_eq!(current(&pass), Vec::<String>::new());
     routing.delete(&reused, ip(78)).unwrap();
     drop(a);
+}
+
+/// The foreign anchor the fixture below loads before the block anchor.
+const EARLY_ANCHOR: &str = "com.apple/000.early";
+
+fn foreign_listed() -> bool {
+    pfctl(&["-a", "com.apple", "-s", "Anchors"], None)
+        .stdout
+        .lines()
+        .any(|line| line.strip_prefix("  ") == Some(EARLY_ANCHOR))
+}
+
+/// A foreign anchor that sorts before the block anchor keeps admission
+/// closed for as long as pf lists it: with a rule in it, and still after
+/// its rules are flushed, because pf keeps a flushed anchor and lists it,
+/// and an empty filter-rule listing shows neither the state an earlier
+/// pass left nor a translation rule's pass.
+///
+/// Every fixture's provisioning requires that no such anchor is listed, and
+/// nothing here can make pf drop it, so the hosted job runs this fixture
+/// alone, after every other one, on a runner that is then discarded.
+#[test]
+#[ignore = "requires privileged macOS utun, routing socket and packet filter fixture"]
+fn macos_foreign_anchor_fixture() {
+    privileged_runner();
+    assert!(
+        !foreign_listed(),
+        "fixture: {EARLY_ANCHOR} is listed before the fixture; it must run alone and last"
+    );
+    let _guard = RejectRoute::ipv4();
+    let pf = Provisioned::new(&[prefix()]);
+    let runtime = private_runtime();
+    let clock = MacosClock::open().unwrap();
+    let mut a = configure(runtime.path().into(), clock, 2, 22, free_loopback(), None);
+    apply(&mut a, 1, 1, 11, free_loopback());
+    grant(&mut a, 1, 60_000);
+    let refused = Some(Err(filter::FilterRefusal::EarlierAnchor(
+        EARLY_ANCHOR.trim_start_matches("com.apple/").into(),
+    )));
+
+    drift_closes(&a, "earlier-anchor", || {
+        let rule = "block drop quick inet from any to 192.0.2.99\n";
+        assert!(pfctl(&["-a", EARLY_ANCHOR, "-f", "-"], Some(rule)).success);
+    });
+    degraded(&a, "earlier-anchor");
+    assert!(a.set_gate(Some(gate(&a, 1, 60_000))).is_err());
+
+    println!("ASSERT earlier-anchor-flushed-refused");
+    let flushed = pfctl(&["-a", EARLY_ANCHOR, "-F", "rules"], None);
+    filter::quiet("-F rules", &flushed, &[filter::CLEARED]).expect("flush the foreign anchor");
+    assert_eq!(
+        filter::anchor_rules(&pfctl(&["-a", EARLY_ANCHOR, "-s", "rules"], None)),
+        Ok(Anchor::Rules(Vec::new())),
+        "earlier-anchor-flushed-refused: the flushed anchor holds no filter rule"
+    );
+    assert!(
+        foreign_listed(),
+        "earlier-anchor-flushed-refused: pf no longer lists the flushed anchor; the documented refusal rests on it staying listed"
+    );
+    // Two more complete watcher checks after the flush; the last refuses.
+    let checks = a.packet_filter().checks;
+    until(
+        "earlier-anchor-flushed-refused: two more watcher checks",
+        Duration::from_secs(5),
+        || a.packet_filter().checks >= checks + 2,
+    );
+    let status = a.packet_filter();
+    assert_eq!(status.last, refused, "earlier-anchor-flushed-refused");
+    assert!(
+        status.degraded.is_some(),
+        "earlier-anchor-flushed-refused: {status:?}"
+    );
+    assert!(
+        a.set_gate(Some(gate(&a, 1, 60_000))).is_err(),
+        "earlier-anchor-flushed-refused: a grant committed while the flushed anchor is listed"
+    );
+    assert!(a.shared.open_for().is_none());
+    println!("EVIDENCE earlier-anchor-flushed-refused: {status:?}");
+    drop(a);
+
+    // Evidence only: whether flushing everything pfctl can flush in the
+    // anchor makes pf stop listing it. Nothing after this depends on it.
+    pfctl(&["-a", EARLY_ANCHOR, "-F", "all"], None);
+    println!(
+        "EVIDENCE earlier-anchor teardown: after -F all pf lists {EARLY_ANCHOR}: {}",
+        foreign_listed()
+    );
+    drop(pf);
 }
 
 /// The designated errnos that mean the runner does not permit IPv6 here,

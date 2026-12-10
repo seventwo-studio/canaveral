@@ -528,14 +528,11 @@ deadline lets packets reach only the adapter, which drops them, and the
 watcher attempts withdrawal on its next pass.
 
 **Read-back and drift.** Configure, every grant and every read-back check, in
-five pfctl runs, plus one for each foreign anchor that sorts before the
-block anchor: pf is enabled; the main ruleset reaches `anchor
+five pfctl runs: pf is enabled; the main ruleset reaches `anchor
 "com.apple/*" all` with nothing before it but scrub, `scrub-anchor`,
 `dummynet-anchor`, block rules and pass rules without `quick`; no anchor
 under `com.apple` other than Canaveral's pass anchors sorts before the block
-anchor with a rule in it (pf keeps and lists an anchor after its rules are
-flushed, so an anchor that reads back present and empty is allowed; a rule,
-a nested `anchor` call or an absent read-back refuses); the block anchor holds exactly the provisioned rules; and the pass
+anchor; the block anchor holds exactly the provisioned rules; and the pass
 anchor holds exactly what the adapter loaded. Exactly means the same rules,
 each the same number of times, in any order: pfctl's default optimizer
 reorders a load (hosted macOS 15 printed the dual-stack utun passes grouped
@@ -549,6 +546,25 @@ refuses as `Superseded`. The watcher polls about once per second after a
 completed pass, with an early wake on revocation. A pfctl that reaches 2 s
 is sent SIGKILL. A stuck reap can block that worker indefinitely, so neither
 polling nor kernel repair has a fixed completion time.
+
+**Earlier foreign anchors.** Any anchor that `pfctl -a com.apple -s Anchors`
+lists before the block anchor, other than Canaveral's pass anchors, refuses
+as `EarlierAnchor`, whatever its rules read back as. The check does not read
+that anchor's filter rules, because an empty listing does not show that it
+passes nothing. A flow it passed on a non-mesh interface leaves a pf state
+that outlives a flush of its rules, and pf accepts packets on a state before
+it evaluates the block anchor's `quick` rules. A translation rule with a
+pass action (`nat pass`, `rdr pass`) does not appear in the filter-rule
+listing at all. Flushing the anchor does not clear the refusal either: pf
+keeps a flushed anchor and still lists it (seen on hosted macOS 15). While it
+is listed, open refuses, every grant is refused and the watcher reports
+degraded isolation; the adapter never changes or removes another owner's
+anchor. To restore admission, an operator stops whatever loads the anchor
+(or has it load its rules under a name that sorts after
+`com.apple/001.canaveral`) and then restarts the host. pf keeps anchors and
+states only in kernel memory, so the restart removes the listed anchor and
+any state it created; nothing short of that is a supported way to clear the
+refusal.
 
 **Watcher heartbeat.** A passing check credits the time it started, using
 the continuous clock that counts sleep. The watcher publishes that proof
@@ -698,7 +714,7 @@ The snapshot records completed observations and known supervision failures.
   lock. Detection of supersession cannot undo a stale load.
 - Third-party VPNs and network extensions. A content filter, transparent
   proxy or packet tunnel provider can see or divert packets outside pf's
-  interface hooks; a VPN's own pf rules sorted before the block anchor are
+  interface hooks; a VPN's own pf anchor sorted before the block anchor is
   refused at check time, but its network extension is not inspected.
 - `nat pass` and `rdr pass` rules in any anchor, which skip filter rules for
   the packets they translate; the adapter does not check translation rules.
@@ -868,17 +884,16 @@ dropped over a scoped `/16`
 (`scoped-overlap-dropped`, and read-back refuses it), and over a planted host
 route (`planted-route-dropped`). A control datagram to a non-overlay address
 over the same route is carried each time, so the capture is shown to see the
-route. The packet filter fixture opens a grant, then drifts pf in six ways
+route. The packet filter fixture opens a grant, then drifts pf in five ways
 and requires the watcher to close the gate each time: an extra pass rule, a
-removed block rule, a flushed block anchor, an earlier anchor, a detached
-hook, and pf disabled (run only when pf was disabled before the fixture,
+removed block rule, a flushed block anchor, a detached hook, and pf
+disabled (run only when pf was disabled before the fixture,
 since nothing here disables a filter someone else enabled). After the block
 anchor drifts and after pf is disabled it requires the adapter to have loaded
 the provisioned rules and enabled pf again (`block-restored`,
-`flushed-block-restored`, `pf-reenabled`); after the earlier anchor and the
-detached hook it requires degraded isolation to be reported, and after each
-repair, flush or restore a passing watcher check before it grants again (the
-flushed earlier anchor stays listed, empty). After the stopped node resumes
+`flushed-block-restored`, `pf-reenabled`); after the detached hook it
+requires degraded isolation to be reported, and after each repair or
+restore a passing watcher check before it grants again. After the stopped node resumes
 in the two-node fixture, it likewise renews once the watcher has verified pf
 again. It then
 reprovisions the host for another prefix set, file and anchor, and requires
@@ -886,7 +901,14 @@ the adapter to report itself superseded and to leave the new block anchor
 as loaded through two further checks (`block-superseded-kept`), then
 restores provisioning and grants again. It then uninstalls, takes the released utun name
 again and requires a send from the old node address through it to be dropped
-(`stale-pass-dropped`). Each node's route monitor closes its gate on
+(`stale-pass-dropped`). The foreign anchor fixture runs alone and last in
+the job, because pf keeps listing the anchor it loads and every other
+fixture's provisioning refuses while it is listed. With a grant open it
+loads a rule into `com.apple/000.early` and requires the gate to close and
+degraded isolation to be reported. It then flushes that anchor, requires pf
+to list it still, empty, and requires two further watcher checks to refuse
+it as `EarlierAnchor` and a grant to be refused
+(`earlier-anchor-flushed-refused`). Each node's route monitor closes its gate on
 the other node's route changes, so the fixture grants a node again after the
 other one installs routes. Its negative checks are captured on `lo0` from node
 1's UDP socket; node 1 runs in a child process, so their windows are the fixed

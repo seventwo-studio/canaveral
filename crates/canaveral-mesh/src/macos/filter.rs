@@ -755,36 +755,25 @@ pub(super) fn check_main(run: &Run) -> Result<(), FilterRefusal> {
     Err(FilterRefusal::NotReached)
 }
 
-/// `pfctl -a com.apple -s Anchors`: the anchors other than Canaveral's pass
-/// anchors that sort before the block anchor, by name under `com.apple`.
-pub(super) fn earlier_siblings(run: &Run) -> Result<Vec<String>, FilterRefusal> {
+/// `pfctl -a com.apple -s Anchors`: nothing but Canaveral's pass anchors
+/// sorts before the block anchor.
+///
+/// Any other listed anchor refuses, whatever its filter rules read back as.
+/// An empty filter-rule listing does not show that an anchor passes
+/// nothing: it may hold a translation rule with a pass action, which the
+/// filter-rule listing does not show, and an anchor flushed after it passed
+/// a flow leaves that flow's state, which pf matches before it evaluates the
+/// block anchor's `quick` rules. pf keeps a flushed anchor and still lists
+/// it, so flushing one does not clear this refusal.
+pub(super) fn check_siblings(run: &Run) -> Result<(), FilterRefusal> {
     quiet("-s Anchors", run, &[])?;
-    let mut earlier = Vec::new();
     for line in run.stdout.lines() {
         let name = line
             .strip_prefix("  com.apple/")
             .filter(|name| !name.is_empty() && !name.contains(['/', ' ', '\t']))
             .ok_or_else(|| unrecognised("-s Anchors", line))?;
         if name < BLOCK_NAME && !name.starts_with(PASS_NAME) {
-            earlier.push(name.to_owned());
-        }
-    }
-    Ok(earlier)
-}
-
-/// Nothing but Canaveral's pass anchors sorts before the block anchor with a
-/// rule in it. pf keeps an anchor after its rules are flushed and still
-/// lists it, so an anchor that reads back present and empty passes nothing
-/// and is allowed; any rule in it, a nested `anchor` call included, or any
-/// other read-back refuses. `read` runs `pfctl -a <anchor> -s rules`.
-pub(super) fn check_siblings(
-    anchors: &Run,
-    mut read: impl FnMut(&str) -> Result<Run, FilterRefusal>,
-) -> Result<(), FilterRefusal> {
-    for name in earlier_siblings(anchors)? {
-        let found = anchor_rules(&read(&format!("{APPLE}/{name}"))?)?;
-        if found != Anchor::Rules(Vec::new()) {
-            return Err(FilterRefusal::EarlierAnchor(name));
+            return Err(FilterRefusal::EarlierAnchor(name.to_owned()));
         }
     }
     Ok(())
@@ -1143,10 +1132,7 @@ impl PacketFilter {
             return Err(FilterRefusal::Disabled);
         }
         check_main(&self.run(&["-s", "rules"], None)?)?;
-        check_siblings(
-            &self.run(&["-a", APPLE, "-s", "Anchors"], None)?,
-            |anchor| self.run(&["-a", anchor, "-s", "rules"], None),
-        )?;
+        check_siblings(&self.run(&["-a", APPLE, "-s", "Anchors"], None)?)?;
         // The block anchor must be present and exact: absent or empty is
         // unprovisioned.
         let block = match self.anchor(BLOCK_ANCHOR)? {
@@ -1868,57 +1854,25 @@ pub(super) mod tests {
             Ok(())
         );
 
-        assert_eq!(earlier_siblings(&run(recorded::SIBLINGS, "")), Ok(vec![]));
+        assert_eq!(check_siblings(&run(recorded::SIBLINGS, "")), Ok(()));
         assert_eq!(
-            earlier_siblings(&run(
+            check_siblings(&run(
                 "  com.apple/000.canaveral.1\n  com.apple/001.canaveral\n",
                 ""
             )),
-            Ok(vec![])
+            Ok(())
         );
         for (earlier, name) in [
             ("  com.apple/000.aaa\n", "000.aaa"),
             ("  com.apple/000.canaveral\n", "000.canaveral"),
             ("  com.apple/001.canavera\n", "001.canavera"),
         ] {
+            // Listed is enough: the check reads nothing in the anchor, so a
+            // flushed one, empty in the filter-rule listing, refuses too.
             assert_eq!(
-                earlier_siblings(&run(earlier, "")),
-                Ok(vec![name.to_owned()])
+                check_siblings(&run(earlier, "")),
+                Err(FilterRefusal::EarlierAnchor(name.into()))
             );
-            // Present and empty, as pf leaves a flushed anchor: allowed.
-            let mut asked = Vec::new();
-            assert_eq!(
-                check_siblings(&run(earlier, ""), |anchor| {
-                    asked.push(anchor.to_owned());
-                    Ok(run("", recorded::ALTQ))
-                }),
-                Ok(())
-            );
-            assert_eq!(asked, [format!("com.apple/{name}")]);
-            // A rule, a nested anchor call or an absent read-back refuses
-            // as an earlier anchor; an unreadable one as pfctl unavailable.
-            assert!(matches!(
-                check_siblings(&run(earlier, ""), |_| Ok(run(
-                    "",
-                    "pfctl: something else\n"
-                ))),
-                Err(FilterRefusal::Unavailable(_))
-            ));
-            for read in [
-                run(
-                    "block drop quick inet from any to 192.0.2.99\n",
-                    recorded::ALTQ,
-                ),
-                run("anchor \"nested\" all\n", recorded::ALTQ),
-                run("", recorded::ANCHOR_ABSENT),
-            ] {
-                assert_eq!(
-                    check_siblings(&run(earlier, ""), |_| Ok(read.clone())),
-                    Err(FilterRefusal::EarlierAnchor(name.into())),
-                    "{read:?}"
-                );
-            }
-            assert!(check_siblings(&run(earlier, ""), |_| Err(FilterRefusal::Disabled)).is_err());
         }
         for bad in [
             "com.apple/200.AirDrop\n",
@@ -1926,7 +1880,7 @@ pub(super) mod tests {
             "  com.apple/a/b\n",
             "  com.apple/\n",
         ] {
-            assert!(earlier_siblings(&run(bad, "")).is_err(), "{bad:?}");
+            assert!(check_siblings(&run(bad, "")).is_err(), "{bad:?}");
         }
 
         assert_eq!(
@@ -2214,26 +2168,39 @@ pub(super) mod tests {
         filter.release().unwrap();
     }
 
-    /// pf keeps a flushed anchor and lists it: an empty earlier anchor
-    /// verifies, and the same anchor with a rule in it refuses.
+    /// pf keeps a flushed anchor and lists it. A listed earlier anchor
+    /// refuses whether it holds a rule or reads back empty, as one does once
+    /// its rules are flushed: an empty filter-rule listing shows neither the
+    /// state an earlier pass left nor a translation rule's pass. The check
+    /// never reads the foreign anchor, and a grant is refused while it is
+    /// listed. Only once pf no longer lists it does a grant verify.
     #[test]
-    fn an_emptied_earlier_anchor_verifies_and_a_filled_one_refuses() {
+    fn a_listed_earlier_anchor_refuses_even_when_emptied() {
         let model = Model::provisioned(&[prefix()]);
         let filter = filter(&model);
         filter.start(true).unwrap();
         filter.prepare(&local()).unwrap();
-        let early = "com.apple/000.early";
-        model.pf().anchors.insert(early.into(), Vec::new());
         filter.verify().unwrap();
-        model
-            .pf()
-            .anchors
-            .insert(early.into(), vec!["pass quick all".into()]);
-        assert_eq!(
-            filter.verify(),
-            Err(FilterRefusal::EarlierAnchor("000.early".into()))
-        );
-        model.pf().anchors.insert(early.into(), Vec::new());
+        let early = "com.apple/000.early";
+        let refused = Err(FilterRefusal::EarlierAnchor("000.early".into()));
+        for rules in [
+            vec!["pass quick all".to_owned()],
+            vec!["block drop quick inet from any to 192.0.2.99".to_owned()],
+            // Flushed: pf still lists it.
+            Vec::new(),
+        ] {
+            model.pf().anchors.insert(early.into(), rules);
+            model.pf().log.clear();
+            assert_eq!(filter.verify(), refused);
+            assert!(
+                !model.pf().log.iter().any(|run| run.contains("000.early")),
+                "the foreign anchor's rules are never read: {:?}",
+                model.pf().log
+            );
+            assert_eq!(filter.grant("utun7", None), refused);
+        }
+        model.pf().anchors.remove(early);
+        filter.grant("utun7", None).unwrap();
         filter.verify().unwrap();
     }
 
