@@ -756,6 +756,105 @@ mod linux {
         other.force_stop(&replacement).unwrap();
     }
 
+    fn unconfirmed() -> canaveral_vm::Result<RunRef> {
+        Err(DriverError::OutcomeUnknown(
+            ErrorCode::LaunchNotConfirmedWithinStartupWindow,
+        ))
+    }
+
+    /// Start in another thread, and hold the launch at a fixture marker
+    /// until the start has given up at the end of its startup window.
+    fn start_past_window(driver: &QemuDriver, handle: &InstanceHandle, marker: &Path, held: &Path) {
+        fs::write(marker, b"").unwrap();
+        let starting = {
+            let driver = driver.clone();
+            let handle = handle.clone();
+            thread::spawn(move || driver.start(&handle))
+        };
+        eventual(|| held.exists());
+        assert_eq!(starting.join().unwrap(), unconfirmed());
+        fs::remove_file(marker).unwrap();
+    }
+
+    fn no_authorization_after_window() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("");
+        let driver = fixture.driver();
+        // The watchdog's durable identity write stalls past the window.
+        start_past_window(
+            &driver,
+            &handle,
+            &dir.join("fixture-block-identity-write"),
+            &dir.join("fixture-identity-write-held"),
+        );
+        // The watchdog kills the bootstrap it never authorized, so the
+        // workload never runs and the generation is known to be stopped.
+        eventual(|| state(&driver, &handle) == Ok(VmState::Stopped));
+        assert!(!dir.join("fixture-read-base").exists());
+        let record: Value =
+            serde_json::from_slice(&fs::read(dir.join("launch-failure.json")).unwrap()).unwrap();
+        assert_eq!(
+            record["code"],
+            json!(ErrorCode::LaunchNotConfirmedWithinStartupWindow)
+        );
+        driver.destroy(&handle).unwrap();
+    }
+
+    fn no_exec_after_window() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("");
+        let driver = fixture.driver();
+        // The bootstrap is authorized in time but reaches exec too late.
+        start_past_window(
+            &driver,
+            &handle,
+            &dir.join("fixture-block-exec"),
+            &dir.join("fixture-exec-held"),
+        );
+        // The bootstrap exits instead. Its recorded identity can no longer
+        // be told apart from an exited workload.
+        eventual(|| state(&driver, &handle) == Ok(VmState::ExitedUnverified));
+        assert!(!dir.join("fixture-read-base").exists());
+        driver.acknowledge_exit(&run_of(&driver, &handle)).unwrap();
+        driver.destroy(&handle).unwrap();
+    }
+
+    fn late_deadline_stop_keeps_newer_records() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("");
+        let driver = fixture.driver();
+        let first = driver.start(&handle).unwrap();
+        let watchdog = pidfd_open(
+            Pid::from_raw(watchdog_pid(&dir)).unwrap(),
+            PidfdFlags::empty(),
+        )
+        .unwrap();
+        // Hold the first watchdog's deadline stop before it takes the lock.
+        let marker = dir.join("fixture-block-watchdog-stop");
+        fs::write(&marker, b"").unwrap();
+        let expiry = driver
+            .continuous_now()
+            .unwrap()
+            .checked_add(Duration::from_millis(100))
+            .unwrap();
+        driver.arm_deadline(&first, expiry, 1).unwrap();
+        eventual(|| dir.join("fixture-watchdog-stop-held").exists());
+        assert_eq!(driver.force_stop(&first), Ok(StopOutcome::Stopped));
+        let second = driver.start(&handle).unwrap();
+        assert_eq!(driver.force_stop(&second), Ok(StopOutcome::Stopped));
+        fs::remove_file(&marker).unwrap();
+        // The first watchdog still contains its own process, then exits
+        // without replacing the second generation's records.
+        eventual(|| exited(&watchdog));
+        let ended: Value =
+            serde_json::from_slice(&fs::read(dir.join("ended.json")).unwrap()).unwrap();
+        assert_eq!(ended["generation"], json!(second.generation));
+        let halt: Uuid = serde_json::from_slice(&fs::read(dir.join("halt.json")).unwrap()).unwrap();
+        assert_eq!(halt, second.generation);
+        assert_eq!(state(&driver, &handle), Ok(VmState::Stopped));
+        driver.destroy(&handle).unwrap();
+    }
+
     fn start_needs_running_launch() {
         for (mode, observed) in [
             ("report-paused", VmState::Paused),
@@ -1158,6 +1257,18 @@ mod linux {
         (
             "start requires a running launch",
             start_needs_running_launch,
+        ),
+        (
+            "no exec authorization after the startup window",
+            no_authorization_after_window,
+        ),
+        (
+            "no workload exec after the startup window",
+            no_exec_after_window,
+        ),
+        (
+            "late deadline stop keeps newer records",
+            late_deadline_stop_keeps_newer_records,
         ),
         ("digest cache across reopen", does_not_rehash_unchanged_base),
         ("observation during hashing", observe_during_hash),
