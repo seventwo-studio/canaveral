@@ -1090,16 +1090,20 @@ impl Processes {
     /// most `DROP_COLLECT`, record what is left as unresolved and return
     /// every record. Nothing is left to `Drop`.
     pub fn shutdown(&mut self) -> Vec<UnresolvedCleanup> {
-        let commands = std::mem::take(&mut self.commands)
-            .into_iter()
-            .map(|(id, job)| (Resource::Command(id), job.process));
-        let terminals = std::mem::take(&mut self.terminals)
-            .into_iter()
-            .map(|(id, terminal)| (Resource::Terminal(id), terminal.process));
-        for (resource, process) in commands.chain(terminals).collect::<Vec<_>>() {
-            self.retire(resource, process);
+        for (id, job) in std::mem::take(&mut self.commands) {
+            self.retire(Resource::Command(id), job.process);
+        }
+        // Closing the last master sends SIGHUP. Keep the masters open while
+        // cleanup signals and collects the leaders: macOS can refuse a group
+        // signal while the hangup is making its leader exit but it is still
+        // too early to observe that exit with waitid.
+        let mut masters = Vec::with_capacity(self.terminals.len());
+        for (id, terminal) in std::mem::take(&mut self.terminals) {
+            masters.push(terminal.master);
+            self.retire(Resource::Terminal(id), terminal.process);
         }
         settle(self.retiring.iter_mut().map(|(_, process)| process));
+        drop(masters);
         for (resource, process) in &self.retiring {
             if process.handed_over {
                 self.unresolved
@@ -1583,15 +1587,15 @@ mod tests {
                     Err(Error::Io)
                 }
             } else {
-                |_: &mut Running| Err(Error::Io)
+                |process: &mut Running| {
+                    // The initial signal round can already reap the leader.
+                    // Hold collection until retirement has been checked.
+                    process.hold = true;
+                    Err(Error::Io)
+                }
             });
             assert_eq!(
-                processes.run(
-                    fixture("/bin/sh", &["-c", "/bin/sleep 30 & /bin/sleep 30; wait"]),
-                    directory(),
-                    &limits,
-                    1
-                ),
+                processes.run(fixture("/bin/sleep", &["30"]), directory(), &limits, 1),
                 Err(Error::Io)
             );
             assert!(processes.commands.is_empty());
@@ -1601,6 +1605,7 @@ mod tests {
                 "the spawned process is tracked"
             );
             let group = processes.retiring[0].1.leader().unwrap();
+            processes.retiring[0].1.hold = false;
             tick_until(&mut processes, |processes| processes.retiring.is_empty());
             assert!(group_gone(group), "the command's group survived");
             let expected = cleanup_fails.then_some(UnresolvedCleanup {
@@ -1674,6 +1679,37 @@ mod tests {
         for pid in pids {
             let _ = process::waitpid(Some(pid), process::WaitOptions::empty());
         }
+    }
+
+    #[test]
+    fn shutdown_signals_terminal_before_closing_its_pty() {
+        let mut processes = Processes::default();
+        let open = TerminalOpen {
+            process: fixture("/bin/sleep", &["30"]),
+            rows: 24,
+            cols: 80,
+        };
+        let id = processes
+            .open_terminal(open, directory(), &Limits::default(), 1)
+            .unwrap()
+            .session;
+        let process = &mut processes.terminals.get_mut(&id).unwrap().process;
+        let pid = process.leader().unwrap();
+        // Keep the exit status available for this test to collect.
+        process.hold = true;
+
+        let unresolved = processes.shutdown();
+        let (_, status) = process::waitpid(Some(pid), process::WaitOptions::empty())
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.terminating_signal(), Some(libc::SIGKILL));
+        assert_eq!(
+            unresolved,
+            vec![UnresolvedCleanup {
+                resource: Resource::Terminal(id),
+                failure: Error::DeadlineExceeded,
+            }]
+        );
     }
 
     /// The executable's `SIGCHLD` disposition leaves children waitable.

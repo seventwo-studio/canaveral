@@ -3579,6 +3579,7 @@ coverage:
           - canaveral_agent::processes::tests::unexpected_wait_error_signals_nothing_and_is_unresolved
           - canaveral_agent::processes::tests::post_spawn_setup_failure_is_tracked_and_reported
           - canaveral_agent::processes::tests::shutdown_returns_unresolved_cleanup
+          - canaveral_agent::processes::tests::shutdown_signals_terminal_before_closing_its_pty
           - canaveral_agent::processes::tests::sigchld_disposition_is_checked_and_established
           - canaveral_agent::processes::tests::failed_terminal_spawn_leaves_no_cleanup_entry
           - canaveral_agent::processes::tests::terminal_cleanup_during_unwind_with_no_session
