@@ -64,7 +64,7 @@ pub(crate) fn requirement(Command::V2(command): &Command, peer: PeerIdentity) ->
         Actor::Node(actor) => reports_itself(actor, command).then_some(Relay::Report {
             node: actor.node_id,
         }),
-        Actor::Internal => internal_bound(peer, own, &command.mutation),
+        Actor::Internal => internal_bound(peer, &command.mutation),
     }
 }
 
@@ -111,6 +111,11 @@ fn node_bound(actor: NodeActor, command: &CommandV2) -> Option<Relay> {
         Mutation::ActivateNode { .. } | Mutation::ReplaceNodeEnrolmentKey { .. } => {
             Some(Relay::Voter)
         }
+        // The actor is the control node acting as the scheduler. The target
+        // may be any node; the domain checks the actor's active control role.
+        Mutation::Assign { .. } | Mutation::Unassign { .. } | Mutation::SetPlacementHold { .. } => {
+            Some(Relay::Voter)
+        }
         _ => None,
     }
 }
@@ -127,7 +132,7 @@ fn reports_itself(actor: NodeActor, command: &CommandV2) -> bool {
 /// Internal authority is trusted by the domain without a credential, so a
 /// peer may use it only where the effect stays on its own node, or to sign
 /// in an account whose password a control voter verified itself.
-fn internal_bound(peer: PeerIdentity, own: NodeActor, mutation: &Mutation) -> Option<Relay> {
+fn internal_bound(peer: PeerIdentity, mutation: &Mutation) -> Option<Relay> {
     match mutation {
         Mutation::Initialise {
             installation_id,
@@ -135,9 +140,6 @@ fn internal_bound(peer: PeerIdentity, own: NodeActor, mutation: &Mutation) -> Op
             ..
         } => (*installation_id == peer.installation_id && *node_id == peer.node_id)
             .then_some(Relay::OwnNode),
-        Mutation::Reserve { node, .. } | Mutation::Release { node, .. } => {
-            (*node == own).then_some(Relay::OwnNode)
-        }
         Mutation::SignIn { .. } => Some(Relay::Voter),
         _ => None,
     }
@@ -154,8 +156,9 @@ fn credential_authorized(mutation: &Mutation) -> bool {
         | Mutation::ActivateNode { .. }
         | Mutation::PublishControlCa { .. }
         | Mutation::ReplaceNodeEnrolmentKey { .. }
-        | Mutation::Reserve { .. }
-        | Mutation::Release { .. }
+        | Mutation::Assign { .. }
+        | Mutation::SetPlacementHold { .. }
+        | Mutation::Unassign { .. }
         | Mutation::SignIn { .. } => false,
         Mutation::EnrolNode { .. }
         | Mutation::ConfigureNode { .. }
@@ -196,12 +199,14 @@ mod tests {
     fn table(kind: &str) -> Option<Relay> {
         match kind {
             "refresh_operator_setup" => None,
-            "initialise" | "report_inventory" | "rotate_node_identity" | "reserve" | "release" => {
-                Some(Relay::OwnNode)
-            }
-            "activate_node" | "publish_control_ca" | "replace_node_enrolment_key" | "sign_in" => {
-                Some(Relay::Voter)
-            }
+            "initialise" | "report_inventory" | "rotate_node_identity" => Some(Relay::OwnNode),
+            "activate_node"
+            | "assign"
+            | "publish_control_ca"
+            | "replace_node_enrolment_key"
+            | "set_placement_hold"
+            | "sign_in"
+            | "unassign" => Some(Relay::Voter),
             _ => Some(Relay::Credential),
         }
     }
@@ -283,8 +288,9 @@ mod tests {
             | Mutation::PublishControlCa { node, .. }
             | Mutation::ReplaceNodeEnrolmentKey { node, .. }
             | Mutation::RotateNodeIdentity { node, .. }
-            | Mutation::Reserve { node, .. }
-            | Mutation::Release { node, .. } => *node = other,
+            | Mutation::Assign { node, .. }
+            | Mutation::SetPlacementHold { node, .. }
+            | Mutation::Unassign { node, .. } => *node = other,
             Mutation::Initialise { node_id, .. } => *node_id = other.node_id,
             _ => {}
         }
@@ -320,7 +326,7 @@ mod tests {
         let learner = peer(3, 1);
         let commands = fixtures();
         let kinds: BTreeSet<_> = commands.iter().map(|(kind, _)| kind.as_str()).collect();
-        assert_eq!(kinds.len(), 34, "the fixture names every mutation kind");
+        assert_eq!(kinds.len(), 35, "the fixture names every mutation kind");
         for (kind, command) in &commands {
             let rule = table(kind);
             // The originator's own command follows the table.
@@ -406,10 +412,7 @@ mod tests {
                     voter,
                     &voters
                 ),
-                matches!(
-                    kind.as_str(),
-                    "initialise" | "reserve" | "release" | "sign_in"
-                ),
+                matches!(kind.as_str(), "initialise" | "sign_in"),
                 "{kind} as internal"
             );
             // A member that is not a voter refuses what needs one itself.

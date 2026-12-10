@@ -983,7 +983,7 @@ fn report(actor: canaveral_domain::Actor, node: canaveral_domain::NodeActor, at:
     })
 }
 
-/// The golden command of `kind`, naming `node`.
+/// The golden command of `kind`, acting as and naming `node`.
 fn golden_for(kind: &str, node: canaveral_domain::NodeActor) -> Command {
     use canaveral_domain::Mutation;
     let golden: serde_json::Value = serde_json::from_str(include_str!(
@@ -997,8 +997,11 @@ fn golden_for(kind: &str, node: canaveral_domain::NodeActor) -> Command {
         .find(|value| value["command"]["mutation"]["kind"] == kind)
         .unwrap();
     let Command::V2(mut command) = serde_json::from_value(value.clone()).unwrap();
+    command.actor = canaveral_domain::Actor::Node(node);
     match &mut command.mutation {
-        Mutation::Reserve { node: named, .. } | Mutation::Release { node: named, .. } => {
+        Mutation::Assign { node: named, .. }
+        | Mutation::SetPlacementHold { node: named, .. }
+        | Mutation::Unassign { node: named, .. } => {
             *named = node;
         }
         _ => panic!("{kind} names no node"),
@@ -1719,13 +1722,14 @@ async fn peer_cannot_propose_node_authority_for_another_node() {
             "other incarnation",
             report(Actor::Node(stale), stale, 7_005),
         ),
+        ("assign as other incarnation", golden_for("assign", stale)),
         (
-            "reserve for other incarnation",
-            golden_for("reserve", stale),
+            "unassign as other incarnation",
+            golden_for("unassign", stale),
         ),
         (
-            "release for other incarnation",
-            golden_for("release", stale),
+            "placement hold as other incarnation",
+            golden_for("set_placement_hold", stale),
         ),
     ] {
         let result = lane

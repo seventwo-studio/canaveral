@@ -97,3 +97,116 @@ cargo build --locked -p canaveral-vm --example qemu-helper
 CNV_QEMU_HELPER="$PWD/target/debug/examples/qemu-helper" \
   cargo test --locked -p canaveral-vm --test native real_qemu_kvm_boot -- --ignored
 ```
+
+## Apple helper protocol
+
+The initial control channel uses inherited stdin and stdout. Each direction
+sends a four-byte unsigned big-endian JSON byte count followed by exactly
+that many UTF-8 bytes. The cap is 1 MiB on standard I/O. On the attach FIFOs
+a whole frame, length prefix included, is at most 512 bytes (`PIPE_BUF` on
+macOS), so each frame is a single atomic write and a reader can skip stale
+replies frame by frame. Both sides refuse a larger FIFO frame before writing
+it and refuse a larger announced length when reading. Every message sent over
+the FIFOs fits with its widest field values; `configure`, which carries the
+spec, is only sent over standard I/O. A frame is `{id, session?, message}`,
+and messages use `{kind, body}` with the body omitted for unit variants. Responses
+echo the request ID. Exchange `hello {versions}` and `hello {version}` to
+negotiate version 1. Unknown messages, malformed frames, wrong generations,
+and unsupported versions cannot establish stop. See the protocol fixture
+for wire examples.
+
+| Request | Body | Reply |
+| --- | --- | --- |
+| `hello` | `versions` | `hello` with `version` |
+| `attach` | `run`, `ticket`, `parent_pid` | `attached` with `session` |
+| `configure` | `run`, `spec`, `supervised` | `ack` |
+| `arm` | `run`, `instant`, `epoch` | `ack` |
+| `start`, `pause`, `resume` | `run` | `ack` |
+| `observe` | `run` | `observed` carrying `Observation` |
+| `stop` | `run` | `stopped` with generation and `StopOutcome` |
+
+Any request can receive `error` carrying `DriverError`. The control channel
+uses inherited pipes or two 0600 named pipes in the 0700 instance directory.
+The driver and helper check ownership and permissions on open and before
+use, and verify that the FIFOs retain their recorded device and inode.
+The helper authorizes attaches against its in-memory ticket. It publishes
+a fresh ticket in an owner-only file by atomic rename on every accepted
+attach and every detach. Replaying a ticket from a replaced record fails.
+
+### Control ownership
+
+The helper serializes admission and guest operations. The
+[shared transition scenarios](tests/apple-control-transitions.json) exercise
+the control contract in the Swift helper and the Rust process fixture.
+
+| Control state | Event | Next state and effect |
+| --- | --- | --- |
+| Launch | Negotiated inherited stdio | The launch parent controls stdio. Only `configure` creates a guest. A failed configuration publishes stop proof. |
+| Launch, attached-unconfirmed, attached | Current ticket and run, valid FIFO, same watched PID, no guest operation in flight | Attached-unconfirmed. Revoke the old channel, publish a new ticket, then return a new session with a five-second confirmation deadline. |
+| Detached | Current ticket and run, valid FIFO, live controller PID | Attached-unconfirmed. Watch the new PID and use the same ticket and confirmation rules. |
+| Attached-unconfirmed | Version 1 `hello` with the current session before its deadline | Attached. Leave the guest and its lease unchanged. |
+| Launch, attached-unconfirmed, attached | Watched parent exit, current transport failure, or attach confirmation expires | Detached. Revoke control and rotate the ticket. An existing guest keeps its current state. With no guest, the helper can exit with proof. |
+| Detached | Ticket publication fails on attach or detach | Keep the guest and revoke control. Refuse all attaches and retry publishing the new in-memory ticket. A failed write never extends or cancels an armed lease. |
+| Launch with a guest, attached | No traffic for 30 seconds outside a guest operation | Detached. Revoke control and rotate the ticket. Guest execution and any lease deadline are unaffected. |
+| Any live state | Authorized stop, armed lease expiry, or failed armed sleep fence | Stopping. Refuse further control and force-stop. If force-stop fails at lease expiry and the guest still runs, attempt a pause while stop remains unproved. |
+| Stopping | Framework confirms stop or the guest was never started | Stopped. Publish generation-matched stop proof and acknowledge a requested stop. |
+| Stopping | No positive stop proof by the hard deadline | Exit without proof. The driver keeps the run uncertain. |
+
+An unarmed guest can run indefinitely across daemon restarts. An armed guest
+has a suspend-inclusive workload deadline established by `arm`. Detach and
+reattach leave it in force. Only an authorized `arm` before expiry can renew
+it. At expiry the helper refuses attachment and starts fencing, even with no
+controller. Planned sleep pauses armed guests and wake never resumes them.
+A paused guest resumes only by an authorized `resume`. `start` starts a
+configured guest or acknowledges a running one. The driver also verifies a
+generation-matched running observation before returning from an issued start.
+
+Every FIFO request after attach carries the issued `session`. Requests
+without the current session and stale stdio requests receive
+`instance_not_owned`. The helper checks expiry before admitting a request.
+It uses the suspend-inclusive clock for attach confirmation and the workload
+lease. A half-completed frame, invalid FIFO identity or permissions, failed
+reply write or stdio EOF revokes the affected channel. Idle channels need no
+keepalives, including during long framework operations.
+
+In the driver, a matched attach acknowledgement supersedes the previous
+local channel. A refused attach leaves it usable. A timeout, malformed
+reply, wrong reply ID or ownership refusal breaks stdio and FIFO channels.
+Recovery uses a fresh attach for a broken channel. During attach it can
+skip complete late replies for other IDs. A failed stop remains uncertain.
+Only the helper can stop the guest. The driver closes its descriptors and
+reaps its own child without sending the helper a signal.
+
+A spawn refusal or an independently exited child reaped before any
+request could create a guest gives explicit never-launched proof. All
+other launch failures can leave uncertainty. Helper exit alone cannot
+establish stopped vCPUs or a released disk writer because the framework's
+service runs outside the helper. A generation-matched framework stop or a
+recorded prior host boot establishes stopped state. Native qualification
+must establish service lifetime and stop latency before failover or storage
+reuse.
+
+The service UID and root are trusted. A same-UID process can read the fresh
+ticket, tamper with private state and present another PID. The PID selects
+the watched process and keeps honest callers apart. A multi-tenant Mac
+requires a socket that authenticates the peer's audit token and code
+signature or a dedicated service UID. Use matching driver and helper builds.
+
+The helper polls the continuous clock off the VM actor every 5 ms. An
+expired lease requests a framework stop with a one-second hard fallback.
+An explicit stop also has a one-second hard fallback while proof is
+outstanding. The fallback exits the helper without publishing stop proof.
+Host scheduling governs latency. For an armed guest, IOKit sleep is
+acknowledged after a verified pause or stop. On wake an expired guest or one
+whose sleep was never acknowledged is fenced.
+
+Off the VM actor, the helper hashes an APFS clone of the base descriptor or the bytes
+it copies from that descriptor when cloning is unavailable. It never uses the
+original base pathname as the framework's disk. The framework's regular-file
+attachment accepts a URL. The helper holds the writable image descriptor,
+checks the named image's inode at attachment and before first start, and
+requires an existing overlay to match the recorded device, inode, size
+and base digest. Guest writes change the overlay contents. The same UID
+or root could swap a pathname to a different file for the framework's URL
+open and swap it back before the next check. That race is inside the
+trusted UID boundary.

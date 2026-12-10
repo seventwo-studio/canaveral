@@ -17,7 +17,11 @@ impl Resource {
     pub fn api_body(&self) -> serde_json::Result<Value> {
         match self {
             Self::Installation(value) => serde_json::to_value(value),
-            Self::Node(value) => serde_json::to_value(value),
+            Self::Node(value) => {
+                let mut body = serde_json::to_value(value)?;
+                body["cluster"]["reservationLimit"] = MAX_NODE_RESERVATIONS.into();
+                Ok(body)
+            }
             Self::NodeDefaults(value) => serde_json::to_value(value),
             Self::JoinToken(value) => serde_json::to_value(value),
             Self::Organisation(value) => {

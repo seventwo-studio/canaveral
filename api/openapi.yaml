@@ -117,6 +117,55 @@ paths:
         "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: "#/components/responses/Problem500"}
         "503": {$ref: "#/components/responses/Problem503"}
+  /placement:
+    get:
+      operationId: explainPlacement
+      x-domain-binding: QueryKind::ExplainPlacement
+      summary: Explain placement for an operator-supplied request
+      description: Returns a decision for each node in UUID order and the selected node, if any. This read does not reserve anything or return assignment data.
+      x-authorization:
+        - action: read_node
+          actors: [operator]
+          scope: visible
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {in: query, name: architecture, required: true, schema: {type: string, minLength: 1, maxLength: 64}}
+        - {in: query, name: role, required: true, schema: {$ref: '#/components/schemas/HostRoleV1'}}
+        - {in: query, name: bucket, required: true, schema: {enum: [permanent, ephemeral]}}
+        - {in: query, name: cpuMillicores, required: true, schema: {type: integer, minimum: 0, maximum: 9007199254740991}}
+        - {in: query, name: memoryBytes, required: true, schema: {type: integer, minimum: 0, maximum: 9007199254740991}}
+        - {in: query, name: diskBytes, required: true, schema: {type: integer, minimum: 0, maximum: 9007199254740991}}
+        - {in: query, name: gpuMemoryBytes, required: true, schema: {type: integer, minimum: 0, maximum: 9007199254740991}}
+        - {in: query, name: organisationId, schema: {$ref: "#/components/schemas/Id"}}
+        - {in: query, name: workloadKind, schema: {enum: [general, macos_guest, ios_simulator], default: general}}
+        - {in: query, name: preemptible, schema: {type: boolean, default: false}}
+        - {in: query, name: failover, schema: {type: boolean, default: false}, description: Simulate an eligible permanent failover.}
+        - {in: query, name: requiredNode, schema: {$ref: '#/components/schemas/Id'}}
+        - in: query
+          name: excludedNodes
+          style: form
+          explode: false
+          schema:
+            type: array
+            maxItems: 64
+            items: {$ref: '#/components/schemas/Id'}
+      responses:
+        "200":
+          description: A placement preview at a consistent snapshot
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PlacementExplanation'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
   /nodes:
     get:
       operationId: listNodes
@@ -1956,7 +2005,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active]
+                    enum: [operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active, failover_reserve_occupied]
     Problem410:
       description: Cursor expired
       content:
@@ -2207,7 +2256,7 @@ components:
     NodeCluster:
       type: "object"
       additionalProperties: false
-      required: ["state","incarnation","roles","budgets","identity","controlCa","joinedAt","updatedAt","ledgerRevision","overCommitted"]
+      required: ["state","incarnation","roles","budgets","identity","controlCa","joinedAt","updatedAt","ledgerRevision","overCommitted","placement","tenancy","reservationLimit"]
       properties:
         state: {$ref: "#/components/schemas/NodeState"}
         incarnation: {"$ref":"#/components/schemas/Version"}
@@ -2223,6 +2272,32 @@ components:
         ledgerRevision: {"$ref":"#/components/schemas/Version"}
         overCommitted:
           type: "boolean"
+        placement:
+          type: object
+          additionalProperties: false
+          required: [fenced, draining]
+          properties:
+            fenced: {type: boolean}
+            draining: {type: boolean}
+        reservationLimit:
+          type: integer
+          const: 1024
+          readOnly: true
+          description: Maximum number of simultaneous ordinary reservations on this node, which is every reservation except failover claims. Failover claims do not count toward it and are never refused by it; they remain subject to capacity, the failover reserve and the other admission checks.
+        tenancy: {$ref: "#/components/schemas/NodeTenancy"}
+    NodeTenancy:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [kind]
+          properties:
+            kind: {const: shared}
+        - type: object
+          additionalProperties: false
+          required: [kind, organisationId]
+          properties:
+            kind: {const: dedicated}
+            organisationId: {$ref: "#/components/schemas/Id"}
     NodePatch:
       type: "object"
       additionalProperties: false
@@ -2231,6 +2306,7 @@ components:
         name: {"$ref":"#/components/schemas/Name"}
         roles: {"$ref":"#/components/schemas/NodeRoles"}
         budgets: {"$ref":"#/components/schemas/NodeBudgets"}
+        tenancy: {$ref: "#/components/schemas/NodeTenancy"}
       minProperties: 1
     NodeDefaults:
       type: "object"
@@ -2349,10 +2425,21 @@ components:
         - untrusted_certificate_issuer
         - role_has_reservations
         - assignment_already_reserved
+        - reservation_limit_exceeded
         - stale_incarnation
         - last_control_node
         - node_has_reservations
         - node_not_active
+        - no_eligible_node
+        - node_affinity_mismatch
+        - node_excluded
+        - node_fenced
+        - node_draining
+        - node_over_committed
+        - node_tenancy_mismatch
+        - platform_mismatch
+        - macos_guest_limit
+        - preemption_required
         - no_role
         - architecture_mismatch
         - insufficient_cpu
@@ -2360,6 +2447,7 @@ components:
         - insufficient_disk
         - insufficient_gpu_memory
         - insufficient_failover_reserve
+        - failover_reserve_occupied
         - budget_cpu_exceeded
         - budget_memory_exceeded
         - budget_disk_exceeded
@@ -2375,13 +2463,55 @@ components:
         - properties:
             status: {const: 409}
             code: {const: untrusted_certificate_issuer}
+    PlacementNode:
+      type: object
+      additionalProperties: false
+      required: [nodeId, incarnation]
+      properties:
+        nodeId: {$ref: '#/components/schemas/Id'}
+        incarnation: {$ref: '#/components/schemas/Version'}
+    PlacementDecision:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [kind, node, expectedRevision, resources, borrowed]
+          properties:
+            kind: {const: place}
+            node: {$ref: '#/components/schemas/PlacementNode'}
+            expectedRevision: {$ref: '#/components/schemas/Version'}
+            resources: {$ref: '#/components/schemas/ResourceAmounts'}
+            borrowed: {$ref: '#/components/schemas/ResourceAmounts'}
+        - type: object
+          additionalProperties: false
+          required: [kind, reason]
+          properties:
+            kind: {const: blocked}
+            preemption:
+              description: Minimum resource shortfall that preemptible reservations could free. The scheduler has not selected or stopped any workloads.
+              $ref: '#/components/schemas/ResourceAmounts'
+            reason: {enum: [node_not_active, no_eligible_node, node_affinity_mismatch, node_excluded, node_fenced, node_draining, node_over_committed, node_tenancy_mismatch, platform_mismatch, macos_guest_limit, preemption_required, no_role, architecture_mismatch, insufficient_cpu, insufficient_memory, insufficient_disk, insufficient_gpu_memory, insufficient_failover_reserve, assignment_already_reserved, reservation_limit_exceeded]}
+    PlacementExplanation:
+      type: object
+      additionalProperties: false
+      required: [decision, nodes]
+      properties:
+        decision: {$ref: '#/components/schemas/PlacementDecision'}
+        nodes:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [node, decision]
+            properties:
+              node: {$ref: '#/components/schemas/PlacementNode'}
+              decision: {$ref: '#/components/schemas/PlacementDecision'}
     PlacementProblem:
       description: Internal scheduler admission refusal. This schema is not returned by public routes.
       allOf:
         - {$ref: '#/components/schemas/Problem'}
         - properties:
             status: {const: 409}
-            code: {enum: [no_role, architecture_mismatch, insufficient_cpu, insufficient_memory, insufficient_disk, insufficient_gpu_memory, insufficient_failover_reserve, assignment_already_reserved]}
+            code: {enum: [node_not_active, no_eligible_node, node_affinity_mismatch, node_excluded, node_fenced, node_draining, node_over_committed, node_tenancy_mismatch, platform_mismatch, macos_guest_limit, preemption_required, no_role, architecture_mismatch, insufficient_cpu, insufficient_memory, insufficient_disk, insufficient_gpu_memory, insufficient_failover_reserve, assignment_already_reserved, reservation_limit_exceeded]}
     Problem:
       type: object
       additionalProperties: false
