@@ -1,3 +1,18 @@
+//! The agent's side of one channel.
+//!
+//! # Abort-acknowledgement deadline invariant
+//!
+//! The channel closes with `PeerDeadline(AbortAck)` no later than the
+//! documented 10 s (`Deadlines::stream_abort_ack`) after this side sends an
+//! abort that the node does not acknowledge, whatever the loop is doing. The
+//! deadline is taken when the session accepts the abort, before its frame is
+//! written. The earliest outstanding deadline bounds the active loop's wait
+//! for input and caps every frame write, including the abort's own, so
+//! neither a quiet node nor one that stops reading can stretch it to the
+//! 30 s frame timeout. Synchronous target calls are not preempted: one that
+//! blocks delays the close until it returns, and the next wait or write then
+//! fails at once.
+
 use canaveral_agent_protocol::{
     self as protocol, Binding, DeadlineKind, Deadlines, Fault, Message, Session, Side,
     StreamBinding, IO_TIMEOUT,
@@ -87,6 +102,7 @@ pub async fn serve_with_tick(
     emit(
         &mut session,
         &mut writer,
+        &Aborts::default(),
         Message::Ready {
             version: protocol::VERSION,
             binding: binding.clone(),
@@ -102,10 +118,19 @@ pub async fn serve_with_tick(
 async fn emit(
     session: &mut Session,
     writer: &mut (impl AsyncWrite + Unpin),
+    aborts: &Aborts,
     message: Message,
 ) -> protocol::Result<()> {
     session.outgoing(&message)?;
-    protocol::send(writer, &message, IO_TIMEOUT).await
+    aborts.write(writer, &message).await
+}
+
+/// Resolves at `deadline`, or never without one.
+async fn until(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// This side's aborts that the node has not yet acknowledged, with the time
@@ -123,21 +148,37 @@ impl Aborts {
         id: u64,
         error: Error,
     ) -> protocol::Result<()> {
-        emit(session, writer, Message::StreamAbort { id, error }).await?;
+        let message = Message::StreamAbort { id, error };
+        session.outgoing(&message)?;
+        // The abort counts as sent once the session accepts it, so its own
+        // write is capped by its deadline too.
         let deadline = Instant::now() + Deadlines::default().stream_abort_ack;
         self.0.insert(id, deadline);
-        Ok(())
+        self.write(writer, &message).await
     }
 
     fn acknowledged(&mut self, id: u64) {
         self.0.remove(&id);
     }
 
-    fn check(&self, now: Instant) -> protocol::Result<()> {
-        if self.0.values().any(|deadline| *deadline <= now) {
-            return Err(Fault::PeerDeadline(DeadlineKind::AbortAck));
+    fn earliest(&self) -> Option<Instant> {
+        self.0.values().min().copied()
+    }
+
+    /// Write one frame within the frame timeout and before the earliest
+    /// outstanding abort deadline.
+    async fn write(
+        &self,
+        writer: &mut (impl AsyncWrite + Unpin),
+        message: &Message,
+    ) -> protocol::Result<()> {
+        let send = protocol::send(writer, message, IO_TIMEOUT);
+        match self.earliest() {
+            Some(at) => tokio::time::timeout_at(at, send)
+                .await
+                .map_err(|_| Fault::PeerDeadline(DeadlineKind::AbortAck))?,
+            None => send.await,
         }
-        Ok(())
     }
 }
 
@@ -167,6 +208,9 @@ async fn active(
         let message = loop {
             let event = tokio::select! {
                 biased;
+                () = until(aborts.earliest()) => {
+                    return Err(Fault::PeerDeadline(DeadlineKind::AbortAck));
+                }
                 _ = tick.tick() => Event::Tick,
                 result = &mut input => Event::Message(result?),
                 _ = std::future::ready(()), if !pending.is_empty() => Event::Dispatch,
@@ -174,7 +218,6 @@ async fn active(
             match event {
                 Event::Message(message) => break message,
                 Event::Tick => {
-                    aborts.check(Instant::now())?;
                     target.tick().map_err(|_| Fault::Io)?;
                     pump(target, session, writer, &mut terminals, &mut aborts).await?;
                 }
@@ -184,7 +227,7 @@ async fn active(
                     };
                     let reply =
                         request.map_or(Reply::Error(Error::Cancelled), |call| target.invoke(call));
-                    emit(session, writer, Message::Reply { id, reply }).await?;
+                    emit(session, writer, &aborts, Message::Reply { id, reply }).await?;
                 }
             }
         };
@@ -199,7 +242,9 @@ async fn active(
                     *request = None;
                 }
             }
-            Message::Ping { nonce } => emit(session, writer, Message::Pong { nonce }).await?,
+            Message::Ping { nonce } => {
+                emit(session, writer, &aborts, Message::Pong { nonce }).await?;
+            }
             Message::Pong { .. } | Message::StreamCredit { .. } => {}
             Message::StreamOpen { id, .. } if session.orphaned(id) => {
                 // A ticket crossed this side's abort of its control stream.
@@ -226,7 +271,7 @@ async fn active(
                 match check {
                     Ok(_) => {
                         terminals.insert(id, terminal.ok_or(Fault::Unexpected)?);
-                        emit(session, writer, Message::StreamReady { id }).await?;
+                        emit(session, writer, &aborts, Message::StreamReady { id }).await?;
                     }
                     Err(error) => aborts.send(session, writer, id, error).await?,
                 }
@@ -236,7 +281,7 @@ async fn active(
                 if let Some(terminal) = terminals.remove(&id) {
                     target.detach_terminal(terminal.session);
                 }
-                emit(session, writer, Message::StreamAborted { id }).await?;
+                emit(session, writer, &aborts, Message::StreamAborted { id }).await?;
             }
             _ => return Err(Fault::Unexpected),
         }
@@ -262,6 +307,7 @@ async fn pump(
                     emit(
                         session,
                         writer,
+                        aborts,
                         Message::StreamData {
                             id,
                             offset: output.offset,
@@ -273,7 +319,7 @@ async fn pump(
                     terminal.cursor += u64::from(bytes);
                 }
                 if output.eof {
-                    emit(session, writer, Message::StreamEnd { id }).await?;
+                    emit(session, writer, aborts, Message::StreamEnd { id }).await?;
                     ended.push(id);
                 }
             }

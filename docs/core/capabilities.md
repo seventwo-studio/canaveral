@@ -322,10 +322,15 @@ grace. Stream lifetime, credit starvation, and data starvation abort only
 the affected stream and report a typed expiry to the caller. The agent
 must confirm stream readiness or send an abort after an open, and must
 acknowledge a received abort. The node must acknowledge the agent's aborts in
-turn: the agent closes the channel with an abort-acknowledgement deadline
-fault when one stays unacknowledged for 10 seconds, even while Pings keep the
-channel otherwise alive. Missing these required responses is a protocol
-violation. Protocol violations and transport failures close the channel.
+turn. Invariant: the agent closes the channel with
+`PeerDeadline(AbortAck)` no later than 10 seconds after it sends an abort
+that stays unacknowledged, whatever its loop is doing. The deadline starts
+when the session accepts the abort, and the earliest outstanding one bounds
+the wait for input and caps every frame write, so neither Pings that keep
+the channel alive nor a node that stops reading can stretch it to the
+30-second frame timeout. Synchronous capability calls in the agent are not
+preempted; the close follows as soon as one returns. Missing these required
+responses is a protocol violation. Protocol violations and transport failures close the channel.
 
 The node initiates Ping every 10 seconds, with one outstanding Ping at a
 time. The agent replies with the matching Pong. After the handshake, either
