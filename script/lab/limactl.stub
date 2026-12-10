@@ -90,7 +90,12 @@ case $verb in
     rm -rf -- "${LIMA_HOME:?}/$1"
     ;;
   shell)
-    if [[ $2 == / ]]; then hang provision; fail provision; fi
+    if [[ $2 == / ]]; then
+      hang provision
+      fail provision
+      # Record what the provisioning shell would read on its standard input.
+      cat > "$LAB_TEST_PROVISION_INPUT"
+    fi
     if [[ ${LAB_TEST_COMMAND_STATUS:-0} != 0 ]]; then
       printf 'guest stdout\n'
       printf 'guest stderr\n' >&2

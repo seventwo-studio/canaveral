@@ -44,8 +44,35 @@ with mode 0700 and a `.canaveral-lab-home` marker, and refuses a home that:
 
 - it did not create (no marker);
 - is a symlink, is owned by another user or is writable by group or others;
+- lies below a directory, from `/` down to its parent, that is not a real
+  directory owned by root or you, or that is writable by group or others
+  without the sticky bit;
 - has a `_config` directory that is not private, or that holds anything
-  other than Lima's generated `user`, `user.pub` and `networks.yaml`.
+  other than Lima's generated `user` and `user.pub` and the harness's
+  pinned `networks.yaml`;
+- has a pending journal (`.canaveral-lab-pending`) that is not a private
+  directory.
+
+The harness resolves the home's parent once, following symlinks such as
+macOS's `/tmp` and `/var`, checks every directory on the physical path
+and passes only that path to Lima. The default `~/.lima-canaveral` and
+homes below `/tmp` or `$TMPDIR` pass these checks.
+They use POSIX ownership and mode bits; access control lists are not read.
+
+The trust boundary is your account. The checks stop another local account
+from replacing the home or an ancestor before Lima reads it. Any process
+running as you can change everything the harness can, and the harness does
+not defend against it.
+
+Lima chooses what backs an instance's `lima: user-v2` network from
+`_config/networks.yaml`. In Lima v2.3.0 (`pkg/networks`) a network whose mode
+is `user-v2` runs gvisor-tap-vsock as you, without sudo; any other mode
+starts the privileged `socket_vmnet` helper and can attach the guest to a
+host network. Before Lima runs, the harness writes
+[`networks.yaml`](../../script/lab/networks.yaml), which defines only
+`user-v2` in that mode on 192.168.104.0/24, and refuses a home whose copy
+differs by any byte. To adopt a home with Lima's generated copy, remove
+`_config/networks.yaml` and let the harness write its own.
 
 Lima 2.3 merges `_config/default.yaml` and `_config/override.yaml` into
 every instance whenever it loads one, and embeds `_config/base.yaml` into a
@@ -141,7 +168,7 @@ command exits.
 
 | State | Meaning | Recovery |
 | --- | --- | --- |
-| `pending` (`creating`, `create-failed`, `interrupted`) | `limactl create` did not finish under this harness. The record holds the create's token; no ownership stamp exists. | `lab clean NAME` deletes the instance only if its `lima.yaml` carries that token, removes an empty directory, and otherwise leaves the instance untouched. |
+| `pending` (`creating`, `create-failed`, `interrupted`) | `limactl create` did not finish under this harness. The record holds the create's token; no ownership stamp exists. | `lab clean NAME` deletes the instance only if its `lima.yaml` carries that token, removes an empty directory, and otherwise leaves the instance untouched. It refuses a record that is a symlink, has another hard link, is readable or writable by group or others, or lacks a well-formed token; `lab list` shows such a record as `refused`. |
 | `created` | Created and stamped, not yet booted. | `lab start NAME` or `lab clean NAME`. |
 | `config-refused` | The effective configuration differs from the allowed set. Never booted by the harness. | Fix the Lima home, then `lab start NAME`, or `lab clean NAME`. |
 | `booting`, `provisioning` | The harness was killed without a chance to recover. The guest may be running. | `lab stop NAME`, then `lab start NAME` or `lab clean NAME`. |

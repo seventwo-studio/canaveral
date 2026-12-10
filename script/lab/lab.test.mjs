@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
-  realpathSync, statSync, symlinkSync, writeFileSync,
+  chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync,
+  rmSync, realpathSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -12,6 +12,8 @@ import { fileURLToPath } from 'node:url';
 const cli = fileURLToPath(new URL('./lab', import.meta.url));
 const stub = fileURLToPath(new URL('./limactl.stub', import.meta.url));
 const template = readFileSync(new URL('./ubuntu.yaml', import.meta.url), 'utf8');
+const pinnedNetworks = fileURLToPath(new URL('./networks.yaml', import.meta.url));
+const provisionScript = fileURLToPath(new URL('./provision.sh', import.meta.url));
 const GiB = 1024 ** 3;
 const token = 'ab'.repeat(16);
 
@@ -50,12 +52,14 @@ echo "disk 100000000 10000000 \${LAB_TEST_FREE_KIB:-90000000} 1% /"
     LAB_TEST_CALLS: log,
     LAB_TEST_ARCHIVE: join(root, 'source.tar'),
     LAB_TEST_HANG_MARKER: join(root, 'hung'),
+    LAB_TEST_PROVISION_INPUT: join(root, 'provision-input'),
   };
   return {
     root,
     home: limaHome,
     executable,
     archive: env.LAB_TEST_ARCHIVE,
+    provisionInput: env.LAB_TEST_PROVISION_INPUT,
     path: (...parts) => join(limaHome, ...parts),
     run(args, overrides) {
       return spawnSync(cli, args, { env: { ...env, ...overrides }, encoding: 'utf8' });
@@ -180,6 +184,7 @@ test('lab home is created private and refused when Lima would merge other config
   assert.equal(statSync(fresh).mode & 0o777, 0o700);
   assert.ok(existsSync(join(fresh, '.canaveral-lab-home')));
   assert.equal(lab.leakedEnvironment(), '', 'Lima variables other than LIMA_HOME reach limactl');
+  assert.equal(read(join(fresh, '_config', 'networks.yaml')), read(pinnedNetworks));
 
   const refused = (home, pattern, args = ['create', 'cnv-lab-b']) => {
     const before = lab.calls().length;
@@ -203,7 +208,8 @@ test('lab home is created private and refused when Lima would merge other config
 
   lab.instance('cnv-lab-c');
   mkdirSync(lab.path('_config'), { mode: 0o700 });
-  for (const file of ['user', 'user.pub', 'networks.yaml']) writeFileSync(lab.path('_config', file), '');
+  for (const file of ['user', 'user.pub']) writeFileSync(lab.path('_config', file), '');
+  copyFileSync(pinnedNetworks, lab.path('_config', 'networks.yaml'));
   assert.equal(lab.run(['stop', 'cnv-lab-c']).status, 0);
   for (const file of ['default.yaml', 'override.yaml', 'base.yaml', 'override.yml', '.hidden']) {
     writeFileSync(lab.path('_config', file), 'mounts: [{location: "~", writable: true}]\n');
@@ -214,6 +220,159 @@ test('lab home is created private and refused when Lima would merge other config
   }
   chmodSync(lab.path('_config'), 0o777);
   refused(lab.home, /not private/, ['start', 'cnv-lab-c']);
+});
+
+// Invariant I: no directory from / to the home may be replaceable by another
+// local account. Tests cannot create another user's files, so they cover the
+// mode, symlink and physical-path checks; root-owned system ancestors such
+// as /tmp and /var/folders are the normal path on every run.
+test('lab home ancestry is refused when another account could replace it', t => {
+  const lab = fixture(t);
+  const refused = (home, pattern, args = ['create', 'cnv-lab-a']) => {
+    const before = lab.calls().length;
+    const result = lab.run(args, { CANAVERAL_LAB_HOME: home });
+    assert.equal(result.status, 1, `${home}: ${result.stderr}`);
+    assert.match(result.stderr, pattern);
+    assert.equal(lab.calls().length, before, `${home} reached limactl`);
+  };
+  const open = join(lab.root, 'open');
+  mkdirSync(open);
+  chmodSync(open, 0o777);
+  refused(join(open, 'home'), new RegExp(`ancestor ${realpathSync(open)} must be`));
+  assert.equal(existsSync(join(open, 'home')), false, 'the home was created under a replaceable ancestor');
+  mkdirSync(join(open, 'inner'), { mode: 0o700 });
+  refused(join(open, 'inner', 'home'), /ancestor .*open must be/);
+  const group = join(lab.root, 'group');
+  mkdirSync(group);
+  chmodSync(group, 0o770);
+  refused(join(group, 'home'), /ancestor .*group must be/);
+  // An existing, marked and private home is refused under a replaceable ancestor too.
+  const planted = join(open, 'planted');
+  mkdirSync(planted, { mode: 0o700 });
+  writeFileSync(join(planted, '.canaveral-lab-home'), '');
+  refused(planted, /ancestor .*open must be/, ['list']);
+  // A symlink is resolved once and its physical target is checked.
+  symlinkSync(open, join(lab.root, 'via-open'));
+  refused(join(lab.root, 'via-open', 'home'), new RegExp(`ancestor ${realpathSync(open)} must be`));
+
+  const sticky = join(lab.root, 'sticky');
+  mkdirSync(sticky);
+  chmodSync(sticky, 0o1777);
+  const shared = lab.run(['create', 'cnv-lab-a'], { CANAVERAL_LAB_HOME: join(sticky, 'home') });
+  assert.equal(shared.status, 0, shared.stderr);
+  const real = join(lab.root, 'real');
+  mkdirSync(real, { mode: 0o700 });
+  symlinkSync(real, join(lab.root, 'via-real'));
+  const linked = lab.run(['create', 'cnv-lab-b'], { CANAVERAL_LAB_HOME: join(lab.root, 'via-real', 'home') });
+  assert.equal(linked.status, 0, linked.stderr);
+  // Lima receives the physical path, not the symlinked spelling.
+  assert.equal(read(`${join(lab.root, 'calls')}.cwd`).trim(), join(realpathSync(real), 'home', '.canaveral-lab-pending'));
+  // The platform default, ~/.lima-canaveral, works below a private home directory.
+  const user = join(lab.root, 'user');
+  mkdirSync(user, { mode: 0o700 });
+  const defaults = { CANAVERAL_LAB_HOME: '', HOME: user };
+  assert.equal(lab.run(['list'], defaults).status, 0);
+  assert.equal(existsSync(join(user, '.lima-canaveral')), false, 'list created the default home');
+  const standard = lab.run(['create', 'cnv-lab-c'], defaults);
+  assert.equal(standard.status, 0, standard.stderr);
+  assert.ok(existsSync(join(user, '.lima-canaveral', 'cnv-lab-c', '.canaveral-lab-owner')));
+});
+
+// Invariant I: networks.yaml decides what backs the instance's user-v2
+// network, so the harness writes the layout checked against Lima v2.3.0
+// before Lima can generate its own, and refuses any other bytes.
+test('the user-v2 network is pinned to the verified Lima layout before Lima runs', t => {
+  const lab = fixture(t);
+  const pinned = read(pinnedNetworks);
+  assert.match(pinned, /^networks:\n {2}user-v2:\n {4}mode: user-v2\n {4}gateway: 192\.168\.104\.1\n {4}netmask: 255\.255\.255\.0\n$/m);
+  assert.doesNotMatch(pinned, /^(paths|group):/m);
+  lab.instance('cnv-lab-a');
+  const networks = lab.path('_config', 'networks.yaml');
+  assert.equal(lab.run(['stop', 'cnv-lab-a']).status, 0);
+  assert.equal(read(networks), pinned);
+  assert.equal(statSync(networks).mode & 0o777, 0o600);
+  assert.equal(statSync(lab.path('_config')).mode & 0o777, 0o700);
+  for (const variant of [
+    pinned.replace('mode: user-v2', 'mode: shared'),
+    pinned.replace('mode: user-v2', 'mode: bridged\n    interface: en0'),
+    pinned.replace('192.168.104.1', '10.0.0.1'),
+    `${pinned}  host:\n    mode: host\n    gateway: 192.168.106.1\n    netmask: 255.255.255.0\n`,
+    `paths:\n  socketVMNet: /opt/socket_vmnet/bin/socket_vmnet\n  varRun: /private/var/run/lima\ngroup: everyone\n${pinned}`,
+    `${pinned}\n`,
+    '',
+  ]) {
+    writeFileSync(networks, variant);
+    for (const args of [['start', 'cnv-lab-a'], ['list']]) {
+      const before = lab.calls().length;
+      const result = lab.run(args);
+      assert.equal(result.status, 1, variant);
+      assert.match(result.stderr, /differs from the lab's pinned user-v2 layout/);
+      assert.equal(lab.calls().length, before, 'a different network layout reached limactl');
+    }
+  }
+  rmSync(networks);
+  symlinkSync(pinnedNetworks, networks);
+  assert.match(lab.run(['start', 'cnv-lab-a']).stderr, /differs from the lab's pinned user-v2 layout/);
+  rmSync(networks);
+  assert.equal(lab.run(['stop', 'cnv-lab-a']).status, 0);
+  assert.equal(read(networks), pinned);
+});
+
+// Invariants II and III: clean trusts a pending record only in a private
+// journal, as a private regular file with one link and a well-formed token.
+test('clean refuses pending records that are symlinked, shared or malformed', t => {
+  const lab = fixture(t);
+  const name = 'cnv-lab-a';
+  assert.equal(lab.run(['create', name], { LAB_TEST_FAIL: 'create' }).status, 1);
+  const journal = lab.path('.canaveral-lab-pending');
+  const record = join(journal, name);
+  const evidence = read(record);
+  assert.match(evidence, /^state create-failed$/m);
+  assert.equal(statSync(record).mode & 0o777, 0o600, 'updating the pending state widened its mode');
+  assert.equal(statSync(journal).mode & 0o777, 0o700);
+  const refused = (pattern, args = ['clean', name]) => {
+    const before = lab.calls().length;
+    const result = lab.run(args);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, pattern);
+    assert.equal(lab.calls().length, before, 'an untrusted pending record reached limactl');
+    assert.equal(existsSync(lab.path('.canaveral-lab-lock')), false);
+  };
+  for (const mode of [0o640, 0o604, 0o620]) {
+    chmodSync(record, mode);
+    refused(/must be a private regular file with one link that holds a create token/);
+    assert.match(lab.run(['list']).stdout, new RegExp(`${name}\\tpending\\trefused\\tnot a private record`));
+  }
+  chmodSync(record, 0o600);
+  const elsewhere = join(lab.root, 'evidence');
+  writeFileSync(elsewhere, evidence, { mode: 0o600 });
+  rmSync(record);
+  symlinkSync(elsewhere, record);
+  refused(/must be a private regular file/);
+  rmSync(record);
+  linkSync(elsewhere, record);
+  refused(/must be a private regular file/);
+  rmSync(record);
+  for (const body of ['', 'state interrupted\n', `token ${'g'.repeat(32)}\nstate interrupted\n`]) {
+    writeFileSync(record, body, { mode: 0o600 });
+    refused(/holds a create token/);
+  }
+  writeFileSync(record, evidence, { mode: 0o600 });
+  assert.equal(read(elsewhere), evidence);
+
+  chmodSync(journal, 0o777);
+  for (const args of [['clean', name], ['create', 'cnv-lab-b'], ['list']]) refused(/pending journal is not a private directory/, args);
+  chmodSync(journal, 0o700);
+  renameSync(journal, `${journal}.real`);
+  symlinkSync(`${journal}.real`, journal);
+  refused(/pending journal is not a private directory/);
+  rmSync(journal);
+  renameSync(`${journal}.real`, journal);
+
+  const cleaned = lab.run(['clean', name]);
+  assert.equal(cleaned.status, 0, cleaned.stderr);
+  assert.match(cleaned.stdout, /no instance was created/);
+  assert.equal(existsSync(record), false);
 });
 
 // Invariant I: Lima's effective configuration is checked before every boot.
@@ -330,6 +489,8 @@ test('creation bounds capacity and subsequent lifecycle operations use the owned
   assert.ok(!lab.calls().includes('create'));
   const created = lab.run(['create', name, '--no-nested'], { LAB_TEST_MEMORY_FREE: '39', LAB_TEST_FREE_KIB: String(140 * 1024 * 1024) });
   assert.equal(created.status, 0, created.stderr);
+  // The supervised provisioning shell reads provision.sh, not /dev/null.
+  assert.equal(read(lab.provisionInput), read(provisionScript));
   assert.equal(lab.run(['stop', name]).status, 0);
   assert.equal(lab.run(['start', name], { LAB_TEST_FREE_KIB: String(140 * 1024 * 1024) }).status, 0);
   assert.equal(lab.run(['destroy', name]).status, 0);

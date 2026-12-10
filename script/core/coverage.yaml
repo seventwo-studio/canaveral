@@ -6,6 +6,10 @@ coverage:
       - feature:lab_cli_arguments
       - feature:lab_instance_ownership
       - feature:lab_home_isolation
+      - feature:lab_home_ancestry
+      - feature:lab_user_v2_network_layout
+      - feature:lab_pending_journal_integrity
+      - feature:lab_provision_input
       - feature:lab_effective_configuration
       - feature:lab_create_provenance
       - feature:lab_instance_lifecycle
@@ -42,6 +46,9 @@ coverage:
           - "lab::help and invalid arguments never invoke Lima"
           - "lab::instance operations reject unsafe names and unowned or edited guests"
           - "lab::lab home is created private and refused when Lima would merge other configuration"
+          - "lab::lab home ancestry is refused when another account could replace it"
+          - "lab::the user-v2 network is pinned to the verified Lima layout before Lima runs"
+          - "lab::clean refuses pending records that are symlinked, shared or malformed"
           - "lab::boot refuses an effective Lima configuration outside the template"
           - "lab::create stamps ownership only after its own create succeeded"
           - "lab::creation bounds capacity and subsequent lifecycle operations use the owned instance"
@@ -77,6 +84,9 @@ coverage:
           - "lab::help and invalid arguments never invoke Lima"
           - "lab::instance operations reject unsafe names and unowned or edited guests"
           - "lab::lab home is created private and refused when Lima would merge other configuration"
+          - "lab::lab home ancestry is refused when another account could replace it"
+          - "lab::the user-v2 network is pinned to the verified Lima layout before Lima runs"
+          - "lab::clean refuses pending records that are symlinked, shared or malformed"
           - "lab::boot refuses an effective Lima configuration outside the template"
           - "lab::create stamps ownership only after its own create succeeded"
           - "lab::creation bounds capacity and subsequent lifecycle operations use the owned instance"

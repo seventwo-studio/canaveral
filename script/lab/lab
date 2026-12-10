@@ -8,11 +8,18 @@
 #      what ubuntu.yaml defines: no mounts, one ignore-all port forward rule
 #      and the Lima user-v2 network. The harness uses only a lab-owned Lima
 #      home: a directory it created with mode 0700 and a marker, owned by the
-#      user, not a symlink and not writable by group or others. It refuses
-#      the home when _config holds anything except Lima's generated
-#      user, user.pub and networks.yaml, because Lima merges
-#      _config/default.yaml, _config/override.yaml and _config/base.yaml
-#      into every instance. LIMA_* and LIMACTL_* variables other than
+#      user, not a symlink and not writable by group or others. Every
+#      directory from / down to the home's physical parent must be a real
+#      directory owned by root or the user and not writable by group or
+#      others unless sticky, so no other local account can replace the home
+#      or an ancestor before Lima reads it; the harness then uses only that
+#      physical path. It refuses the home when _config holds anything except
+#      Lima's generated user and user.pub and the harness's own pinned
+#      networks.yaml, because Lima merges _config/default.yaml,
+#      _config/override.yaml and _config/base.yaml into every instance and
+#      networks.yaml decides what backs the user-v2 network. Processes of the
+#      same account are trusted: they can change anything the harness can.
+#      LIMA_* and LIMACTL_* variables other than
 #      LIMA_HOME are removed before Lima runs. Before every boot the harness
 #      reads Lima's effective configuration and refuses any difference from
 #      the allowed set (effective_violations below).
@@ -31,7 +38,9 @@
 #      boot or provisioning stops the guest the harness started and records
 #      the state. An interrupted create keeps a pending record holding the
 #      token; `lab list` shows it and `lab clean` removes only an instance
-#      whose lima.yaml carries that token.
+#      whose lima.yaml carries that token. Clean acts on a record only when
+#      the journal directory is private and the record is a private regular
+#      file with a single link that holds a well-formed token.
 # IV.  Prerequisites fail before side effects. Native suites check that the
 #      selected ref contains every file they need before anything is synced
 #      or run in the guest.
@@ -178,12 +187,54 @@ image_digest=$(sed -n 's/^    digest: //p' "$script_dir/ubuntu.yaml")
 [[ $image_location == https://* && $image_digest =~ ^sha256:[0-9a-f]{64}$ ]] ||
   die 'cannot read the pinned image from ubuntu.yaml'
 
-# Invariant I: a lab-owned, private Lima home whose _config holds only files
-# Lima generates. Lima merges _config/default.yaml and override.yaml into
-# every instance on every load, and embeds _config/base.yaml on create.
+# Invariant I: a lab-owned, private Lima home whose _config holds only Lima's
+# generated SSH key and the pinned networks.yaml. Lima merges
+# _config/default.yaml and override.yaml into every instance on every load,
+# and embeds _config/base.yaml on create.
+uid=$(id -u)
 private_dir() {
   [[ -d $1 && ! -L $1 ]] &&
-    [[ -n $(find "$1" -maxdepth 0 -type d -user "$(id -un)" ! -perm -g=w ! -perm -o=w) ]]
+    [[ -n $(find "$1" -maxdepth 0 -type d -user "$uid" ! -perm -g=w ! -perm -o=w) ]]
+}
+
+# A regular file only the user can read or write, with no other hard link.
+private_file() {
+  [[ -f $1 && ! -L $1 ]] &&
+    [[ -n $(find "$1" -maxdepth 0 -type f -user "$uid" -links 1 \
+      ! -perm -g=r ! -perm -g=w ! -perm -g=x ! -perm -o=r ! -perm -o=w ! -perm -o=x) ]]
+}
+
+# A directory another local account cannot rename, replace or repoint:
+# owned by root or the user, and writable by group or others only if sticky.
+trusted_ancestor() {
+  [[ -d $1 && ! -L $1 ]] &&
+    [[ -n $(find "$1" -maxdepth 0 -type d \( -user 0 -o -user "$uid" \) \
+      \( -perm -1000 -o \( ! -perm -g=w ! -perm -o=w \) \)) ]]
+}
+
+# Invariant I: resolve the home's parent once and check every directory from
+# / down to it. Symlinks such as macOS's /tmp and /var are followed here, and
+# only the physical path is used afterwards.
+resolve_home() {
+  local path=$1 parent base physical current rest part
+  while [[ $path == */ && $path != / ]]; do path=${path%/}; done
+  base=${path##*/}
+  parent=${path%/*}
+  [[ -n $base && $base != . && $base != .. ]] || die "invalid Lima home: $1"
+  physical=$(CDPATH='' cd -P -- "${parent:-/}" 2>/dev/null && pwd -P) ||
+    die "the parent of the Lima home does not exist: $1"
+  current=
+  rest=${physical#/}
+  trusted_ancestor / || die 'refusing Lima home: / is not owned by root or is writable by others'
+  while [[ -n $rest ]]; do
+    part=${rest%%/*}
+    rest=${rest#"$part"}
+    rest=${rest#/}
+    current=$current/$part
+    trusted_ancestor "$current" ||
+      die "refusing Lima home: ancestor $current must be a directory owned by root or you, not a symlink, and not writable by group or others unless sticky"
+  done
+  printf '%s/%s\n' "${physical%/}" "$base"
 }
 
 check_home() {
@@ -197,21 +248,38 @@ check_home() {
     for entry in "$config_dir"/* "$config_dir"/.[!.]* "$config_dir"/..?*; do
       [[ -e $entry || -L $entry ]] || continue
       case ${entry##*/} in
-        user|user.pub|networks.yaml) [[ -f $entry && ! -L $entry ]] && continue ;;
+        user|user.pub) [[ -f $entry && ! -L $entry ]] && continue ;;
+        networks.yaml)
+          [[ -f $entry && ! -L $entry ]] && cmp -s -- "$script_dir/networks.yaml" "$entry" && continue
+          die "refusing Lima home: $entry differs from the lab's pinned user-v2 layout (script/lab/networks.yaml); remove it to let the harness write the pinned copy" ;;
       esac
       die "refusing Lima home with configuration that Lima would merge or that the lab does not use: $entry"
     done
   fi
 }
 
+# Invariant I: Lima writes its own networks.yaml when none exists, so the
+# harness writes the pinned user-v2 layout first. check_home accepts no other.
+pin_networks() {
+  local config_dir="$LIMA_HOME/_config"
+  [[ ! -e $config_dir/networks.yaml && ! -L $config_dir/networks.yaml ]] || return 0
+  (
+    umask 077
+    [[ -d $config_dir ]] || mkdir -- "$config_dir"
+    cp -- "$script_dir/networks.yaml" "$config_dir/.networks.yaml.tmp"
+    mv -f -- "$config_dir/.networks.yaml.tmp" "$config_dir/networks.yaml"
+  ) || die "cannot write the pinned Lima network configuration in $config_dir"
+  check_home
+}
+
 prepare_home() {
   if [[ ! -e $LIMA_HOME && ! -L $LIMA_HOME ]]; then
-    [[ -d ${LIMA_HOME%/*}/ ]] || die "the parent of the Lima home does not exist: $LIMA_HOME"
     (umask 077; mkdir -- "$LIMA_HOME" && : > "$LIMA_HOME/$home_marker")
   fi
   check_home
 }
 
+LIMA_HOME=$(resolve_home "$LIMA_HOME")
 if [[ $verb == create ]]; then
   [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || die 'create requires an Apple silicon Mac'
   prepare_home
@@ -220,9 +288,12 @@ elif [[ $verb == list && ! -e $LIMA_HOME && ! -L $LIMA_HOME ]]; then
 else
   check_home
 fi
-LIMA_HOME=$(cd "$LIMA_HOME" && pwd -P)
+pin_networks
 export LIMA_HOME
 pending_dir="$LIMA_HOME/.canaveral-lab-pending"
+if [[ -e $pending_dir || -L $pending_dir ]]; then
+  private_dir "$pending_dir" || die "refusing Lima home: the pending journal is not a private directory: $pending_dir"
+fi
 instance="$LIMA_HOME/$name"
 config="$instance/lima.yaml"
 owner="$instance/$owner_name"
@@ -261,7 +332,7 @@ write_state() {
 
 case $verb in
   create|list) ;;
-  clean) [[ -e $pending ]] || check_owner ;;
+  clean) [[ -e $pending || -L $pending ]] || check_owner ;;
   *) check_owner ;;
 esac
 command -v limactl >/dev/null || die 'install Lima 2.3 or later'
@@ -291,7 +362,11 @@ child=
 phase=
 started=false
 supervise() {
-  "$@" &
+  # A background job reads /dev/null unless its input is redirected
+  # explicitly, so input reaches the step only through --stdin FILE.
+  local input=/dev/null
+  if [[ $1 == --stdin ]]; then input=$2; shift 2; fi
+  "$@" < "$input" &
   child=$!
   local status=0
   wait "$child" || status=$?
@@ -308,7 +383,7 @@ stop_started_guest() {
 
 set_pending_state() {
   [[ -f $pending ]] || return 0
-  sed "s/^state .*/state $1/" "$pending" > "$pending.tmp" && mv -f -- "$pending.tmp" "$pending"
+  (umask 077; sed "s/^state .*/state $1/" "$pending" > "$pending.tmp") && mv -f -- "$pending.tmp" "$pending"
 }
 
 on_signal() {
@@ -467,7 +542,8 @@ boot() {
   if [[ ! -f $instance/$provisioned_name ]]; then
     phase=provision
     write_state provisioning
-    if ! supervise "$limactl_bin" --tty=false shell --workdir / "$name" bash -s -- "$profile" < "$script_dir/provision.sh"; then
+    if ! supervise --stdin "$script_dir/provision.sh" \
+      "$limactl_bin" --tty=false shell --workdir / "$name" bash -s -- "$profile"; then
       write_state provision-failed
       stop_started_guest
       die "provisioning failed; $name was marked provision-failed and stopped if this command started it (retry with lab start, remove with lab clean)"
@@ -510,6 +586,12 @@ require_ref() {
   printf '%s\n' "$commit"
 }
 
+# Invariants II and III: act only on a private journal record holding a token.
+verify_pending() {
+  private_file "$pending" && [[ $(field token "$pending") =~ ^[0-9a-f]{32}$ ]] ||
+    die "refusing the pending record of $name: it must be a private regular file with one link that holds a create token: $pending"
+}
+
 clean_pending() {
   local token outcome
   token=$(field token "$pending")
@@ -534,7 +616,7 @@ clean_pending() {
 case "$verb" in
   create)
     lock_lifecycle
-    [[ ! -e $pending ]] || die "an earlier create of $name did not finish; see lab list and run lab clean $name"
+    [[ ! -e $pending && ! -L $pending ]] || die "an earlier create of $name did not finish; see lab list and run lab clean $name"
     [[ ! -e $instance && ! -L $instance ]] || die "instance name already exists: $name"
     socket_path="$LIMA_HOME/$name/ssh.sock.1234567890123456"
     [[ ${#socket_path} -lt 104 ]] || die 'use a shorter CANAVERAL_LAB_HOME or instance name (Lima socket path limit)'
@@ -543,6 +625,7 @@ case "$verb" in
     token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
     [[ $token =~ ^[0-9a-f]{32}$ ]] || die 'cannot generate an ownership token'
     (umask 077; mkdir -p -- "$pending_dir")
+    private_dir "$pending_dir" || die "the pending journal is not a private directory: $pending_dir"
     template="$pending.yaml"
     (umask 077; { cat "$script_dir/ubuntu.yaml"; printf 'message: canaveral-lab-owner-%s\n' "$token"; } > "$template")
     (umask 077; printf 'token %s\nprofile %s\nnested %s\nstate creating\n' "$token" "$profile" "$nested" > "$pending")
@@ -596,7 +679,8 @@ case "$verb" in
     ;;
   clean)
     lock_lifecycle
-    if [[ -e $pending ]]; then
+    if [[ -e $pending || -L $pending ]]; then
+      verify_pending
       clean_pending
     else
       check_owner
@@ -626,9 +710,13 @@ case "$verb" in
       fi
     done
     for record in "$pending_dir"/cnv-lab-*; do
-      [[ -f $record && ! -L $record ]] || continue
+      [[ -e $record || -L $record ]] || continue
       other_name=${record##*/}
       valid_name "$other_name" || continue
+      if ! private_file "$record"; then
+        printf "%s\tpending\trefused\tnot a private record: %s\n" "$other_name" "$record"
+        continue
+      fi
       printf '%s\tpending\t%s\tclean with lab clean %s\n' "$other_name" "$(field state "$record")" "$other_name"
     done
     ;;
