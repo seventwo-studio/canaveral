@@ -3066,6 +3066,7 @@ coverage:
           - agent_conformance::abort_deadline_caps_a_blocked_write
           - agent_conformance::abort_deadline_holds_while_a_target_call_blocks
           - agent_conformance::at_most_one_bounded_write_after_the_abort_deadline_on_a_real_pipe
+          - canaveral_agent::server::tests::acknowledgements_at_the_deadline_cannot_clear_expiry
           - canaveral_agent::server::tests::every_write_call_checks_the_deadline
           - canaveral_agent::server::tests::an_expired_frame_writes_nothing
           - canaveral_agent::server::tests::write_calls_are_capped

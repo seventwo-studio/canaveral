@@ -482,9 +482,16 @@ impl Aborts {
         self.write(writer, &message).await
     }
 
-    fn acknowledged(&mut self, id: u64) {
+    fn acknowledged(&mut self, id: u64) -> protocol::Result<()> {
+        // The watchdog may have polled just before the deadline. Reject
+        // expiry before removing any pending deadline, even when this
+        // acknowledgement is for a different stream.
+        if self.earliest().is_some_and(|at| Instant::now() >= at) {
+            return Err(Fault::PeerDeadline(DeadlineKind::AbortAck));
+        }
         self.pending.remove(&id);
         self.publish();
+        Ok(())
     }
 
     fn earliest(&self) -> Option<Instant> {
@@ -642,7 +649,7 @@ async fn active<T: ServedTarget + Send + 'static>(
                     Err(error) => aborts.send(session, writer, id, error).await?,
                 }
             }
-            Message::StreamAborted { id } => aborts.acknowledged(id),
+            Message::StreamAborted { id } => aborts.acknowledged(id)?,
             Message::StreamAbort { id, .. } => {
                 if let Some(terminal) = terminals.remove(&id) {
                     target
@@ -790,6 +797,30 @@ mod tests {
     /// Poll `future` once and report whether it finished.
     async fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> Poll<F::Output> {
         std::future::poll_fn(|cx| Poll::Ready(std::pin::Pin::new(&mut *future).poll(cx))).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acknowledgements_at_the_deadline_cannot_clear_expiry() {
+        let mut aborts = Aborts::default();
+        let cutoff = Instant::now() + Duration::from_secs(1);
+        aborts.pending.insert(1, cutoff);
+        aborts.pending.insert(2, cutoff);
+        aborts.pending.insert(3, cutoff + Duration::from_secs(1));
+        aborts.publish();
+
+        aborts.acknowledged(1).unwrap();
+        assert!(!aborts.pending.contains_key(&1));
+        tokio::time::advance(Duration::from_secs(1)).await;
+
+        for id in [3, 2] {
+            assert!(matches!(
+                aborts.acknowledged(id),
+                Err(Fault::PeerDeadline(DeadlineKind::AbortAck))
+            ));
+            assert!(aborts.pending.contains_key(&id));
+            assert_eq!(aborts.earliest(), Some(cutoff));
+            assert_eq!(*aborts.earliest.borrow(), Some(cutoff));
+        }
     }
 
     /// A frame in progress is cut short at the deadline: the write call
