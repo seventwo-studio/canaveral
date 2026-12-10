@@ -218,9 +218,9 @@ jobs:
 
   # Add package-group jobs here. The reusable workflow's caller is required
   # by ci-required, so new mandatory jobs need no change to validate.yaml.
-  lease-protocol-model:
-    if: inputs.jobs == '' || fromJSON(inputs.jobs)['lease-protocol-model'] == true
-    name: Lease protocol model (Linux)
+  lease-proofs:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['lease-proofs'] == true
+    name: Lease proofs (Linux)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -238,6 +238,70 @@ jobs:
         with:
           path: models/lease/.cache
           key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/lease/check.sh') }}
-      - run: models/lease/check.sh full
+      - run: models/lease/check.sh proofs
+
+  lease-projection:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['lease-projection'] == true
+    name: Lease projection (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      LEASE_HEAP_GB: '2'
+      LEASE_WORKERS: '2'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: models/lease/.cache
+          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/lease/check.sh') }}
+      - run: models/lease/check.sh projection
+
+  lease-mutations:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['lease-mutations'] == true
+    name: Lease mutations (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      LEASE_HEAP_GB: '2'
+      LEASE_WORKERS: '2'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: models/lease/.cache
+          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/lease/check.sh') }}
       - run: models/lease/check.sh mutations
+
+  lease-witnesses:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['lease-witnesses'] == true
+    name: Lease witnesses (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      LEASE_HEAP_GB: '2'
+      LEASE_WORKERS: '2'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: models/lease/.cache
+          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/lease/check.sh') }}
       - run: models/lease/check.sh witnesses

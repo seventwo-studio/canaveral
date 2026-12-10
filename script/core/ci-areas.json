@@ -225,7 +225,16 @@
       "vm",
       "swift"
     ],
-    "core/lease-protocol-model": [
+    "core/lease-proofs": [
+      "lease-model"
+    ],
+    "core/lease-projection": [
+      "lease-model"
+    ],
+    "core/lease-mutations": [
+      "lease-model"
+    ],
+    "core/lease-witnesses": [
       "lease-model"
     ],
     "legacy-validation": [
@@ -273,18 +282,6 @@
     ]
   },
   "optionalJobs": {
-    "core/lease-proofs": [
-      "lease-model"
-    ],
-    "core/lease-projection": [
-      "lease-model"
-    ],
-    "core/lease-mutations": [
-      "lease-model"
-    ],
-    "core/lease-witnesses": [
-      "lease-model"
-    ],
     "core/lab": [
       "lab"
     ],

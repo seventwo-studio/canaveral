@@ -619,7 +619,7 @@ test('every job in the checked-in workflows has inputs in the area map', () => {
   const fixed = ['detect', 'ci-required', 'core', 'validate', 'workflow-lint', 'remote-tls-acceptance'];
   for (const id of Object.keys(validate.jobs).filter(id => !fixed.includes(id))) assert.ok(Object.hasOwn(config.jobs, id), id);
   for (const id of Object.keys(core.jobs)) assert.ok(Object.hasOwn(config.jobs, 'core/' + id), 'core/' + id);
-  for (const id of ['core/linux-mesh-wire', 'core/apple-helper', 'core/lease-protocol-model']) {
+  for (const id of ['core/linux-mesh-wire', 'core/apple-helper', 'core/lease-proofs', 'core/lease-witnesses']) {
     const scopes = structuredClone(config);
     delete scopes.jobs[id];
     assert.ok(checkScopes(validate, core, scopes).includes(`Job ${id} has no inputs in script/core/ci-areas.json`), id);
@@ -642,7 +642,7 @@ test('core jobs from main run only when their own inputs change', () => {
   assert.deepEqual(selectedCore(['script/test_mesh_linux.sh']), ['linux-capabilities', 'linux-mesh-wire', 'mesh-control']);
   assert.deepEqual(selectedCore(['script/core/linux-mesh-fixture.test.mjs']), ['linux-capabilities', 'linux-mesh-wire', 'mesh-control']);
   assert.deepEqual(selectedCore(['VirtualMachines/Sources/CanaveralVMHelper/Wire.swift']), ['apple-helper']);
-  assert.deepEqual(selectedCore(['models/lease/RaftLease.tla']), ['lease-protocol-model']);
+  assert.deepEqual(selectedCore(['models/lease/RaftLease.tla']), ['lease-mutations', 'lease-projection', 'lease-proofs', 'lease-witnesses']);
   assert.deepEqual(selectedCore(['dashboard/src/app.tsx']), []);
   // Quarantine entries are read by every inventory, including the platform jobs.
   const quarantine = selectedCore(['script/core/quarantine.yaml']);

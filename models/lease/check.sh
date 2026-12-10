@@ -48,8 +48,19 @@ pinned() {
         if [ "$cfg" = "$1" ]; then printf '%s\n' "$properties"; return 0; fi
     done <<'DECLARATIONS'
 AdapterAdmission inv:Exclusion inv:FenceReplies inv:IndependentProgress spec:Spec
+AdjacentApplyBase inv:Inv spec:Base
+AdjacentApplyInduction inv:Inv spec:Induction
+AdjacentApplyRun inv:Inv spec:Run
+AdjacentApplyThreeBase inv:Inv spec:Base
+AdjacentApplyThreeInduction inv:Inv spec:Induction
+AdjacentApplyThreeRun inv:Inv spec:Run
 BoundRealistic inv:SafeRelease spec:Spec
 BoundWide inv:SafeRelease spec:Spec
+CommittedClockCapFive inv:AtMostOnce inv:NeverAhead inv:PerInterval prop:Monotonic spec:CapFiveSpec
+CommittedClockFractional inv:AtMostOnce inv:NeverAhead prop:Monotonic spec:Spec
+CommittedClockInterval inv:AtMostOnce inv:NeverAhead inv:PerInterval prop:Monotonic spec:Spec
+CommittedClockThree inv:AtMostOnce inv:NeverAhead prop:Monotonic spec:Spec
+CommittedClockTwo inv:AtMostOnce inv:NeverAhead prop:Monotonic spec:Spec
 DecisionRefinement inv:Guarantee inv:Inv prop:Persistence prop:Simulation spec:Spec
 DelayedGrant inv:Guarantee inv:OwnTermGrant spec:Spec
 DelayedSurrender inv:Guarantee inv:SingleRecovery spec:Spec
@@ -59,6 +70,8 @@ EpochAdmission inv:Guarantee spec:Spec
 ExceptionTwo inv:NoDuplicatePhysical spec:Spec
 FalseList inv:Guarantee spec:Spec
 FollowerStorage inv:Guarantee spec:Spec
+FreshContactProgress prop:Progress spec:Liveness
+FreshContactSafety inv:ExactMatch inv:FreshBound spec:Safety
 GrantRace inv:Agreement inv:Guarantee inv:LocalPins inv:OwnTermGrant inv:ProjectionInvariant spec:Spec
 GrantRaceSafety inv:Guarantee spec:Spec
 HigherTermOnly inv:Guarantee spec:Spec
@@ -77,13 +90,23 @@ KernelPairInduction inv:Guarantee inv:Inv spec:Induction
 KernelRun inv:Guarantee inv:Inv spec:Run
 KernelSafety inv:Guarantee spec:Run
 LeaderStorage inv:Guarantee spec:Spec
+LossDrain inv:Guarantee spec:Spec
+LossDrainTurnover inv:Guarantee spec:Spec
+LossDrainTurnoverWake inv:Guarantee spec:Spec
+LossDrainWake inv:Guarantee spec:Spec
+MaintenanceInstall inv:Guarantee inv:LeaseUnchanged inv:SafePlannedShutdown spec:Spec
+MaintenanceRaftTiming inv:ExactInstallation inv:Guarantee inv:SafePlannedShutdown spec:Spec
 MajorityDrain inv:Guarantee spec:Spec
 MajoritySilence inv:Guarantee spec:Spec
 MinorityCommit inv:Guarantee spec:Spec
+MixedAuthority inv:Guarantee spec:Spec
 OrdinaryRenewal inv:Certified inv:Deadline spec:Spec
 OverwrittenMinority inv:Guarantee prop:ProjectionStep spec:Spec
 PinBase inv:Inv prop:Retention spec:Base
 PinInduction inv:Inv prop:Retention spec:Induction
+PrefixMatchBase inv:Inv spec:Base
+PrefixMatchInduction inv:Inv spec:Induction
+PrefixMatchRun inv:Inv spec:Run
 PromiseTimingBase inv:Guarantee inv:Inv spec:Base
 PromiseTimingInduction inv:Guarantee inv:Inv spec:Induction
 PromiseTimingRun inv:Guarantee inv:Inv spec:Spec
@@ -108,6 +131,8 @@ RecoveryProofSafety inv:Guarantee spec:Run
 RecoverySingle inv:SingleRecovery spec:Run
 RecoverySingleFence inv:Guarantee inv:NoCutCandidate inv:SingleRecovery spec:Base
 RecoveryWeakCut inv:Guarantee inv:SingleRecovery spec:Run
+RepeatedCarry inv:Guarantee spec:Spec
+RepeatedCarrySoak inv:Guarantee spec:Spec
 RetryLaterIndex inv:Agreement inv:Guarantee inv:LocalPins inv:ProjectionInvariant prop:ProjectionStep spec:Spec
 ReturnVoter inv:Guarantee inv:SingleRecovery spec:Spec
 SameTickGrant inv:Agreement inv:Guarantee inv:LocalPins inv:OwnTermGrant inv:ProjectionInvariant spec:Spec
@@ -172,9 +197,9 @@ check() (
         grep -E 'states generated|Finished in' "$log" | tail -n 2
     elif { [ "$status" -eq 12 ] || [ "$status" -eq 13 ] ||
            { [ "$status" -eq 0 ] && [ "${LEASE_CONTINUE:-0}" = 1 ]; }; } &&
-        grep -Eq "(Invariant|Action property) $expected is violated(\.| by the initial state:)" "$log" &&
+        grep -Eq "((Invariant|Action property) $expected is violated(\.| by the initial state:)|Temporal property $expected was violated\.)" "$log" &&
         ! grep -q "TLC threw an unexpected exception" "$log"; then
-        grep -E 'is violated|states generated|Finished in' "$log"
+        grep -E 'is violated|was violated|states generated|Finished in' "$log"
         if grep -q 'violated by the initial state:' "$log"; then
             printf 'Trace states: 1\n'
         else
@@ -189,6 +214,113 @@ check() (
 )
 
 proofs() {
+    check CommittedClockTwo CommittedClock none pass
+    check CommittedClockThree CommittedClock none pass
+    check CommittedClockInterval CommittedClock none pass
+    check CommittedClockFractional CommittedClock none pass
+    for mutation in reuse-baseline early-baseline undiscounted bare-applies charge-wake; do
+        check CommittedClockTwo CommittedClock "$mutation" NeverAhead
+    done
+    check CommittedClockTwo CommittedClock skip-expected AtMostOnce
+    check CommittedClockInterval CommittedClock one-cap-margin PerInterval
+    check CommittedClockFractional CommittedClock round-up NeverAhead
+    for mutation in no-barrier barrier-before-inherited straddle; do
+        check CommittedClockThree CommittedClock "$mutation" pass
+    done
+    check CommittedClockThree CommittedClock none NoInheritedThenFresh NoInheritedThenFresh
+    check CommittedClockTwo CommittedClock none NoLostThenFresh NoLostThenFresh
+    check CommittedClockThree CommittedClock none NoCap NoCap
+    check CommittedClockCapFive CommittedClock none NoTightMargin NoTightMargin
+    for mutation in send-undurable stale-store; do
+        check PrefixMatchRun PrefixMatch "$mutation" Inv
+    done
+    check AdjacentApplyRun AdjacentApply unbound-learn Inv
+    for mode_name in Base Induction Run; do
+        check "AdjacentApplyThree${mode_name}" AdjacentApply none pass
+    done
+    check LossDrainWake LossDrain none pass
+    check LossDrainTurnoverWake LossDrain none pass
+    for mutation in host-stamp follower-sign; do
+        check LossDrain LossDrain "$mutation" Guarantee
+    done
+    for mutation in late-predecessor propose-before-apply no-barrier; do
+        check LossDrain LossDrain "$mutation" pass
+    done
+    check LossDrainTurnover LossDrain none NoImmediateInheritedLoss NoImmediateInheritedLoss
+    check LossDrainTurnover LossDrain rewait-inherited pass NoImmediateInheritedLoss
+    for name in MaintenanceInstall MaintenanceRaftTiming; do
+        for mutation in missing-shutdown-ack expired-shutdown-ack; do
+            check "$name" "$name" "$mutation" SafePlannedShutdown
+        done
+    done
+    check MaintenanceRaftTiming MaintenanceRaftTiming none NoPlannedShutdown NoPlannedShutdown
+    check MixedAuthority RepeatedCarry none pass
+    for mutation in renew-clears-maintenance omit-maintenance-check activation-crosses-loss; do
+        check MixedAuthority RepeatedCarry "$mutation" Guarantee
+    done
+    for target in NoMixedAuthority NoMixedLoss; do
+        check MixedAuthority RepeatedCarry none "$target" "$target"
+    done
+    check FreshContactSafety FreshContact none pass
+    check FreshContactProgress FreshContact none pass
+    for mutation in receipt-clock replay-contact reuse-round; do
+        check FreshContactSafety FreshContact "$mutation" FreshBound
+    done
+    for mutation in probe-acks-loss stale-retry; do
+        check FreshContactSafety FreshContact "$mutation" ExactMatch
+    done
+    for mutation in serialize-probe ignore-fresh; do
+        check FreshContactProgress FreshContact "$mutation" Progress
+    done
+    for target in NoPrefixWhileDeferred NoContactExpires NoHealedRetry; do
+        check FreshContactSafety FreshContact none "$target" "$target"
+    done
+    for mode_name in Base Induction Run; do
+        check "AdjacentApply${mode_name}" AdjacentApply none pass
+        check "PrefixMatch${mode_name}" PrefixMatch none pass
+    done
+    for mutation in forget-overwrite index-commit release-neighbor revoke-conflict; do
+        check AdjacentApplyRun AdjacentApply "$mutation" Inv
+    done
+    for mutation in stale-match unbound-checkpoint index-match; do
+        check PrefixMatchRun PrefixMatch "$mutation" Inv
+    done
+    for target in NoRetainedOverwrite NoConflictApplied NoAdjacentRetry; do
+        check AdjacentApplyRun AdjacentApply none "$target" "$target"
+    done
+    check PrefixMatchRun PrefixMatch none NoDelayedMatch NoDelayedMatch
+    check RepeatedCarry RepeatedCarry none pass
+    for mutation in unscaled pin-on-commit commit-unmatched volatile-reservation; do
+        check RepeatedCarry RepeatedCarry "$mutation" Guarantee
+    done
+    check RepeatedCarry RepeatedCarry none NoRepeatedCarryLoss NoRepeatedCarryLoss
+    check MaintenanceRaftTiming MaintenanceRaftTiming none pass
+    for mutation in forget-inherited-hold unscaled-maintenance; do
+        check MaintenanceRaftTiming MaintenanceRaftTiming "$mutation" Guarantee
+    done
+    check MaintenanceRaftTiming MaintenanceRaftTiming replay-ack ExactInstallation
+    for target in NoInheritedActivation NoReplayedOffer; do
+        check MaintenanceRaftTiming MaintenanceRaftTiming none "$target" "$target"
+    done
+    check LossDrain LossDrain none pass
+    check LossDrainTurnover LossDrain none pass
+    for mutation in ignore-grant-cutoff skip-install-wait equal-rates omit-stop-tail \
+        omit-wake-error reuse-clock-origin stale-sign; do
+        check LossDrain LossDrain "$mutation" Guarantee
+    done
+    for target in NoTurnoverRace NoInheritedLoss; do
+        check LossDrainTurnover LossDrain none "$target" "$target"
+    done
+    for target in NoRenewalTail NoGrantAfterCutoff; do
+        check LossDrain LossDrain none "$target" "$target"
+    done
+    check MaintenanceInstall MaintenanceInstall none pass
+    check MaintenanceInstall MaintenanceInstall commit-arms LeaseUnchanged
+    check MaintenanceInstall MaintenanceInstall partial-ack LeaseUnchanged
+    check MaintenanceInstall MaintenanceInstall ignore-tail Guarantee
+    for target in NoCrashBeforeCommit NoCrashBeforeAck NoMaintenanceOutage NoMaintenanceTail; do
+        check MaintenanceInstall MaintenanceInstall none "$target" "$target"
+    done
     check OrdinaryRenewal OrdinaryRenewal none pass
     check OrdinaryRenewal OrdinaryRenewal receipt-clock Deadline
     check OrdinaryRenewal OrdinaryRenewal ignore-effective Certified
@@ -355,13 +487,15 @@ dispatch() {
     mode=$1
     case "$mode" in
         fast) run_suite positive; run_suite mutations; run_suite witnesses ;;
-        full)
-            run_suite positive
+        full) dispatch proofs; dispatch projection ;;
+        proofs) run_suite positive ;;
+        projection)
             check RaftProjectionFree RaftLease none pass
             check RaftProjectionPair RaftLease none pass
             check RaftProjectionPairSix RaftLease none pass
             ;;
         mutations|witnesses) run_suite "$mode" ;;
+        soak) check RepeatedCarrySoak RepeatedCarry none pass ;;
         one) shift; check "$@" ;;
     esac
 }
@@ -370,11 +504,12 @@ inventory=false
 case "${1:-fast}" in
     inventory)
         inventory=true
-        dispatch full
+        dispatch proofs
+        dispatch projection
         dispatch mutations
         dispatch witnesses
         ;;
-    fast|full|mutations|witnesses)
+    fast|full|proofs|projection|mutations|witnesses|soak)
         prepare
         dispatch "${1:-fast}"
         ;;
@@ -383,6 +518,6 @@ case "${1:-fast}" in
         prepare
         dispatch "$@"
         ;;
-    *) printf 'Usage: %s [fast|full|mutations|witnesses|inventory|one NAME MODULE MUTATION EXPECTED [INVARIANT]]\n' "$0" >&2
+    *) printf 'Usage: %s [fast|full|proofs|projection|mutations|witnesses|soak|inventory|one NAME MODULE MUTATION EXPECTED [INVARIANT]]\n' "$0" >&2
        exit 2 ;;
 esac
