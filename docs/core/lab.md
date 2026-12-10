@@ -60,9 +60,9 @@ homes below `/tmp` or `$TMPDIR` pass these checks.
 They use POSIX ownership and mode bits; access control lists are not read.
 
 The trust boundary is your account. The checks stop another local account
-from replacing the home or an ancestor before Lima reads it. Any process
-running as you can change everything the harness can, and the harness does
-not defend against it.
+from replacing the home or an ancestor before Lima reads it when filesystem
+ACLs grant no additional access. The harness checks POSIX ownership and
+permissions. Processes running as your account are trusted.
 
 Lima chooses what backs an instance's `lima: user-v2` network from
 `_config/networks.yaml`. In Lima v2.3.0 (`pkg/networks`) a network whose mode
@@ -71,7 +71,8 @@ starts the privileged `socket_vmnet` helper and can attach the guest to a
 host network. Before Lima runs, the harness writes
 [`networks.yaml`](../../script/lab/networks.yaml), which defines only
 `user-v2` in that mode on 192.168.104.0/24, and refuses a home whose copy
-differs by any byte. To adopt a home with Lima's generated copy, remove
+differs by any byte or is not a private, caller-owned regular file with a
+single link. To adopt a home with Lima's generated copy, remove
 `_config/networks.yaml` and let the harness write its own.
 
 Lima 2.3 merges `_config/default.yaml` and `_config/override.yaml` into

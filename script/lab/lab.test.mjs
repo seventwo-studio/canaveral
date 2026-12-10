@@ -210,6 +210,8 @@ test('lab home is created private and refused when Lima would merge other config
   mkdirSync(lab.path('_config'), { mode: 0o700 });
   for (const file of ['user', 'user.pub']) writeFileSync(lab.path('_config', file), '');
   copyFileSync(pinnedNetworks, lab.path('_config', 'networks.yaml'));
+  chmodSync(lab.path('_config', 'networks.yaml'), 0o600);
+
   assert.equal(lab.run(['stop', 'cnv-lab-c']).status, 0);
   for (const file of ['default.yaml', 'override.yaml', 'base.yaml', 'override.yml', '.hidden']) {
     writeFileSync(lab.path('_config', file), 'mounts: [{location: "~", writable: true}]\n');
@@ -316,6 +318,28 @@ test('the user-v2 network is pinned to the verified Lima layout before Lima runs
   rmSync(networks);
   assert.equal(lab.run(['stop', 'cnv-lab-a']).status, 0);
   assert.equal(read(networks), pinned);
+});
+
+test('matching network configuration must still be private and single-link', t => {
+  const lab = fixture(t);
+  lab.instance('cnv-lab-a');
+  assert.equal(lab.run(['stop', 'cnv-lab-a']).status, 0);
+  const networks = lab.path('_config', 'networks.yaml');
+  const before = lab.calls().length;
+  const refused = () => {
+    const result = lab.run(['start', 'cnv-lab-a']);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /not a private regular file with one link/);
+    assert.equal(lab.calls().length, before);
+  };
+  chmodSync(networks, 0o662);
+  refused();
+  chmodSync(networks, 0o600);
+  const alias = lab.path('_config', 'user');
+  linkSync(networks, alias);
+  refused();
+  rmSync(alias);
+  assert.equal(lab.run(['stop', 'cnv-lab-a']).status, 0);
 });
 
 // Invariants II and III: clean trusts a pending record only in a private

@@ -250,8 +250,8 @@ check_home() {
       case ${entry##*/} in
         user|user.pub) [[ -f $entry && ! -L $entry ]] && continue ;;
         networks.yaml)
-          [[ -f $entry && ! -L $entry ]] && cmp -s -- "$script_dir/networks.yaml" "$entry" && continue
-          die "refusing Lima home: $entry differs from the lab's pinned user-v2 layout (script/lab/networks.yaml); remove it to let the harness write the pinned copy" ;;
+          private_file "$entry" && cmp -s -- "$script_dir/networks.yaml" "$entry" && continue
+          die "refusing Lima home: $entry differs from the lab's pinned user-v2 layout (script/lab/networks.yaml) or is not a private regular file with one link; remove it to let the harness write the pinned copy" ;;
       esac
       die "refusing Lima home with configuration that Lima would merge or that the lab does not use: $entry"
     done
