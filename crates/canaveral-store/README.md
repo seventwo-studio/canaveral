@@ -196,14 +196,19 @@ unavailability.
 
 ### Forwarded authority
 
-A forwarded command carries only the authority the leader can verify
-itself: the forwarding member's own authenticated identity (node and
-incarnation from its certificate), or a credential inside the command that
-the domain checks. A member's assertion about anyone else is never
-authority. The architecture gives control nodes two exceptions, and only a
-voter holds them: it signs in an account whose password it verified, and it
+Every replica, voter or learner, holds the full cluster state, credential
+verifiers included. Replication gives no confidentiality from a learner:
+anything in the store is readable by every node that holds a replica.
+
+Holding a verifier therefore proves only that a node holds a replica, not
+that a client presented the credential. A forwarded command carries only
+the authority the leader can verify itself: the forwarding member's own
+authenticated identity (node and incarnation from its certificate). A
+learner forwards only commands about its own node and incarnation.
+Authority to change state for anyone else belongs to a voter, which is a
+control node: it forwards commands made with a client credential, which the
+domain then checks, signs in an account whose password it verified, and
 relays the inventory report of a node it authenticated over mutual TLS.
-A learner is still catching up and is not yet a control node.
 
 The leader checks the rule below before proposing a forwarded command,
 against both its committed and effective membership. The log entry records
@@ -213,28 +218,60 @@ fails there applies nothing and returns `forbidden`. A membership change
 between admission and apply therefore cannot widen a forwarded command, and
 a removed member's queued command does not apply. "Voter" means a voter of
 every voter set, so a voter that is joining or leaving during a joint change
-holds no control authority. Local entries keep the bare command encoding;
-forwarded entries wrap it with the member's identity.
+holds only what a learner holds. Local entries keep the bare command
+encoding; forwarded entries wrap it with the member's identity.
 
-| Mutation | Who may forward it | What the leader verifies | What a malicious learner can do |
+| Mutation | Who may forward it | What the leader verifies | What a learner can do |
 | --- | --- | --- | --- |
-| `EnrolNode`, `ConfigureNode`, `SetNodeDefaults`, `CreateJoinToken`, `RevokeJoinToken`, `RemoveNode`, `EditInstallation`, `EditNode`, `CreateOrganisation`, `EditOrganisation`, `CreateOrganisationMember`, `EditOrganisationMember`, `IssueSetup`, `IssueFirstOwnerSetup`, `CreateProject`, `EditProject`, `CreateProjectMember`, `EditProjectMember`, `CreateProjectKey`, `Delete`, `EditMe`, `RedeemSetup`, `AcceptSetup`, `SignOut` | Any current member, with a session, project key, setup or join credential | The domain checks the credential; the member must be current | Use a credential a client presented to it, as any API endpoint can. Never with node or internal authority |
-| `RotateNodeIdentity` | An operator session through any current member, or the member's own node | The domain checks the session; or the node and incarnation are the member's own | Rotate its own node's identity |
+| `EnrolNode`, `ConfigureNode`, `SetNodeDefaults`, `CreateJoinToken`, `RevokeJoinToken`, `RemoveNode`, `EditInstallation`, `EditNode`, `CreateOrganisation`, `EditOrganisation`, `CreateOrganisationMember`, `EditOrganisationMember`, `IssueSetup`, `IssueFirstOwnerSetup`, `CreateProject`, `EditProject`, `CreateProjectMember`, `EditProjectMember`, `CreateProjectKey`, `Delete`, `EditMe`, `RedeemSetup`, `AcceptSetup`, `SignOut` | A voter, with a session, project key, setup or join credential | The member is a voter; the domain checks the credential | Nothing: refused, because its replica holds every verifier |
+| `RotateNodeIdentity` with an operator session | A voter | The member is a voter; the domain checks the session | Nothing: refused |
+| `RotateNodeIdentity` as a node | The member's own node | The node and incarnation are the member's own | Rotate its own node's identity |
 | `ReportInventory` for itself | The member's own node | The node and incarnation are the member's own | Report its own inventory |
-| `ReportInventory` relayed | A voter, for a node outside the replication membership | The voter's identity; the reported node is no member when the entry applies | Nothing: refused |
-| `ActivateNode`, `ReplaceNodeEnrolmentKey` | A voter acting as its own node | The voter's identity; the domain checks its control role and, for activation, that the issuer is its CA | Nothing: refused |
-| `PublishControlCa` | A voter, for its own node | The voter's identity; the domain checks its control role | Nothing: refused, because a CA is a trust anchor for every node |
+| `ReportInventory` relayed | A voter, for a node outside the replication membership | The member is a voter; the reported node is no member when the entry applies | Nothing: refused |
+| `ActivateNode`, `ReplaceNodeEnrolmentKey` | A voter acting as its own node | The member is a voter; the domain checks its control role and, for activation, that the issuer is its CA | Nothing: refused |
+| `PublishControlCa` | A voter, for its own node | The member is a voter; the domain checks its control role | Nothing: refused, because a CA is a trust anchor for every node |
 | `Initialise` | A member, internal, for its own installation and node | The installation and node are the member's own | Initialise only an empty store as itself |
 | `Reserve`, `Release` | A member, internal, for its own node | The node and incarnation are the member's own | Change its own node's capacity ledger |
-| `SignIn` | A voter, internal | The voter's identity; the domain checks the account version the voter verified the password against | Nothing: refused |
+| `SignIn` | A voter, internal | The member is a voter; the domain checks the account version the voter verified the password against | Nothing: refused |
 | `RefreshOperatorSetup` | Nobody | — | Nothing: refused |
 
 Every other combination is refused, including a command acting as another
 incarnation of the member's own node, internal authority for any other
 mutation, and node or internal authority under a credential actor. The
-tests in `replication::admission` cover the denial of every row from a
-learner, a removed member, a previous incarnation, a member naming another
-node and a joining or leaving voter.
+tests in `replication::admission` cover every row, as the member's own
+command and under a session credential, from a voter, a learner, a removed
+member, a previous incarnation, a member naming another node and a joining
+or leaving voter.
+
+A member that is not a voter refuses a write that needs one before
+forwarding it: `propose` returns the rejection `voter_required` (HTTP
+503), which tells the client to send the request to a control voter and is
+safe to retry there. The leader applies the same
+rule, so a member that believes itself a voter but is not is still refused;
+that refusal surfaces as retryable unavailability. Learners do not proxy
+client requests to a voter.
+
+### Command time
+
+Time is not the caller's to set. The domain keeps a durable clock that only
+moves forward: apply raises a command's time to it, and expiry of sessions,
+setups and receipts and pruning follow it. Apply reads no wall clock, so it
+depends only on the log and committed state, and every replica replays the
+same log to the same state.
+
+- A forwarded command more than 30 seconds
+  (`MAX_FORWARDED_CLOCK_AHEAD`) ahead of the leader's wall clock is refused
+  before it is proposed. A time in the past is accepted and acts at the
+  durable clock, so it cannot revive a credential that expired there.
+- The domain checks the actor before the clock moves. A command whose actor
+  is refused writes nothing: it neither advances the clock nor expires
+  sessions nor advances pruning, whatever time it names. A refused forwarded
+  entry does not reach the domain at all.
+- A local command is stamped by the proposing node's own daemon, which is
+  the leader in a replicated store or the only node. Its time is that node's
+  clock; the store does not bound it further. A leader clock that runs
+  ahead moves the durable clock with it, and the durable clock never moves
+  back, as on a single control node.
 
 ### Consensus gate
 

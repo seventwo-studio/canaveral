@@ -575,6 +575,11 @@ impl Store for SqliteStore {
             }
             return Box::pin(async move {
                 if !replication::timeout(lane, lane.local_leader()).await? {
+                    // Every replica holds the credential verifiers, so only a
+                    // voter forwards a command made with one.
+                    if replication::timeout(lane, lane.voter_required(&command)).await? {
+                        return Ok(Applied::Rejected(ErrorCode::VoterRequired).into());
+                    }
                     return lane.forward_write(command).await;
                 }
                 replication::timeout(lane, lane.write_local(command)).await

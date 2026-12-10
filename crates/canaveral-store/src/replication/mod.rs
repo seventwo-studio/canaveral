@@ -67,6 +67,7 @@ const ELECTION_JITTER_MS: u64 = 350;
 const DEFER_MIN: Duration = Duration::from_millis(20);
 const DEFER_MAX: Duration = Duration::from_millis(160);
 const REFUSED: &str = "replication peer identity refused";
+const UNTIMELY: &str = "forwarded command time is ahead of the leader";
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -840,6 +841,9 @@ impl Replication {
                 {
                     return Err(refused());
                 }
+                if !timely(&command, self.clock().unix_seconds()) {
+                    return Err(untimely());
+                }
                 Ok(Response::Outcome(
                     self.write(Prepared {
                         command,
@@ -999,6 +1003,27 @@ impl Replication {
             .await
             .map_err(|_| unavailable())?
             .ok_or_else(unavailable)
+    }
+
+    /// Whether this member must refuse `command` rather than forward it,
+    /// because forwarding it needs a voter of every voter set and this
+    /// member is not one. The leader applies the same rule, so the refusal
+    /// only saves the round trip and gives the client a stable reason.
+    pub(crate) async fn voter_required(&self, command: &Command) -> io::Result<bool> {
+        if !admission::needs_voter(command, self.local) {
+            return Ok(false);
+        }
+        let (committed, effective) = self
+            .node()?
+            .with_raft_state(|state| {
+                (
+                    state.membership_state.committed().as_ref().clone(),
+                    state.membership_state.effective().as_ref().clone(),
+                )
+            })
+            .await
+            .map_err(|_| unavailable())?;
+        Ok(!admission::voter(self.local, &committed) || !admission::voter(self.local, &effective))
     }
 
     pub(crate) async fn forward_write(
@@ -1263,6 +1288,18 @@ fn deferred() -> RPCError<Types> {
     NetworkError::from_string("consensus admission deferred").into()
 }
 
+/// How far ahead of the leader's clock a forwarded command's time may be.
+/// The domain's durable clock only moves forward, so a command from further
+/// ahead would expire sessions and setups early and advance pruning for the
+/// whole cluster. An earlier time is accepted: apply raises it to the
+/// durable clock, which depends only on the committed log.
+const MAX_FORWARDED_CLOCK_AHEAD: u64 = 30;
+
+/// Whether a forwarded command's time is within the bound of `now`.
+fn timely(Command::V2(command): &Command, now: u64) -> bool {
+    command.at <= now.saturating_add(MAX_FORWARDED_CLOCK_AHEAD)
+}
+
 pub(crate) fn bounded_command(command: &Command) -> bool {
     wire::encode(command, MAX_COMMAND_BYTES).is_ok()
 }
@@ -1323,6 +1360,10 @@ fn mix(mut value: u64) -> u64 {
 
 fn refused() -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, REFUSED)
+}
+
+fn untimely() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, UNTIMELY)
 }
 
 fn invalid() -> io::Error {

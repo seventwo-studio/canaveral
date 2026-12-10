@@ -676,6 +676,7 @@ errors! {
     InvalidFailoverReserve => ("invalid_failover_reserve", 422, "Failover reserve exceeds the ephemeral budget"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
+    VoterRequired => ("voter_required", 503, "Send the request to a control voter"),
 }
 
 /// Safe RFC 9457 body. Adapters return the same representation for all 404s.

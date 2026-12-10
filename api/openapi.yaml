@@ -2072,7 +2072,10 @@ components:
                   code:
                     enum: [internal]
     Problem503:
-      description: Store unavailable
+      description: >-
+        Store unavailable, or the node holds no voter's authority for the
+        write (`voter_required`). Retry with backoff; for `voter_required`,
+        send the request to a control voter.
       content:
         application/problem+json:
           schema:
@@ -2082,7 +2085,7 @@ components:
                   status:
                     const: 503
                   code:
-                    enum: [unavailable]
+                    enum: [unavailable, voter_required]
   schemas:
     ResourceAmounts:
       type: "object"
@@ -2364,6 +2367,7 @@ components:
         - invalid_failover_reserve
         - internal
         - unavailable
+        - voter_required
     EnrolmentProblem:
       description: Internal refusal when an issuing control node or CA fingerprint does not match the trust bundle.
       allOf:

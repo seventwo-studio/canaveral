@@ -772,7 +772,26 @@ coverage:
           - canaveral_store::replication::admission::tests::only_a_voter_relays_a_non_member_report
           - canaveral_store::replication::tests::peer_cannot_propose_node_authority_for_another_node
           - canaveral_store::replication::tests::forwarded_control_authority_needs_a_committed_voter
+          - canaveral_store::replication::tests::learner_refuses_what_needs_a_voter_before_forwarding
           - canaveral_store::replication::tests::local_entries_keep_the_bare_command_encoding
+  - capabilities:
+      - error:voter_required
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::learner_refuses_what_needs_a_voter_before_forwarding
+  - capabilities:
+      - replication-limit:MAX_FORWARDED_CLOCK_AHEAD
+      - trait:Clock.unix_seconds
+      - feature:replication-command-time
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::leader_bounds_forwarded_time_by_its_own_clock
+          - canaveral_store::replication::tests::forwarded_control_authority_needs_a_committed_voter
+          - canaveral_domain::apply::clock_tests::refused_actor_leaves_clock_sessions_and_pruning_untouched
+          - canaveral_domain::apply::clock_tests::past_time_acts_at_the_durable_clock
+          - canaveral_domain::apply::clock_tests::replaying_the_log_gives_the_same_state
   - capabilities:
       - feature:replication-certificate-lifetime
     checks:

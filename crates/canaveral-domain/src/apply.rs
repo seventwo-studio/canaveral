@@ -588,12 +588,20 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
     Ok(())
 }
 
+/// Apply depends only on the command and committed state. The durable clock
+/// only moves forward, so a command's time is raised to it; a time in the
+/// past therefore acts at the latest committed time. The clock moves, and
+/// expiry and pruning follow it, only for a command whose actor is accepted:
+/// a refused actor changes nothing, whatever time it names.
 pub fn apply(
     tx: &mut impl Transaction,
     Command::V2(mut command): Command,
 ) -> StorageResult<Outcome> {
-    command.at = maintenance::advance(tx, command.at)?;
-    let decision = apply_command(tx, &command);
+    command.at = maintenance::clock(tx)?.at.max(command.at);
+    let decision = admit(tx, &command).and_then(|admitted| {
+        maintenance::advance(tx, command.at)?;
+        execute(tx, &command, admitted)
+    });
     match decision {
         Ok(outcome) => Ok(outcome),
         Err(Failure::Rejected(code)) => Ok(Applied::Rejected(code).into()),
@@ -601,7 +609,23 @@ pub fn apply(
     }
 }
 
+#[cfg(test)]
 fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Outcome> {
+    let admitted = admit(tx, command)?;
+    execute(tx, command, admitted)
+}
+
+/// What the read-only admission of a command found.
+struct Admitted {
+    identity: Identity,
+    access: mutation::Access,
+    binding_replay: Option<Outcome>,
+}
+
+/// Identify and authorize the actor without writing. Pruning only removes
+/// sessions and setups that have expired by the time it runs, so admitting
+/// before the clock advances sees the same identity as admitting after.
+fn admit(tx: &impl Reader, command: &CommandV2) -> Decision<Admitted> {
     let identity = identify(tx, command.actor, command.at)?;
     let access = mutation_access(&command.mutation)?;
     match command.mutation {
@@ -630,10 +654,26 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
     {
         check(tx, identity, access.action, access.target)?;
     }
-    let operation = command.operation.as_ref();
-    if access.method.is_some() && operation.is_none() {
+    if access.method.is_some() && command.operation.is_none() {
         return Err(ErrorCode::InvalidRequest.into());
     }
+    Ok(Admitted {
+        identity,
+        access,
+        binding_replay,
+    })
+}
+
+fn execute(
+    tx: &mut impl Transaction,
+    command: &CommandV2,
+    Admitted {
+        identity,
+        access,
+        binding_replay,
+    }: Admitted,
+) -> Decision<Outcome> {
+    let operation = command.operation.as_ref();
     let receipt_key = match (access.method, identity, operation) {
         (Some(method), Identity::Person { account, .. }, Some(operation)) => Some(ReceiptKey {
             principal: if let (Mutation::SignOut, Actor::Session(verifier)) =
@@ -1242,5 +1282,7 @@ fn watch_target(watch: WatchScope, subject: Subject) -> Option<(Action, Target)>
     }
 }
 
+#[cfg(test)]
+mod clock_tests;
 #[cfg(test)]
 mod cluster_tests;

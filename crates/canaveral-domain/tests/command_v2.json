@@ -94,6 +94,7 @@
     {"version":"1","outcome":{"kind":"rejected","value":"budget_gpu_memory_exceeded"}},
     {"version":"1","outcome":{"kind":"rejected","value":"invalid_failover_reserve"}},
     {"version":"1","outcome":{"kind":"rejected","value":"internal"}},
-    {"version":"1","outcome":{"kind":"rejected","value":"unavailable"}}
+    {"version":"1","outcome":{"kind":"rejected","value":"unavailable"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"voter_required"}}
   ]
 }

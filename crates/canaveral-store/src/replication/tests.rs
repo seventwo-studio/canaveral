@@ -177,6 +177,11 @@ impl Group {
     }
 
     async fn start_with_gate(seed: u64, count: usize, gate_mode: GateMode) -> Self {
+        Self::start_members(seed, count, count, gate_mode).await
+    }
+
+    /// Nodes `voters..count` stay learners.
+    async fn start_members(seed: u64, count: usize, voters: usize, gate_mode: GateMode) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let clock = Arc::new(TokioClock);
         let network = MemoryNetwork::new(seed, clock);
@@ -258,6 +263,7 @@ impl Group {
         let target = group
             .identities
             .iter()
+            .take(voters)
             .map(|identity| identity.node_id)
             .collect::<BTreeSet<_>>();
         let final_revision = group
@@ -988,6 +994,38 @@ fn golden_for(kind: &str, node: canaveral_domain::NodeActor) -> Command {
     Command::V2(command)
 }
 
+/// A sign-in at `at` for a session that lasts 100 seconds from then.
+fn sign_in_at(seq: u64, at: u64) -> Command {
+    let Command::V2(mut command) = sign_in_command(seq);
+    command.at = at;
+    if let canaveral_domain::Mutation::SignIn { expires_at, .. } = &mut command.mutation {
+        *expires_at = at + 100;
+    }
+    Command::V2(command)
+}
+
+/// `command` at time `at`.
+fn at(command: Command, at: u64) -> Command {
+    let Command::V2(mut command) = command;
+    command.at = at;
+    Command::V2(command)
+}
+
+/// The domain's durable clock on `store`.
+async fn durable_clock(store: &SqliteStore) -> canaveral_domain::Maintenance {
+    use canaveral_domain::{Maintenance, Reader, Record, RecordKey};
+    store
+        .database
+        .snapshot(|rows| {
+            Ok(match rows.get(&RecordKey::Maintenance)? {
+                Some(Record::Maintenance(state)) => state,
+                _ => Maintenance::default(),
+            })
+        })
+        .await
+        .unwrap()
+}
+
 fn rejected(result: io::Result<Response>) -> Option<canaveral_domain::ErrorCode> {
     match result {
         Ok(Response::Outcome(Outcome::V1(canaveral_domain::Applied::Rejected(code)))) => Some(code),
@@ -1034,6 +1072,7 @@ async fn forwarded_control_authority_needs_a_committed_voter() {
     for (label, command) in [
         ("sign-in", sign_in_command(40)),
         ("relayed report", report(Actor::Node(worker), worker, 7_100)),
+        ("session credential", edit(1)),
     ] {
         let result = lane
             .dispatch(learner, Request::Propose(command), &mut None)
@@ -1078,6 +1117,21 @@ async fn forwarded_control_authority_needs_a_committed_voter() {
             .unwrap(),
         Applied::Rejected(ErrorCode::Forbidden).into(),
         "seed {seed}: a learner's sign-in at apply"
+    );
+    // Nor a client credential, which every replica could copy from its
+    // verifiers; and its time moves nothing.
+    let clock = durable_clock(leader).await;
+    assert_eq!(
+        lane.write(forwarded(at(edit(1), u64::MAX / 2), learner))
+            .await
+            .unwrap(),
+        Applied::Rejected(ErrorCode::Forbidden).into(),
+        "seed {seed}: a learner's session credential at apply"
+    );
+    assert_eq!(
+        durable_clock(leader).await,
+        clock,
+        "seed {seed}: a refused entry moved the durable clock"
     );
     let relayed = report(Actor::Node(worker), worker, 7_102);
     let before = lane.write(forwarded(relayed.clone(), voter)).await.unwrap();
@@ -1124,6 +1178,118 @@ async fn forwarded_control_authority_needs_a_committed_voter() {
     let last = leader.health().await.unwrap().last_applied.unwrap();
     group.applied(1, last).await;
     group.stop(2).await;
+    group.converge(0).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn leader_bounds_forwarded_time_by_its_own_clock() {
+    use canaveral_domain::{Applied, ErrorCode};
+    let seed = 35;
+    let group = Group::start(seed, 3).await;
+    group.converge(0).await;
+    let leader = group.node(0);
+    let lane = leader.replication.as_ref().unwrap();
+    let voter = group.identities[1];
+    let now = lane.clock().unix_seconds();
+    let clock = durable_clock(leader).await;
+    let before = leader.health().await.unwrap().last_applied;
+    // Too far ahead: refused before it reaches the log.
+    let ahead = now + MAX_FORWARDED_CLOCK_AHEAD + 60;
+    let result = lane
+        .dispatch(voter, Request::Propose(sign_in_at(50, ahead)), &mut None)
+        .await;
+    assert_eq!(
+        result.err().map(|error| error.to_string()).as_deref(),
+        Some(UNTIMELY),
+        "seed {seed}: a time ahead of the leader"
+    );
+    assert_eq!(leader.health().await.unwrap().last_applied, before);
+    assert_eq!(durable_clock(leader).await, clock);
+    // Within the bound: admitted, and the durable clock follows it.
+    let near = now + 5;
+    assert!(
+        matches!(
+            lane.dispatch(voter, Request::Propose(sign_in_at(51, near)), &mut None)
+                .await,
+            Ok(Response::Outcome(Outcome::V1(Applied::Session(_))))
+        ),
+        "seed {seed}: a time within the bound"
+    );
+    assert_eq!(durable_clock(leader).await.at, near);
+    // In the past: admitted, and it acts at the durable clock, so a session
+    // that would already have expired there is refused.
+    assert_eq!(
+        rejected(
+            lane.dispatch(
+                voter,
+                Request::Propose(sign_in_at(52, now - 3_600)),
+                &mut None
+            )
+            .await
+        ),
+        Some(ErrorCode::InvalidRequest),
+        "seed {seed}: a time in the past"
+    );
+    assert_eq!(durable_clock(leader).await.at, near);
+    // Every replica replays the same log to the same state.
+    group.converge(0).await;
+    for index in 1..3 {
+        assert_eq!(durable_clock(group.node(index)).await.at, near);
+    }
+    group.close().await;
+}
+
+// A running learner keeps a Raft core busy, so Tokio's paused clock never
+// advances while one is present; this test runs on the real clock.
+#[tokio::test]
+async fn learner_refuses_what_needs_a_voter_before_forwarding() {
+    use canaveral_domain::{Actor, Applied, ErrorCode, NodeActor};
+    let seed = 36;
+    let group = Group::start_members(seed, 3, 2, GateMode::Test).await;
+    group.converge(0).await;
+    let index = 2;
+    let learner = group.node(index);
+    let before = group.node(0).health().await.unwrap().last_applied;
+    // Every replica holds the verifiers, so a learner never forwards a
+    // client credential or control authority; it names the remedy.
+    for (label, command) in [("session", edit(1)), ("sign-in", sign_in_command(44))] {
+        assert_eq!(
+            learner.propose(command).await,
+            Ok(Applied::Rejected(ErrorCode::VoterRequired).into()),
+            "seed {seed}: {label} from a learner"
+        );
+    }
+    assert_eq!(
+        group.node(0).health().await.unwrap().last_applied,
+        before,
+        "seed {seed}: a learner forwarded a refused write"
+    );
+    // It still forwards what its own node does, which the domain decides.
+    let own = NodeActor {
+        node_id: group.id(index),
+        incarnation: 1,
+    };
+    let outcome = learner
+        .propose(report(Actor::Node(own), own, 7_200))
+        .await
+        .unwrap();
+    assert_ne!(
+        outcome,
+        Applied::Rejected(ErrorCode::VoterRequired).into(),
+        "seed {seed}: own report"
+    );
+    assert_ne!(group.node(0).health().await.unwrap().last_applied, before);
+    // A voter forwards the same session command.
+    assert!(
+        !matches!(
+            group.node(1).propose(edit(1)).await,
+            Ok(Outcome::V1(Applied::Rejected(
+                ErrorCode::VoterRequired | ErrorCode::Forbidden
+            )))
+        ),
+        "seed {seed}: a voter's session command"
+    );
     group.converge(0).await;
     group.close().await;
 }
