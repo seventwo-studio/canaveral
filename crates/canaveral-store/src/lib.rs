@@ -577,28 +577,26 @@ impl SqliteStore {
 }
 
 impl Store for SqliteStore {
-    /// A replicated store drives the clock only from the leader that holds
-    /// voter authority, the authority that serves client writes; followers
-    /// and learners never do. A store without replication drives it only as
-    /// its sole voter.
+    /// Only main's standalone store, as its sole voter, drives the clock. A
+    /// replicated store never does in this release: replicated ticking needs
+    /// durable same-term evidence and a baseline reset after a leader change
+    /// (#198), so it stays closed here whatever this member's role.
     async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
-        match &self.replication {
-            Some(lane) => lane.leads().await.map_err(|_| StoreError::Unavailable),
-            None => raft::is_only_voter(&self.raft, self.marker.node_id)
-                .await
-                .map_err(|_| StoreError::Unavailable),
+        if self.replication.is_some() {
+            return Ok(false);
         }
+        raft::is_only_voter(&self.raft, self.marker.node_id)
+            .await
+            .map_err(|_| StoreError::Unavailable)
     }
 
     async fn propose(&self, command: Command) -> StorageResult<Outcome> {
-        // An internal tick has no rule in forwarded admission, so no peer
-        // can forward one and the leader proposes only its own. This store
-        // submits one only while it can drive the clock: as the sole voter,
-        // or as the replicated leader with voter authority, whose submission
-        // is pinned to its term. `expected_at` turns a duplicate or stale
-        // tick from an earlier leader into a no-op.
-        let internal_tick = matches!(&command, Command::V2(command) if command.actor == Actor::Internal
-                && matches!(command.mutation, Mutation::AdvanceClock { .. }));
+        // Clock advancement has no authenticated proposer and accepting term
+        // in the replicated command yet. Only the single-voter store may
+        // submit an internal tick, directly to its local Raft; a replicated
+        // store refuses one here, before Raft, and apply refuses a bare tick
+        // under any membership but a sole voter.
+        let internal_tick = raft::is_tick(&command);
         let local_clock = internal_tick && self.ephemeral_clock_available().await?;
         if !local_clock && !matches_identity(&command, self.identity()) {
             return Ok(Applied::Rejected(ErrorCode::InvalidRequest).into());

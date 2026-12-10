@@ -186,8 +186,8 @@ fn credential_authorized(mutation: &Mutation) -> bool {
         | Mutation::SetPlacementHold { .. }
         | Mutation::Unassign { .. }
         | Mutation::SignIn { .. }
-        // Clock ticks are never forwarded: only the leader's own driver
-        // proposes them.
+        // Clock ticks are never forwarded, and no replicated member proposes
+        // one in this release (#198).
         | Mutation::AdvanceClock { .. }
         | Mutation::AdmitEphemeral { .. }
         | Mutation::ReadyEphemeral { .. }

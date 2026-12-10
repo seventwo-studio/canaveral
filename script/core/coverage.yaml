@@ -762,6 +762,13 @@ coverage:
           - canaveral_store::replication::tests::without_vouching_a_replaced_voter_that_returns_can_block_every_leader
           - canaveral_store::replication::tests::only_a_listed_voter_vouches_and_only_for_voters
   - capabilities:
+      - feature:replication-vouching-committed-only
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::an_abandoned_promotion_never_vouches_for_its_voter
+          - canaveral_store::replication::tests::only_a_listed_voter_vouches_and_only_for_voters
+  - capabilities:
       - feature:replication-membership-liveness
     checks:
       - job: core/foundation
@@ -867,12 +874,13 @@ coverage:
         tests:
           - canaveral_store::replication::tests::learner_refuses_what_needs_a_voter_before_forwarding
   - capabilities:
-      - feature:replicated-clock-driver
+      - feature:replicated-clock-ticks-closed
+      - feature:replicated-inherited-tick-refused
       - feature:replicated-command-time-ignored
     checks:
       - job: core/foundation
         tests:
-          - canaveral_store::replication::tests::clock_ticks_once_per_second_from_the_leader_across_a_leader_change
+          - canaveral_store::replication::tests::replicated_clock_ticks_stay_closed_until_term_evidence_exists
   - capabilities:
       - feature:replicated-ephemeral-admission
       - feature:replicated-ephemeral-invariants
@@ -881,7 +889,7 @@ coverage:
         tests:
           - canaveral_store::replication::admission::tests::every_forwarded_mutation_has_a_rule_and_its_denials
           - canaveral_store::replication::admission::tests::relative_lifetime_takes_the_rule_of_the_wrapped_mutation
-          - canaveral_store::replication::tests::clock_ticks_once_per_second_from_the_leader_across_a_leader_change
+          - canaveral_store::replication::tests::replicated_clock_ticks_stay_closed_until_term_evidence_exists
   - capabilities:
       - feature:replication-certificate-lifetime
     checks:
@@ -3191,6 +3199,7 @@ coverage:
         tests:
           - http::ephemeral_api_refuses_new_work_without_a_clock_driver
           - canaveral_store::tests::clock_proposals_are_local_to_standalone_until_term_provenance_exists
+          - canaveral_store::replication::tests::replicated_clock_ticks_stay_closed_until_term_evidence_exists
   - capabilities:
       - query:Replay
       - feature:ephemeral-frozen-clock-replays-receipts

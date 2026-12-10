@@ -73,7 +73,8 @@ pub(super) enum Response {
     Boundary(LogId),
     Progress(Option<LogId>),
     Outcome(Outcome),
-    /// The responder's effective configuration's log ID and its Raft voters.
+    /// The responder's committed configuration's log ID and its Raft voters.
+    /// Never an uncommitted proposal, which a later leader may abandon.
     Voters {
         basis: Option<LogId>,
         voters: Vec<Peer>,

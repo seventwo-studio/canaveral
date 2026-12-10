@@ -15,8 +15,9 @@
 //!   Whether its vote counts is the candidate's decision.
 //! - It admits votes, appends and snapshots only from a sender that is, with
 //!   its exact incarnation, a Raft voter of its own committed or effective
-//!   configuration, or one that such a voter vouched for while that
-//!   configuration is unchanged (see `vouch`). An empty learner admits only
+//!   configuration, or one that such a voter vouched for, from its own
+//!   committed configuration only, while that configuration is unchanged
+//!   (see `vouch`). An empty learner admits only
 //!   its explicit seeds. A learner therefore cannot campaign, lead or vouch,
 //!   and cannot write the log. Like any authenticated member, it can open a
 //!   channel, ask a voter for the voter list every member holds, forward its
@@ -26,8 +27,9 @@
 //!   needs a voter of every set of both the committed and effective
 //!   configurations, read from this replica's own log. Vouching never grants
 //!   it. Learners serve no client API. A command's own time moves nothing:
-//!   apply judges it at committed time, which only the leader's clock ticks
-//!   advance.
+//!   apply judges it at committed time. Replicated clock ticks are closed in
+//!   this release: no member proposes one, no rule forwards one, and apply
+//!   refuses a bare tick under any membership but a sole voter (#198).
 //!
 //! **Liveness.** Whenever a majority of the old set and a majority of the
 //! target set are online and mutually connected, a leader is elected and the
@@ -544,18 +546,6 @@ impl Replication {
         }
     }
 
-    /// Whether this member leads with voter authority: the only member that
-    /// may drive the clock.
-    pub(crate) async fn leads(&self) -> io::Result<bool> {
-        let local = self.local;
-        self.node()?
-            .with_raft_state(move |state| {
-                state.server_state.is_leader() && voter_authority(local, state)
-            })
-            .await
-            .map_err(|_| unavailable())
-    }
-
     pub(crate) async fn require_voter(&self) -> io::Result<()> {
         let local = self.local;
         self.node()?
@@ -934,16 +924,17 @@ impl Replication {
                 let local = self.local;
                 let (basis, voters) = node
                     .with_raft_state(move |state| {
-                        let (committed, effective) = memberships(state);
-                        let mut voters = std::collections::BTreeMap::new();
-                        for membership in [effective, committed] {
-                            for id in membership.voter_ids() {
-                                if let Some(member) = membership.get_node(&id) {
-                                    voters.entry(id).or_insert_with(|| member.peer(local));
-                                }
-                            }
-                        }
-                        (*effective.log_id(), voters.into_values().collect())
+                        // Only the committed configuration: it never rolls
+                        // back, so what an asker learns from it cannot
+                        // outlast a proposal that is later abandoned. See
+                        // `Vouched`.
+                        let (committed, _) = memberships(state);
+                        let voters: std::collections::BTreeMap<_, _> = committed
+                            .voter_ids()
+                            .filter_map(|id| committed.get_node(&id).map(|member| (id, member)))
+                            .map(|(id, member)| (id, member.peer(local)))
+                            .collect();
+                        (*committed.log_id(), voters.into_values().collect())
                     })
                     .await
                     .map_err(|_| unavailable())?;

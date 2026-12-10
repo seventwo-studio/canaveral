@@ -120,6 +120,24 @@ pub(crate) async fn initialize(raft: &Node, member: Member) -> Result<(), crate:
         .map_err(|_| crate::OpenError::RaftStartup)
 }
 
+/// An internal clock tick, the only command that moves committed time.
+pub(crate) fn is_tick(Command::V2(command): &Command) -> bool {
+    command.actor == canaveral_domain::Actor::Internal
+        && matches!(
+            command.mutation,
+            canaveral_domain::Mutation::AdvanceClock { .. }
+        )
+}
+
+/// The membership of main's standalone store: exactly one voter, no
+/// learners, no joint change.
+fn standalone(membership: &Membership) -> bool {
+    let membership = membership.membership();
+    membership.get_joint_config().len() == 1
+        && membership.voter_ids().count() == 1
+        && membership.nodes().count() == 1
+}
+
 pub(crate) async fn is_only_voter(raft: &Node, id: Uuid) -> Result<bool, crate::OpenError> {
     raft.with_raft_state(move |state| state.membership_state.effective().voter_ids().eq([id]))
         .await
@@ -678,6 +696,20 @@ impl RaftStateMachine<Types> for Backend {
                     let outcome = match entry.payload {
                         EntryPayload::Normal(Prepared { command, forwarded_by }) => {
                             let admitted = match forwarded_by {
+                                // A bare clock tick applies only where main's
+                                // standalone clock runs: a membership of one
+                                // voter and nothing else. Every replica
+                                // judges it from the membership applied
+                                // before it, so they agree. Replicated
+                                // ticking needs same-term evidence and a
+                                // baseline reset first (#198); until then a
+                                // tick inherited in a replicated log moves
+                                // nothing.
+                                None if is_tick(&command) => {
+                                    let membership: Option<Membership> =
+                                        raft_state(&tx, MEMBERSHIP)?;
+                                    membership.is_some_and(|membership| standalone(&membership))
+                                }
                                 None => true,
                                 Some(peer) => {
                                     let membership: Membership = raft_state(&tx, MEMBERSHIP)?

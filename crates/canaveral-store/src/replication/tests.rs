@@ -2106,6 +2106,106 @@ async fn only_a_listed_voter_vouches_and_only_for_voters() {
     group.close().await;
 }
 
+/// A promotion that never commits vouches for nothing. Node 0 leads nodes 0
+/// to 2 and appends a joint entry that promotes learner node 3, which no
+/// other member stores, so it never commits. Node 1 asks node 0, the only
+/// member holding the proposal: the answer names only the committed voters.
+/// The proposal is then abandoned: node 0 stops, node 1 or 2 leads, and node
+/// 0 returns and drops the entry. Node 1's own configuration never changed,
+/// so a vouch learned from the proposal would have outlasted it; node 1
+/// refuses node 3 as a Raft sender throughout.
+#[tokio::test(start_paused = true)]
+async fn an_abandoned_promotion_never_vouches_for_its_voter() {
+    let seed = 231;
+    let mut group = Group::start_members(seed, 4, 3, GateMode::Test).await;
+    group.converge(0).await;
+    let committed = group.revision(0).await;
+    let promoted = group.identities[3];
+    // Nodes 1 and 2 refuse the joint entry and, while it stands, do not
+    // campaign: node 0 keeps leading with the proposal in its log.
+    for index in 1..4 {
+        group.gates[index]
+            .postpone_joint
+            .store(true, Ordering::Release);
+    }
+    for index in [1, 2] {
+        group.gates[index]
+            .postpone_campaign
+            .store(true, Ordering::Release);
+    }
+    let result = group
+        .node(0)
+        .transition(vec![group.ids(&[0, 1, 2, 3])], committed)
+        .await;
+    assert!(result.is_err(), "seed {seed}: {result:?}");
+    let (held, proposed) = configurations(group.node(0)).await;
+    assert_eq!(held.map(membership::Revision::from_log_id), Some(committed));
+    assert!(proposed > held, "seed {seed}: node 0 holds the proposal");
+    assert_eq!(configurations(group.node(1)).await, (held, held));
+
+    let lane = group.node(1).replication.as_ref().unwrap().clone();
+    let Ok(Response::Voters { basis, voters }) =
+        lane.rpc(&group.peer(0), Request::Voters, RPC_TIMEOUT).await
+    else {
+        panic!("seed {seed}: node 0 answers");
+    };
+    assert_eq!(basis, held, "seed {seed}: the committed configuration");
+    assert_eq!(
+        voters
+            .iter()
+            .map(|peer| peer.identity.node_id)
+            .collect::<BTreeSet<_>>(),
+        group.ids(&[0, 1, 2]),
+        "seed {seed}: an uncommitted voter is never reported"
+    );
+    let refuses = |lane: Arc<Replication>| async move {
+        lane.vouch_once().await;
+        lane.authorize_role(promoted, PeerRole::Consensus)
+            .await
+            .is_err()
+    };
+    assert!(refuses(lane.clone()).await, "seed {seed}: while proposed");
+
+    // The proposal is abandoned: a new leader of the old voters overwrites
+    // it on node 0.
+    group.stop(0).await;
+    for index in [1, 2] {
+        group.gates[index]
+            .postpone_campaign
+            .store(false, Ordering::Release);
+    }
+    let next = group.leader(0).await;
+    assert!([1, 2].contains(&next), "seed {seed}");
+    group.restart(0).await;
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while configurations(group.node(0)).await != (held, held) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("seed {seed}: node 0 kept the proposal"));
+    group.converge(next).await;
+    assert_eq!(configurations(group.node(1)).await, (held, held));
+    assert!(refuses(lane.clone()).await, "seed {seed}: after rollback");
+    drop(lane);
+    group.serves_clients(&[0, 1, 2]).await;
+    group.close().await;
+}
+
+/// The committed and effective configurations' log IDs on `store`.
+async fn configurations(
+    store: &SqliteStore,
+) -> (Option<crate::raft::LogId>, Option<crate::raft::LogId>) {
+    store
+        .raft
+        .with_raft_state(|state| {
+            let (committed, effective) = memberships(state);
+            (*committed.log_id(), *effective.log_id())
+        })
+        .await
+        .unwrap()
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_joint_append_whose_reply_outlasts_the_deadline_reports_interrupted() {
     let seed = 224;
@@ -2617,30 +2717,39 @@ async fn drive_clock_once(group: &Group) -> Vec<usize> {
     proposed
 }
 
+/// Replicated clock ticks stay closed until #198 brings durable same-term
+/// evidence and a baseline reset after a leader change. No member drives
+/// the clock or proposes a tick, no peer forwards one, a bare tick that
+/// reaches a replicated log moves nothing, and neither wall time nor a
+/// command's own time moves committed time.
 #[tokio::test(start_paused = true)]
-async fn clock_ticks_once_per_second_from_the_leader_across_a_leader_change() {
+async fn replicated_clock_ticks_stay_closed_until_term_evidence_exists() {
     use canaveral_domain::{Applied, ErrorCode};
     let seed = 35;
     let mut group = Group::start(seed, 3).await;
     let leader = group.leader(usize::MAX).await;
     group.converge(leader).await;
     for index in 0..3 {
-        assert_eq!(
-            group.node(index).ephemeral_clock_available().await.unwrap(),
-            index == leader,
-            "seed {seed}: only the leader drives the clock"
+        assert!(
+            !group.node(index).ephemeral_clock_available().await.unwrap(),
+            "seed {seed}: replica {index} must not drive the clock"
         );
     }
-    let base = durable_clock(group.node(leader)).await.at;
-    // A follower refuses a tick before Raft, and the leader refuses one
-    // forwarded by a voter: no rule lets a peer forward a tick.
-    let follower = (leader + 1) % 3;
+    let clock = durable_clock(group.node(leader)).await;
+    let base = clock.at;
+
+    // Denied tick: every member, the leader included, refuses one before
+    // Raft, so nothing is appended.
     let before = group.node(leader).health().await.unwrap().last_applied;
-    assert_eq!(
-        group.node(follower).propose(tick(base, 1)).await,
-        Ok(Applied::Rejected(ErrorCode::InvalidRequest).into()),
-        "seed {seed}: a follower's tick"
-    );
+    for index in 0..3 {
+        assert_eq!(
+            group.node(index).propose(tick(base, 1)).await,
+            Ok(Applied::Rejected(ErrorCode::InvalidRequest).into()),
+            "seed {seed}: replica {index}'s tick"
+        );
+    }
+    // No rule lets a peer forward one.
+    let follower = (leader + 1) % 3;
     let lane = group.node(leader).replication.as_ref().unwrap();
     assert!(
         lane.dispatch(
@@ -2654,71 +2763,55 @@ async fn clock_ticks_once_per_second_from_the_leader_across_a_leader_change() {
     );
     assert_eq!(
         group.node(leader).health().await.unwrap().last_applied,
-        before
+        before,
+        "seed {seed}: a refused tick appends nothing"
     );
-    assert_eq!(durable_clock(group.node(leader)).await.at, base);
-
-    // Each second exactly the leader proposes, and committed time follows.
-    for second in 1..=5 {
-        assert_eq!(
-            drive_clock_once(&group).await,
-            [leader],
+    // The daemon's driver finds no member that may tick, second after
+    // second, while wall time passes.
+    for second in 1..=3 {
+        assert!(
+            drive_clock_once(&group).await.is_empty(),
             "seed {seed}: second {second}"
         );
-        assert_eq!(durable_clock(group.node(leader)).await.at, base + second);
     }
-    let before_change = base + 5;
+    assert_eq!(durable_clock(group.node(leader)).await, clock);
+
+    // A bare tick inherited in the replicated log, such as one an earlier
+    // build appended, commits as a refusal and moves nothing on any replica.
+    let inherited = lane.write_local(tick(base, 1)).await;
+    assert_eq!(
+        inherited.unwrap(),
+        Applied::Rejected(ErrorCode::Forbidden).into(),
+        "seed {seed}: an inherited tick"
+    );
+    group.converge(leader).await;
+    for index in 0..3 {
+        assert_eq!(
+            durable_clock(group.node(index)).await,
+            clock,
+            "seed {seed}: replica {index} after an inherited tick"
+        );
+    }
+
     // A command's own time moves nothing, however far ahead it is.
     group
         .node(follower)
-        .propose(sign_in_at(60, before_change + 1_000_000))
+        .propose(sign_in_at(60, base + 1_000_000))
         .await
         .expect("seed {seed}: a far-future sign-in");
-    assert_eq!(durable_clock(group.node(leader)).await.at, before_change);
+    assert_eq!(durable_clock(group.node(leader)).await.at, base);
 
-    // The leader stops. Nobody drives the clock until a new leader is
-    // elected; then the new leader resumes from the committed time.
+    // After a leader change the new leader drives nothing either, and the
+    // committed time survives unchanged.
     group.stop(leader).await;
     let next = group.leader(leader).await;
+    assert!(!group.node(next).ephemeral_clock_available().await.unwrap());
+    assert!(drive_clock_once(&group).await.is_empty(), "seed {seed}");
     assert_eq!(
-        durable_clock(group.node(next)).await.at,
-        before_change,
-        "seed {seed}: the clock survives the leader change"
+        group.node(next).propose(tick(base, 1)).await,
+        Ok(Applied::Rejected(ErrorCode::InvalidRequest).into())
     );
-    // The old leader's tick, delivered late, cannot move time again.
-    assert_eq!(
-        group.node(next).propose(tick(base + 4, 1)).await,
-        Ok(Applied::Empty.into())
-    );
-    assert_eq!(durable_clock(group.node(next)).await.at, before_change);
-    let mut at = before_change;
-    for second in 1..=5 {
-        assert_eq!(
-            drive_clock_once(&group).await,
-            [next],
-            "seed {seed}: second {second} after the change"
-        );
-        at += 1;
-        assert_eq!(durable_clock(group.node(next)).await.at, at);
-    }
-    // The old leader returns as a follower and never proposes a tick.
-    group.restart(leader).await;
-    group.converge(next).await;
-    assert!(!group
-        .node(leader)
-        .ephemeral_clock_available()
-        .await
-        .unwrap());
-    assert_eq!(drive_clock_once(&group).await, [next]);
-    at += 1;
-    group.converge(next).await;
-    for index in 0..3 {
-        assert_eq!(
-            durable_clock(group.node(index)).await.at,
-            at,
-            "seed {seed}: replica {index}"
-        );
-    }
+    assert_eq!(durable_clock(group.node(next)).await.at, base);
     group.close().await;
 }
 

@@ -11,6 +11,19 @@
 //! not already do. A learner's own claim is never believed: the answer counts
 //! only from a responder this member admits as a Raft voter.
 //!
+//! A responder reports only its committed configuration, never its
+//! effective one. A configuration entry that has not committed can still be
+//! abandoned: a later leader truncates it and the responder falls back to an
+//! earlier configuration, while the asker, which never stored that entry,
+//! keeps the same basis. Had the asker learned the abandoned proposal's
+//! voters, nothing would ever take them back, because the corrected answer
+//! carries an earlier revision and counts as older. A committed configuration
+//! is never truncated, and the committed configurations of any two members
+//! lie on the same chain, so a later revision is always the newer answer.
+//! A voter that only an uncommitted proposal adds therefore gains no
+//! authority over a member that has not stored that proposal itself; Raft
+//! still lets a voter that did store it lead and commit it.
+//!
 //! What a member learns this way admits Raft traffic and channels only. It
 //! never gives client authority, which stays with the member's own committed
 //! and effective configurations. It lasts only while the member's effective
@@ -35,7 +48,7 @@ const VOUCH_INTERVAL: Duration = Duration::from_millis(250);
 pub(super) struct Vouched {
     /// This member's effective configuration when they were learned.
     basis: Option<LogId>,
-    /// The latest effective configuration among the responders.
+    /// The latest committed configuration among the responders.
     source: Option<LogId>,
     voters: BTreeMap<Uuid, Peer>,
 }
@@ -66,8 +79,9 @@ impl Vouched {
         }
     }
 
-    /// Keeps the list from the responder with the latest configuration, and
-    /// the union of lists from responders at that same configuration.
+    /// Keeps the list from the responder with the latest committed
+    /// configuration, and the union of lists from responders at that same
+    /// one, which are the same configuration.
     pub(super) fn merge(
         &mut self,
         local: PeerIdentity,

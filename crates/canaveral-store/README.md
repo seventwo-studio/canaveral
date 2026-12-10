@@ -305,8 +305,8 @@ and the union of the voter sets for eligibility.
 | `view` | Committed member, voter or learner | The local incarnation is a member of this replica's committed membership; returns that membership, the effective one and any pending transition from the same observation, and no domain state | `learner_transport_admits_only_its_own_proposals`, `disjoint_transition_resumes_after_an_interruption_at_each_step` |
 | `add_learner` | Leader with control voter authority | Local authority, peer identity, limits and exact membership revision in `membership` | `learner_transport_admits_only_its_own_proposals`, `rejects_lagging_promotion_and_serializes_leader_removal` |
 | `transition` | Leader with control voter authority. Any Raft leader of a committed joint configuration can finish the pending change or re-target it. | Exact revision, target, progress of joining voters, a re-target naming only voters of the joint configuration, the leader's confirmation that every other target voter stores the joint entry before the final configuration, and Raft leadership in `membership`. A failure after the joint configuration commits returns `Interrupted` with its revision, or `InProgress` while a target voter lacks the joint entry | `joint_leader_in_only_one_set_cannot_serve_clients`, `rejects_lagging_promotion_and_serializes_leader_removal`, `interrupted_transition_resumes_on_the_old_leader`, `interrupted_transition_resumes_after_a_leader_change`, `interrupted_leader_removal_resumes_and_service_returns`, `disjoint_transition_resumes_after_an_interruption_at_each_step`, `disjoint_transition_resumes_after_a_leader_change`, `manual_retry_finishes_a_disjoint_transition_after_the_leader_stops_before_followers_learn_the_joint_commit`, `a_failed_joint_append_reports_a_committed_joint_configuration`, `a_joint_append_whose_reply_outlasts_the_deadline_reports_interrupted`, `final_configuration_waits_for_a_joining_voter_that_missed_the_joint_entry`, `final_configuration_waits_for_a_continuing_voter_that_missed_the_joint_entry`, `a_new_leader_confirms_every_joining_voter_before_the_final_configuration`, `an_operator_retargets_a_joint_configuration_without_a_stranded_voter`, `a_retarget_keeps_every_member_that_stored_the_joint_entry_able_to_follow`, `membership_transitions_stay_live_under_random_faults` |
-| `ephemeral_clock_available` | Local clock driver, including learners | True only on the leader with voter authority, read from local Raft state; on a store without replication, only for its sole voter | `clock_ticks_once_per_second_from_the_leader_across_a_leader_change`, `clock_proposals_are_local_to_standalone_until_term_provenance_exists` |
-| `propose` | Control voter, or an enrolled member acting for its own node as listed above. An internal clock tick only from this store's own driver while `ephemeral_clock_available` holds | `proposal_route`, leader admission and deterministic apply check for forwarded commands; a tick is refused before Raft unless this store drives the clock | `learner_refuses_what_needs_a_voter_before_forwarding`, `forwarded_control_authority_needs_a_committed_voter`, `clock_ticks_once_per_second_from_the_leader_across_a_leader_change` |
+| `ephemeral_clock_available` | Local clock driver, including learners | Always false on a replicated store in this release (see [command time](#command-time)); on a store without replication, true only for its sole voter, as on main | `replicated_clock_ticks_stay_closed_until_term_evidence_exists`, `clock_proposals_are_local_to_standalone_until_term_provenance_exists` |
+| `propose` | Control voter, or an enrolled member acting for its own node as listed above. An internal clock tick only from a store without replication, as its sole voter | `proposal_route`, leader admission and deterministic apply check for forwarded commands; a replicated store refuses a tick before Raft, and apply refuses a bare tick under any membership but a sole voter | `learner_refuses_what_needs_a_voter_before_forwarding`, `forwarded_control_authority_needs_a_committed_voter`, `replicated_clock_ticks_stay_closed_until_term_evidence_exists` |
 | `read` | Control voter | Shared `barrier` before the SQLite snapshot, then domain authorization | `learner_transport_admits_only_its_own_proposals`, `elect_forward_and_restart_three` |
 | `changes` | Control voter | Shared `barrier` before each watch/change scan, then domain authorization | `learner_transport_admits_only_its_own_proposals`, `domain_conformance` |
 | `barrier` (internal) | Control voter | `require_voter` and leader ReadIndex, with the boundary applied locally before reading | `learner_transport_admits_only_its_own_proposals`, `joint_leader_in_only_one_set_cannot_serve_clients` |
@@ -322,10 +322,10 @@ for domain operations and has no replicated membership API.
 | `SnapshotBegin` | Raft voter the receiver lists, a voter vouched for, or configured seed before enrollment | `request_policy`, authenticated leader vote, history or learner bootstrap, limits and gate admission | `learner_transport_admits_only_its_own_proposals`, `durable_hold_defers_already_covered_snapshot_at_finish` |
 | `SnapshotChunk` | Same peer as the snapshot begin, still admitted for Raft | `request_policy`, active per-session transfer, exact offset and size | `learner_transport_admits_only_its_own_proposals`, `lagging_member_restarts_cut_snapshot_stream` |
 | `SnapshotFinish` | Same peer as the snapshot begin, still admitted for Raft | `request_policy`, snapshot validation, membership recheck, vote, committed position and gate before install | `learner_transport_admits_only_its_own_proposals`, `slow_snapshot_install_keeps_channel_live_and_rechecks_removed_peer` |
-| `Voters` | Current member, or a voter vouched for | `request_policy`. The responder reports the Raft voters of its committed and effective configurations, which every member holds. The asker believes the answer only from a Raft voter it lists or already vouched for. | `only_a_listed_voter_vouches_and_only_for_voters`, `a_replaced_voter_that_returns_admits_the_new_leader_through_a_voter_it_lists` |
+| `Voters` | Current member, or a voter vouched for | `request_policy`. The responder reports only the Raft voters of its committed configuration and that configuration's log ID, never an uncommitted proposal. The asker believes the answer only from a Raft voter it lists or already vouched for. | `only_a_listed_voter_vouches_and_only_for_voters`, `a_replaced_voter_that_returns_admits_the_new_leader_through_a_voter_it_lists`, `an_abandoned_promotion_never_vouches_for_its_voter` |
 | `Progress` | Control voter | `request_policy` checks committed and effective voter authority. The receiver reports only its own applied position. | `learner_transport_admits_only_its_own_proposals`, `rejects_lagging_promotion_and_serializes_leader_removal` |
 | `Barrier` | Control voter | `request_policy` and post-ReadIndex recheck for the sender. The leader checks its own voter authority before and after the barrier. | `learner_transport_admits_only_its_own_proposals`, `joint_leader_in_only_one_set_cannot_serve_clients` |
-| `Propose` | Current member, with the authority in the mutation table | `request_policy`, committed and effective admission and leader authority at submission, then committed admission at apply. A clock tick has no rule and is always refused | `forwarded_control_authority_needs_a_committed_voter`, `clock_ticks_once_per_second_from_the_leader_across_a_leader_change` |
+| `Propose` | Current member, with the authority in the mutation table | `request_policy`, committed and effective admission and leader authority at submission, then committed admission at apply. A clock tick has no rule and is always refused | `forwarded_control_authority_needs_a_committed_voter`, `replicated_clock_ticks_stay_closed_until_term_evidence_exists` |
 | `Reply` | Authenticated peer with a pending correlation ID | `Session` verifies the envelope and correlates the reply. RPC completion rechecks responder membership. Reads and proposals require a control voter reply. | `frame_and_membership_identity_are_checked_before_dispatch`, `slow_snapshot_install_keeps_channel_live_and_rechecks_removed_peer` |
 | `Keepalive` | Authenticated channel peer | `Envelope` checks identities and an empty body. `Session` consumes it without Raft dispatch or authority. | `frame_and_membership_identity_are_checked_before_dispatch` |
 
@@ -550,16 +550,28 @@ only voters of the joint configuration.
 
 **Vouching.** When a member refuses a peer of its installation that its
 configurations do not list, it asks each Raft voter it lists, and each it
-already learned of, for the voters of their committed and effective
-configurations, with a one-second bound and at least 250 ms between
-rounds. It believes an answer only from a responder it admits as a Raft
-voter, keeps the answer from the responder with the latest configuration,
-and drops what it learned once its own effective configuration changes:
-the leader it now admits sends that configuration first. A voter it lists
-could already lead it and write any entry, so believing that voter's list
-widens nothing such a voter could not do. Vouched voters are admitted for
-Raft traffic and channels only
-(`only_a_listed_voter_vouches_and_only_for_voters`).
+already learned of, for the voters of their committed configuration,
+with a one-second bound and at least 250 ms between rounds. It believes an
+answer only from a responder it admits as a Raft voter, keeps the answer
+from the responder with the latest committed configuration, and drops what
+it learned once its own effective configuration changes: the leader it now
+admits sends that configuration first. A voter it lists could already lead
+it and write any entry, so believing that voter's list widens nothing such
+a voter could not do. Vouched voters are admitted for Raft traffic and
+channels only (`only_a_listed_voter_vouches_and_only_for_voters`).
+
+Only committed authority crosses members. A responder never reports its
+effective configuration while that is an uncommitted proposal: a later
+leader can abandon the proposal, the responder then falls back to an
+earlier configuration, and the asker, which never stored the proposal,
+keeps the same basis. An answer learned from the proposal would outlast it,
+because the corrected answer carries an earlier revision and counts as
+older. Committed configurations are never truncated and lie on one chain
+for every member, so a later committed revision is always the newer answer
+(`an_abandoned_promotion_never_vouches_for_its_voter`). Liveness keeps its
+footing: a voter that stored the joint entry lists every voter of it, and
+each member admits the senders of its own effective configuration, so the
+joint configuration can still elect and commit without vouching for it.
 
 **Limits.** Completing a transition needs every target voter online; while
 one is not, re-target to those that are. A member that is not a voter of
@@ -615,19 +627,34 @@ receipts, replay windows, pruning and ephemeral deadlines all follow it.
 Apply reads no wall clock, so every replica replays the same log to the same
 state. A store therefore needs no bound on command time.
 
-- Only the leader with voter authority drives the clock: there
-  `ephemeral_clock_available` is true, and the daemon's driver proposes one
-  tick per elapsed second (at most five at once) from the committed time it
-  read. Followers and learners refuse a tick before Raft, and forwarded
-  admission has no rule for one, so no peer can forward it.
+- A store without replication drives the clock exactly as main does: as
+  its sole voter, `ephemeral_clock_available` is true, and the daemon's
+  driver proposes one tick per elapsed second (at most five at once) from
+  the committed time it read.
+- Replicated ticking is not live in this release. A replicated store
+  reports `ephemeral_clock_available` false on every member, leader
+  included, and refuses a tick before Raft; forwarded admission has no rule
+  for one, so no peer can forward it. Apply refuses a bare tick, with
+  `forbidden` and no change, unless the membership applied before it is a
+  sole voter with no other member, so a tick inherited in a replicated log
+  moves nothing, and every replica decides it the same way from the log.
+  Committed time on a replicated store stands still; wall time and a
+  command's own time never move it
+  (`replicated_clock_ticks_stay_closed_until_term_evidence_exists`).
 - A tick carries the committed time it expects and does nothing unless the
-  clock is still there. A duplicate, or an earlier leader's tick committed
-  late, cannot move time twice, and time never runs back.
-- After a leader change the new leader's driver starts within a second of
-  winning, from the committed time its first ReadIndex barrier shows. Time
-  stands still from the last committed tick until then, and while no leader
-  holds voter authority, such as a joint configuration led by a voter of
-  only one set; it does not catch up afterwards.
+  clock is still there, so a duplicate cannot move time twice and time
+  never runs back.
+
+**Deferred to #198.** Live replicated ticking needs durable evidence that a
+tick was proposed by the leader of the term that commits it, and a baseline
+reset after a leader change, so a late tick from an earlier term and the
+gap while no leader held voter authority cannot move or skew time. #198
+also separates two questions that `ephemeral_clock_available` answers
+together today: whether this member is eligible to drive the clock (the
+driver's question, true on at most one member) and whether the cluster has
+a clock at all (the ephemeral API's question, which a follower must answer
+from the cluster, not from its own role). Until then the ephemeral API on a
+replicated store reports `ephemeral_clock_unavailable`.
 
 ### Consensus gate
 
