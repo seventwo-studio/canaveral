@@ -722,7 +722,11 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
             else {
                 return Err(StoreError::Corrupt.into());
             };
-            if Some(fingerprint) == operation.map(|op| op.fingerprint) {
+            // The command carries every fingerprint the request may have been recorded
+            // under, so the answer depends only on the command and the receipt.
+            if operation.is_some_and(|op| {
+                op.fingerprint == fingerprint || op.legacy_fingerprint == Some(fingerprint)
+            }) {
                 // A replay returns the recorded outcome unchanged, whatever
                 // has happened to the resource since.
                 return Ok(outcome);

@@ -224,6 +224,7 @@ async fn control_identity(
         Some(Operation {
             id: Uuid::new_v4(),
             fingerprint: Fingerprint::of(authority.certificate.fingerprint().as_bytes()),
+            legacy_fingerprint: None,
         }),
     )
     .await?;
@@ -973,6 +974,7 @@ async fn enrol(
         Some(Operation {
             id: operation_id,
             fingerprint: Fingerprint::of(&material),
+            legacy_fingerprint: None,
         }),
     )
     .await?;
@@ -1028,6 +1030,7 @@ async fn enrol(
             Some(Operation {
                 id: Uuid::new_v4(),
                 fingerprint: Fingerprint::of(&leaf),
+                legacy_fingerprint: None,
             }),
         )
         .await?;
@@ -1353,6 +1356,7 @@ mod tests {
         Some(Operation {
             id: Uuid::new_v4(),
             fingerprint: Fingerprint::of(fingerprint),
+            legacy_fingerprint: None,
         })
     }
 
@@ -1897,6 +1901,7 @@ mod tests {
             Some(Operation {
                 id: op,
                 fingerprint: Fingerprint::of(&material),
+                legacy_fingerprint: None,
             }),
         )
         .await

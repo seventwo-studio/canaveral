@@ -665,6 +665,15 @@ coverage:
         tests:
           - canaverald::api::input::tests::node_route_fingerprints_cover_only_what_the_client_sent
   - capabilities:
+      - feature:receipt-fingerprint-legacy-replay
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::api::input::tests::legacy_fingerprint_is_the_earlier_definition_for_node_routes_only
+          - canaveral_domain::apply::cluster_tests::legacy_receipt_fingerprint_replays_the_recorded_outcome
+          - canaveral_domain::apply::cluster_tests::new_receipts_store_only_the_current_fingerprint
+          - http::node_rename_receipt_from_an_earlier_daemon_replays_after_upgrade
+  - capabilities:
       - feature:coverage-registry
     checks:
       - job: validate

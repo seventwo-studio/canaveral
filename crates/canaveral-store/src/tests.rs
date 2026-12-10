@@ -49,6 +49,7 @@ fn command(actor: Actor, seq: u64, if_match: Option<u64>, mutation: Mutation) ->
         operation: Some(Operation {
             id: Uuid::from_u128(seq.into()),
             fingerprint: Fingerprint::of(&serde_json::to_vec(&(if_match, &mutation)).unwrap()),
+            legacy_fingerprint: None,
         }),
         if_match,
         mutation,

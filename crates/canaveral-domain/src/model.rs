@@ -590,6 +590,12 @@ pub enum Mutation {
 pub struct Operation {
     pub id: Uuid,
     pub fingerprint: Fingerprint,
+    /// The fingerprint an earlier daemon computed for this same request, when its
+    /// definition differs from `fingerprint`. Apply accepts it only as a match for a stored
+    /// receipt, so a replay of a request committed before an upgrade returns its recorded
+    /// outcome. A new receipt always stores `fingerprint`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_fingerprint: Option<Fingerprint>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

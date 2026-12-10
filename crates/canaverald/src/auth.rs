@@ -381,6 +381,7 @@ pub(crate) async fn sign_in<S: Store + 'static>(
             operation: Some(Operation {
                 id: operation_id,
                 fingerprint: Fingerprint::of(b"sign-in"),
+                legacy_fingerprint: None,
             }),
             if_match: None,
             mutation: Mutation::SignIn {
@@ -469,6 +470,7 @@ mod tests {
                 operation: Some(Operation {
                     id: Uuid::new_v4(),
                     fingerprint: Fingerprint::of(b"test setup"),
+                    legacy_fingerprint: None,
                 }),
                 if_match: None,
                 mutation: Mutation::RedeemSetup {

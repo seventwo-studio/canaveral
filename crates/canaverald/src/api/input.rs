@@ -181,6 +181,29 @@ pub(super) fn fingerprint(
     Ok(Fingerprint::of(&canonical))
 }
 
+/// The fingerprint that daemons before `client_intent` stored for the same request: the
+/// whole mutation, including the values the adapter read from the snapshot. Only the node
+/// routes that `client_intent` normalizes differ, so every other mutation has none. Apply
+/// accepts it only as a match for an existing receipt, so a replay of a request that such a
+/// daemon committed still returns its recorded outcome after an upgrade. It matches only
+/// while those snapshot values are unchanged, as it did before.
+pub(super) fn legacy_fingerprint(
+    mutation: &Mutation,
+    version: Option<u64>,
+) -> ApiResult<Option<Fingerprint>> {
+    if !matches!(
+        mutation,
+        Mutation::EditNode { .. }
+            | Mutation::ConfigureNode { .. }
+            | Mutation::RemoveNode { .. }
+            | Mutation::RotateNodeIdentity { .. }
+    ) {
+        return Ok(None);
+    }
+    let canonical = serde_json::to_vec(&(version, mutation)).map_err(|_| ErrorCode::Internal)?;
+    Ok(Some(Fingerprint::of(&canonical)))
+}
+
 /// The mutation as the client sent it. Node routes also carry values the adapter reads
 /// from the current snapshot: the node's incarnation and, for an identity rotation, the
 /// certificate and enrolment identity it keeps. Those can change between a lost reply and
@@ -556,5 +579,52 @@ mod tests {
                 Some(3)
             )
         );
+    }
+
+    /// The legacy candidate is exactly what daemons before `client_intent` stored for the
+    /// node routes, follows the snapshot as it did then, and is absent for every route whose
+    /// fingerprint did not change.
+    #[test]
+    fn legacy_fingerprint_is_the_earlier_definition_for_node_routes_only() {
+        let earlier = |mutation: &Mutation, version: Option<u64>| {
+            Fingerprint::of(&serde_json::to_vec(&(version, mutation)).expect("canonical"))
+        };
+        let edit = |incarnation| Mutation::EditNode {
+            node_id: Uuid::from_u128(7),
+            incarnation,
+            name: "edge".to_owned(),
+        };
+        let configure = |incarnation| Mutation::ConfigureNode {
+            node: node(incarnation),
+            name: Some("edge".to_owned()),
+            roles: None,
+            budgets: None,
+            tenancy: None,
+        };
+        let remove = |incarnation| Mutation::RemoveNode {
+            node: node(incarnation),
+            force: false,
+        };
+        let pairs = [
+            (edit(1), edit(2)),
+            (configure(1), configure(2)),
+            (remove(1), remove(2)),
+            (rotation(1, "mesh-a", true), rotation(1, "mesh-a", false)),
+        ];
+        for (first, replay) in &pairs {
+            let legacy = legacy_fingerprint(first, Some(3)).expect("legacy");
+            assert_eq!(legacy, Some(earlier(first, Some(3))));
+            assert_ne!(legacy, Some(print(first, Some(3))));
+            assert_ne!(legacy_fingerprint(replay, Some(3)).expect("legacy"), legacy);
+            assert_eq!(print(first, Some(3)), print(replay, Some(3)));
+        }
+        let unchanged = Mutation::EditInstallation {
+            name: "Canaveral".to_owned(),
+        };
+        assert_eq!(
+            legacy_fingerprint(&unchanged, Some(3)).expect("legacy"),
+            None
+        );
+        assert_eq!(print(&unchanged, Some(3)), earlier(&unchanged, Some(3)));
     }
 }

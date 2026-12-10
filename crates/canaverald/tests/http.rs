@@ -525,6 +525,7 @@ async fn proposal(
             operation: Some(Operation {
                 id: Uuid::new_v4(),
                 fingerprint: Fingerprint::of(b"isolated test fixture"),
+                legacy_fingerprint: None,
             }),
             if_match,
             mutation,
@@ -3749,5 +3750,99 @@ async fn edit_node_budget_refusal_matches_contract() {
         blocked.json()["decision"]["reason"],
         "node_tenancy_mismatch"
     );
+    server.stop().await;
+}
+
+/// A node rename that a daemon built before the client-intent fingerprint committed, whose
+/// reply was lost, must replay its recorded outcome on the upgraded daemon. The receipt is
+/// written with the earlier fingerprint, `(If-Match version, whole mutation)`, exactly as
+/// that daemon proposed it.
+#[tokio::test]
+async fn node_rename_receipt_from_an_earlier_daemon_replays_after_upgrade() {
+    let f = Fixture::build().await;
+    let path = format!("/nodes/{}", f.node);
+    let operator = f.auth("operator");
+    let server = f.serve().await;
+    let before = server.send(Method::GET, &path, operator, None, None).await;
+    before.assert_status(200);
+    let version = before.json()["version"].as_u64().unwrap();
+    let incarnation = before.json()["cluster"]["incarnation"].as_u64().unwrap();
+    server.stop().await;
+
+    let operation = Uuid::new_v4();
+    let name = "Renamed before upgrade";
+    let mutation = Mutation::EditNode {
+        node_id: f.node,
+        incarnation,
+        name: name.to_owned(),
+    };
+    let earlier = Fingerprint::of(&serde_json::to_vec(&(Some(version), &mutation)).unwrap());
+    let Outcome::V1(committed) =
+        f.s.propose(Command::V2(CommandV2 {
+            actor: f.operator,
+            at: time(),
+            operation: Some(Operation {
+                id: operation,
+                fingerprint: earlier,
+                legacy_fingerprint: None,
+            }),
+            if_match: Some(version),
+            mutation,
+        }))
+        .await
+        .unwrap();
+    let Applied::Resource(Resource::Node(committed)) = committed else {
+        panic!("rename rejected: {committed:?}");
+    };
+    assert_eq!(committed.name, name);
+
+    let server = f.serve().await;
+    let body = Some(json!({"name": name}));
+    let replay = server
+        .send_id(
+            Method::PATCH,
+            &path,
+            operator,
+            body.clone(),
+            Some(version),
+            operation,
+        )
+        .await;
+    replay.assert_status(200);
+    assert_eq!(replay.json()["name"], name);
+    assert_eq!(replay.json()["version"], committed.version);
+    // The receipt answers, not the current node: a later rename leaves the replay unchanged.
+    server
+        .send(
+            Method::PATCH,
+            &path,
+            operator,
+            Some(json!({"name": "Renamed after upgrade"})),
+            Some(committed.version),
+        )
+        .await
+        .assert_status(200);
+    let again = server
+        .send_id(
+            Method::PATCH,
+            &path,
+            operator,
+            body,
+            Some(version),
+            operation,
+        )
+        .await;
+    assert_eq!(again.bytes, replay.bytes);
+    server
+        .send_id(
+            Method::PATCH,
+            &path,
+            operator,
+            Some(json!({"name": "A different request"})),
+            Some(version),
+            operation,
+        )
+        .await
+        .code(ErrorCode::OperationConflict);
     server.stop().await;
 }

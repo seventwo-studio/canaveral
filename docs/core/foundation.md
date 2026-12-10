@@ -53,7 +53,11 @@ verifier before hashing. Exclude timestamps, random values and hashes prepared
 by the server. Also exclude values the adapter reads from the current snapshot,
 such as a node's incarnation and the certificate and enrolment identity a
 rotation keeps, so a replay of the same request still matches its receipt
-after the node changed. Apply checks them separately. Setup passwords are excluded because a used setup credential
+after the node changed. Apply checks them separately. Daemons before this rule
+hashed the whole node mutation, so for these routes the adapter also sends that
+earlier fingerprint in the command. Apply accepts it only as a match for an
+existing receipt and never stores it, so a request committed before an upgrade
+still replays while its node is unchanged. Setup passwords are excluded because a used setup credential
 cannot replay. For signed-in invitation acceptance include the invitation
 verifier and the acceptance mode in the fingerprint. Sign-in requires an operation ID and never creates a receipt.
 After a lost sign-in reply, use new operation and session IDs. The orphaned

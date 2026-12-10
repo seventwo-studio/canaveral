@@ -465,11 +465,16 @@ async fn dispatch<S: Store + 'static>(
         )
     };
     let fingerprint = input::fingerprint(&mutation, actor, if_match)?;
+    let legacy_fingerprint = input::legacy_fingerprint(&mutation, if_match)?;
     let outcome = state
         .propose(CommandV2 {
             actor,
             at: now(),
-            operation: Some(Operation { id, fingerprint }),
+            operation: Some(Operation {
+                id,
+                fingerprint,
+                legacy_fingerprint,
+            }),
             if_match,
             mutation,
         })

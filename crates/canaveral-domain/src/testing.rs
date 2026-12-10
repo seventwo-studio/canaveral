@@ -36,6 +36,7 @@ fn command(
         operation: Some(Operation {
             id: id(seq),
             fingerprint: Fingerprint::of(&seq.to_be_bytes()),
+            legacy_fingerprint: None,
         }),
         if_match: version,
         mutation,

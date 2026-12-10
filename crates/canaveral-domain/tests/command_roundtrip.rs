@@ -386,6 +386,7 @@ fn samples() -> Golden {
                 operation: Some(Operation {
                     id,
                     fingerprint: Fingerprint::of(b"canonical fixture"),
+                    legacy_fingerprint: None,
                 }),
                 if_match: Some(version),
                 mutation,

@@ -190,6 +190,7 @@ fn command(actor: Actor, seq: u64, version: Option<u64>, mutation: Mutation) -> 
         operation: Some(Operation {
             id: id(u128::from(seq)),
             fingerprint: Fingerprint::of(&seq.to_be_bytes()),
+            legacy_fingerprint: None,
         }),
         mutation,
     }
@@ -3689,4 +3690,81 @@ fn fencing_completes_on_a_ledger_past_the_limit() {
             None
         );
     }
+}
+
+fn rename(name: &str) -> Mutation {
+    Mutation::EditNode {
+        node_id: HOST.node_id,
+        incarnation: HOST.incarnation,
+        name: name.into(),
+    }
+}
+
+fn with_fingerprints(
+    mut command: CommandV2,
+    fingerprint: &[u8],
+    legacy: Option<&[u8]>,
+) -> CommandV2 {
+    let operation = command.operation.as_mut().unwrap();
+    operation.fingerprint = Fingerprint::of(fingerprint);
+    operation.legacy_fingerprint = legacy.map(Fingerprint::of);
+    command
+}
+
+/// A receipt stored under an earlier fingerprint definition replays when the command
+/// carries that fingerprint as its legacy candidate, and only then.
+#[test]
+fn legacy_receipt_fingerprint_replays_the_recorded_outcome() {
+    let (mut tx, operator) = fixture();
+    let committed = with_fingerprints(
+        command(operator, 1, Some(1), rename("renamed")),
+        b"old",
+        None,
+    );
+    let outcome = run(&mut tx, committed.clone());
+    assert!(matches!(outcome, Applied::Resource(Resource::Node(_))));
+    // A later change cannot alter the answer to the replay.
+    run(&mut tx, command(operator, 2, Some(2), rename("later")));
+    let replay = |fingerprint: &[u8], legacy: Option<&[u8]>| {
+        with_fingerprints(committed.clone(), fingerprint, legacy)
+    };
+    assert_eq!(run(&mut tx, replay(b"new", Some(b"old"))), outcome);
+    assert_eq!(
+        run(&mut tx, replay(b"new", None)),
+        Applied::Rejected(ErrorCode::OperationConflict)
+    );
+    assert_eq!(
+        run(&mut tx, replay(b"different", Some(b"different-old"))),
+        Applied::Rejected(ErrorCode::OperationConflict)
+    );
+}
+
+/// A new receipt stores only the current fingerprint: a replay matches it whatever legacy
+/// candidate the snapshot now yields, and a legacy candidate alone never matches it.
+#[test]
+fn new_receipts_store_only_the_current_fingerprint() {
+    let (mut tx, operator) = fixture();
+    let committed = with_fingerprints(
+        command(operator, 1, Some(1), rename("renamed")),
+        b"intent",
+        Some(b"snapshot-1"),
+    );
+    let outcome = run(&mut tx, committed.clone());
+    assert!(matches!(outcome, Applied::Resource(Resource::Node(_))));
+    for legacy in [Some(&b"snapshot-2"[..]), None] {
+        assert_eq!(
+            run(
+                &mut tx,
+                with_fingerprints(committed.clone(), b"intent", legacy)
+            ),
+            outcome
+        );
+    }
+    assert_eq!(
+        run(
+            &mut tx,
+            with_fingerprints(committed, b"other intent", Some(b"snapshot-1"))
+        ),
+        Applied::Rejected(ErrorCode::OperationConflict)
+    );
 }
