@@ -6,26 +6,23 @@ on:
         description: Boot one disposable ARM64 guest for browser acceptance
         type: boolean
         default: false
+    outputs:
+      completed:
+        value: ${{ jobs.build.outputs.completed }}
   workflow_dispatch:
     inputs:
       verify_guest:
         description: Boot one disposable ARM64 guest for browser acceptance
         type: boolean
         default: false
-  pull_request:
-    paths:
-      - 'tools/browser-image/**'
-      - '.github/workflows/browser-image.yaml'
-      - 'coordination/src/browser-runtime.ts'
-      - 'coordination/src/browser-playwright.ts'
-      - 'coordination/package-lock.json'
-      - 'coordination/package.json'
 permissions:
   contents: read
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
+    outputs:
+      completed: ${{ steps.proof.outputs.completed }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -54,3 +51,5 @@ jobs:
             browser-worker.qcow2.sha256
           if-no-files-found: error
           retention-days: 3
+      - id: proof
+        run: echo 'completed=true' >> "$GITHUB_OUTPUT"
