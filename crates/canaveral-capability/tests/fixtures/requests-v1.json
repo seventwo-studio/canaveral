@@ -1,0 +1,337 @@
+[
+  {
+    "version": 1,
+    "operation": "files.list",
+    "arguments": {
+      "path": "notes.txt",
+      "cursor": null,
+      "limit": 10
+    }
+  },
+  {
+    "version": 1,
+    "operation": "files.stat",
+    "arguments": {
+      "path": "notes.txt"
+    }
+  },
+  {
+    "version": 1,
+    "operation": "files.read",
+    "arguments": {
+      "path": "notes.txt",
+      "offset": 0,
+      "limit": 16
+    }
+  },
+  {
+    "version": 1,
+    "operation": "files.write",
+    "mutation": 4,
+    "arguments": {
+      "path": "notes.txt",
+      "data": "",
+      "replace": false,
+      "mode": 384
+    }
+  },
+  {
+    "version": 1,
+    "operation": "files.upload",
+    "mutation": 5,
+    "arguments": {
+      "step": "begin",
+      "path": "notes.txt",
+      "manifest": {
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "replace": false,
+      "mode": 384
+    }
+  },
+  {
+    "version": 1,
+    "operation": "files.download",
+    "mutation": 6,
+    "arguments": {
+      "step": "open",
+      "path": "notes.txt"
+    }
+  },
+  {
+    "version": 1,
+    "operation": "files.delete",
+    "mutation": 7,
+    "arguments": {
+      "path": "notes.txt"
+    }
+  },
+  {
+    "version": 1,
+    "operation": "files.mkdir",
+    "mutation": 8,
+    "arguments": {
+      "path": "dir",
+      "mode": 448
+    }
+  },
+  {
+    "version": 1,
+    "operation": "terminal.open",
+    "mutation": 8,
+    "arguments": {
+      "process": {
+        "program": "/bin/echo",
+        "args": [
+          "hello"
+        ],
+        "timeout_ms": 1000,
+        "env": {},
+        "cwd": "",
+        "stdin": ""
+      },
+      "rows": 24,
+      "cols": 80
+    }
+  },
+  {
+    "version": 1,
+    "operation": "terminal.attach",
+    "arguments": {
+      "session": 3,
+      "cursor": 0
+    }
+  },
+  {
+    "version": 1,
+    "operation": "terminal.resize",
+    "mutation": 10,
+    "arguments": {
+      "session": 3,
+      "rows": 24,
+      "cols": 80
+    }
+  },
+  {
+    "version": 1,
+    "operation": "terminal.write",
+    "mutation": 11,
+    "arguments": {
+      "session": 3,
+      "data": "YQ=="
+    }
+  },
+  {
+    "version": 1,
+    "operation": "terminal.reconnect",
+    "mutation": 12,
+    "arguments": {
+      "session": 3,
+      "cursor": 0
+    }
+  },
+  {
+    "version": 1,
+    "operation": "terminal.close",
+    "mutation": 13,
+    "arguments": {
+      "session": 3
+    }
+  },
+  {
+    "version": 1,
+    "operation": "commands.run",
+    "mutation": 14,
+    "arguments": {
+      "program": "/bin/echo",
+      "args": [
+        "hello"
+      ],
+      "timeout_ms": 1000,
+      "env": {},
+      "cwd": "",
+      "stdin": ""
+    }
+  },
+  {
+    "version": 1,
+    "operation": "commands.inspect",
+    "arguments": {
+      "command": 1,
+      "stdout": 0,
+      "stderr": 0
+    }
+  },
+  {
+    "version": 1,
+    "operation": "commands.cancel",
+    "mutation": 16,
+    "arguments": {
+      "command": 1
+    }
+  },
+  {
+    "version": 1,
+    "operation": "display.open",
+    "arguments": {
+      "max_width": 800,
+      "max_height": 600
+    }
+  },
+  {
+    "version": 1,
+    "operation": "display.frames",
+    "arguments": {
+      "view": 1,
+      "cursor": 0,
+      "control": 1
+    }
+  },
+  {
+    "version": 1,
+    "operation": "display.close",
+    "arguments": {
+      "view": 1
+    }
+  },
+  {
+    "version": 1,
+    "operation": "input.pointer",
+    "arguments": {
+      "x": 1,
+      "y": 2,
+      "buttons": 1
+    }
+  },
+  {
+    "version": 1,
+    "operation": "input.keys",
+    "arguments": {
+      "codes": [
+        "Enter"
+      ],
+      "pressed": true
+    }
+  },
+  {
+    "version": 1,
+    "operation": "input.text",
+    "arguments": {
+      "text": "example"
+    }
+  },
+  {
+    "version": 1,
+    "operation": "input.gestures",
+    "arguments": {
+      "points": [
+        {
+          "touch": 1,
+          "x": 1,
+          "y": 2,
+          "time_ms": 0
+        }
+      ]
+    }
+  },
+  {
+    "version": 1,
+    "operation": "accessibility.tree",
+    "arguments": {
+      "cursor": null,
+      "limit": 10
+    }
+  },
+  {
+    "version": 1,
+    "operation": "accessibility.query",
+    "arguments": {
+      "cursor": null,
+      "limit": 10,
+      "selector": "button"
+    }
+  },
+  {
+    "version": 1,
+    "operation": "accessibility.act",
+    "arguments": {
+      "node": "1",
+      "action": "press"
+    }
+  },
+  {
+    "version": 1,
+    "operation": "apps.install",
+    "arguments": {
+      "path": "app.zip"
+    }
+  },
+  {
+    "version": 1,
+    "operation": "apps.launch",
+    "arguments": {
+      "app": "example.app"
+    }
+  },
+  {
+    "version": 1,
+    "operation": "apps.terminate",
+    "arguments": {
+      "app": "example.app"
+    }
+  },
+  {
+    "version": 1,
+    "operation": "apps.list",
+    "arguments": {
+      "cursor": null,
+      "limit": 10
+    }
+  },
+  {
+    "version": 1,
+    "operation": "network.tunnel",
+    "arguments": {
+      "port": 443,
+      "stream": 1
+    }
+  },
+  {
+    "version": 1,
+    "operation": "network.forward",
+    "arguments": {
+      "port": 443,
+      "control": 1
+    }
+  },
+  {
+    "version": 1,
+    "operation": "lifecycle.start",
+    "arguments": {}
+  },
+  {
+    "version": 1,
+    "operation": "lifecycle.stop",
+    "arguments": {}
+  },
+  {
+    "version": 1,
+    "operation": "lifecycle.restart",
+    "arguments": {}
+  },
+  {
+    "version": 1,
+    "operation": "lifecycle.snapshot",
+    "arguments": {
+      "name": "example"
+    }
+  },
+  {
+    "version": 1,
+    "operation": "lifecycle.restore",
+    "arguments": {
+      "snapshot": "example"
+    }
+  }
+]

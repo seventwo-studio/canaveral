@@ -2677,6 +2677,648 @@ coverage:
           - canaveral_mesh::linux::program::tests::relay_expiry_mutation_has_no_unreachable_instructions
           - canaveral_mesh::linux::program::tests::renewal_commit_checks_kernel_clock_and_expected_state_before_update
 
+  # Target capability and guest channel contracts
+  - capabilities:
+      - capability-operation:files.list
+      - capability-operation:files.stat
+      - capability-operation:files.read
+      - capability-operation:files.write
+      - capability-operation:files.upload
+      - capability-operation:files.download
+      - capability-operation:files.delete
+      - capability-operation:files.mkdir
+      - capability-operation:terminal.open
+      - capability-operation:terminal.attach
+      - capability-operation:terminal.resize
+      - capability-operation:terminal.write
+      - capability-operation:terminal.reconnect
+      - capability-operation:terminal.close
+      - capability-operation:commands.run
+      - capability-operation:commands.inspect
+      - capability-operation:commands.cancel
+      - capability-operation:display.open
+      - capability-operation:display.frames
+      - capability-operation:display.close
+      - capability-operation:input.pointer
+      - capability-operation:input.keys
+      - capability-operation:input.text
+      - capability-operation:input.gestures
+      - capability-operation:accessibility.tree
+      - capability-operation:accessibility.query
+      - capability-operation:accessibility.act
+      - capability-operation:apps.install
+      - capability-operation:apps.launch
+      - capability-operation:apps.terminate
+      - capability-operation:apps.list
+      - capability-operation:network.tunnel
+      - capability-operation:network.forward
+      - capability-operation:lifecycle.start
+      - capability-operation:lifecycle.stop
+      - capability-operation:lifecycle.restart
+      - capability-operation:lifecycle.snapshot
+      - capability-operation:lifecycle.restore
+    checks:
+      - job: core/capability-agent
+        tests:
+          - contracts::operation_and_error_goldens
+          - agent_conformance::in_process_conformance
+          - agent_conformance::child_process_conformance
+      - job: core/capability-windows
+        tests:
+          - contracts::operation_and_error_goldens
+  - capabilities:
+      - capability-error:capability_unsupported
+      - capability-error:invalid_request
+      - capability-error:invalid_path
+      - capability-error:not_found
+      - capability-error:permission_denied
+      - capability-error:conflict
+      - capability-error:limit_exceeded
+      - capability-error:integrity_mismatch
+      - capability-error:cursor_expired
+      - capability-error:cancelled
+      - capability-error:deadline_exceeded
+      - capability-error:io
+      - capability-error:unknown
+    checks:
+      - job: core/capability-agent
+        tests:
+          - contracts::operation_and_error_goldens
+          - contracts::unknown_values_do_not_alias_supported_operations
+      - job: core/capability-windows
+        tests:
+          - contracts::operation_and_error_goldens
+          - contracts::unknown_values_do_not_alias_supported_operations
+  - capabilities:
+      - agent-message:hello
+      - agent-message:ready
+      - agent-message:request
+      - agent-message:reply
+      - agent-message:cancel
+      - agent-message:stream_open
+      - agent-message:stream_ready
+      - agent-message:stream_credit
+      - agent-message:stream_data
+      - agent-message:stream_event
+      - agent-message:stream_event_reject
+      - agent-message:stream_end
+      - agent-message:stream_abort
+      - agent-message:stream_aborted
+      - agent-message:ping
+      - agent-message:pong
+      - agent-message:unknown
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::message_goldens
+          - protocol::ticket_issue
+          - protocol::ticket_reject
+          - protocol::guest_notifications_cannot_choose_identifiers_or_cross_purposes
+          - protocol::handshake_and_keepalive
+          - protocol::request_correlation_and_hostile_peers
+          - protocol::multiplex_credit_and_hostile_streams
+          - protocol::aborted_streams_free_slots_and_keep_buffered_bytes_charged
+      - job: core/capability-windows
+        tests:
+          - protocol::message_goldens
+          - protocol::ticket_issue
+          - protocol::ticket_reject
+          - protocol::guest_notifications_cannot_choose_identifiers_or_cross_purposes
+          - protocol::handshake_and_keepalive
+          - protocol::request_correlation_and_hostile_peers
+          - protocol::multiplex_credit_and_hostile_streams
+          - protocol::aborted_streams_free_slots_and_keep_buffered_bytes_charged
+  - capabilities:
+      - capability-limit:list_entries
+      - capability-limit:list_bytes
+      - capability-limit:directory_scan_entries
+      - capability-limit:file_bytes
+      - capability-limit:transfer_bytes
+      - capability-limit:chunk_bytes
+      - capability-limit:concurrent_transfers
+      - capability-limit:concurrent_commands
+      - capability-limit:concurrent_terminals
+      - capability-limit:process_output_bytes
+      - capability-limit:terminal_replay_bytes
+      - capability-limit:timeout_ms
+      - capability-limit:idle_ms
+      - capability-limit:absolute_ms
+      - capability-limit:env_entries
+      - capability-limit:env_bytes
+      - capability-limit:stdin_bytes
+      - capability-limit:reconnect_ms
+      - capability-limit:receipts
+    checks:
+      - job: core/capability-agent
+        tests:
+          - contracts::operation_and_error_goldens
+          - agent_conformance::adapter_bounds_and_deadlines
+      - job: core/capability-windows
+        tests:
+          - contracts::operation_and_error_goldens
+  - capabilities:
+      - agent-protocol-limit:MAX_FRAME_BYTES
+      - agent-protocol-limit:IO_TIMEOUT
+      - agent-protocol-limit:KEEPALIVE_INTERVAL
+      - agent-protocol-limit:PEER_IDLE_TIMEOUT
+      - agent-protocol-limit:CONTROL_EVENT_CREDIT
+      - agent-protocol-limit:MAX_VERSIONS
+      - agent-protocol-limit:MAX_PENDING
+      - agent-protocol-limit:MAX_STREAMS
+      - agent-protocol-limit:CLOSED_UNREAD_CREDIT_THRESHOLD
+      - agent-protocol-limit:MAX_CLOSED_UNREAD_STREAMS
+      - agent-protocol-limit:MAX_ABORTING
+      - agent-protocol-limit:MAX_STREAM_CREDIT
+      - agent-protocol-limit:MAX_CONNECTION_CREDIT
+      - agent-protocol-limit:MAX_STREAM_TRANSFER_BYTES
+      - agent-protocol-limit:MAX_SKIPPED_RANGES
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::oversized_truncated_and_slow_peers
+          - protocol::handshake_and_keepalive
+          - protocol::request_correlation_and_hostile_peers
+          - protocol::multiplex_credit_and_hostile_streams
+          - protocol::aborted_streams_free_slots_and_keep_buffered_bytes_charged
+          - crossings::skipped_ranges_are_bounded
+          - admission::closed_unread_streams_reach_the_stated_bound
+          - admission::unacknowledged_aborts_have_their_own_bound
+      - job: core/capability-windows
+        tests:
+          - protocol::oversized_truncated_and_slow_peers
+          - protocol::handshake_and_keepalive
+          - protocol::request_correlation_and_hostile_peers
+          - protocol::multiplex_credit_and_hostile_streams
+          - protocol::aborted_streams_free_slots_and_keep_buffered_bytes_charged
+          - crossings::skipped_ranges_are_bounded
+          - admission::closed_unread_streams_reach_the_stated_bound
+          - admission::unacknowledged_aborts_have_their_own_bound
+  - capabilities:
+      - feature:agent-path-confinement
+      - feature:agent-file-types
+    checks:
+      - job: core/capability-agent
+        tests:
+          - agent_conformance::file_symlink_race_and_path_types
+          - canaveral_agent::files::tests::leaf_metadata_follows_no_link
+          - canaveral_agent::files::tests::leaf_metadata_does_not_cross_a_mount
+          - canaveral_agent::files::tests::mutations_by_name_reverify_the_checked_leaf
+  - capabilities:
+      - feature:agent-workspace-mount-precondition
+    checks:
+      - job: core/capability-agent
+        tests:
+          - canaveral_agent::files::tests::workspace_must_be_a_mount_root
+          - canaveral_agent::files::tests::mount_root_accepts_only_a_positive_kernel_answer
+          - canaveral_agent::files::tests::mount_root_check_infers_nothing_from_the_parent
+          - canaveral_agent::files::tests::reverification_does_not_traverse_a_leaf_mount
+          - canaveral_agent::unix::tests::agent_refuses_a_workspace_that_is_not_a_mount_root
+          - canaveral_agent::unix::tests::unverified_mount_root_refuses_with_a_typed_error
+          - agent_conformance::executable_refuses_a_workspace_that_is_not_a_mount_root
+  - capabilities:
+      - feature:agent-shipped-binary-has-no-workspace-opt-out
+    checks:
+      - job: core/capability-agent
+        tests:
+          - agent_conformance::shipped_binary_has_no_workspace_opt_out
+          - agent_conformance::executable_refuses_a_workspace_that_is_not_a_mount_root
+  - capabilities:
+      - feature:agent-workspace-boundary
+      - feature:agent-direct-execution
+      - feature:agent-command-signal
+      - feature:capability-unsupported-reservations
+    checks:
+      - job: core/capability-agent
+        tests:
+          - agent_conformance::in_process_conformance
+          - agent_conformance::child_process_conformance
+          - canaveral_agent::files::tests::component_walk_refuses_links_and_resolves_afresh
+  - capabilities:
+      - feature:agent-protocol-crossings
+    checks:
+      - job: core/capability-agent
+        tests:
+          - crossings::crossing_negotiation_and_anything
+          - crossings::crossing_reply_and_cancel
+          - crossings::crossing_open_and_abort_of_the_same_stream
+          - crossings::crossing_ticket_acceptance_and_control_abort
+          - crossings::crossing_ticket_rejection_and_control_abort
+          - crossings::crossing_ticket_issue_and_node_control_abort
+          - crossings::crossing_credit_and_close
+          - crossings::crossing_data_and_abort
+          - crossings::crossing_close_and_close
+          - crossings::closed_streams_with_unread_bytes_free_their_slots
+          - crossings::crossing_heartbeat_and_anything
+      - job: core/capability-windows
+        tests:
+          - crossings::crossing_negotiation_and_anything
+          - crossings::crossing_reply_and_cancel
+          - crossings::crossing_open_and_abort_of_the_same_stream
+          - crossings::crossing_ticket_acceptance_and_control_abort
+          - crossings::crossing_ticket_rejection_and_control_abort
+          - crossings::crossing_ticket_issue_and_node_control_abort
+          - crossings::crossing_credit_and_close
+          - crossings::crossing_data_and_abort
+          - crossings::crossing_close_and_close
+          - crossings::closed_streams_with_unread_bytes_free_their_slots
+          - crossings::crossing_heartbeat_and_anything
+  - capabilities:
+      - feature:agent-stream-admission
+    checks:
+      - job: core/capability-agent
+        tests:
+          - admission::admission_model_never_refuses_a_valid_open
+          - admission::replacement_open_crossing_an_unacknowledged_abort_is_admitted
+          - admission::reserving_request_crossing_an_unacknowledged_abort_is_admitted
+      - job: core/capability-windows
+        tests:
+          - admission::admission_model_never_refuses_a_valid_open
+          - admission::replacement_open_crossing_an_unacknowledged_abort_is_admitted
+          - admission::reserving_request_crossing_an_unacknowledged_abort_is_admitted
+  - capabilities:
+      - feature:agent-opened-stream-tracking
+    checks:
+      - job: core/capability-agent
+        tests:
+          - crossings::late_messages_are_admitted_only_for_opened_streams
+          - crossings::skipped_ranges_are_bounded
+          - crossings::data_after_abort_releases_credit_on_both_ends
+      - job: core/capability-windows
+        tests:
+          - crossings::late_messages_are_admitted_only_for_opened_streams
+          - crossings::skipped_ranges_are_bounded
+          - crossings::data_after_abort_releases_credit_on_both_ends
+  - capabilities:
+      - capability-contract-version:v1
+    checks:
+      - job: core/capability-agent
+        tests:
+          - node_driver::handshake_offers_and_accepts_only_implemented_contract_versions
+          - node_driver::driver_refuses_to_offer_unimplemented_contract_versions
+      - job: core/capability-windows
+        tests:
+          - node_driver::handshake_offers_and_accepts_only_implemented_contract_versions
+          - node_driver::driver_refuses_to_offer_unimplemented_contract_versions
+
+  - capabilities:
+      - feature:capability-path-and-page-bounds
+      - feature:capability-chunk-and-resume
+    checks:
+      - job: core/capability-agent
+        tests:
+          - contracts::path_and_page_bounds
+          - contracts::seeded_chunked_transfer_properties
+      - job: core/capability-windows
+        tests:
+          - contracts::path_and_page_bounds
+          - contracts::seeded_chunked_transfer_properties
+  - capabilities:
+      - feature:agent-process-group-cleanup
+    checks:
+      - job: core/capability-agent
+        tests:
+          - agent_conformance::process_group_cancellation_and_clean_exit_kill_descendants
+          - agent_conformance::terminal_close_cleans_platform_process_groups
+          - canaveral_agent::processes::tests::cleanup_rejects_nonpositive_process_ids
+          - canaveral_agent::processes::tests::cleanup_accepts_a_leader_it_collected
+          - canaveral_agent::processes::tests::unexpected_wait_error_signals_nothing_and_is_unresolved
+          - canaveral_agent::processes::tests::post_spawn_setup_failure_is_tracked_and_reported
+          - canaveral_agent::processes::tests::shutdown_returns_unresolved_cleanup
+          - canaveral_agent::processes::tests::sigchld_disposition_is_checked_and_established
+          - canaveral_agent::processes::tests::failed_terminal_spawn_leaves_no_cleanup_entry
+          - canaveral_agent::processes::tests::terminal_cleanup_during_unwind_with_no_session
+          - canaveral_agent::processes::tests::failed_command_stop_still_signals_its_group
+          - canaveral_agent::processes::tests::failed_terminal_cleanup_step_still_signals_and_retries
+          - canaveral_agent::processes::tests::exhausted_cleanup_is_recorded_for_closed_and_expired_terminals
+          - canaveral_agent::processes::tests::uncollected_leader_is_handed_over_after_the_window
+          - canaveral_agent::processes::tests::drop_is_bounded_with_a_leader_that_does_not_exit
+          - canaveral_agent::processes::tests::no_raw_group_signal_or_blocking_wait_remains
+  # Native Linux coverage gaps in the agent:
+  # - Refusal of a same-device bind mount by openat2 needs mount privileges.
+  #   The hosted test refuses /proc at the leaf through openat2 itself.
+  #   Selecting the component walk when openat2 is unavailable (the walk
+  #   itself runs in the unit test above), and procfs unavailable.
+  # - A directory renamed out of the root inside one mutation: the startup
+  #   check enforces the precondition that rules it out (the root is a mount
+  #   root), but the hosted suites serve temporary directories through the
+  #   test-only opt-out. Accepting a real bind-mount root, the pre-5.8
+  #   fallback, and a mount installed at the leaf between check and
+  #   mutation need mount privileges; the hosted tests use the existing
+  #   mount roots / and /dev, and /proc at the leaf, instead.
+  # - Another reaper of the agent's children in production; the tests
+  #   inject the wait error and reap a fixture externally.
+  # - Filesystem without O_TMPFILE support, and PR_SET_DUMPABLE refusal.
+  # - A kernel task exposing session ID 0, pidfds unavailable or denied, and a
+  #   member disappearing or changing session between enumeration and signaling.
+  # The nonpositive ID test covers the normalization without relying on what
+  # tasks the runner can see. The protocol and contract crates have no
+  # Linux-specific implementation branches.
+  - capabilities:
+      - feature:agent-terminal-reconnect
+    checks:
+      - job: core/capability-agent
+        tests:
+          - agent_conformance::terminal_reconnect_and_credited_stream
+          - agent_conformance::wire_cancellation_and_terminal_replay_overflow
+  - capabilities:
+      - feature:agent-frame-fragmentation
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::seeded_fragmentation_properties
+      - job: core/capability-windows
+        tests:
+          - protocol::seeded_fragmentation_properties
+  - capabilities:
+      - feature:agent-unsupported-platform
+    checks:
+      - job: core/capability-windows
+        tests:
+          - canaveral_agent::unsupported::tests::fallback_refuses_every_operation
+  - capabilities:
+      - node-deadline:request
+      - node-deadline:cancellation_grace
+      - node-deadline:stream_ready
+      - node-deadline:stream_credit
+      - node-deadline:stream_data
+      - node-deadline:stream_abort_ack
+      - node-deadline:transfer_lifetime
+      - node-deadline:terminal_lifetime
+      - node-deadline:display_lifetime
+      - node-deadline:network_lifetime
+    checks:
+      - job: core/capability-agent
+        tests:
+          - node_driver::unanswered_requests_cancel_then_close_despite_heartbeats
+          - node_driver::cancellation_grace_accepts_reply_and_releases_slot
+          - node_driver::stream_ready_credit_and_lifetime_are_independent
+      - job: core/capability-windows
+        tests:
+          - node_driver::unanswered_requests_cancel_then_close_despite_heartbeats
+          - node_driver::cancellation_grace_accepts_reply_and_releases_slot
+          - node_driver::stream_ready_credit_and_lifetime_are_independent
+  - capabilities:
+      - feature:agent-abort-ack-deadline
+    checks:
+      - job: core/capability-agent
+        tests:
+          - agent_conformance::unacknowledged_agent_abort_closes_the_channel
+          - agent_conformance::abort_deadline_caps_a_blocked_write
+          - agent_conformance::abort_deadline_holds_while_a_target_call_blocks
+          - agent_conformance::at_most_one_bounded_write_after_the_abort_deadline_on_a_real_pipe
+          - canaveral_agent::server::tests::acknowledgements_at_the_deadline_cannot_clear_expiry
+          - canaveral_agent::server::tests::every_write_call_checks_the_deadline
+          - canaveral_agent::server::tests::an_expired_frame_writes_nothing
+          - canaveral_agent::server::tests::write_calls_are_capped
+          - canaveral_agent::transport::tests::no_write_call_when_the_check_fails
+          - canaveral_agent::transport::tests::an_interrupted_write_is_retried_only_after_a_fresh_check
+          - canaveral_agent::transport::tests::one_write_call_is_capped
+          - canaveral_agent::transport::tests::a_socket_write_is_checked_and_capped
+          - canaveral_agent::stdio::tests::a_pipe_write_is_checked_and_capped
+  - capabilities:
+      - feature:agent-no-work-after-close
+    checks:
+      - job: core/capability-agent
+        tests:
+          - agent_conformance::queued_call_never_runs_after_close
+          - agent_conformance::abort_deadline_holds_while_a_target_call_blocks
+          - agent_conformance::aborted_serve_never_runs_a_queued_call
+          - agent_conformance::a_panicking_call_still_disconnects_once
+          - canaveral_agent::server::tests::disconnect_runs_once_without_a_runtime_and_during_shutdown
+  - capabilities:
+      - feature:agent-node-driver-peer-faults
+    checks:
+      - job: core/capability-agent
+        tests:
+          - node_driver::driver_faults_close_peer_and_reject_malformed_results_and_uploads
+          - node_driver::slow_reader_and_credit_flood_reach_driver_faults
+          - node_driver::driver_interleaves_outbound_work_with_a_partial_incoming_frame
+      - job: core/capability-windows
+        tests:
+          - node_driver::driver_faults_close_peer_and_reject_malformed_results_and_uploads
+          - node_driver::slow_reader_and_credit_flood_reach_driver_faults
+          - node_driver::driver_interleaves_outbound_work_with_a_partial_incoming_frame
+  - capabilities:
+      - feature:agent-contract-negotiation
+      - feature:agent-network-duplex
+    checks:
+      - job: core/capability-agent
+        tests:
+          - node_driver::handshake_offers_and_accepts_only_implemented_contract_versions
+          - node_driver::driver_refuses_to_offer_unimplemented_contract_versions
+          - node_driver::network_has_independent_directions_and_half_closes
+          - protocol::bidirectional_network_goldens
+      - job: core/capability-windows
+        tests:
+          - node_driver::handshake_offers_and_accepts_only_implemented_contract_versions
+          - node_driver::driver_refuses_to_offer_unimplemented_contract_versions
+          - node_driver::network_has_independent_directions_and_half_closes
+          - protocol::bidirectional_network_goldens
+  - capabilities:
+      - feature:capability-result-and-transfer-goldens
+      - feature:capability-property-shrinking
+    checks:
+      - job: core/capability-agent
+        tests:
+          - contracts::result_and_transfer_goldens
+          - contracts::shrinking_keeps_an_interior_failure
+      - job: core/capability-windows
+        tests:
+          - contracts::result_and_transfer_goldens
+          - contracts::shrinking_keeps_an_interior_failure
+  - capabilities:
+      - feature:agent-broker-incarnation
+      - feature:agent-transfer-staging-integrity
+      - feature:agent-idle-and-absolute-lifetimes
+      - feature:agent-process-context-and-cleanup
+    checks:
+      - job: core/capability-agent
+        tests:
+          - canaveral_agent::files::tests::upload_finish_checks_staged_digest_and_length_after_last_chunk
+          - canaveral_agent::lifetime::tests::activity_extends_idle_deadline_without_extending_absolute
+          - canaveral_agent::processes::tests::cleanup_failure_is_recorded_and_later_commands_still_work
+          - agent_conformance::broker_reconnect_preserves_terminals_transfers_and_receipts
+          - agent_conformance::literal_process_environment_working_directory_and_stdin
+          - agent_conformance::process_context_bounds_apply_before_spawn
+          - agent_conformance::shared_backpressure_and_timeout_contracts
+          - agent_conformance::terminal_close_cleans_platform_process_groups
+  - capabilities:
+      - feature:agent-local-refusals
+      - feature:agent-duplex-reservations
+    checks:
+      - job: core/capability-agent
+        tests:
+          - node_driver::local_refusals_and_duplicate_cancel_keep_the_driver_connected
+          - protocol::duplex_credit_reservations_are_independent
+      - job: core/capability-windows
+        tests:
+          - node_driver::local_refusals_and_duplicate_cancel_keep_the_driver_connected
+          - protocol::duplex_credit_reservations_are_independent
+  - capabilities:
+      - feature:agent-node-stream-identity
+      - feature:agent-guest-stream-notifications
+    checks:
+      - job: core/capability-agent
+        tests:
+          - contracts::stream_roles_and_reply_shapes_cover_all_nine_capabilities
+          - protocol::guest_notifications_cannot_choose_identifiers_or_cross_purposes
+      - job: core/capability-windows
+        tests:
+          - contracts::stream_roles_and_reply_shapes_cover_all_nine_capabilities
+          - protocol::guest_notifications_cannot_choose_identifiers_or_cross_purposes
+  - capabilities:
+      - feature:agent-stream-isolated-expiry
+      - feature:agent-explicit-peer-idle
+    checks:
+      - job: core/capability-agent
+        tests:
+          - node_driver::stream_ready_credit_and_lifetime_are_independent
+          - node_driver::keepalive_and_first_byte_idle_have_distinct_deadlines
+          - node_driver::streaming_peer_must_ack_abort_after_data_starvation
+      - job: core/capability-windows
+        tests:
+          - node_driver::stream_ready_credit_and_lifetime_are_independent
+          - node_driver::keepalive_and_first_byte_idle_have_distinct_deadlines
+          - node_driver::streaming_peer_must_ack_abort_after_data_starvation
+  - capabilities:
+      - feature:agent-live-resource-expiry
+      - feature:agent-wire-cleanup-error
+    checks:
+      - job: core/capability-agent
+        tests:
+          - agent_conformance::live_agent_expires_idle_and_absolute_transfers_and_terminals
+          - canaveral_agent::unix::tests::cleanup_error_is_replied_to_and_status_survives_on_wire
+  - capabilities:
+      - stream-conformance:direct_request_binding
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::direct_request_binding
+      - job: core/capability-windows
+        tests:
+          - protocol::direct_request_binding
+  - capabilities:
+      - stream-conformance:ticket_issue
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::ticket_issue
+      - job: core/capability-windows
+        tests:
+          - protocol::ticket_issue
+  - capabilities:
+      - stream-conformance:ticket_redeem
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::ticket_redeem
+      - job: core/capability-windows
+        tests:
+          - protocol::ticket_redeem
+  - capabilities:
+      - stream-conformance:ticket_reject
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::ticket_reject
+      - job: core/capability-windows
+        tests:
+          - protocol::ticket_reject
+  - capabilities:
+      - stream-conformance:ticket_double_redeem
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::ticket_double_redeem
+      - job: core/capability-windows
+        tests:
+          - protocol::ticket_double_redeem
+  - capabilities:
+      - stream-conformance:stream_ticket_window
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::stream_ticket_window
+      - job: core/capability-windows
+        tests:
+          - protocol::stream_ticket_window
+  - capabilities:
+      - stream-conformance:connection_ticket_window
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::connection_ticket_window
+      - job: core/capability-windows
+        tests:
+          - protocol::connection_ticket_window
+  - capabilities:
+      - stream-conformance:ticket_credit_overflow
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::ticket_credit_overflow
+      - job: core/capability-windows
+        tests:
+          - protocol::ticket_credit_overflow
+  - capabilities:
+      - stream-conformance:ticket_kind_mismatch
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::ticket_kind_mismatch
+      - job: core/capability-windows
+        tests:
+          - protocol::ticket_kind_mismatch
+  - capabilities:
+      - stream-conformance:display_rejects_node_data
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::display_rejects_node_data
+      - job: core/capability-windows
+        tests:
+          - protocol::display_rejects_node_data
+  - capabilities:
+      - stream-conformance:cancelled_reservation_cannot_open
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::cancelled_reservation_cannot_open
+      - job: core/capability-windows
+        tests:
+          - protocol::cancelled_reservation_cannot_open
+  - capabilities:
+      - stream-conformance:reservation_ordering
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::reservation_ordering
+      - job: core/capability-windows
+        tests:
+          - protocol::reservation_ordering
+  - capabilities:
+      - stream-conformance:shared_stream_capacity
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::shared_stream_capacity
+      - job: core/capability-windows
+        tests:
+          - protocol::shared_stream_capacity
+  - capabilities:
+      - feature:agent-duplex-progress-policy
+      - node-deadline:network_idle
+    checks:
+      - job: core/capability-agent
+        tests:
+          - node_driver::idle_tunnel_survives_granted_receive_credit_without_data
+          - node_driver::backpressured_tunnel_survives_exhausted_send_credit
+          - node_driver::bidirectional_data_refreshes_idle_but_not_absolute_lifetime
+      - job: core/capability-windows
+        tests:
+          - node_driver::idle_tunnel_survives_granted_receive_credit_without_data
+          - node_driver::backpressured_tunnel_survives_exhausted_send_credit
+          - node_driver::bidirectional_data_refreshes_idle_but_not_absolute_lifetime
   - capabilities:
       - api:listEphemeral
       - api:getEphemeral
@@ -3927,6 +4569,8 @@ unhosted:
     reason: Real Wi-Fi or Ethernet egress, third-party VPNs, network extensions and MDM pf configuration need an approved real Mac
   - capability: vm-apple-native-boot-and-guest-relay
     reason: Requires an authorized physical Mac, an entitled helper, and pinned Linux boot inputs
+  - capability: agent-workspace-own-mount
+    reason: A directory renamed out of the root inside one file mutation is refused only when the supervisor makes the workspace its own mount, which needs a native guest trial
   - capability: vm-apple-native-fencing-sleep-and-failover
     reason: Requires physical host sleep, Virtualization XPC lifetime measurements, and guest and disk progress evidence from the Apple trial
   - capability: supervisor-native-suspend-and-physical-stop
