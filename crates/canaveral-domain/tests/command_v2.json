@@ -77,6 +77,7 @@
     {"version":"1","outcome":{"kind":"rejected","value":"untrusted_certificate_issuer"}},
     {"version":"1","outcome":{"kind":"rejected","value":"node_identity_in_use"}},
     {"version":"1","outcome":{"kind":"rejected","value":"role_has_reservations"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"reservation_limit_exceeded"}},
     {"version":"1","outcome":{"kind":"rejected","value":"assignment_already_reserved"}},
     {"version":"1","outcome":{"kind":"rejected","value":"stale_incarnation"}},
     {"version":"1","outcome":{"kind":"rejected","value":"last_control_node"}},
