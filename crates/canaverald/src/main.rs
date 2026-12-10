@@ -9,6 +9,8 @@ mod install_cli;
 #[cfg(unix)]
 mod local_status;
 #[cfg(unix)]
+mod node_enrolment;
+#[cfg(unix)]
 mod private_file;
 
 #[cfg(unix)]

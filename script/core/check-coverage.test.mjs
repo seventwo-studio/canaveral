@@ -1,6 +1,34 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import { checkPlatformInventory, checkRegistry, checkSkippedTests, deriveCapabilities } from './check-coverage.mjs';
+import { checkRegistry, checkSkippedTests, configLimits, deriveCapabilities, parseLeaseInventory, selectRustTests, swiftTestNames } from './check-coverage.mjs';
+
+test('Swift inventory selects the workflow filter within the registered target', () => {
+  const inventory = [
+    'CanaveralVMHelperTests.ProtocolTests/testWire',
+    'CanaveralVMHelperTests.WatchdogProcessTests/testProcess',
+    'CanaveralVMHelperTests.UnselectedTests/testAbsent',
+    'OtherTarget.ProtocolTests/testOtherTarget',
+    'warning: SwiftPM diagnostic',
+  ].join('\n');
+  assert.deepEqual(swiftTestNames(inventory, 'CanaveralVMHelperTests', 'ProtocolTests|WatchdogProcessTests'), [
+    'CanaveralVMHelperTests::ProtocolTests.testWire',
+    'CanaveralVMHelperTests::WatchdogProcessTests.testProcess',
+  ]);
+});
+
+test('privileged inventory selects only its explicitly launched ignored cases', () => {
+  const all = ['portable', 'preflight', 'wire', 'unrelated'];
+  const ignored = ['preflight', 'wire', 'unrelated'];
+  assert.deepEqual(selectRustTests(all, ignored, ['preflight', 'wire']), {
+    names: ['preflight', 'wire'], skipped: [],
+  });
+  assert.throws(() => selectRustTests(all, ignored, ['missing']), /Missing explicit ignored test/);
+  assert.throws(() => selectRustTests(all, ignored, ['portable']), /Missing explicit ignored test/);
+});
 
 function fixture() {
   const command = 'cargo test --locked';
@@ -24,6 +52,46 @@ test('missing derived capability fails', () => {
   const data = fixture();
   data.map.coverage.pop();
   assert.throws(() => checkRegistry(data), /Missing capability api:list/);
+});
+
+test('snapshot receiver and compaction limits are derived from Rust', () => {
+  const limits = configLimits();
+  assert.ok(limits.includes('snapshot_total_bytes'));
+  assert.ok(limits.includes('snapshot_frame_bytes'));
+  assert.ok(limits.includes('compaction.entries'));
+  assert.ok(limits.includes('compaction.bytes'));
+  assert.ok(limits.includes('compaction.retained_entries'));
+});
+
+test('installer public surface is derived from Rust and CLI inventory', () => {
+  const sources = deriveCapabilities({
+    paths: { '/test': { get: { operationId: 'test' } } },
+    components: { schemas: { ErrorCode: { enum: ['test'] }, TestState: { enum: ['ready'] } } },
+  }, { commands: new Set(['install']), installerFlags: new Set(['install --allow-state-format-change']) });
+  assert.ok(sources.cli.includes('cli:install'));
+  assert.ok(sources['installer-cli'].includes('installer-cli:install --allow-state-format-change'));
+  assert.ok(sources.trait.includes('trait:Host.run_as'));
+  assert.ok(sources.trait.includes('trait:FixtureDaemon.state_format'));
+  assert.ok(sources['installer-phase'].includes('installer-phase:RestoreStart'));
+  assert.ok(sources['installer-error'].includes('installer-error:StateFormatChange'));
+  assert.ok(sources['installer-platform'].includes('installer-platform:MacOs'));
+});
+
+test('unserved API route can be declared uncovered with an owner and reason', () => {
+  const data = fixture();
+  data.sources.api.push('api:future');
+  data.map.uncovered = [{ capability: 'api:future', package: 'Node enrolment', reason: 'Route not served' }];
+  assert.doesNotThrow(() => checkRegistry(data));
+
+  data.map.uncovered[0].reason = '';
+  assert.throws(() => checkRegistry(data), /needs a package and reason/);
+
+  data.map.uncovered = [{ capability: 'api:list', package: 'Node enrolment', reason: 'Route not served' }];
+  assert.throws(() => checkRegistry(data), /Duplicate capability api:list/);
+
+  data.sources.error = ['error:missing'];
+  data.map.uncovered[0].capability = 'error:missing';
+  assert.throws(() => checkRegistry(data), /Unknown or non-API uncovered capability error:missing/);
 });
 
 test('missing or ignored test fails', () => {
@@ -56,48 +124,85 @@ test('test command removed from the workflow fails', () => {
   assert.throws(() => checkRegistry(data), /A test command is absent or conditional/);
 });
 
-test('installer public surface is derived from Rust and CLI inventory', () => {
-  const sources = deriveCapabilities({
-    paths: { '/test': { get: { operationId: 'test' } } },
-    components: { schemas: { ErrorCode: { enum: ['test'] }, TestState: { enum: ['ready'] } } },
-  }, ['install'], ['install --allow-state-format-change']);
-  assert.ok(sources.cli.includes('cli:install'));
-  assert.ok(sources['installer-cli'].includes('installer-cli:install --allow-state-format-change'));
-  assert.ok(sources.trait.includes('trait:Host.run_as'));
-  assert.ok(sources['installer-phase'].includes('installer-phase:RestoreStart'));
-  assert.ok(sources['installer-error'].includes('installer-error:StateFormatChange'));
-});
+const leaseChecks = [
+  'lease-model::full/PinInduction/none/pass',
+  'lease-model::mutations/PinInduction/volatile-pin/Retention',
+  'lease-model::witnesses/TargetPin/none/NoUnrelatedCarry/NoUnrelatedCarry',
+];
 
-test('platform-only installer evidence requires a test on the named runner', () => {
-  const map = { coverage: [{ checks: [
-    { job: 'core/installer', tests: ['portable'] },
-    { job: 'core/installer', platform: 'darwin', tests: ['mac-only'] },
-  ] }] };
-  assert.doesNotThrow(() => checkPlatformInventory(map, 'core/installer', 'linux', new Set(['portable'])));
-  assert.throws(() => checkPlatformInventory(map, 'core/installer', 'darwin', new Set(['portable'])),
-    /Unknown or ignored test mac-only in hosted job core\/installer on darwin/);
-  assert.doesNotThrow(() => checkPlatformInventory(map, 'core/installer', 'darwin', new Set(['portable', 'mac-only'])));
-});
-
-test('installer job cannot exclude a required matrix platform', () => {
+function leaseFixture() {
   const data = fixture();
-  data.platformJobs = { 'core/installer': { linux: 'ubuntu-24.04', darwin: 'macos-15' } };
-  data.core.jobs.installer = {
-    'runs-on': '${{ matrix.os }}',
-    strategy: { matrix: {
-      os: ['ubuntu-24.04', 'macos-15'],
-      exclude: [{ os: 'macos-15' }],
-    } },
-  };
-  assert.throws(() => checkRegistry(data), /Incorrect hosted platform matrix in core\/installer/);
+  const target = 'core/lease-protocol-model';
+  const commands = ['full', 'mutations', 'witnesses'].map(mode => `models/lease/check.sh ${mode}`);
+  data.inventories[target] = { commands, tests: parseLeaseInventory(leaseChecks.join('\n')) };
+  data.core.jobs['lease-protocol-model'] = { steps: commands.map(run => ({ run })) };
+  data.map.coverage.push({
+    capabilities: ['feature:lease-fixture'],
+    checks: [{ job: target, tests: leaseChecks }],
+  });
+  return data;
+}
+
+test('lease inventory rejects a missing suite or duplicate check', () => {
+  assert.throws(() => parseLeaseInventory(leaseChecks.slice(0, 2).join('\n')), /incomplete lease inventory/);
+  assert.throws(() => parseLeaseInventory([...leaseChecks, leaseChecks[0]].join('\n')), /Duplicate/);
 });
 
-test('not-hosted evidence cannot replace a required or covered capability', () => {
-  const data = fixture();
-  data.map.notHosted = [{ capability: 'api:list', reason: 'needs a device' }];
-  assert.throws(() => checkRegistry(data), /Invalid or duplicated not-hosted capability/);
-  data.map.notHosted = [{ capability: 'feature:real-boot', reason: 'needs a device' }];
+test('lease inventory rejects a missing configuration before starting TLC', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lease-inventory-'));
+  try {
+    const runner = join(directory, 'check.sh');
+    copyFileSync(new URL('../../models/lease/check.sh', import.meta.url), runner);
+    const result = spawnSync('sh', [runner, 'inventory'], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /^Missing TLC configuration or module: \w+\.cfg \/ \w+\.tla\n$/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('lease inventory rejects a configuration that drops a pinned property', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lease-declarations-'));
+  try {
+    const source = new URL('../../models/lease/', import.meta.url);
+    for (const file of readdirSync(source)) {
+      if (/\.(cfg|tla|sh)$/.test(file)) copyFileSync(new URL(file, source), join(directory, file));
+    }
+    const config = join(directory, 'RaftProjectionPairSix.cfg');
+    const original = readFileSync(config, 'utf8');
+    assert.match(original, /^PROPERTY ProjectionStep$/m);
+    assert.equal(spawnSync('sh', [join(directory, 'check.sh'), 'inventory'], { encoding: 'utf8' }).status, 0);
+    writeFileSync(config, original.replace(/^PROPERTY ProjectionStep\n/m, ''));
+    const result = spawnSync('sh', [join(directory, 'check.sh'), 'inventory'], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /^Configuration RaftProjectionPairSix\.cfg declares ".*", pinned ".*prop:ProjectionStep.*"\n$/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('removing a mapped lease mutation fails coverage', () => {
+  const data = leaseFixture();
+  data.inventories['core/lease-protocol-model'].tests.delete(leaseChecks[1]);
+  assert.throws(() => checkRegistry(data), /Unknown or ignored test .*volatile-pin/);
+});
+
+test('a hosted lease check without a capability mapping fails coverage', () => {
+  const data = leaseFixture();
   assert.doesNotThrow(() => checkRegistry(data));
+  data.map.coverage.at(-1).checks[0].tests = leaseChecks.slice(0, 2);
+  assert.throws(() => checkRegistry(data), /Missing coverage mapping .*NoUnrelatedCarry/);
+});
+
+test('an uncovered capability requires a reason and cannot also be covered', () => {
+  const data = fixture();
+  data.map.uncovered = [{ capability: 'feature:hardware-trial', reason: 'Requires a native host' }];
+  assert.doesNotThrow(() => checkRegistry(data));
+  data.map.uncovered[0].reason = ' ';
+  assert.throws(() => checkRegistry(data), /require a feature capability and a reason/);
+  data.map.uncovered[0].reason = 'Requires a native host';
+  data.map.coverage[0].capabilities.push('feature:hardware-trial');
+  assert.throws(() => checkRegistry(data), /Duplicate capability feature:hardware-trial/);
 });
 
 test('undeclared skipped test fails', () => {
@@ -113,4 +218,28 @@ test('expired quarantine fails', () => {
   };
   assert.throws(() => checkSkippedTests(declared, new Set(['http::quarantined']), '2026-12-01'),
     /Invalid or expired quarantine for http::quarantined/);
+});
+
+test('test commands match their effective checkout-relative working directory', () => {
+  const data = fixture();
+  const runner = data.core.jobs.foundation;
+  runner.defaults = { run: { 'working-directory': 'crates/package' } };
+  data.inventories['core/foundation'].commands = [{ command: runner.steps[0].run, cwd: './crates/package' }];
+  assert.doesNotThrow(() => checkRegistry(data));
+  runner.steps[0]['working-directory'] = '.';
+  assert.throws(() => checkRegistry(data), /A test command is absent or conditional/);
+});
+
+test('platform inventory must run in its job and rejects missing tests there', () => {
+  const data = fixture();
+  const suite = data.inventories['core/foundation'];
+  const runner = data.core.jobs.foundation;
+  suite.deferred = true;
+  suite.tests = new Set(['http::other']);
+  assert.throws(() => checkRegistry(data), /A test command is absent or conditional/);
+  runner.steps.push({ run: 'node script/core/check-coverage.mjs --job core/foundation' });
+  assert.doesNotThrow(() => checkRegistry(data));
+  assert.throws(() => checkRegistry({ ...data, selectedJob: 'core/foundation' }), /Unknown or ignored test http::verified/);
+  suite.tests.add('http::verified');
+  assert.doesNotThrow(() => checkRegistry({ ...data, selectedJob: 'core/foundation' }));
 });
