@@ -37,7 +37,7 @@ jobs:
       - run: cargo clippy -p canaveral-domain -p canaveral-store --all-targets --all-features --locked -- -D warnings
       - run: cargo clippy -p canaverald --all-targets --locked -- -D warnings
       - run: cargo test -p canaveral-domain -p canaveral-store --all-features --locked
-      - run: cargo build -p canaveral-agent --locked
+      - run: cargo build -p canaveral-agent --features unverified-workspace --bin canaveral-agent-unverified-test --locked
       - run: cargo test -p canaverald --locked
       - name: Report the RFB parser seed
         run: cargo test -p canaverald --locked --lib seeded_hostile_frames -- --nocapture
@@ -270,50 +270,6 @@ jobs:
       - run: bash script/test_mesh_macos.sh
       - run: node script/core/check-coverage.mjs --job core/macos-mesh-wire
 
-  capability-agent:
-    name: Capability agent (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            ~/.cargo/registry
-            target
-          key: capability-agent-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - run: cargo fmt -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --check
-      - run: cargo clippy -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --all-targets --locked -- -D warnings
-      - run: cargo test -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --locked
-        env:
-          RUST_TEST_NOCAPTURE: '1'
-
-  capability-windows:
-    name: Capability contracts (Windows)
-    runs-on: windows-2025
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            ~/.cargo/registry
-            target
-          key: capability-windows-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - run: cargo fmt -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --check
-      - run: cargo clippy -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --all-targets --locked -- -D warnings
-      - run: cargo test -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --locked
-        env:
-          RUST_TEST_NOCAPTURE: '1'
-
   # Add package-group jobs here. The reusable workflow's caller is required
   # by ci-required, so new mandatory jobs need no change to validate.yaml.
   lease-proofs:
@@ -399,3 +355,46 @@ jobs:
           path: models/lease/.cache
           key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/lease/check.sh') }}
       - run: models/lease/check.sh witnesses
+
+  capability-agent:
+    name: Capability agent (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: capability-agent-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: cargo fmt -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --check
+      - run: cargo clippy -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --all-targets --locked -- -D warnings
+      - run: cargo test -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --locked
+        env:
+          RUST_TEST_NOCAPTURE: '1'
+  capability-windows:
+    name: Capability contracts (Windows)
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: capability-windows-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: cargo fmt -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --check
+      - run: cargo clippy -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --all-targets --locked -- -D warnings
+      - run: cargo test -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --locked
+        env:
+          RUST_TEST_NOCAPTURE: '1'

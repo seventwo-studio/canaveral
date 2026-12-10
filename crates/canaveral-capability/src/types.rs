@@ -34,7 +34,7 @@ records! {
     Process { program: String, args: Vec<String>, env: BTreeMap<String, String>, cwd: String, stdin: Bytes, timeout_ms: u32 }
     CommandId { command: u64 }
     Inspect { command: u64, stdout: u64, stderr: u64 }
-    CommandStatus { state: ProcessState, code: Option<i32>, failure: Option<crate::Error>, stdout: ByteRange, stderr: ByteRange }
+    CommandStatus { state: ProcessState, code: Option<i32>, signal: Option<i32>, failure: Option<crate::Error>, stdout: ByteRange, stderr: ByteRange }
     TerminalOpen { process: Process, rows: u16, cols: u16 }
     TerminalId { session: u64 }
     TerminalRead { session: u64, cursor: u64 }

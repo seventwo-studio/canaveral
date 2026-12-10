@@ -699,9 +699,11 @@ async fn queued_file_request_dispatches_during_network_burst() {
 async fn channel_eof_closes_tcp_with_blocked_protocol_output() {
     let _ports = PORT_FIXTURES.lock().await;
     let depth = wire::MAX_PENDING + wire::MAX_STREAMS * 3;
+    // One partial Pong parks the request loop on its write. The input queue
+    // takes `depth` more frames; then the reader either sees EOF or stalls.
     for (pings, expected) in [
-        (depth + 2, Fault::Disconnected),
-        (depth * 2 + 3, Fault::Deadline),
+        (depth + 1, Fault::Disconnected),
+        (depth + 2, Fault::Deadline),
     ] {
         let root = workspace();
         let (mut client, task) = memory_with_buffer(
@@ -720,8 +722,8 @@ async fn channel_eof_closes_tcp_with_blocked_protocol_output() {
         ));
         let (mut peer, _) = service.accept().await.unwrap();
 
-        // One partial Pong plus a full reply queue parks dispatch. In the
-        // second case a second queue fills too, while the link stays open.
+        // In the second case the input queue overflows while the link stays
+        // open, and the stall bound closes the channel.
         let batch: Vec<_> = (1..=pings as u64)
             .flat_map(|nonce| wire::encode(&Message::Ping { nonce }).unwrap())
             .collect();

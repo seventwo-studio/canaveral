@@ -1,6 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use canaveral_agent::Agent;
+use canaveral_agent::{Agent, Shared, StartError};
 use canaveral_agent_protocol::{self as wire, Binding, Fault, Message, Session, Side};
 use canaveral_capability::{
     conformance::{self, Harness},
@@ -14,6 +14,11 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 const OBSERVE: Duration = Duration::from_secs(30);
+/// The shipped executable, which verifies the workspace mount root.
+const AGENT: &str = env!("CARGO_BIN_EXE_canaveral-agent");
+/// The test-only executable on an unverified workspace, for running the
+/// suites against temporary directories.
+const UNVERIFIED_AGENT: &str = env!("CARGO_BIN_EXE_canaveral-agent-unverified-test");
 
 fn binding() -> Binding {
     Binding {
@@ -105,6 +110,70 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Harness for Client<R, W> {
         self.send(Message::Ping { nonce: 1 }).await;
         assert_eq!(self.receive().await, Message::Pong { nonce: 1 });
     }
+
+    fn stream_reserved(&self, stream: u64) -> bool {
+        self.session.stream_reserved(stream)
+    }
+}
+
+/// Another process in the guest that renames and relinks workspace
+/// directories. Its outside locations share the workspace's filesystem.
+struct Hostile {
+    root: std::path::PathBuf,
+    outside: tempfile::TempDir,
+    moved: u32,
+}
+
+impl Hostile {
+    fn new(root: &OsPath) -> Self {
+        Self {
+            root: root.to_owned(),
+            outside: workspace(),
+            moved: 0,
+        }
+    }
+
+    fn fresh(&mut self) -> std::path::PathBuf {
+        self.moved += 1;
+        self.outside.path().join(self.moved.to_string())
+    }
+}
+
+impl conformance::Workspace for Hostile {
+    fn root(&self) -> String {
+        self.root.to_str().unwrap().to_owned()
+    }
+
+    fn move_out(&mut self, path: &str) {
+        let destination = self.fresh();
+        std::fs::rename(self.root.join(path), destination).unwrap();
+    }
+
+    fn swap_for_link(&mut self, path: &str) {
+        let destination = self.fresh();
+        std::fs::rename(self.root.join(path), &destination).unwrap();
+        std::os::unix::fs::symlink(destination, self.root.join(path)).unwrap();
+    }
+
+    fn outside(&self) -> Vec<(String, Vec<u8>)> {
+        fn visit(base: &OsPath, path: &OsPath, entries: &mut Vec<(String, Vec<u8>)>) {
+            for entry in std::fs::read_dir(path).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.strip_prefix(base).unwrap().display().to_string();
+                let metadata = std::fs::symlink_metadata(&path).unwrap();
+                if metadata.is_dir() {
+                    entries.push((format!("{name}/"), Vec::new()));
+                    visit(base, &path, entries);
+                } else {
+                    entries.push((name, std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        visit(self.outside.path(), self.outside.path(), &mut entries);
+        entries.sort();
+        entries
+    }
 }
 
 type MemoryClient = Client<
@@ -112,25 +181,27 @@ type MemoryClient = Client<
     tokio::io::WriteHalf<tokio::io::DuplexStream>,
 >;
 
-async fn memory(agent: Agent, binding: Binding) -> (MemoryClient, JoinHandle<Agent>) {
+async fn memory(
+    agent: Shared<Agent>,
+    binding: Binding,
+) -> (MemoryClient, JoinHandle<Shared<Agent>>) {
     memory_with_buffer(agent, binding, 8192, Fault::Disconnected).await
 }
 
 async fn memory_with_buffer(
-    agent: Agent,
+    agent: Shared<Agent>,
     binding: Binding,
     buffer: usize,
     expected: Fault,
-) -> (MemoryClient, JoinHandle<Agent>) {
+) -> (MemoryClient, JoinHandle<Shared<Agent>>) {
     let (a, b) = tokio::io::duplex(buffer);
     let (a_read, a_write) = tokio::io::split(a);
     let (b_read, b_write) = tokio::io::split(b);
     let agent_binding = binding.clone();
     let task = tokio::spawn(async move {
-        let mut agent = agent;
         assert_eq!(
             canaveral_agent::serve_with_tick(
-                &mut agent,
+                &agent,
                 Some(agent_binding),
                 a_read,
                 a_write,
@@ -144,10 +215,24 @@ async fn memory_with_buffer(
     (Client::connect(b_read, b_write, binding).await, task)
 }
 
-fn agent(root: &OsPath, limits: Limits) -> Agent {
+/// Test workspaces are temporary directories, not mount roots. The test is
+/// the only party that renames anything in them, so it opts out of the
+/// mount check, which `files::tests::workspace_must_be_a_mount_root` and
+/// `agent_refuses_a_workspace_that_is_not_a_mount_root` exercise.
+fn agent(root: &OsPath, limits: Limits) -> Shared<Agent> {
     let (uid, gid) = identity();
     let binding = binding();
-    Agent::with_limits(root, uid, gid, binding.target, binding.generation, limits).unwrap()
+    Shared::new(
+        Agent::with_unverified_workspace(
+            root,
+            uid,
+            gid,
+            binding.target,
+            binding.generation,
+            limits,
+        )
+        .unwrap(),
+    )
 }
 
 fn process(program: &str, args: &[&str]) -> Process {
@@ -161,7 +246,11 @@ fn process(program: &str, args: &[&str]) -> Process {
     }
 }
 
-async fn suite(client: &mut Client<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>) {
+async fn suite(
+    client: &mut Client<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>,
+    root: &OsPath,
+) {
+    let mut hostile = Hostile::new(root);
     conformance::unsupported(client).await;
     network::conformance(client).await;
 
@@ -176,13 +265,16 @@ async fn suite(client: &mut Client<impl AsyncRead + Unpin, impl AsyncWrite + Unp
         process("/bin/cat", &[]),
     )
     .await;
+    conformance::direct_execution(client, &hostile).await;
+    conformance::process_signal(client, process("/bin/sh", &["-c", "kill -TERM $$"]), 15).await;
+    conformance::workspace_boundary(client, &mut hostile).await;
 }
 
 #[tokio::test]
 async fn in_process_conformance() {
     let root = workspace();
     let (mut client, task) = memory(agent(root.path(), Limits::default()), binding()).await;
-    tokio::time::timeout(OBSERVE, suite(&mut client))
+    tokio::time::timeout(OBSERVE, suite(&mut client, root.path()))
         .await
         .unwrap();
     drop(client);
@@ -195,7 +287,7 @@ async fn child_process_conformance() {
     let (uid, gid) = identity();
     use tokio::io::AsyncReadExt;
     let mut binding = binding();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_canaveral-agent"))
+    let mut child = tokio::process::Command::new(UNVERIFIED_AGENT)
         .arg(root.path())
         .args([uid.to_string(), gid.to_string(), binding.target.to_string()])
         .stdin(Stdio::piped())
@@ -210,7 +302,7 @@ async fn child_process_conformance() {
         .unwrap()
         .unwrap();
     let mut client = Client::connect(stdout, child.stdin.take().unwrap(), binding).await;
-    tokio::time::timeout(OBSERVE, suite(&mut client))
+    tokio::time::timeout(OBSERVE, suite(&mut client, root.path()))
         .await
         .unwrap();
     client.writer.shutdown().await.unwrap();
@@ -655,7 +747,7 @@ async fn adapter_bounds_and_deadlines() {
     let binding = binding();
     assert!(matches!(
         Agent::new(root.path(), 0, gid, binding.target, binding.generation),
-        Err(Error::PermissionDenied)
+        Err(StartError::Identity)
     ));
     std::fs::write(root.path().join("a"), b"a").unwrap();
     std::fs::write(root.path().join("b"), b"b").unwrap();
@@ -909,7 +1001,7 @@ impl BrokerHarness {
         let inherited = guest.as_raw_fd();
         let (uid, gid) = identity();
         let mut binding = binding();
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_canaveral-agent"));
+        let mut command = tokio::process::Command::new(UNVERIFIED_AGENT);
         command
             .arg(root)
             .args([
@@ -1019,6 +1111,9 @@ impl Harness for BrokerHarness {
     }
     async fn progress(&mut self) {
         self.client.as_mut().unwrap().progress().await
+    }
+    fn stream_reserved(&self, stream: u64) -> bool {
+        self.client.as_ref().unwrap().stream_reserved(stream)
     }
 }
 
@@ -1316,10 +1411,16 @@ async fn terminal_close_cleans_platform_process_groups() {
     let _: Empty = invoke(&mut client, Operation::TerminalClose, Some(2), terminal)
         .await
         .unwrap();
-    assert_eq!(
-        rustix::process::test_kill_process(rustix::process::Pid::from_raw(pid).unwrap()),
-        Err(rustix::io::Errno::SRCH)
-    );
+    // Close signals at once; the agent collects the leader on a later tick
+    // without blocking, after which the process ID is gone.
+    let pid = rustix::process::Pid::from_raw(pid).unwrap();
+    tokio::time::timeout(OBSERVE, async {
+        while rustix::process::test_kill_process(pid) != Err(rustix::io::Errno::SRCH) {
+            client.progress().await;
+        }
+    })
+    .await
+    .unwrap();
     drop(client);
     task.await.unwrap();
 }
@@ -1469,3 +1570,850 @@ async fn live_agent_expires_idle_and_absolute_transfers_and_terminals() {
 
 #[path = "agent_conformance/network.rs"]
 mod network;
+
+/// The agent's own aborts must be acknowledged within the documented 10 s,
+/// even while the node keeps the channel alive with Ping.
+#[tokio::test(start_paused = true)]
+async fn unacknowledged_agent_abort_closes_the_channel() {
+    for acknowledge in [false, true] {
+        let root = workspace();
+        let (a, b) = tokio::io::duplex(8192);
+        let (a_read, a_write) = tokio::io::split(a);
+        let (b_read, b_write) = tokio::io::split(b);
+        let task = tokio::spawn({
+            let agent = agent(root.path(), Limits::default());
+            async move {
+                canaveral_agent::serve_with_tick(
+                    &agent,
+                    Some(binding()),
+                    a_read,
+                    a_write,
+                    Duration::from_millis(1),
+                )
+                .await
+            }
+        });
+        let mut client = Client::connect(b_read, b_write, binding()).await;
+        // This agent serves no transfer binding and aborts the open.
+        client
+            .send(Message::StreamOpen {
+                id: 1,
+                binding: wire::StreamBinding::Transfer {
+                    transfer: 1,
+                    source: Side::Agent,
+                    manifest: None,
+                },
+            })
+            .await;
+        assert_eq!(
+            client.receive().await,
+            Message::StreamAbort {
+                id: 1,
+                error: Error::CapabilityUnsupported,
+            }
+        );
+        if acknowledge {
+            client.send(Message::StreamAborted { id: 1 }).await;
+        }
+        let started = tokio::time::Instant::now();
+        // Ping every 3 s for 15 s; the agent answers each until it closes.
+        let mut answered = 0;
+        for nonce in 1..=5 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let ping = Message::Ping { nonce };
+            client.session.outgoing(&ping).unwrap();
+            if wire::send(&mut client.writer, &ping, OBSERVE)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            match wire::receive(&mut client.reader, OBSERVE).await {
+                Ok(message) => {
+                    assert_eq!(message, Message::Pong { nonce });
+                    client.session.incoming(&message).unwrap();
+                    answered += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        if acknowledge {
+            assert_eq!(answered, 5);
+            drop(client);
+            assert_eq!(task.await.unwrap(), Err(Fault::Disconnected));
+        } else {
+            assert_eq!(answered, 3, "pings at 3, 6 and 9 s are answered");
+            assert_eq!(
+                task.await.unwrap(),
+                Err(Fault::PeerDeadline(wire::DeadlineKind::AbortAck))
+            );
+            assert!(started.elapsed() < Duration::from_secs(13));
+        }
+    }
+}
+
+/// The abort deadline holds while the agent is blocked writing: a node that
+/// stops reading after the agent's abort, while still sending Pings, fills
+/// the pipe with Pongs. The agent must close with the abort-acknowledgement
+/// fault within 10 s of the abort, not wait out the 30 s frame timeout. The
+/// node sends fewer Pings than the agent's input queue holds, so the
+/// agent's input-stall bound, which would close a node that keeps flooding
+/// earlier, does not decide the outcome.
+#[tokio::test(start_paused = true)]
+async fn abort_deadline_caps_a_blocked_write() {
+    let root = workspace();
+    let (a, b) = tokio::io::duplex(1024);
+    let (a_read, a_write) = tokio::io::split(a);
+    let (b_read, b_write) = tokio::io::split(b);
+    let task = tokio::spawn({
+        let agent = agent(root.path(), Limits::default());
+        async move {
+            canaveral_agent::serve_with_tick(
+                &agent,
+                Some(binding()),
+                a_read,
+                a_write,
+                Duration::from_millis(1),
+            )
+            .await
+        }
+    });
+    let mut client = Client::connect(b_read, b_write, binding()).await;
+    client
+        .send(Message::StreamOpen {
+            id: 1,
+            binding: wire::StreamBinding::Transfer {
+                transfer: 1,
+                source: Side::Agent,
+                manifest: None,
+            },
+        })
+        .await;
+    assert!(matches!(
+        client.receive().await,
+        Message::StreamAbort { id: 1, .. }
+    ));
+    let aborted = tokio::time::Instant::now();
+    // Each Ping is valid once the agent has answered the previous one; the
+    // node never reads the answers, so the agent's Pong write blocks once
+    // the Pongs fill the pipe.
+    let queue = wire::MAX_PENDING + wire::MAX_STREAMS * 3;
+    let pong = wire::encode(&Message::Pong { nonce: 99 }).unwrap().len();
+    let pings = 1024 / pong + 8;
+    assert!(pings < queue, "{pings} Pings fit the input queue");
+    for nonce in 1..=pings as u64 {
+        let ping = Message::Ping { nonce };
+        wire::send(&mut client.writer, &ping, OBSERVE)
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!task.is_finished(), "the blocked write holds the channel");
+    assert_eq!(
+        task.await.unwrap(),
+        Err(Fault::PeerDeadline(wire::DeadlineKind::AbortAck))
+    );
+    assert!(
+        aborted.elapsed() <= Duration::from_secs(10),
+        "closed {:?} after the abort",
+        aborted.elapsed()
+    );
+}
+
+/// A target whose call stalls, as a file write whose `sync_all` blocks
+/// would. Each call reports that it started and then blocks until released,
+/// or for at most 30 s.
+struct Stalling {
+    advertisement: Advertisement,
+    entered: Option<tokio::sync::oneshot::Sender<()>>,
+    release: std::sync::mpsc::Receiver<()>,
+    disconnected: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Target for Stalling {
+    fn advertisement(&self) -> &Advertisement {
+        &self.advertisement
+    }
+
+    fn invoke(&mut self, _request: Request) -> Reply {
+        if let Some(entered) = self.entered.take() {
+            let _ = entered.send(());
+        }
+        let _ = self.release.recv_timeout(Duration::from_secs(30));
+        Reply::Error(Error::Io)
+    }
+}
+
+impl canaveral_agent::ServedTarget for Stalling {
+    fn accepts(&self, _binding: &Binding) -> bool {
+        true
+    }
+
+    fn disconnected(&mut self) {
+        self.disconnected
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The abort deadline is hard: a target call that blocks for 30 s with an
+/// abort outstanding cannot hold the channel open. It closes 10 s after the
+/// abort, the reply the call returns at 30 s is never written, and
+/// disconnect cleanup runs only after the transport was released.
+#[tokio::test(start_paused = true)]
+async fn abort_deadline_holds_while_a_target_call_blocks() {
+    use std::sync::atomic::Ordering;
+    use tokio::io::AsyncReadExt;
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, stalled) = std::sync::mpsc::channel();
+    let disconnected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let target = Shared::new(Stalling {
+        advertisement: Advertisement {
+            version: canaveral_capability::VERSION,
+            operations: Vec::new(),
+            limits: Limits::default(),
+        },
+        entered: Some(entered),
+        release: stalled,
+        disconnected: disconnected.clone(),
+    });
+    let (a, b) = tokio::io::duplex(8192);
+    let (a_read, a_write) = tokio::io::split(a);
+    let (b_read, b_write) = tokio::io::split(b);
+    let task = tokio::spawn(async move {
+        canaveral_agent::serve_with_tick(
+            &target,
+            Some(binding()),
+            a_read,
+            a_write,
+            Duration::from_millis(1),
+        )
+        .await
+    });
+    let mut client = Client::connect(b_read, b_write, binding()).await;
+    client
+        .send(Message::StreamOpen {
+            id: 1,
+            binding: wire::StreamBinding::Transfer {
+                transfer: 1,
+                source: Side::Agent,
+                manifest: None,
+            },
+        })
+        .await;
+    assert!(matches!(
+        client.receive().await,
+        Message::StreamAbort { id: 1, .. }
+    ));
+    let aborted = tokio::time::Instant::now();
+    client
+        .send(Message::Request {
+            id: 1,
+            request: Request::new(
+                Operation::FilesStat,
+                None,
+                Path {
+                    path: "stall".into(),
+                },
+            )
+            .unwrap(),
+        })
+        .await;
+    // The call is running on its blocking thread. The paused clock does not
+    // move by itself meanwhile, so the test steps it.
+    started.await.unwrap();
+    let mut byte = [0; 1];
+    tokio::time::advance(Duration::from_millis(9_990) - aborted.elapsed()).await;
+    assert!(
+        tokio::time::timeout(Duration::ZERO, client.reader.read(&mut byte))
+            .await
+            .is_err(),
+        "nothing arrives and the channel is open before the deadline"
+    );
+    tokio::time::advance(Duration::from_millis(10)).await;
+    assert_eq!(
+        client.reader.read(&mut byte).await.unwrap(),
+        0,
+        "the channel closes at the deadline"
+    );
+    assert_eq!(aborted.elapsed(), Duration::from_secs(10));
+    assert!(
+        !disconnected.load(Ordering::SeqCst),
+        "the transport is released before disconnect cleanup"
+    );
+    // The call returns at 30 s. Its reply is discarded, never written.
+    tokio::time::advance(Duration::from_secs(20)).await;
+    release.send(()).unwrap();
+    assert_eq!(
+        task.await.unwrap(),
+        Err(Fault::PeerDeadline(wire::DeadlineKind::AbortAck))
+    );
+    assert!(disconnected.load(Ordering::SeqCst));
+    let mut rest = Vec::new();
+    client.reader.read_to_end(&mut rest).await.unwrap();
+    assert!(rest.is_empty(), "no frame after the deadline");
+}
+
+/// The shipped executable checks the mount precondition at startup and
+/// has no opt-out: with the former opt-out variable set, it still refuses
+/// a temporary directory, before announcing a generation, and names the
+/// reason.
+#[tokio::test]
+async fn executable_refuses_a_workspace_that_is_not_a_mount_root() {
+    let root = workspace();
+    let (uid, gid) = identity();
+    let output = tokio::time::timeout(
+        OBSERVE,
+        tokio::process::Command::new(AGENT)
+            .env("CANAVERAL_AGENT_UNVERIFIED_WORKSPACE", "1")
+            .arg(root.path())
+            .args([
+                uid.to_string(),
+                gid.to_string(),
+                binding().target.to_string(),
+            ])
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "no generation is announced");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        StartError::WorkspaceNotMountRoot.to_string()
+    );
+}
+
+/// The shipped binary has no path around the mount check under any feature
+/// combination. This test build enables `unverified-workspace`, so it also
+/// covers the case where the feature is on: the binary's source names no
+/// opt-out and reads no environment, and the built artifact contains
+/// neither the former opt-out variable nor the test helper's name.
+#[test]
+fn shipped_binary_has_no_workspace_opt_out() {
+    let source = include_str!("../src/main.rs");
+    let code: String = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(code.contains("executable::main(canaveral_agent::Agent::new)"));
+    for forbidden in ["unverified", "Unverified", "env::", "env!", "cfg(", "with_"] {
+        assert!(!code.contains(forbidden), "main.rs contains {forbidden}");
+    }
+    let executable = include_str!("../src/executable.rs");
+    for forbidden in ["unverified", "env::var", "Precondition"] {
+        assert!(
+            !executable.contains(forbidden),
+            "executable.rs contains {forbidden}"
+        );
+    }
+    let artifact = std::fs::read(AGENT).unwrap();
+    for forbidden in [
+        &b"CANAVERAL_AGENT_UNVERIFIED_WORKSPACE"[..],
+        b"canaveral-agent-unverified-test",
+    ] {
+        assert!(
+            !artifact
+                .windows(forbidden.len())
+                .any(|window| window == forbidden),
+            "the shipped artifact contains {}",
+            String::from_utf8_lossy(forbidden)
+        );
+    }
+}
+
+/// Fill a pipe through `filler`, a descriptor that shares the write end's
+/// open file description, until a write of even one byte would block. The
+/// description's mode is left as it was. Returns the number of bytes.
+fn fill_pipe(filler: &std::io::PipeWriter) -> usize {
+    use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+    use std::io::Write;
+    let flags = fcntl_getfl(filler).unwrap();
+    fcntl_setfl(filler, flags | OFlags::NONBLOCK).unwrap();
+    let mut filled = 0;
+    let mut writer = filler;
+    for size in [4096, 1] {
+        loop {
+            match writer.write(&vec![0; size]) {
+                Ok(bytes) => filled += bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+    fcntl_setfl(filler, flags).unwrap();
+    filled
+}
+
+/// After the abort-acknowledgement deadline the agent begins at most one
+/// further write call, of at most `MAX_WRITE_BYTES`, over a real pipe as in
+/// stdio mode. The node stops reading after the agent's abort, the pipe is
+/// filled so the agent's next frame blocks, and the deadline passes. The
+/// reader then drains the pipe: it holds the filler and at most that one
+/// bounded call, and end of file follows, because the agent's cancelled
+/// write left no system call running that could complete once the pipe has
+/// room.
+#[tokio::test(start_paused = true)]
+async fn at_most_one_bounded_write_after_the_abort_deadline_on_a_real_pipe() {
+    use std::os::fd::OwnedFd;
+    use tokio::io::AsyncReadExt;
+    let root = workspace();
+    let (read_end, write_end) = std::io::pipe().unwrap();
+    let filler = write_end.try_clone().unwrap();
+    let writer = canaveral_agent::stdio::NonBlocking::new(OwnedFd::from(write_end)).unwrap();
+    let reader = canaveral_agent::stdio::NonBlocking::new(OwnedFd::from(read_end)).unwrap();
+    let (a, b) = tokio::io::duplex(8192);
+    let task = tokio::spawn({
+        let agent = agent(root.path(), Limits::default());
+        async move {
+            canaveral_agent::serve_with_tick(
+                &agent,
+                Some(binding()),
+                a,
+                writer,
+                Duration::from_millis(1),
+            )
+            .await
+        }
+    });
+    let mut client = Client::connect(reader, b, binding()).await;
+    client
+        .send(Message::StreamOpen {
+            id: 1,
+            binding: wire::StreamBinding::Transfer {
+                transfer: 1,
+                source: Side::Agent,
+                manifest: None,
+            },
+        })
+        .await;
+    assert!(matches!(
+        client.receive().await,
+        Message::StreamAbort { id: 1, .. }
+    ));
+    let aborted = tokio::time::Instant::now();
+    let filled = fill_pipe(&filler);
+    drop(filler);
+    assert!(filled > 0);
+    // The agent's Pong now blocks on the full pipe.
+    let ping = Message::Ping { nonce: 1 };
+    client.session.outgoing(&ping).unwrap();
+    wire::send(&mut client.writer, &ping, OBSERVE)
+        .await
+        .unwrap();
+    // Let the agent read the Ping and start its Pong, which blocks; time
+    // does not move meanwhile. Then step the clock to the deadline (a
+    // blocking-thread writer would hold the paused clock still).
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert_eq!(
+        task.await.unwrap(),
+        Err(Fault::PeerDeadline(wire::DeadlineKind::AbortAck))
+    );
+    assert_eq!(aborted.elapsed(), Duration::from_secs(10));
+    // Drain: the filler, at most one bounded call, then end of file.
+    // Real time from here: a child forked by a concurrent test can hold the
+    // write end until its exec, and the paused clock would expire the bound
+    // at once.
+    tokio::time::resume();
+    let mut drained = Vec::new();
+    tokio::time::timeout(OBSERVE, client.reader.read_to_end(&mut drained))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        drained.len() >= filled && drained.len() - filled <= canaveral_agent::MAX_WRITE_BYTES,
+        "at most one bounded write after the deadline: {} of {filled}",
+        drained.len()
+    );
+    assert!(drained[..filled].iter().all(|byte| *byte == 0));
+}
+
+/// The state a recording target shares with its test.
+#[derive(Clone, Default)]
+struct Log(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Log {
+    fn push(&self, event: impl Into<String>) {
+        self.0.lock().unwrap().push(event.into());
+    }
+
+    fn events(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// A target that records every call. The mutation with ID 1 reports that
+/// it started and then blocks until released.
+struct Recording {
+    advertisement: Advertisement,
+    log: Log,
+    entered: Option<tokio::sync::oneshot::Sender<()>>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl Target for Recording {
+    fn advertisement(&self) -> &Advertisement {
+        &self.advertisement
+    }
+
+    fn invoke(&mut self, request: Request) -> Reply {
+        let mutation = request.mutation.unwrap_or(0);
+        self.log.push(format!("start {mutation}"));
+        if mutation == 1 {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+            }
+            let _ = self.release.recv_timeout(OBSERVE);
+        }
+        self.log.push(format!("end {mutation}"));
+        Reply::Error(Error::Conflict)
+    }
+}
+
+impl canaveral_agent::ServedTarget for Recording {
+    fn accepts(&self, _binding: &Binding) -> bool {
+        true
+    }
+
+    fn disconnected(&mut self) {
+        self.log.push("disconnected");
+    }
+}
+
+/// Work after close. Channel A runs mutation 1, which blocks holding the
+/// target. Channel B has an unacknowledged abort and dispatches mutation 2,
+/// which queues behind it. B's deadline passes and B closes. Mutation 2
+/// never runs, and B's `disconnected` runs exactly once, after mutation 1
+/// returns.
+#[tokio::test(start_paused = true)]
+async fn queued_call_never_runs_after_close() {
+    use tokio::io::AsyncReadExt;
+    let log = Log::default();
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, stalled) = std::sync::mpsc::channel();
+    let shared = std::sync::Arc::new(Shared::new(Recording {
+        advertisement: Advertisement {
+            version: canaveral_capability::VERSION,
+            operations: Vec::new(),
+            limits: Limits::default(),
+        },
+        log: log.clone(),
+        entered: Some(entered),
+        release: stalled,
+    }));
+    // Ticks would also queue behind mutation 1; keep them out of the way.
+    let quiet = Duration::from_secs(3_600);
+    let serve = |shared: std::sync::Arc<Shared<Recording>>| {
+        let (a, b) = tokio::io::duplex(8192);
+        let (a_read, a_write) = tokio::io::split(a);
+        let task = tokio::spawn(async move {
+            canaveral_agent::serve_with_tick(&shared, Some(binding()), a_read, a_write, quiet).await
+        });
+        (b, task)
+    };
+    let mutation = |id: u64, mutation: u64| Message::Request {
+        id,
+        request: Request::new(
+            Operation::FilesWrite,
+            Some(mutation),
+            Path {
+                path: format!("m{mutation}"),
+            },
+        )
+        .unwrap(),
+    };
+    let (a, a_task) = serve(shared.clone());
+    let (a_read, a_write) = tokio::io::split(a);
+    let mut first = Client::connect(a_read, a_write, binding()).await;
+    first.progress().await;
+    let (b, b_task) = serve(shared.clone());
+    let (b_read, b_write) = tokio::io::split(b);
+    let mut second = Client::connect(b_read, b_write, binding()).await;
+    second.progress().await;
+    second
+        .send(Message::StreamOpen {
+            id: 1,
+            binding: wire::StreamBinding::Transfer {
+                transfer: 1,
+                source: Side::Agent,
+                manifest: None,
+            },
+        })
+        .await;
+    assert!(matches!(
+        second.receive().await,
+        Message::StreamAbort { id: 1, .. }
+    ));
+    first.send(mutation(1, 1)).await;
+    started.await.unwrap();
+    // B reads mutation 2, answers the Ping, and in the same step dispatches
+    // the mutation, whose call then waits for the target.
+    second.send(mutation(1, 2)).await;
+    second.progress().await;
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let mut byte = [0; 1];
+    assert_eq!(
+        tokio::time::timeout(OBSERVE, second.reader.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0,
+        "channel B closed at its deadline"
+    );
+    release.send(()).unwrap();
+    assert_eq!(
+        b_task.await.unwrap(),
+        Err(Fault::PeerDeadline(wire::DeadlineKind::AbortAck))
+    );
+    // Give a queued call every chance to run.
+    tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(200)))
+        .await
+        .unwrap();
+    let events = log.events();
+    assert_eq!(
+        events[..3],
+        ["start 1", "end 1", "disconnected"],
+        "B disconnects after mutation 1 returns"
+    );
+    assert!(
+        !events.iter().any(|event| event.ends_with(" 2")),
+        "mutation 2 never runs: {events:?}"
+    );
+    // Channel A's call completed and its reply was written. Once the test
+    // is idle the paused clock reaches A's idle deadline, and A closes too.
+    assert_eq!(
+        first.receive().await,
+        Message::Reply {
+            id: 1,
+            reply: Reply::Error(Error::Conflict),
+        }
+    );
+    drop(first);
+    assert!(matches!(
+        a_task.await.unwrap(),
+        Err(Fault::Disconnected | Fault::Idle)
+    ));
+    let events = log.events();
+    assert!(!events.iter().any(|event| event.ends_with(" 2")));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| *event == "disconnected")
+            .count(),
+        2,
+        "exactly once per channel: {events:?}"
+    );
+}
+
+/// Work after close when the `serve` future is dropped: channel A runs
+/// mutation 1, which blocks holding the target, and channel B dispatches
+/// mutation 2, which queues behind it. B's task is then aborted. Mutation 2
+/// never runs, and B's `disconnected` runs exactly once, after mutation 1
+/// returns.
+#[tokio::test(start_paused = true)]
+async fn aborted_serve_never_runs_a_queued_call() {
+    let log = Log::default();
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, stalled) = std::sync::mpsc::channel();
+    let shared = std::sync::Arc::new(Shared::new(Recording {
+        advertisement: Advertisement {
+            version: canaveral_capability::VERSION,
+            operations: Vec::new(),
+            limits: Limits::default(),
+        },
+        log: log.clone(),
+        entered: Some(entered),
+        release: stalled,
+    }));
+    let quiet = Duration::from_secs(3_600);
+    let serve = |shared: std::sync::Arc<Shared<Recording>>| {
+        let (a, b) = tokio::io::duplex(8192);
+        let (a_read, a_write) = tokio::io::split(a);
+        let task = tokio::spawn(async move {
+            canaveral_agent::serve_with_tick(&shared, Some(binding()), a_read, a_write, quiet).await
+        });
+        (b, task)
+    };
+    let mutation = |id: u64, mutation: u64| Message::Request {
+        id,
+        request: Request::new(
+            Operation::FilesWrite,
+            Some(mutation),
+            Path {
+                path: format!("m{mutation}"),
+            },
+        )
+        .unwrap(),
+    };
+    let (a, a_task) = serve(shared.clone());
+    let (a_read, a_write) = tokio::io::split(a);
+    let mut first = Client::connect(a_read, a_write, binding()).await;
+    first.progress().await;
+    let (b, b_task) = serve(shared.clone());
+    let (b_read, b_write) = tokio::io::split(b);
+    let mut second = Client::connect(b_read, b_write, binding()).await;
+    second.progress().await;
+    first.send(mutation(1, 1)).await;
+    started.await.unwrap();
+    // B reads mutation 2, answers the Ping, and in the same step dispatches
+    // the mutation, whose call then waits for the target.
+    second.send(mutation(1, 2)).await;
+    second.progress().await;
+    b_task.abort();
+    assert!(b_task.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+    // Give the queued call and the cleanup every chance to run.
+    for _ in 0..50 {
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(10)))
+            .await
+            .unwrap();
+        if log.events().len() >= 3 {
+            break;
+        }
+    }
+    tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(100)))
+        .await
+        .unwrap();
+    let events = log.events();
+    assert_eq!(
+        events,
+        ["start 1", "end 1", "disconnected"],
+        "B disconnects once, after mutation 1, and mutation 2 never runs"
+    );
+    assert_eq!(
+        first.receive().await,
+        Message::Reply {
+            id: 1,
+            reply: Reply::Error(Error::Conflict),
+        }
+    );
+    drop(first);
+    assert!(matches!(
+        a_task.await.unwrap(),
+        Err(Fault::Disconnected | Fault::Idle)
+    ));
+}
+
+/// A target whose mutation 1 panics, recording every call.
+struct Panicking {
+    advertisement: Advertisement,
+    log: Log,
+}
+
+impl Target for Panicking {
+    fn advertisement(&self) -> &Advertisement {
+        &self.advertisement
+    }
+
+    fn invoke(&mut self, request: Request) -> Reply {
+        let mutation = request.mutation.unwrap_or(0);
+        self.log.push(format!("start {mutation}"));
+        if mutation == 1 {
+            panic!("mutation 1 panics");
+        }
+        Reply::Error(Error::Conflict)
+    }
+}
+
+impl canaveral_agent::ServedTarget for Panicking {
+    fn accepts(&self, _binding: &Binding) -> bool {
+        true
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        self.log.push("tick");
+        Ok(())
+    }
+
+    fn disconnected(&mut self) {
+        self.log.push("disconnected");
+    }
+}
+
+/// A target call that panics is a failed call: the channel closes with
+/// `Fault::Io`, the request pipelined behind it never starts, and
+/// `disconnected` still runs exactly once, on the target as the panic left
+/// it. A later channel on the same target starts no call either.
+#[tokio::test]
+async fn a_panicking_call_still_disconnects_once() {
+    let log = Log::default();
+    let shared = std::sync::Arc::new(Shared::new(Panicking {
+        advertisement: Advertisement {
+            version: canaveral_capability::VERSION,
+            operations: Vec::new(),
+            limits: Limits::default(),
+        },
+        log: log.clone(),
+    }));
+    let quiet = Duration::from_secs(3_600);
+    let (a, b) = tokio::io::duplex(8192);
+    let (a_read, a_write) = tokio::io::split(a);
+    let task = tokio::spawn({
+        let shared = shared.clone();
+        async move {
+            canaveral_agent::serve_with_tick(&shared, Some(binding()), a_read, a_write, quiet).await
+        }
+    });
+    let (b_read, b_write) = tokio::io::split(b);
+    let mut client = Client::connect(b_read, b_write, binding()).await;
+    let mutation = |id: u64, mutation: u64| Message::Request {
+        id,
+        request: Request::new(
+            Operation::FilesWrite,
+            Some(mutation),
+            Path {
+                path: format!("m{mutation}"),
+            },
+        )
+        .unwrap(),
+    };
+    client.send(mutation(1, 1)).await;
+    client.send(mutation(2, 2)).await;
+    assert_eq!(
+        tokio::time::timeout(OBSERVE, task).await.unwrap().unwrap(),
+        Err(Fault::Io)
+    );
+    // Ticks before the panic ran; nothing but cleanup runs after it.
+    assert_eq!(since_panic(&log), ["start 1", "disconnected"]);
+    // A later channel: its first call fails, it closes, and it too
+    // disconnects once.
+    let (a, b) = tokio::io::duplex(8192);
+    let (a_read, a_write) = tokio::io::split(a);
+    let later = tokio::spawn({
+        let shared = shared.clone();
+        async move {
+            canaveral_agent::serve_with_tick(&shared, Some(binding()), a_read, a_write, quiet).await
+        }
+    });
+    let (b_read, mut b_write) = tokio::io::split(b);
+    let mut session = Session::new(Side::Node, binding()).unwrap();
+    let hello = Message::Hello {
+        versions: vec![wire::VERSION],
+        contract_versions: vec![canaveral_capability::VERSION],
+        binding: binding(),
+    };
+    session.outgoing(&hello).unwrap();
+    // The channel can already have closed on its first tick.
+    let _ = wire::send(&mut b_write, &hello, OBSERVE).await;
+    assert_eq!(
+        tokio::time::timeout(OBSERVE, later).await.unwrap().unwrap(),
+        Err(Fault::Io)
+    );
+    drop(b_read);
+    assert_eq!(
+        since_panic(&log),
+        ["start 1", "disconnected", "disconnected"]
+    );
+}
+
+/// The events from the panicking call on.
+fn since_panic(log: &Log) -> Vec<String> {
+    let events = log.events();
+    let start = events.iter().position(|event| event == "start 1").unwrap();
+    events[start..].to_vec()
+}

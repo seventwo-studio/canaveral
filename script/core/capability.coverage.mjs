@@ -7,12 +7,12 @@ export const rustRuns = [
   {
     job: 'core/capability-agent',
     command,
-    targets: ['contracts', 'protocol', 'node_driver', 'agent_conformance', 'canaveral_agent'],
+    targets: ['contracts', 'protocol', 'node_driver', 'crossings', 'admission', 'agent_conformance', 'canaveral_agent'],
   },
   {
     job: 'core/capability-windows',
     command,
-    targets: ['contracts', 'protocol', 'node_driver', 'canaveral_agent'],
+    targets: ['contracts', 'protocol', 'node_driver', 'crossings', 'admission', 'canaveral_agent'],
   },
 ];
 
@@ -23,6 +23,9 @@ export function derive(add, rustMembers, read) {
 
   add('capability-operation', constants(`${capability}/src/lib.rs`, /=> "([a-z]+\.[a-z_]+)":/g));
   add('capability-error', rustMembers(`${capability}/src/lib.rs`, 'pub enum Error', variant).map(snakeCase));
+  add('capability-contract-version',
+    rustMembers(`${capability}/src/lib.rs`, 'pub enum ContractVersion', variant).map(name => name.toLowerCase()),
+  );
   add('agent-message', rustMembers(`${protocol}/src/lib.rs`, 'pub enum Message', variant).map(snakeCase));
   add('capability-limit', rustMembers(`${capability}/src/bounds.rs`, 'pub struct Limits', /^    pub (\w+):/gm));
   add('capability-limit', rustMembers(`${capability}/src/bounds.rs`, 'pub struct NetworkLimits', /^    pub (\w+):/gm)

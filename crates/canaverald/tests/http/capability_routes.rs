@@ -37,16 +37,19 @@ struct Connector {
 impl TargetConnector for Connector {
     fn connect(&self, target: LeaseTarget) -> CapabilityFuture<'_, AgentConnection> {
         Box::pin(async move {
+            // The test-only agent serves a temporary directory that is not
+            // the root of its own mount; the shipped binary refuses one.
             let cargo_test = std::env::current_exe().unwrap();
             let agent = cargo_test
                 .parent()
                 .unwrap()
                 .parent()
                 .unwrap()
-                .join("canaveral-agent");
+                .join("canaveral-agent-unverified-test");
             assert!(
                 agent.is_file(),
-                "build the fixture with cargo build -p canaveral-agent --locked"
+                "build the fixture with cargo build -p canaveral-agent --features \
+                 unverified-workspace --bin canaveral-agent-unverified-test --locked"
             );
             let root = self.workspace.join(target.scope.lease_id.to_string());
             std::fs::create_dir_all(&root).unwrap();
@@ -516,6 +519,12 @@ impl conformance::Harness for Harness<'_> {
     async fn progress(&mut self) {
         tokio::task::yield_now().await;
     }
+
+    /// An API caller holds no wire reservation: a stream-backed call over
+    /// HTTP reserves nothing on the caller's side, so there is none to keep.
+    fn stream_reserved(&self, _stream: u64) -> bool {
+        false
+    }
 }
 
 fn process(program: &str, args: &[&str]) -> cap::Process {
@@ -617,7 +626,14 @@ async fn api_conformance(host: bool) {
         .invoke(cap::Operation::CommandsCancel, Some(2), child)
         .await
         .unwrap();
-    assert!(rustix::process::test_kill_process(pid).is_err());
+    // Cancel signals at once; the agent collects the leader on a later tick.
+    timeout(WAIT, async {
+        while rustix::process::test_kill_process(pid).is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the cancelled process was not collected");
     h.change_socket().await;
     timeout(WAIT, server.stop()).await.unwrap();
     for _ in 0..3 {

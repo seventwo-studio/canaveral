@@ -1196,7 +1196,10 @@ async fn invoke_host(
     let Some(CapabilityProvider::Host(provider)) = active.provider(request.operation) else {
         return Err(ErrorCode::CapabilityUnsupported);
     };
-    let validator = request.success_validator();
+    // Host providers answer under the contract version the session advertised.
+    let contract = contract::ContractVersion::from_wire(active.advertisement.version)
+        .ok_or(ErrorCode::CapabilityChannelLost)?;
+    let validator = request.success_validator(contract);
     let reply = timeout(
         Deadlines::default().request,
         provider.invoke(target, channel, request),

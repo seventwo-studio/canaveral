@@ -1,0 +1,139 @@
+[
+  {
+    "type": "hello",
+    "versions": [
+      1
+    ],
+    "binding": {
+      "target": "00000000-0000-0000-0000-000000000001",
+      "generation": 7,
+      "session": "00000000-0000-0000-0000-000000000002"
+    },
+    "contract_versions": [
+      1
+    ]
+  },
+  {
+    "type": "ready",
+    "version": 1,
+    "binding": {
+      "target": "00000000-0000-0000-0000-000000000001",
+      "generation": 7,
+      "session": "00000000-0000-0000-0000-000000000002"
+    },
+    "advertisement": {
+      "version": 1,
+      "operations": [
+        "files.read"
+      ],
+      "limits": {
+        "list_entries": 128,
+        "list_bytes": 32768,
+        "directory_scan_entries": 16384,
+        "file_bytes": 67108864,
+        "transfer_bytes": 67108864,
+        "chunk_bytes": 32768,
+        "concurrent_transfers": 4,
+        "concurrent_commands": 4,
+        "concurrent_terminals": 4,
+        "process_output_bytes": 131072,
+        "terminal_replay_bytes": 131072,
+        "timeout_ms": 300000,
+        "reconnect_ms": 30000,
+        "receipts": 128,
+        "idle_ms": 300000,
+        "absolute_ms": 3600000,
+        "env_entries": 64,
+        "env_bytes": 8192,
+        "stdin_bytes": 32768
+      }
+    }
+  },
+  {
+    "type": "request",
+    "id": 1,
+    "request": {
+      "version": 1,
+      "operation": "files.read",
+      "arguments": {
+        "path": "notes.txt",
+        "offset": 2,
+        "limit": 3
+      }
+    }
+  },
+  {
+    "type": "reply",
+    "id": 1,
+    "reply": {
+      "status": "error",
+      "value": "not_found"
+    }
+  },
+  {
+    "type": "cancel",
+    "id": 1
+  },
+  {
+    "type": "stream_open",
+    "id": 1,
+    "binding": {
+      "purpose": "transfer",
+      "transfer": 1,
+      "source": "agent",
+      "manifest": null
+    }
+  },
+  {
+    "type": "stream_ready",
+    "id": 1
+  },
+  {
+    "type": "stream_credit",
+    "id": 1,
+    "bytes": 3
+  },
+  {
+    "type": "stream_data",
+    "id": 1,
+    "offset": 0,
+    "data": "YWJj"
+  },
+  {
+    "type": "stream_event",
+    "id": 1,
+    "event": 0,
+    "notification": {
+      "event": "forward_connection"
+    }
+  },
+  {
+    "type": "stream_event_reject",
+    "id": 1,
+    "event": 0
+  },
+  {
+    "type": "stream_end",
+    "id": 1
+  },
+  {
+    "type": "stream_abort",
+    "id": 1,
+    "error": "cancelled"
+  },
+  {
+    "type": "stream_aborted",
+    "id": 1
+  },
+  {
+    "type": "ping",
+    "nonce": 1
+  },
+  {
+    "type": "pong",
+    "nonce": 1
+  },
+  {
+    "type": "unknown"
+  }
+]

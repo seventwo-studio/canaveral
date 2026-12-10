@@ -116,6 +116,7 @@ struct Status {
     stderr: Output,
     state: ProcessState,
     code: Option<i32>,
+    signal: Option<i32>,
     failure: Option<Error>,
     cancelled: bool,
     exit: Option<Exit>,
@@ -128,6 +129,7 @@ impl Default for Status {
             stderr: Output::default(),
             state: ProcessState::Running,
             code: None,
+            signal: None,
             failure: None,
             cancelled: false,
             exit: None,
@@ -138,11 +140,14 @@ impl Default for Status {
 impl Status {
     /// Publish the outcome the exit report proves, or unknown without one.
     fn finish(&mut self) {
-        (self.state, self.code, self.failure) = match self.exit {
-            Some(Exit::Code(code)) => (ProcessState::Exited, i32::try_from(code).ok(), None),
-            Some(Exit::Signal) if self.cancelled => (ProcessState::Cancelled, None, None),
-            Some(Exit::Signal) => (ProcessState::Failed, None, Some(Error::Io)),
-            None => (ProcessState::Unknown, None, None),
+        (self.state, self.code, self.signal, self.failure) = match self.exit {
+            Some(Exit::Code(code)) => (ProcessState::Exited, i32::try_from(code).ok(), None, None),
+            Some(Exit::Signal(_)) if self.cancelled => (ProcessState::Cancelled, None, None, None),
+            // The contract reports the signal that ended the process.
+            Some(Exit::Signal(Some(signal))) => (ProcessState::Exited, None, Some(signal), None),
+            // A signal without a portable number cannot be reported as one.
+            Some(Exit::Signal(None)) => (ProcessState::Failed, None, None, Some(Error::Io)),
+            None => (ProcessState::Unknown, None, None, None),
         };
     }
 
@@ -154,7 +159,7 @@ impl Status {
     fn finish_cancelled(&mut self) -> bool {
         match self.exit {
             None => false,
-            Some(Exit::Signal) if self.cancelled => {
+            Some(Exit::Signal(_)) if self.cancelled => {
                 if self.state == ProcessState::Running {
                     self.finish();
                 }
@@ -335,6 +340,7 @@ impl Job {
         Ok(CommandStatus {
             state: state.state,
             code: state.code,
+            signal: state.signal,
             failure: state.failure,
             stdout: stdout_range,
             stderr: stderr_range,
@@ -444,7 +450,27 @@ pub(super) async fn close_channel(channel: &russh::Channel<client::Msg>) -> Capa
 #[derive(Clone, Copy)]
 enum Exit {
     Code(u32),
-    Signal,
+    /// The signal number, when SSH named a signal whose number POSIX fixes.
+    Signal(Option<i32>),
+}
+
+/// The number of a signal OpenSSH reports by name. Only signals whose
+/// numbers are the same on every POSIX guest are mapped.
+fn signal_number(signal: &Sig) -> Option<i32> {
+    Some(match signal {
+        Sig::HUP => 1,
+        Sig::INT => 2,
+        Sig::QUIT => 3,
+        Sig::ILL => 4,
+        Sig::ABRT => 6,
+        Sig::FPE => 8,
+        Sig::KILL => 9,
+        Sig::SEGV => 11,
+        Sig::PIPE => 13,
+        Sig::ALRM => 14,
+        Sig::TERM => 15,
+        Sig::USR1 | Sig::Custom(_) => return None,
+    })
 }
 
 async fn buffer(
@@ -527,7 +553,9 @@ async fn pump(
                     continue;
                 }
                 ChannelMsg::ExitStatus { exit_status } => Exit::Code(exit_status),
-                ChannelMsg::ExitSignal { .. } => Exit::Signal,
+                ChannelMsg::ExitSignal { signal_name, .. } => {
+                    Exit::Signal(signal_number(&signal_name))
+                }
                 ChannelMsg::Close => break,
                 _ => continue,
             };
@@ -540,7 +568,7 @@ async fn pump(
                 }
                 state.exit = Some(exit);
                 completion.notify_one();
-                if state.cancelled && matches!(exit, Exit::Signal) {
+                if state.cancelled && matches!(exit, Exit::Signal(_)) {
                     return Ended::Cancelled;
                 }
             }
@@ -607,11 +635,42 @@ mod tests {
         assert_eq!(tail.read(2, 4, false).unwrap().data.as_slice(), b"cdef");
     }
 
+    #[test]
+    fn a_signal_exit_reports_its_portable_number() {
+        for (exit, expected) in [
+            (
+                Exit::Signal(Some(15)),
+                (ProcessState::Exited, None, Some(15), None),
+            ),
+            (
+                Exit::Signal(None),
+                (ProcessState::Failed, None, None, Some(Error::Io)),
+            ),
+            (Exit::Code(3), (ProcessState::Exited, Some(3), None, None)),
+        ] {
+            let mut status = Status {
+                exit: Some(exit),
+                ..Status::default()
+            };
+            status.finish();
+            assert_eq!(
+                (status.state, status.code, status.signal, status.failure),
+                expected
+            );
+        }
+        assert_eq!(signal_number(&Sig::TERM), Some(15));
+        assert_eq!(signal_number(&Sig::USR1), None);
+    }
+
     #[tokio::test]
     async fn only_an_acknowledged_signal_cancel_discards_later_output() {
         let progress = Notify::new();
         for (exit, state, kept) in [
-            (Exit::Signal, ProcessState::Cancelled, b"head".as_slice()),
+            (
+                Exit::Signal(Some(15)),
+                ProcessState::Cancelled,
+                b"head".as_slice(),
+            ),
             (Exit::Code(0), ProcessState::Running, b"headtail".as_slice()),
         ] {
             let status = Mutex::new(Status::default());

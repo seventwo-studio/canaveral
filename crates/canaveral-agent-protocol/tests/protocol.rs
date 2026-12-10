@@ -365,7 +365,7 @@ fn multiplex_credit_and_hostile_streams() {
 }
 
 #[test]
-fn aborted_streams_keep_buffered_bytes_charged() {
+fn aborted_streams_free_slots_and_keep_buffered_bytes_charged() {
     let mut node = active(Side::Node);
     for id in 1..=MAX_STREAMS as u64 {
         node.outgoing(&stream(id, None)).unwrap();
@@ -385,13 +385,47 @@ fn aborted_streams_keep_buffered_bytes_charged() {
         .unwrap();
         node.outgoing(&Message::StreamAborted { id }).unwrap();
     }
+    // The aborted streams left the wire; their unread bytes did not.
+    assert_eq!(node.open_streams(), 0);
+    assert_eq!(node.closed_unread(), MAX_STREAMS);
+    let next = MAX_STREAMS as u64 + 1;
+    node.outgoing(&stream(next, None)).unwrap();
+    node.incoming(&Message::StreamReady { id: next }).unwrap();
+    let grant = Message::StreamCredit { id: next, bytes: 1 };
+    assert_eq!(node.outgoing(&grant), Err(Fault::Limit));
     node.consumed(1, Side::Agent, 1).unwrap();
-    node.outgoing(&stream(MAX_STREAMS as u64 + 1, None))
+    assert_eq!(node.closed_unread(), MAX_STREAMS - 1);
+    node.outgoing(&grant).unwrap();
+    // Buffered bytes on closed streams stay charged to the connection window.
+    let mut node = active(Side::Node);
+    let streams = u64::from(MAX_CONNECTION_CREDIT / MAX_STREAM_CREDIT);
+    let chunk = canaveral_capability::CHUNK_BYTES;
+    for id in 1..=streams {
+        node.outgoing(&stream(id, None)).unwrap();
+        node.incoming(&Message::StreamReady { id }).unwrap();
+        node.outgoing(&Message::StreamCredit {
+            id,
+            bytes: MAX_STREAM_CREDIT,
+        })
         .unwrap();
-    assert_eq!(
-        node.outgoing(&stream(MAX_STREAMS as u64 + 2, None)),
-        Err(Fault::Limit)
-    );
+        for part in 0..MAX_STREAM_CREDIT as usize / chunk {
+            node.incoming(&Message::StreamData {
+                id,
+                offset: (part * chunk) as u64,
+                data: Bytes::new(vec![b'x'; chunk]).unwrap(),
+            })
+            .unwrap();
+        }
+        node.incoming(&Message::StreamEnd { id }).unwrap();
+    }
+    assert_eq!(node.open_streams(), 0);
+    let next = streams + 1;
+    node.outgoing(&stream(next, None)).unwrap();
+    node.incoming(&Message::StreamReady { id: next }).unwrap();
+    let grant = Message::StreamCredit { id: next, bytes: 1 };
+    assert_eq!(node.outgoing(&grant), Err(Fault::Limit));
+    node.consumed(1, Side::Agent, 1).unwrap();
+    node.outgoing(&grant).unwrap();
 }
 
 #[tokio::test(start_paused = true)]
