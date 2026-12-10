@@ -665,6 +665,7 @@ errors! {
     UntrustedCertificateIssuer => ("untrusted_certificate_issuer", 409, "Issuing control node CA is not in the trust bundle"),
     NodeIdentityInUse => ("node_identity_in_use", 409, "Public identity already used by another node"),
     RoleHasReservations => ("role_has_reservations", 409, "Host role still has reservations"),
+    ReservationLimitExceeded => ("reservation_limit_exceeded", 409, "Node reservation limit reached"),
     AssignmentAlreadyReserved => ("assignment_already_reserved", 409, "Assignment is reserved on another node"),
     StaleIncarnation => ("stale_incarnation", 409, "Node incarnation changed"),
     LastControlNode => ("last_control_node", 409, "At least one control node is required"),
