@@ -5,7 +5,8 @@ use crate::{
     StoreMarker,
 };
 use canaveral_domain::{
-    ChangeRecord, Record, RecordKey, Resource, Subject, Transaction, PHASE_ZERO_CHANGE_RETENTION,
+    ChangeRecord, Record, RecordKey, Resource, Subject, Transaction, MAX_NODE_RESERVATIONS,
+    PHASE_ZERO_CHANGE_RETENTION,
 };
 use openraft::type_config::alias::{SnapshotMetaOf, SnapshotOf};
 use rusqlite::{params, Connection};
@@ -21,7 +22,10 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAGIC: &[u8; 8] = b"CNVSNP02";
+/// Format 3 stores failover provenance on each reservation and validates the
+/// node reservation limit by it. Format 2 images, written before that rule,
+/// are refused rather than installed under it.
+const MAGIC: &[u8; 8] = b"CNVSNP03";
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;
@@ -660,6 +664,23 @@ fn visit(
                 {
                     return Err(invalid("snapshot installation row does not match header"));
                 }
+                // Admission never writes more ordinary reservations than the
+                // limit, so a snapshot cannot add them. Failover claims are
+                // exempt; their stored provenance must have a claim's shape, so
+                // an ordinary reservation cannot be relabelled to escape the
+                // count.
+                if let Record::CapacityLedger(ledger) = value {
+                    if ledger.reservations.iter().any(|(workload, reservation)| {
+                        *workload != reservation.workload_id || reservation.check_shape().is_err()
+                    }) {
+                        return Err(invalid("snapshot ledger holds an invalid reservation"));
+                    }
+                    if ledger.ordinary_reservations() > MAX_NODE_RESERVATIONS {
+                        return Err(invalid(
+                            "snapshot ledger exceeds the node reservation limit",
+                        ));
+                    }
+                }
                 previous_key = encoded;
                 records += 1;
             }
@@ -711,16 +732,18 @@ fn format_version_is_checked_independently_of_checksum() {
         0x6C40_DF5F_0B49_7347
     );
 
-    let mut legacy = tempfile::tempfile().unwrap();
-    legacy.write_all(b"CNVSNP01").unwrap();
-    finish(&mut legacy, || Ok(())).unwrap();
-    assert_eq!(
-        validate(&mut legacy, identity, crate::SnapshotLimits::default())
-            .err()
-            .unwrap()
-            .to_string(),
-        "unsupported snapshot format"
-    );
+    for earlier in [b"CNVSNP01", b"CNVSNP02"] {
+        let mut legacy = tempfile::tempfile().unwrap();
+        legacy.write_all(earlier).unwrap();
+        finish(&mut legacy, || Ok(())).unwrap();
+        assert_eq!(
+            validate(&mut legacy, identity, crate::SnapshotLimits::default())
+                .err()
+                .unwrap()
+                .to_string(),
+            "unsupported snapshot format"
+        );
+    }
 }
 
 #[test]
@@ -907,4 +930,53 @@ async fn builds_above_the_old_snapshot_and_frame_caps() {
     );
     assert!(store.health().await.unwrap().raft_running);
     store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn install_refuses_an_image_in_the_earlier_format() {
+    use crate::{
+        tests::{bootstrap, create},
+        SqliteStore,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let source = create(&dir.path().join("store.db")).await;
+    bootstrap(&source).await;
+    let mut built = build(&source.database).await.unwrap();
+    // The same body under a given format identifier, with a valid footer.
+    let reframe = |file: &mut File, magic: &[u8; 8]| {
+        file.rewind().unwrap();
+        let mut image = tempfile::tempfile().unwrap();
+        io::copy(file, &mut image).unwrap();
+        let body = image.metadata().unwrap().len() - FOOTER;
+        image.set_len(body).unwrap();
+        image.rewind().unwrap();
+        image.write_all(magic).unwrap();
+        image.seek(SeekFrom::Start(body)).unwrap();
+        finish(&mut image, || Ok(())).unwrap();
+        image.rewind().unwrap();
+        image
+    };
+    let receiver_dir = tempfile::tempdir().unwrap();
+    let receiver = SqliteStore::create_empty_member(
+        receiver_dir.path().join("store.db"),
+        StoreMarker {
+            node_id: Uuid::new_v4(),
+            ..source.marker()
+        },
+    )
+    .await
+    .unwrap();
+    let earlier = reframe(&mut built.snapshot, b"CNVSNP02");
+    let error = install(&receiver.database, built.meta.clone(), earlier)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "unsupported snapshot format");
+    assert_eq!(receiver.health().await.unwrap().last_applied, None);
+    assert!(current(&receiver.database).await.unwrap().is_none());
+    // Only the identifier made the difference.
+    let same = reframe(&mut built.snapshot, MAGIC);
+    install(&receiver.database, built.meta, same).await.unwrap();
+    assert!(current(&receiver.database).await.unwrap().is_some());
+    receiver.shutdown().await.unwrap();
+    source.shutdown().await.unwrap();
 }
