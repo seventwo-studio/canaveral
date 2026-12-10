@@ -1,11 +1,17 @@
 fn main() -> std::process::ExitCode {
-    use canaveral_agent::Agent;
+    use canaveral_agent::Shared;
     use canaveral_agent_protocol::{Fault, IO_TIMEOUT};
     use tokio::io::AsyncWriteExt;
 
     #[cfg(target_os = "linux")]
     if canaveral_agent::protect_process().is_err() {
         eprintln!("could not protect private agent descriptors");
+        return std::process::ExitCode::FAILURE;
+    }
+    // Process cleanup signals only children the agent alone collects.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Err(error) = canaveral_agent::establish_child_reaping() {
+        eprintln!("could not keep exited children waitable: {error}");
         return std::process::ExitCode::FAILURE;
     }
 
@@ -22,7 +28,14 @@ fn main() -> std::process::ExitCode {
 
         // The supervisor cannot feed an old incarnation back as a launch argument.
         let generation = uuid::Uuid::new_v4().as_u64_pair().1;
-        let mut agent = Agent::new(&root, uid, gid, target, generation).ok()?;
+        let agent = match start(&root, uid, gid, target, generation) {
+            Ok(agent) => agent,
+            Err(error) => {
+                eprintln!("{error}");
+                return Some(std::process::ExitCode::FAILURE);
+            }
+        };
+        let agent = Shared::new(agent);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -34,7 +47,7 @@ fn main() -> std::process::ExitCode {
             {
                 let broker = inherited_broker(fd.parse().ok()?)?;
                 runtime.block_on(canaveral_agent::serve_broker(
-                    &mut agent,
+                    &agent,
                     broker,
                     generation,
                     canaveral_agent::TICK,
@@ -56,7 +69,7 @@ fn main() -> std::process::ExitCode {
                 .map_err(|_| Fault::Deadline)?
                 .map_err(|_| Fault::Io)?;
                 canaveral_agent::serve_with_tick(
-                    &mut agent,
+                    &agent,
                     None,
                     tokio::io::stdin(),
                     out,
@@ -68,8 +81,21 @@ fn main() -> std::process::ExitCode {
         // An inherited stdin read may still be waiting on a hostile peer.
         // Leave after resource cleanup without joining that blocking worker.
         runtime.shutdown_background();
+        // Stop every process and report the cleanup left to the supervisor
+        // before the registry is destroyed. This waits for a target call
+        // that is still running.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let unresolved = agent.lock().shutdown();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let unresolved: Vec<()> = Vec::new();
+        for record in &unresolved {
+            eprintln!("unresolved cleanup: {record:?}");
+        }
         match result {
-            Ok(()) | Err(Fault::Disconnected) => Some(std::process::ExitCode::SUCCESS),
+            Ok(()) | Err(Fault::Disconnected) if unresolved.is_empty() => {
+                Some(std::process::ExitCode::SUCCESS)
+            }
+            Ok(()) | Err(Fault::Disconnected) => Some(std::process::ExitCode::FAILURE),
             Err(error) => {
                 eprintln!("{error}");
                 Some(std::process::ExitCode::FAILURE)
@@ -81,6 +107,32 @@ fn main() -> std::process::ExitCode {
         eprintln!("agent requires ROOT UID GID TARGET and an optional broker:FD");
         std::process::ExitCode::FAILURE
     })
+}
+
+/// The workspace root must be the root of its own mount. Test builds can
+/// serve a temporary directory when the environment asks for it.
+fn start(
+    root: &std::path::Path,
+    uid: u32,
+    gid: u32,
+    target: uuid::Uuid,
+    generation: u64,
+) -> Result<canaveral_agent::Agent, canaveral_agent::StartError> {
+    #[cfg(all(
+        feature = "unverified-workspace",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    if std::env::var_os("CANAVERAL_AGENT_UNVERIFIED_WORKSPACE").is_some() {
+        return canaveral_agent::Agent::with_unverified_workspace(
+            root,
+            uid,
+            gid,
+            target,
+            generation,
+            canaveral_capability::Limits::default(),
+        );
+    }
+    canaveral_agent::Agent::new(root, uid, gid, target, generation)
 }
 
 #[cfg(unix)]

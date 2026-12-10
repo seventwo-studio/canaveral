@@ -259,7 +259,10 @@ impl Session {
 
     /// The admission count: admitted streams plus every reservation a
     /// request holds or may hold. Both ends agree on it once no message is
-    /// in flight, and the agent's is never above the node's.
+    /// in flight. When the agent receives a node frame that opens a stream or
+    /// reserves one, its count is not above the node's count at the time the
+    /// node sent that frame; at other moments the agent's count can be the
+    /// higher one, while frames that lower it are still in flight.
     pub fn admission(&self) -> usize {
         let pending = self
             .requests

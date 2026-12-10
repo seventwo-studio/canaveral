@@ -2864,6 +2864,15 @@ coverage:
           - canaveral_agent::files::tests::leaf_metadata_does_not_cross_a_mount
           - canaveral_agent::files::tests::mutations_by_name_reverify_the_checked_leaf
   - capabilities:
+      - feature:agent-workspace-mount-precondition
+    checks:
+      - job: core/capability-agent
+        tests:
+          - canaveral_agent::files::tests::workspace_must_be_a_mount_root
+          - canaveral_agent::files::tests::reverification_does_not_traverse_a_leaf_mount
+          - canaveral_agent::unix::tests::agent_refuses_a_workspace_that_is_not_a_mount_root
+          - agent_conformance::executable_refuses_a_workspace_that_is_not_a_mount_root
+  - capabilities:
       - feature:agent-workspace-boundary
       - feature:agent-direct-execution
       - feature:agent-command-signal
@@ -2961,7 +2970,11 @@ coverage:
           - agent_conformance::process_group_cancellation_and_clean_exit_kill_descendants
           - agent_conformance::terminal_close_cleans_platform_process_groups
           - canaveral_agent::processes::tests::cleanup_rejects_nonpositive_process_ids
-          - canaveral_agent::processes::tests::cleanup_accepts_already_reaped_children
+          - canaveral_agent::processes::tests::cleanup_accepts_a_leader_it_collected
+          - canaveral_agent::processes::tests::unexpected_wait_error_signals_nothing_and_is_unresolved
+          - canaveral_agent::processes::tests::post_spawn_setup_failure_is_tracked_and_reported
+          - canaveral_agent::processes::tests::shutdown_returns_unresolved_cleanup
+          - canaveral_agent::processes::tests::sigchld_disposition_is_checked_and_established
           - canaveral_agent::processes::tests::failed_terminal_spawn_leaves_no_cleanup_entry
           - canaveral_agent::processes::tests::terminal_cleanup_during_unwind_with_no_session
           - canaveral_agent::processes::tests::failed_command_stop_still_signals_its_group
@@ -2975,8 +2988,15 @@ coverage:
   #   The hosted test refuses /proc at the leaf through openat2 itself.
   #   Selecting the component walk when openat2 is unavailable (the walk
   #   itself runs in the unit test above), and procfs unavailable.
-  # - A directory renamed out of the root inside one mutation. Only the
-  #   stated precondition (the workspace is its own mount) closes that window.
+  # - A directory renamed out of the root inside one mutation: the startup
+  #   check enforces the precondition that rules it out (the root is a mount
+  #   root), but the hosted suites serve temporary directories through the
+  #   test-only opt-out. Accepting a real bind-mount root, the pre-5.8
+  #   fallback, and a mount installed at the leaf between check and
+  #   mutation need mount privileges; the hosted tests use the existing
+  #   mount roots / and /dev, and /proc at the leaf, instead.
+  # - Another reaper of the agent's children in production; the tests
+  #   inject the wait error and reap a fixture externally.
   # - Filesystem without O_TMPFILE support, and PR_SET_DUMPABLE refusal.
   # - A kernel task exposing session ID 0, pidfds unavailable or denied, and a
   #   member disappearing or changing session between enumeration and signaling.
@@ -3034,6 +3054,7 @@ coverage:
         tests:
           - agent_conformance::unacknowledged_agent_abort_closes_the_channel
           - agent_conformance::abort_deadline_caps_a_blocked_write
+          - agent_conformance::abort_deadline_holds_while_a_target_call_blocks
   - capabilities:
       - feature:agent-node-driver-peer-faults
     checks:

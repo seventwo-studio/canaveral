@@ -1,6 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use canaveral_agent::Agent;
+use canaveral_agent::{Agent, Shared, StartError};
 use canaveral_agent_protocol::{self as wire, Binding, Fault, Message, Session, Side};
 use canaveral_capability::{
     conformance::{self, Harness},
@@ -176,16 +176,18 @@ type MemoryClient = Client<
     tokio::io::WriteHalf<tokio::io::DuplexStream>,
 >;
 
-async fn memory(agent: Agent, binding: Binding) -> (MemoryClient, JoinHandle<Agent>) {
+async fn memory(
+    agent: Shared<Agent>,
+    binding: Binding,
+) -> (MemoryClient, JoinHandle<Shared<Agent>>) {
     let (a, b) = tokio::io::duplex(8192);
     let (a_read, a_write) = tokio::io::split(a);
     let (b_read, b_write) = tokio::io::split(b);
     let agent_binding = binding.clone();
     let task = tokio::spawn(async move {
-        let mut agent = agent;
         assert_eq!(
             canaveral_agent::serve_with_tick(
-                &mut agent,
+                &agent,
                 Some(agent_binding),
                 a_read,
                 a_write,
@@ -199,10 +201,24 @@ async fn memory(agent: Agent, binding: Binding) -> (MemoryClient, JoinHandle<Age
     (Client::connect(b_read, b_write, binding).await, task)
 }
 
-fn agent(root: &OsPath, limits: Limits) -> Agent {
+/// Test workspaces are temporary directories, not mount roots. The test is
+/// the only party that renames anything in them, so it opts out of the
+/// mount check, which `files::tests::workspace_must_be_a_mount_root` and
+/// `agent_refuses_a_workspace_that_is_not_a_mount_root` exercise.
+fn agent(root: &OsPath, limits: Limits) -> Shared<Agent> {
     let (uid, gid) = identity();
     let binding = binding();
-    Agent::with_limits(root, uid, gid, binding.target, binding.generation, limits).unwrap()
+    Shared::new(
+        Agent::with_unverified_workspace(
+            root,
+            uid,
+            gid,
+            binding.target,
+            binding.generation,
+            limits,
+        )
+        .unwrap(),
+    )
 }
 
 fn process(program: &str, args: &[&str]) -> Process {
@@ -250,6 +266,7 @@ async fn child_process_conformance() {
     use tokio::io::AsyncReadExt;
     let mut binding = binding();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_canaveral-agent"))
+        .env("CANAVERAL_AGENT_UNVERIFIED_WORKSPACE", "1")
         .arg(root.path())
         .args([uid.to_string(), gid.to_string(), binding.target.to_string()])
         .stdin(Stdio::piped())
@@ -709,7 +726,7 @@ async fn adapter_bounds_and_deadlines() {
     let binding = binding();
     assert!(matches!(
         Agent::new(root.path(), 0, gid, binding.target, binding.generation),
-        Err(Error::PermissionDenied)
+        Err(StartError::Identity)
     ));
     std::fs::write(root.path().join("a"), b"a").unwrap();
     std::fs::write(root.path().join("b"), b"b").unwrap();
@@ -965,6 +982,7 @@ impl BrokerHarness {
         let mut binding = binding();
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_canaveral-agent"));
         command
+            .env("CANAVERAL_AGENT_UNVERIFIED_WORKSPACE", "1")
             .arg(root)
             .args([
                 uid.to_string(),
@@ -1533,10 +1551,10 @@ async fn unacknowledged_agent_abort_closes_the_channel() {
         let (a_read, a_write) = tokio::io::split(a);
         let (b_read, b_write) = tokio::io::split(b);
         let task = tokio::spawn({
-            let mut agent = agent(root.path(), Limits::default());
+            let agent = agent(root.path(), Limits::default());
             async move {
                 canaveral_agent::serve_with_tick(
-                    &mut agent,
+                    &agent,
                     Some(binding()),
                     a_read,
                     a_write,
@@ -1615,10 +1633,10 @@ async fn abort_deadline_caps_a_blocked_write() {
     let (a_read, a_write) = tokio::io::split(a);
     let (b_read, b_write) = tokio::io::split(b);
     let task = tokio::spawn({
-        let mut agent = agent(root.path(), Limits::default());
+        let agent = agent(root.path(), Limits::default());
         async move {
             canaveral_agent::serve_with_tick(
-                &mut agent,
+                &agent,
                 Some(binding()),
                 a_read,
                 a_write,
@@ -1667,5 +1685,169 @@ async fn abort_deadline_caps_a_blocked_write() {
         aborted.elapsed() <= Duration::from_secs(10),
         "closed {:?} after the abort",
         aborted.elapsed()
+    );
+}
+
+/// A target whose call stalls, as a file write whose `sync_all` blocks
+/// would. Each call reports that it started and then blocks until released,
+/// or for at most 30 s.
+struct Stalling {
+    advertisement: Advertisement,
+    entered: Option<tokio::sync::oneshot::Sender<()>>,
+    release: std::sync::mpsc::Receiver<()>,
+    disconnected: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Target for Stalling {
+    fn advertisement(&self) -> &Advertisement {
+        &self.advertisement
+    }
+
+    fn invoke(&mut self, _request: Request) -> Reply {
+        if let Some(entered) = self.entered.take() {
+            let _ = entered.send(());
+        }
+        let _ = self.release.recv_timeout(Duration::from_secs(30));
+        Reply::Error(Error::Io)
+    }
+}
+
+impl canaveral_agent::ServedTarget for Stalling {
+    fn accepts(&self, _binding: &Binding) -> bool {
+        true
+    }
+
+    fn disconnected(&mut self) {
+        self.disconnected
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The abort deadline is hard: a target call that blocks for 30 s with an
+/// abort outstanding cannot hold the channel open. It closes 10 s after the
+/// abort, the reply the call returns at 30 s is never written, and
+/// disconnect cleanup runs only after the transport was released.
+#[tokio::test(start_paused = true)]
+async fn abort_deadline_holds_while_a_target_call_blocks() {
+    use std::sync::atomic::Ordering;
+    use tokio::io::AsyncReadExt;
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, stalled) = std::sync::mpsc::channel();
+    let disconnected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let target = Shared::new(Stalling {
+        advertisement: Advertisement {
+            version: canaveral_capability::VERSION,
+            operations: Vec::new(),
+            limits: Limits::default(),
+        },
+        entered: Some(entered),
+        release: stalled,
+        disconnected: disconnected.clone(),
+    });
+    let (a, b) = tokio::io::duplex(8192);
+    let (a_read, a_write) = tokio::io::split(a);
+    let (b_read, b_write) = tokio::io::split(b);
+    let task = tokio::spawn(async move {
+        canaveral_agent::serve_with_tick(
+            &target,
+            Some(binding()),
+            a_read,
+            a_write,
+            Duration::from_millis(1),
+        )
+        .await
+    });
+    let mut client = Client::connect(b_read, b_write, binding()).await;
+    client
+        .send(Message::StreamOpen {
+            id: 1,
+            binding: wire::StreamBinding::Transfer {
+                transfer: 1,
+                source: Side::Agent,
+                manifest: None,
+            },
+        })
+        .await;
+    assert!(matches!(
+        client.receive().await,
+        Message::StreamAbort { id: 1, .. }
+    ));
+    let aborted = tokio::time::Instant::now();
+    client
+        .send(Message::Request {
+            id: 1,
+            request: Request::new(
+                Operation::FilesStat,
+                None,
+                Path {
+                    path: "stall".into(),
+                },
+            )
+            .unwrap(),
+        })
+        .await;
+    // The call is running on its blocking thread. The paused clock does not
+    // move by itself meanwhile, so the test steps it.
+    started.await.unwrap();
+    let mut byte = [0; 1];
+    tokio::time::advance(Duration::from_millis(9_990) - aborted.elapsed()).await;
+    assert!(
+        tokio::time::timeout(Duration::ZERO, client.reader.read(&mut byte))
+            .await
+            .is_err(),
+        "nothing arrives and the channel is open before the deadline"
+    );
+    tokio::time::advance(Duration::from_millis(10)).await;
+    assert_eq!(
+        client.reader.read(&mut byte).await.unwrap(),
+        0,
+        "the channel closes at the deadline"
+    );
+    assert_eq!(aborted.elapsed(), Duration::from_secs(10));
+    assert!(
+        !disconnected.load(Ordering::SeqCst),
+        "the transport is released before disconnect cleanup"
+    );
+    // The call returns at 30 s. Its reply is discarded, never written.
+    tokio::time::advance(Duration::from_secs(20)).await;
+    release.send(()).unwrap();
+    assert_eq!(
+        task.await.unwrap(),
+        Err(Fault::PeerDeadline(wire::DeadlineKind::AbortAck))
+    );
+    assert!(disconnected.load(Ordering::SeqCst));
+    let mut rest = Vec::new();
+    client.reader.read_to_end(&mut rest).await.unwrap();
+    assert!(rest.is_empty(), "no frame after the deadline");
+}
+
+/// The executable checks the mount precondition at startup: without the
+/// test-only opt-out it refuses a temporary directory, before announcing a
+/// generation, and names the reason.
+#[tokio::test]
+async fn executable_refuses_a_workspace_that_is_not_a_mount_root() {
+    let root = workspace();
+    let (uid, gid) = identity();
+    let output = tokio::time::timeout(
+        OBSERVE,
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_canaveral-agent"))
+            .env_remove("CANAVERAL_AGENT_UNVERIFIED_WORKSPACE")
+            .arg(root.path())
+            .args([
+                uid.to_string(),
+                gid.to_string(),
+                binding().target.to_string(),
+            ])
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "no generation is announced");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        StartError::WorkspaceNotMountRoot.to_string()
     );
 }

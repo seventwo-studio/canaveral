@@ -4,23 +4,39 @@
 //!
 //! The channel closes with `PeerDeadline(AbortAck)` no later than the
 //! documented 10 s (`Deadlines::stream_abort_ack`) after this side sends an
-//! abort that the node does not acknowledge, whatever the loop is doing. The
-//! deadline is taken when the session accepts the abort, before its frame is
-//! written. The earliest outstanding deadline bounds the active loop's wait
-//! for input and caps every frame write, including the abort's own, so
-//! neither a quiet node nor one that stops reading can stretch it to the
-//! 30 s frame timeout. Synchronous target calls are not preempted: one that
-//! blocks delays the close until it returns, and the next wait or write then
-//! fails at once.
+//! abort that the node does not acknowledge, whatever the request loop is
+//! doing, and no frame is written after that deadline.
+//!
+//! - The deadline is taken when the session accepts the abort, before its
+//!   frame is written.
+//! - Every synchronous target call (invoke, tick, terminal output, detach)
+//!   runs on a blocking thread through [`Shared`], never on the task that
+//!   serves the channel. The request loop only awaits its result.
+//! - A watchdog is the first, biased branch of the connection task. It
+//!   sleeps until the earliest outstanding deadline and, when it fires,
+//!   drops the request loop wherever it is waiting, including in a target
+//!   call, whose result is then discarded.
+//! - Every frame write first checks the earliest deadline and refuses to
+//!   start after it; a write already in progress is cut off at it.
+//! - The transport is dropped before disconnect cleanup runs. That cleanup
+//!   is itself a target call, so it waits for a call still running on the
+//!   blocking thread, after the channel has closed.
+//!
+//! What still runs synchronously on the connection task is in-memory
+//! session bookkeeping and the JSON encoding and decoding of one frame of
+//! at most 128 KiB. No target code and no file or process system call runs
+//! there.
 
 use canaveral_agent_protocol::{
     self as protocol, Binding, DeadlineKind, Deadlines, Fault, Message, Session, Side,
     StreamBinding, IO_TIMEOUT,
 };
-use canaveral_capability::{ByteRange, Error, Reply, Request, Target, TerminalRead};
+use canaveral_capability::{Advertisement, ByteRange, Error, Reply, Request, Target, TerminalRead};
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 pub const TICK: Duration = Duration::from_millis(20);
@@ -41,11 +57,65 @@ pub trait ServedTarget: Target {
     }
 }
 
+/// A target whose synchronous calls run on blocking threads, so that no
+/// call can hold up the task that serves a channel. One call runs at a
+/// time. Keep the same `Shared` across connections for reconnect.
+pub struct Shared<T> {
+    target: Arc<Mutex<T>>,
+    advertisement: Advertisement,
+}
+
+impl<T: ServedTarget + Send + 'static> Shared<T> {
+    /// The advertisement is read once here; it must not change afterwards.
+    pub fn new(target: T) -> Self {
+        Self {
+            advertisement: target.advertisement().clone(),
+            target: Arc::new(Mutex::new(target)),
+        }
+    }
+
+    /// Lock the target outside a channel, for example to collect unresolved
+    /// cleanup or to shut it down. This blocks while a target call is still
+    /// running, including one whose channel has already closed. A target
+    /// whose call panicked is returned as it was left, so cleanup can still
+    /// run.
+    pub fn lock(&self) -> MutexGuard<'_, T> {
+        self.target.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn advertisement(&self) -> &Advertisement {
+        &self.advertisement
+    }
+
+    pub(crate) async fn tick(&self) -> protocol::Result<()> {
+        self.call(|target| target.tick())
+            .await?
+            .map_err(|_| Fault::Io)
+    }
+
+    /// Run `work` on a blocking thread. Dropping the returned future leaves
+    /// the call running and discards its result.
+    async fn call<R: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut T) -> R + Send + 'static,
+    ) -> protocol::Result<R> {
+        let target = Arc::clone(&self.target);
+        tokio::task::spawn_blocking(move || {
+            // A call that panicked may have left the target inconsistent;
+            // the channel closes instead of serving it.
+            let mut target = target.lock().map_err(|_| Fault::Io)?;
+            Ok(work(&mut target))
+        })
+        .await
+        .map_err(|_| Fault::Io)?
+    }
+}
+
 /// Serve one caller over a driver-provided byte stream. The binding is supplied
 /// by the driver, never inferred from the peer's hello. Keep the same target
 /// alive across connections for reconnect; its generation must stay fixed.
-pub async fn serve(
-    target: &mut impl ServedTarget,
+pub async fn serve<T: ServedTarget + Send + 'static>(
+    target: &Shared<T>,
     binding: Binding,
     reader: impl AsyncRead + Unpin,
     writer: impl AsyncWrite + Unpin,
@@ -55,8 +125,8 @@ pub async fn serve(
 
 /// With a private broker, the transport's authenticated node provides the
 /// connection UUID. The target still checks its own target and incarnation.
-pub async fn serve_with_tick(
-    target: &mut impl ServedTarget,
+pub async fn serve_with_tick<T: ServedTarget + Send + 'static>(
+    target: &Shared<T>,
     expected: Option<Binding>,
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
@@ -73,7 +143,7 @@ pub async fn serve_with_tick(
         loop {
             tokio::select! {
                 result = &mut receive => break result?,
-                _ = tick.tick() => target.tick().map_err(|_| Fault::Io)?,
+                _ = tick.tick() => target.tick().await?,
             }
         }
     };
@@ -85,10 +155,14 @@ pub async fn serve_with_tick(
     else {
         return Err(Fault::Unexpected);
     };
+    let accepted = {
+        let binding = binding.clone();
+        target.call(move |target| target.accepts(&binding)).await?
+    };
     if expected
         .as_ref()
         .is_some_and(|expected| expected != binding)
-        || !target.accepts(binding)
+        || !accepted
     {
         return Err(Fault::Binding);
     }
@@ -99,10 +173,11 @@ pub async fn serve_with_tick(
     if !contract_versions.contains(&target.advertisement().version) {
         return Err(Fault::Version);
     }
+    let mut aborts = Aborts::default();
     emit(
         &mut session,
         &mut writer,
-        &Aborts::default(),
+        &aborts,
         Message::Ready {
             version: protocol::VERSION,
             binding: binding.clone(),
@@ -110,8 +185,17 @@ pub async fn serve_with_tick(
         },
     )
     .await?;
-    let result = active(target, &mut session, &mut reader, &mut writer, tick).await;
-    target.disconnected();
+    let watchdog = aborts.watchdog();
+    let result = tokio::select! {
+        biased;
+        () = watchdog.expired() => Err(Fault::PeerDeadline(DeadlineKind::AbortAck)),
+        result = active(target, &mut session, &mut reader, &mut writer, tick, &mut aborts) => result,
+    };
+    // Release the transport first: the node sees the channel close even
+    // while a target call is still running.
+    drop(reader);
+    drop(writer);
+    target.call(|target| target.disconnected()).await?;
     result
 }
 
@@ -137,10 +221,52 @@ async fn until(deadline: Option<Instant>) {
 /// by which it must. The node is required to acknowledge every abort; one
 /// that does not within the deadline violates the protocol even if it keeps
 /// the channel alive with Ping, and the channel closes.
-#[derive(Default)]
-struct Aborts(BTreeMap<u64, Instant>);
+struct Aborts {
+    pending: BTreeMap<u64, Instant>,
+    earliest: watch::Sender<Option<Instant>>,
+}
+
+impl Default for Aborts {
+    fn default() -> Self {
+        Self {
+            pending: BTreeMap::new(),
+            earliest: watch::Sender::new(None),
+        }
+    }
+}
+
+/// Fires at the earliest outstanding abort deadline, following every change.
+struct Watchdog(watch::Receiver<Option<Instant>>);
+
+impl Watchdog {
+    async fn expired(mut self) {
+        loop {
+            let at = *self.0.borrow_and_update();
+            tokio::select! {
+                () = until(at) => {
+                    if self.0.borrow().is_some_and(|at| at <= Instant::now()) {
+                        return;
+                    }
+                }
+                changed = self.0.changed() => {
+                    if changed.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+        }
+    }
+}
 
 impl Aborts {
+    fn watchdog(&self) -> Watchdog {
+        Watchdog(self.earliest.subscribe())
+    }
+
+    fn publish(&self) {
+        self.earliest.send_replace(self.earliest());
+    }
+
     async fn send(
         &mut self,
         session: &mut Session,
@@ -153,31 +279,36 @@ impl Aborts {
         // The abort counts as sent once the session accepts it, so its own
         // write is capped by its deadline too.
         let deadline = Instant::now() + Deadlines::default().stream_abort_ack;
-        self.0.insert(id, deadline);
+        self.pending.insert(id, deadline);
+        self.publish();
         self.write(writer, &message).await
     }
 
     fn acknowledged(&mut self, id: u64) {
-        self.0.remove(&id);
+        self.pending.remove(&id);
+        self.publish();
     }
 
     fn earliest(&self) -> Option<Instant> {
-        self.0.values().min().copied()
+        self.pending.values().min().copied()
     }
 
     /// Write one frame within the frame timeout and before the earliest
-    /// outstanding abort deadline.
+    /// outstanding abort deadline. No frame starts at or after it: the
+    /// check comes first, because a timeout polls its future before its
+    /// timer and a ready writer would otherwise still send.
     async fn write(
         &self,
         writer: &mut (impl AsyncWrite + Unpin),
         message: &Message,
     ) -> protocol::Result<()> {
-        let send = protocol::send(writer, message, IO_TIMEOUT);
+        let expired = || Fault::PeerDeadline(DeadlineKind::AbortAck);
         match self.earliest() {
-            Some(at) => tokio::time::timeout_at(at, send)
+            Some(at) if Instant::now() >= at => Err(expired()),
+            Some(at) => tokio::time::timeout_at(at, protocol::send(writer, message, IO_TIMEOUT))
                 .await
-                .map_err(|_| Fault::PeerDeadline(DeadlineKind::AbortAck))?,
-            None => send.await,
+                .map_err(|_| expired())?,
+            None => protocol::send(writer, message, IO_TIMEOUT).await,
         }
     }
 }
@@ -188,16 +319,16 @@ enum Event {
     Dispatch,
 }
 
-async fn active(
-    target: &mut impl ServedTarget,
+async fn active<T: ServedTarget + Send + 'static>(
+    target: &Shared<T>,
     session: &mut Session,
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
     mut tick: tokio::time::Interval,
+    aborts: &mut Aborts,
 ) -> protocol::Result<()> {
     let mut pending = BTreeMap::<u64, Option<Request>>::new();
     let mut terminals = BTreeMap::<u64, TerminalRead>::new();
-    let mut aborts = Aborts::default();
 
     let mut last_input = tokio::time::Instant::now();
     loop {
@@ -208,26 +339,22 @@ async fn active(
         let message = loop {
             let event = tokio::select! {
                 biased;
-                () = until(aborts.earliest()) => {
-                    return Err(Fault::PeerDeadline(DeadlineKind::AbortAck));
-                }
                 _ = tick.tick() => Event::Tick,
                 result = &mut input => Event::Message(result?),
                 _ = std::future::ready(()), if !pending.is_empty() => Event::Dispatch,
             };
             match event {
                 Event::Message(message) => break message,
-                Event::Tick => {
-                    target.tick().map_err(|_| Fault::Io)?;
-                    pump(target, session, writer, &mut terminals, &mut aborts).await?;
-                }
+                Event::Tick => pump(target, session, writer, &mut terminals, aborts).await?,
                 Event::Dispatch => {
                     let Some((id, request)) = pending.pop_first() else {
                         return Err(Fault::Unexpected);
                     };
-                    let reply =
-                        request.map_or(Reply::Error(Error::Cancelled), |call| target.invoke(call));
-                    emit(session, writer, &aborts, Message::Reply { id, reply }).await?;
+                    let reply = match request {
+                        None => Reply::Error(Error::Cancelled),
+                        Some(call) => target.call(move |target| target.invoke(call)).await?,
+                    };
+                    emit(session, writer, aborts, Message::Reply { id, reply }).await?;
                 }
             }
         };
@@ -243,7 +370,7 @@ async fn active(
                 }
             }
             Message::Ping { nonce } => {
-                emit(session, writer, &aborts, Message::Pong { nonce }).await?;
+                emit(session, writer, aborts, Message::Pong { nonce }).await?;
             }
             Message::Pong { .. } | Message::StreamCredit { .. } => {}
             Message::StreamOpen { id, .. } if session.orphaned(id) => {
@@ -255,23 +382,26 @@ async fn active(
                     StreamBinding::Terminal { terminal } => Some(terminal),
                     _ => None,
                 };
-                let check =
-                    terminal
-                        .as_ref()
-                        .map_or(Err(Error::CapabilityUnsupported), |request| {
-                            if terminals
-                                .values()
-                                .any(|current| current.session == request.session)
-                            {
-                                Err(Error::Conflict)
-                            } else {
-                                target.terminal_output(request.clone(), 0)
-                            }
-                        });
+                let check = match &terminal {
+                    None => Err(Error::CapabilityUnsupported),
+                    Some(request)
+                        if terminals
+                            .values()
+                            .any(|current| current.session == request.session) =>
+                    {
+                        Err(Error::Conflict)
+                    }
+                    Some(request) => {
+                        let request = request.clone();
+                        target
+                            .call(move |target| target.terminal_output(request, 0))
+                            .await?
+                    }
+                };
                 match check {
                     Ok(_) => {
                         terminals.insert(id, terminal.ok_or(Fault::Unexpected)?);
-                        emit(session, writer, &aborts, Message::StreamReady { id }).await?;
+                        emit(session, writer, aborts, Message::StreamReady { id }).await?;
                     }
                     Err(error) => aborts.send(session, writer, id, error).await?,
                 }
@@ -279,28 +409,47 @@ async fn active(
             Message::StreamAborted { id } => aborts.acknowledged(id),
             Message::StreamAbort { id, .. } => {
                 if let Some(terminal) = terminals.remove(&id) {
-                    target.detach_terminal(terminal.session);
+                    target
+                        .call(move |target| target.detach_terminal(terminal.session))
+                        .await?;
                 }
-                emit(session, writer, &aborts, Message::StreamAborted { id }).await?;
+                emit(session, writer, aborts, Message::StreamAborted { id }).await?;
             }
             _ => return Err(Fault::Unexpected),
         }
     }
 }
 
-async fn pump(
-    target: &mut impl ServedTarget,
+/// Tick the target and read every attached terminal's output in one call,
+/// then write the frames.
+async fn pump<T: ServedTarget + Send + 'static>(
+    target: &Shared<T>,
     session: &mut Session,
     writer: &mut (impl AsyncWrite + Unpin),
     terminals: &mut BTreeMap<u64, TerminalRead>,
     aborts: &mut Aborts,
 ) -> protocol::Result<()> {
-    let mut ended = Vec::new();
     let chunk = target.advertisement().limits.chunk_bytes;
-    for (&id, terminal) in terminals.iter_mut() {
-        let cap = session.send_credit(id).min(chunk);
-
-        match target.terminal_output(terminal.clone(), cap) {
+    let reads: Vec<_> = terminals
+        .iter()
+        .map(|(&id, terminal)| (id, terminal.clone(), session.send_credit(id).min(chunk)))
+        .collect();
+    let outputs = target
+        .call(move |target| {
+            target.tick()?;
+            Ok(reads
+                .into_iter()
+                .map(|(id, terminal, cap)| (id, target.terminal_output(terminal, cap)))
+                .collect::<Vec<_>>())
+        })
+        .await?
+        .map_err(|_: Error| Fault::Io)?;
+    let mut ended = Vec::new();
+    for (id, output) in outputs {
+        let Some(terminal) = terminals.get_mut(&id) else {
+            return Err(Fault::Unexpected);
+        };
+        match output {
             Ok(output) => {
                 let bytes = output.data.as_slice().len() as u32;
                 if bytes != 0 {
@@ -329,10 +478,19 @@ async fn pump(
             }
         }
     }
-    for id in ended {
-        if let Some(terminal) = terminals.remove(&id) {
-            target.detach_terminal(terminal.session);
-        }
+    let detached: Vec<_> = ended
+        .into_iter()
+        .filter_map(|id| terminals.remove(&id))
+        .map(|terminal| terminal.session)
+        .collect();
+    if !detached.is_empty() {
+        target
+            .call(move |target| {
+                for session in detached {
+                    target.detach_terminal(session);
+                }
+            })
+            .await?;
     }
     Ok(())
 }

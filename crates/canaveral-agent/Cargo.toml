@@ -5,6 +5,11 @@ edition.workspace = true
 license = "MIT"
 publish = false
 
+[features]
+# Test builds only: lets tests serve a temporary directory that is not the
+# root of its own mount. Production builds never enable it.
+unverified-workspace = []
+
 [dependencies]
 canaveral-capability = { path = "../canaveral-capability" }
 canaveral-agent-protocol = { path = "../canaveral-agent-protocol" }
@@ -19,5 +24,6 @@ rustix = { version = "1", features = ["fs", "process", "pty", "termios", "net"] 
 sha2 = "0.10"
 
 [dev-dependencies]
+canaveral-agent = { path = ".", features = ["unverified-workspace"] }
 tokio = { version = "1", features = ["process", "test-util"] }
 tempfile = "3"

@@ -2,23 +2,35 @@
 //!
 //! # Boundary and type-check invariants
 //!
-//! Held under any concurrent change: the agent never follows a symbolic
-//! link and never leaves the root or crosses a mount, at any component.
+//! Precondition, checked at startup: the workspace root is the root of its
+//! own mount (`Files::new` refuses another root unless the caller opts out
+//! in a test build). The supervisor provides the rest of it: no other party
+//! mounts anything inside the workspace, and none reaches the same
+//! directories through another mount, such as the source of a bind mount.
+//! A rename cannot cross a mount, so under the precondition no directory
+//! can be moved out of the workspace while an operation holds it.
+//!
+//! Held under the precondition, under any concurrent change: the agent
+//! never follows a symbolic link, never leaves the root or crosses a mount
+//! at any component, and every mkdir, delete and publication acts on a
+//! directory inside the workspace.
 //!
 //! Held only at the time of the call: the check that a leaf is a regular
 //! file or a directory before it is read, removed or replaced. `unlinkat`,
 //! `renameat` and `linkat` act on a name, not on the inode that was checked,
 //! so the check holds only if no other party changes that directory entry
 //! concurrently. The agent narrows the window as far as the platform allows:
-//! immediately before it removes or replaces a name it re-verifies that the
-//! name still refers to the checked inode (on Linux the inode it holds open
-//! with `O_PATH`, so the number cannot be reused meanwhile) and refuses with
-//! `conflict` otherwise. A window of a few system calls remains between that
-//! re-verification and the mutation. In it, an entry swapped for another
-//! type, such as a symbolic link, can be removed or replaced: the link
-//! itself, never its target. The supervisor that exposes a tree to several
-//! writers is responsible for excluding that. Reads are not affected: they
-//! open the checked inode itself.
+//! immediately before it removes or replaces a name it looks the name up
+//! again exactly as the first check did (on Linux, `openat2` refusing links
+//! and mount crossings, compared with the inode it holds open with
+//! `O_PATH`, so the number cannot be reused meanwhile) and refuses with
+//! `conflict` otherwise, or with `invalid_path` for a mount at the leaf. A
+//! window of a few system calls remains between that re-verification and
+//! the mutation. In it, an entry swapped for another type, such as a
+//! symbolic link, can be removed or replaced: the link itself, never its
+//! target. The supervisor that exposes a tree to several writers is
+//! responsible for excluding that. Reads are not affected: they open the
+//! checked inode itself.
 
 use crate::lifetime::Lifetime;
 use canaveral_capability::*;
@@ -245,6 +257,17 @@ fn same_inode(a: &Stat, b: &Stat) -> bool {
     a.st_dev == b.st_dev && a.st_ino == b.st_ino
 }
 
+/// Whether `Files::new` checks the mount precondition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Precondition {
+    /// Refuse a root that is not the root of its own mount.
+    Verify,
+    /// Test builds only: serve a temporary directory that is not a mount
+    /// root. Nothing else in the test can rename directories out of it.
+    #[cfg(any(test, feature = "unverified-workspace"))]
+    Unverified,
+}
+
 impl Root {
     fn open(path: &OsPath) -> Result<Self> {
         let file: File = fs::open(path, DIRECTORY, Mode::empty())
@@ -252,6 +275,33 @@ impl Root {
             .into();
         let identity = fs::fstat(&file).map_err(os_error)?;
         Ok(Self { file, identity })
+    }
+
+    /// Whether the root directory is the root of a mount. Linux 5.8 and later
+    /// report `STATX_ATTR_MOUNT_ROOT`, which also recognizes a bind mount of
+    /// a directory on the same filesystem. Elsewhere, and on older kernels,
+    /// the root counts as a mount root when its parent is on another device
+    /// or is the root itself; a same-device bind mount root is then not
+    /// recognized and is refused.
+    fn is_mount_root(&self) -> std::result::Result<bool, Errno> {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{StatxAttributes, StatxFlags};
+            match fs::statx(&self.file, "", AtFlags::EMPTY_PATH, StatxFlags::BASIC_STATS) {
+                Ok(status)
+                    if status
+                        .stx_attributes_mask
+                        .contains(StatxAttributes::MOUNT_ROOT) =>
+                {
+                    return Ok(status.stx_attributes.contains(StatxAttributes::MOUNT_ROOT));
+                }
+                // An older kernel, or a sandbox that filters statx.
+                Ok(_) | Err(Errno::NOSYS | Errno::PERM) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let parent = fs::statat(&self.file, "..", AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok(parent.st_dev != self.identity.st_dev || same_inode(&parent, &self.identity))
     }
 
     /// Resolve `path` beneath the root descriptor. Every operation resolves
@@ -415,15 +465,15 @@ impl Root {
     }
 
     /// Re-verify, immediately before a mutation by name, that `name` still
-    /// refers to the checked inode, or is still absent. Narrows the window
-    /// described in the module documentation; it cannot close it.
+    /// refers to the checked inode, or is still absent. The lookup is the
+    /// one the first check used, so a mount installed at the leaf since then
+    /// is refused rather than traversed. Narrows the window described in the
+    /// module documentation; it cannot close it.
     fn unchanged(&self, parent: &File, name: &str, expected: Option<&Checked>) -> Result<()> {
-        match (
-            fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW),
-            expected,
-        ) {
+        match (self.checked_leaf(parent, name), expected) {
+            (Ok(now), _) if now.stat.st_dev != self.identity.st_dev => Err(Error::InvalidPath),
             (Err(Errno::NOENT), None) => Ok(()),
-            (Ok(now), Some(checked)) if same_inode(&now, &checked.stat) => Ok(()),
+            (Ok(now), Some(checked)) if same_inode(&now.stat, &checked.stat) => Ok(()),
             (Err(error), _) if error != Errno::NOENT => Err(os_error(error)),
             _ => Err(Error::Conflict),
         }
@@ -447,9 +497,30 @@ pub(crate) struct Files {
     downloads: BTreeMap<u64, Transfer<PendingDownload>>,
 }
 
+/// Why `Files::new` refused a workspace root.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Refusal {
+    /// The root could not be opened or examined.
+    Open(Error),
+    /// The root is not the root of its own mount.
+    NotMountRoot,
+}
+
 impl Files {
-    pub fn new(path: &OsPath) -> Result<Self> {
-        let root = Root::open(path)?;
+    pub fn new(path: &OsPath, precondition: Precondition) -> std::result::Result<Self, Refusal> {
+        let root = Root::open(path).map_err(Refusal::Open)?;
+        match precondition {
+            Precondition::Verify => {
+                if !root
+                    .is_mount_root()
+                    .map_err(|error| Refusal::Open(os_error(error)))?
+                {
+                    return Err(Refusal::NotMountRoot);
+                }
+            }
+            #[cfg(any(test, feature = "unverified-workspace"))]
+            Precondition::Unverified => {}
+        }
         Ok(Self {
             root,
             uploads: BTreeMap::new(),
@@ -888,7 +959,7 @@ mod tests {
                 );
             }
         }
-        let files = Files::new(OsPath::new("/")).unwrap();
+        let files = Files::new(OsPath::new("/"), Precondition::Verify).unwrap();
         assert!(matches!(files.stat(mount), Err(Error::InvalidPath)));
         let page = files
             .list(
@@ -914,7 +985,7 @@ mod tests {
         let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let outside = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         std::fs::write(outside.path().join("sentinel"), b"outside").unwrap();
-        let files = Files::new(root.path()).unwrap();
+        let files = Files::new(root.path(), Precondition::Unverified).unwrap();
         type Swap = fn(&OsPath, &OsPath);
         let swaps: [(&str, Swap); 2] = [
             ("link", |victim, outside| {
@@ -990,10 +1061,75 @@ mod tests {
         assert_eq!(left, vec![std::ffi::OsString::from("late")]);
     }
 
+    /// The mount precondition is checked when the workspace is opened. A
+    /// temporary directory is not the root of a mount and is refused; the
+    /// filesystem root and `/dev` are mount roots on Linux and macOS and are
+    /// accepted. This needs no privileges.
+    #[test]
+    fn workspace_must_be_a_mount_root() {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        assert!(matches!(
+            Files::new(root.path(), Precondition::Verify),
+            Err(Refusal::NotMountRoot)
+        ));
+        std::fs::create_dir(root.path().join("nested")).unwrap();
+        assert!(matches!(
+            Files::new(&root.path().join("nested"), Precondition::Verify),
+            Err(Refusal::NotMountRoot)
+        ));
+        for mount in ["/", "/dev"] {
+            assert!(
+                Files::new(OsPath::new(mount), Precondition::Verify).is_ok(),
+                "{mount} is a mount root"
+            );
+        }
+        assert!(Files::new(root.path(), Precondition::Unverified).is_ok());
+    }
+
+    /// The re-verification before a mutation uses the same lookup as the
+    /// first check, so it does not traverse a mount at the leaf. Installing
+    /// a mount needs privileges, so a leaf that is already a mount point
+    /// stands in for one installed after the check: `/proc` on Linux, `/dev`
+    /// on macOS, with the expectation taken from the mounted filesystem's
+    /// root. A lookup that traversed the mount (`fstatat`) would match it
+    /// and let the mutation proceed; this one refuses with `invalid_path`.
+    #[test]
+    fn reverification_does_not_traverse_a_leaf_mount() {
+        let mount = if cfg!(target_os = "linux") {
+            "proc"
+        } else {
+            "dev"
+        };
+        let files = Files::new(OsPath::new("/"), Precondition::Verify).unwrap();
+        let root = &files.root;
+        let traversed = Checked {
+            stat: fs::statat(&root.file, mount, AtFlags::SYMLINK_NOFOLLOW).unwrap(),
+            #[cfg(target_os = "linux")]
+            _pin: Some(
+                fs::openat(
+                    &root.file,
+                    mount,
+                    OFlags::PATH | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .unwrap()
+                .into(),
+            ),
+        };
+        assert_eq!(
+            root.unchanged(&root.file, mount, Some(&traversed)),
+            Err(Error::InvalidPath)
+        );
+        assert_eq!(
+            root.unchanged(&root.file, mount, None),
+            Err(Error::InvalidPath)
+        );
+    }
+
     #[test]
     fn upload_finish_checks_staged_digest_and_length_after_last_chunk() {
         let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-        let mut files = Files::new(root.path()).unwrap();
+        let mut files = Files::new(root.path(), Precondition::Unverified).unwrap();
         let limits = Limits::default();
         for (id, tamper) in [
             (1, b"XYZ".as_slice()),

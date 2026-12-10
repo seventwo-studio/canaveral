@@ -62,39 +62,62 @@ umask.
 
 ### Workspace boundary
 
+The boundary rests on one precondition: the workspace root is the root of
+its own mount, nothing else mounts anything inside the workspace, and no
+other party reaches the workspace's directories through another mount,
+such as the source directory of a bind mount. A rename cannot cross a
+mount, so under the precondition no directory can be moved out of the
+workspace.
+
+The agent checks the first part at startup. `Agent::new` and the
+executable refuse a root that is not a mount root with
+`StartError::WorkspaceNotMountRoot` and serve no capability.
+
+| Platform | Startup check | Left to the supervisor |
+| --- | --- | --- |
+| Linux 5.8 and later | `statx` on the root descriptor reports `STATX_ATTR_MOUNT_ROOT`. This recognizes a bind mount of a directory on the same filesystem. | Nothing else mounts inside the workspace, and the same directories are not reachable by another party through another mount. |
+| Older Linux, or `statx` filtered | The root's `..` is on another device, or is the root itself. A same-device bind mount root is not recognized and is refused. | As above. |
+| macOS | The same device comparison: the root is a volume's mount point. | Nothing else mounts inside the workspace (resolution also refuses to cross a device, below), and the volume is not reachable by another party through another path. |
+| Windows | None. The agent advertises no Files operations. | Not applicable. |
+
+Test builds of the agent crate can serve temporary directories that are
+not mount roots, through `Agent::with_unverified_workspace` and an
+environment variable of the executable. Both exist only with the
+`unverified-workspace` feature, which the crate enables solely through its
+own dev-dependency, so no production build has them.
+
 Every file operation (list, stat, read, write, upload begin and finish,
 download open, mkdir, delete, and the working directory of a command or
 terminal) resolves its path afresh from the workspace root descriptor. No
 directory descriptor below the root survives the operation that resolved
 it: upload and download staging live in the root, and finish resolves the
-destination again. A later operation therefore never reaches a directory
-that was moved out of the root after an earlier one.
+destination again.
 
-| Platform | Resolution | Guaranteed |
+| Platform | Resolution | Guaranteed under the precondition |
 | --- | --- | --- |
 | Linux 5.6 and later | `openat2` with `RESOLVE_BENEATH`, `RESOLVE_NO_XDEV` and `RESOLVE_NO_SYMLINKS` for every resolution. Reads open the leaf with `O_PATH`, check its type, and reopen that inode through `/proc/self/fd`. List, stat, delete and a write destination take metadata from the leaf opened `O_PATH \| O_NOFOLLOW` with the same flags, never from `fstatat`. | No symbolic link is followed at any component, resolution does not leave the root or cross a mount, including a mount point at the leaf, and a read opens the inode whose type was checked. Requires procfs. |
 | Linux without `openat2` | When `openat2` returns `ENOSYS` or `EPERM` (an older kernel or a filtering sandbox), one `O_NOFOLLOW` open per component, each from the previous directory descriptor, with a device check per directory. Leaf metadata comes from `fstatat` without following links, with the same device check. | As above, except that a bind mount of the same device inside the workspace, at any component or the leaf, is not detected. |
 | macOS | The same component walk. Reads check the leaf's type and identity before and after opening it. | No symbolic link is followed at any component and resolution stays on the root's device. |
 | Windows | The agent advertises no Files operations. | Nothing. |
 
-Not guaranteed on any platform: neither Linux nor macOS has a variant of
-`mkdirat`, `unlinkat`, `linkat` or `renameat` that applies resolution flags,
-so each mutation acts on a directory descriptor resolved earlier in the same
-operation. If another process renames that directory out of the root in
-that window, the one in-flight mkdir, delete or publication lands in the
-moved directory. A read that has opened a file keeps reading it if it moves.
-The boundary therefore rests on a stated precondition that the supervisor
-provides: the workspace is its own mount (a bind mount on Linux, a separate
-volume on macOS), so the kernel refuses to rename a directory out of it with
-`EXDEV`, or nothing else in the guest renames directories out of the
-workspace. The supervisor also confines untrusted workloads and excludes
-access to other mounts and device creation.
+Also guaranteed under the precondition, under any concurrent change: every
+mkdir, delete and publication acts on a directory inside the workspace.
+Neither Linux nor macOS has a variant of `mkdirat`, `unlinkat`, `linkat` or
+`renameat` that applies resolution flags, so each mutation acts on a
+directory descriptor resolved earlier in the same operation, and only the
+precondition keeps that directory inside the workspace until the call.
+Without it, a concurrent rename can move the directory out in that window
+and the one in-flight mutation lands there. A read that has opened a file
+keeps reading it wherever it moves. The supervisor also confines untrusted
+workloads and excludes access to other mounts and device creation. Whether
+a leaf has the type it was checked to have is a time-of-call property,
+described next.
 
 ### Type checks on the leaf
 
-Held under any concurrent change: the agent never follows a symbolic link
-and never leaves the root or crosses a mount, as the table above states for
-each platform.
+Held under the precondition, under any concurrent change: the agent never
+follows a symbolic link and never leaves the root or crosses a mount, as
+the tables above state for each platform.
 
 Held only at the time of the call: the check that a leaf is a regular file
 or a directory before a delete, or a regular file or absent before a write
@@ -105,11 +128,16 @@ changes that directory entry concurrently. The supervisor that exposes a
 tree to several writers is responsible for excluding that.
 
 The agent narrows the window as far as the platform allows. Immediately
-before it removes or replaces a name, it re-verifies that the name still
-refers to the checked inode, or is still absent, and otherwise refuses with
-`conflict` and leaves the entry alone. On Linux with `openat2` the checked
-inode is the one the agent holds open with `O_PATH`, so its number cannot be
-reused by another file meanwhile. Without `openat2`, and on macOS, the
+before it removes or replaces a name, it looks the name up again with the
+same lookup as the first check and verifies that it still refers to the
+checked inode, or is still absent. Otherwise it refuses with `conflict`,
+or with `invalid_path` when the name is now a mount point or on another
+device, and leaves the entry alone. On Linux with `openat2` that lookup is
+the `O_PATH` open with the resolution flags above, so a mount installed at
+the leaf after the first check is refused rather than traversed, and the
+comparison is with the inode the agent holds open with `O_PATH`, whose
+number cannot be reused by another file meanwhile. Without `openat2`, and
+on macOS, the lookup is `fstatat` without following links, and the
 comparison uses the device and inode number from the earlier check. A
 window of a few system calls remains between that re-verification and the
 mutation. In it, an entry swapped for another type can be removed (delete)
@@ -171,23 +199,49 @@ Three invariants hold for every command and terminal:
    equal to the unreaped leader's process ID cannot be reused, and the
    leader is collected only after the last signal round. No group ID read
    from elsewhere, such as the terminal's foreground group, is signalled.
+   Session membership on Linux is checked when the member is looked up and
+   can change before the signal is delivered; the pidfd still targets the
+   process that was checked, never a recycled ID.
 2. No cleanup call blocks without bound. Stopping a process signals it and
    returns. The leader is collected with non-blocking waits on later ticks
-   for up to 10 seconds. Dropping the agent signals every process and polls
-   for all of them together for at most 100 ms.
-3. Cleanup that cannot be completed is never dropped silently. A process
-   that leaves the API (closed, expired while detached, or evicted) before
-   its cleanup finishes stays tracked until it does. A signal round that
-   fails does not skip the other steps and is retried on each later tick,
-   up to eight rounds in all. When the rounds run out with a failure, or the
-   leader is still not collected after 10 seconds, the cleanup is handed to
-   the supervisor and recorded: the process reports `failed` with the
-   failure (`deadline_exceeded` for a leader that did not exit),
-   `commands.inspect` and terminal reads return that failure even after the
-   resource has left the API, and `Agent::unresolved_cleanup` lists every
-   record for the embedder. An incarnation with 64 unresolved records, or
-   64 processes still being cleaned up, refuses new commands and terminals
-   with `limit_exceeded`.
+   for up to 10 seconds. `Agent::shutdown`, and dropping the agent, signal
+   every process and poll for all of them together for at most 100 ms.
+3. Cleanup that cannot be completed is never dropped silently. A process is
+   tracked from the moment it is spawned, so a setup step that fails after
+   a successful spawn retires it like any other. A process that leaves the
+   API (closed, expired while detached, evicted, or failed during setup)
+   before its cleanup finishes stays tracked until it does. A signal round
+   that fails does not skip the other steps and is retried on each later
+   tick, up to eight rounds in all. When the rounds run out with a failure,
+   the leader is still not collected after 10 seconds, or a wait on the
+   leader fails unexpectedly, the cleanup is handed to the supervisor and
+   recorded: the process reports `failed` with the failure
+   (`deadline_exceeded` for a leader that did not exit, `io` for a failed
+   wait), `commands.inspect` and terminal reads return that failure even
+   after the resource has left the API, and `Agent::unresolved_cleanup`
+   lists every record for the embedder. An incarnation with 64 unresolved
+   records, or 64 processes still being cleaned up, refuses new commands
+   and terminals with `limit_exceeded`.
+
+The first invariant rests on exclusive reaping: only the agent collects its
+children. A `waitid` with `WNOWAIT` leaves the leader waitable, but an
+ignored `SIGCHLD`, the `SA_NOCLDWAIT` flag, or another reaper in the same
+process (`waitpid(-1)`) releases the leader's ID behind the agent's back.
+The executable resets `SIGCHLD` to its default disposition at startup and
+verifies it (`establish_child_reaping`), and exits otherwise. An embedder of
+the library must guarantee exclusive reaping of the agent's children
+itself; `sigchld_leaves_children_waitable` checks the disposition, not
+other reapers. After any unexpected wait error, such as `ECHILD`, the agent
+no longer holds the ID: it sends no further signal by process or group
+number for that process and records the cleanup as unresolved.
+
+Before discarding an agent, the embedder calls `Agent::shutdown`. It stops
+every command and terminal, collects within the bounded window and returns
+every unresolved record, including those made earlier, while the registry
+still exists. The executable prints those records and exits with failure
+when there are any. `Drop` remains a bounded best effort: it signals and
+polls, but what it hands over is recorded nowhere. For a dropped agent, the
+supervisor's containment teardown is the required backstop.
 
 Cleanup failures do not close the channel. What no stable target reaches
 is the supervisor's: a process that creates a new session or forks outside
@@ -375,15 +429,35 @@ grace. Stream lifetime, credit starvation, and data starvation abort only
 the affected stream and report a typed expiry to the caller. The agent
 must confirm stream readiness or send an abort after an open, and must
 acknowledge a received abort. The node must acknowledge the agent's aborts in
-turn. Invariant: the agent closes the channel with
-`PeerDeadline(AbortAck)` no later than 10 seconds after it sends an abort
-that stays unacknowledged, whatever its loop is doing. The deadline starts
-when the session accepts the abort, and the earliest outstanding one bounds
-the wait for input and caps every frame write, so neither Pings that keep
-the channel alive nor a node that stops reading can stretch it to the
-30-second frame timeout. Synchronous capability calls in the agent are not
-preempted; the close follows as soon as one returns. Missing these required
-responses is a protocol violation. Protocol violations and transport failures close the channel.
+turn. Missing these required responses is a protocol violation. Protocol
+violations and transport failures close the channel.
+
+Invariant: the agent closes the channel with `PeerDeadline(AbortAck)` no
+later than 10 seconds after it sends an abort that stays unacknowledged,
+whatever its request loop is doing, and writes no frame after that
+deadline. The deadline starts when the session accepts the abort. Neither
+Pings that keep the channel alive nor a node that stops reading can stretch
+it to the 30-second frame timeout, and neither can a capability call that
+blocks:
+
+- Every synchronous target call (an operation, a tick, terminal output and
+  detach) runs on a blocking thread. The task that serves the channel only
+  awaits its result.
+- A watchdog, the first and biased branch of that task, sleeps until the
+  earliest outstanding deadline. When it fires, it drops the request loop
+  wherever it waits, including in a target call, whose result is then
+  discarded. A mutation's reply stays in its receipt for a retry.
+- Every frame write checks the earliest deadline before it starts and is
+  cut off at it.
+- The agent releases the transport before disconnect cleanup runs. That
+  cleanup is itself a target call and waits for a call still running.
+  Releasing a broker channel closes its socket. In stdio mode the agent
+  stops writing at once, but standard output closes only when the process
+  exits.
+
+The serving task still runs session bookkeeping and the JSON encoding and
+decoding of one frame of at most 128 KiB itself; neither makes a system
+call or runs target code.
 
 The node initiates Ping every 10 seconds, with one outstanding Ping at a
 time. The agent replies with the matching Pong. After the handshake, either

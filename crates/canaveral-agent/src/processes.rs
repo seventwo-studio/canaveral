@@ -11,18 +11,36 @@
 //!    round. No group ID read from elsewhere, such as a terminal's
 //!    foreground group, is ever signalled. A separate group that no stable
 //!    target reaches, such as a job-control group on macOS or a process that
-//!    left the session, is the supervisor's to clean up.
+//!    left the session, is the supervisor's to clean up. Session membership
+//!    on Linux is checked when the member is looked up and can change before
+//!    the signal is delivered; the pidfd still targets the process that was
+//!    checked, never a recycled ID.
+//!
+//!    This rests on exclusive reaping: only the agent collects its
+//!    children. `waitid` with `WNOWAIT` leaves the leader waitable, but an
+//!    ignored `SIGCHLD`, `SA_NOCLDWAIT` or another thread collecting with
+//!    `waitpid(-1)` releases its ID behind the agent's back. The executable
+//!    calls `establish_child_reaping` at startup; embedders must provide
+//!    the same. Any unexpected wait error, such as `ECHILD`, means the agent
+//!    no longer holds the ID: it signals nothing more for that process and
+//!    records the cleanup as unresolved.
 //! 2. No cleanup call blocks without bound. Signalling never waits, and the
 //!    leader is collected with non-blocking waits on later ticks, up to
 //!    `COLLECT_WINDOW`. `Drop` signals and then polls for at most
 //!    `DROP_COLLECT`.
 //! 3. Cleanup that cannot be completed is never dropped silently. A process
-//!    that leaves the API (closed, expired or evicted) before its cleanup
-//!    finishes stays tracked in `retiring`. When the signal rounds run out
-//!    with a failure, or the leader is still not collected at the end of the
-//!    window, the cleanup is handed to the supervisor and recorded in
-//!    `unresolved`: `commands.inspect` and terminal reads report its
-//!    failure, and `Agent::unresolved_cleanup` lists every record.
+//!    is tracked from the moment it is spawned: a later setup failure
+//!    retires it like any other. A process that leaves the API (closed,
+//!    expired, evicted, or failed during setup) before its cleanup finishes
+//!    stays tracked in `retiring`. When the signal rounds run out with a
+//!    failure, the leader is still not collected at the end of the window,
+//!    or a wait fails unexpectedly, the cleanup is handed to the supervisor
+//!    and recorded in `unresolved`: `commands.inspect` and terminal reads
+//!    report its failure, and `Agent::unresolved_cleanup` lists every
+//!    record. `Agent::shutdown` stops everything, collects within the
+//!    bounded window and returns the records. `Drop` is a bounded best
+//!    effort that records nothing; the supervisor's containment teardown is
+//!    the backstop for a dropped agent.
 
 use crate::{
     files::{io_error, os_error},
@@ -205,6 +223,10 @@ struct Running {
     /// The leader's status was collected. Its IDs may be recycled from then
     /// on, so nothing is signalled.
     reaped: bool,
+    /// A wait failed unexpectedly, for example with `ECHILD` because
+    /// something else collected the leader. The agent no longer holds its
+    /// ID, so nothing is signalled and the cleanup is handed over.
+    lost: bool,
     /// The cleanup could not be completed and is the supervisor's.
     handed_over: bool,
     /// A terminal leader, which leads its own session. Only Linux walks it.
@@ -220,6 +242,12 @@ struct Running {
     /// A leader that never exits as far as collection can tell.
     #[cfg(test)]
     hold: bool,
+    /// Injected error of the next wait on the leader.
+    #[cfg(test)]
+    wait_error: Option<rustix::io::Errno>,
+    /// Signal steps that used a process or group number.
+    #[cfg(test)]
+    numeric_signals: u32,
 }
 
 impl Running {
@@ -305,6 +333,7 @@ impl Running {
             failure: None,
             cleanup: Cleanup::Idle,
             reaped: false,
+            lost: false,
             handed_over: false,
             session: terminal,
             #[cfg(test)]
@@ -313,6 +342,10 @@ impl Running {
             step_errors: 0,
             #[cfg(test)]
             hold: false,
+            #[cfg(test)]
+            wait_error: None,
+            #[cfg(test)]
+            numeric_signals: 0,
         })
     }
 
@@ -355,6 +388,9 @@ impl Running {
         let mut result = Ok(());
         if let Cleanup::Signalling { rounds, until } = self.cleanup {
             result = self.signal_round();
+            if self.lost {
+                return result;
+            }
             let rounds = rounds - 1;
             self.cleanup = match &result {
                 Err(error) => {
@@ -401,18 +437,20 @@ impl Running {
         let Some(pid) = self.leader() else {
             return first.map_or(Ok(()), Err);
         };
-        match child_exited(pid) {
-            // Collected outside this cleanup: its IDs may have been
-            // recycled, so nothing is signalled.
-            Err(rustix::io::Errno::CHILD) => return first.map_or(Ok(()), Err),
-            Err(error) => note(&mut first, Err(os_error(error))),
-            Ok(_) => {}
+        if let Err(error) = self.exited(pid) {
+            // Collected outside this cleanup, or no longer waitable: its IDs
+            // may have been recycled, so nothing is signalled.
+            self.lose(error);
+            note(&mut first, Err(os_error(error)));
+            return first.map_or(Ok(()), Err);
         }
         #[cfg(target_os = "linux")]
         if self.session && !skipped {
+            self.count_signal();
             note(&mut first, kill_terminal_session(pid));
         }
         // The group first, which holds the leader unless it moved itself.
+        self.count_signal();
         match signal_leader_group(pid) {
             // Seatbelt can refuse a group that holds only its exited leader.
             Err(Error::PermissionDenied)
@@ -420,10 +458,37 @@ impl Running {
             result => note(&mut first, result),
         }
         if child_exited(pid) == Ok(false) {
+            self.count_signal();
             note(&mut first, self.child.kill().map_err(io_error));
         }
         first.map_or(Ok(()), Err)
     }
+
+    /// Whether the unreaped leader has exited, leaving it waitable.
+    fn exited(&mut self, pid: Pid) -> rustix::io::Result<bool> {
+        #[cfg(test)]
+        if let Some(error) = self.wait_error.take() {
+            return Err(error);
+        }
+        child_exited(pid)
+    }
+
+    /// A wait failed unexpectedly: the agent no longer holds the leader's
+    /// ID. Signal nothing more and hand the cleanup over.
+    fn lose(&mut self, error: rustix::io::Errno) {
+        self.lost = true;
+        self.record(os_error(error));
+        self.handed_over = true;
+        self.cleanup = Cleanup::Done;
+    }
+
+    #[cfg(test)]
+    fn count_signal(&mut self) {
+        self.numeric_signals += 1;
+    }
+
+    #[cfg(not(test))]
+    fn count_signal(&mut self) {}
 
     #[cfg(test)]
     fn injected_step_error(&mut self) -> bool {
@@ -440,7 +505,7 @@ impl Running {
 
     /// The leader's process ID while it is unreaped, and so stable.
     fn leader(&self) -> Option<Pid> {
-        if self.reaped {
+        if self.reaped || self.lost {
             return None;
         }
         i32::try_from(self.child.id()).ok().and_then(positive_pid)
@@ -452,7 +517,7 @@ impl Running {
         if self.hold {
             return;
         }
-        if self.reaped {
+        if self.reaped || self.lost {
             return;
         }
         match self.child.try_wait() {
@@ -461,14 +526,19 @@ impl Running {
                 self.signal = status.signal();
                 self.reaped = true;
             }
-            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => self.reaped = true,
-            Ok(None) | Err(_) => {}
+            Ok(None) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => self.lose(
+                error
+                    .raw_os_error()
+                    .map_or(rustix::io::Errno::IO, rustix::io::Errno::from_raw_os_error),
+            ),
         }
     }
 
     /// Nothing is left to do or report for this process.
     fn settled(&self) -> bool {
-        self.cleanup == Cleanup::Done && self.reaped
+        self.cleanup == Cleanup::Done && (self.reaped || self.lost)
     }
 
     fn tick(&mut self, now: Instant) -> Result<()> {
@@ -489,10 +559,13 @@ impl Running {
         let Some(pid) = self.leader() else {
             return self.finish(ProcessState::Exited);
         };
-        match child_exited(pid) {
-            Ok(true) | Err(rustix::io::Errno::CHILD) => self.finish(ProcessState::Exited),
+        match self.exited(pid) {
+            Ok(true) => self.finish(ProcessState::Exited),
             Ok(false) => Ok(()),
-            Err(error) => Err(os_error(error)),
+            Err(error) => {
+                self.lose(error);
+                Ok(())
+            }
         }
     }
 
@@ -509,6 +582,9 @@ impl Running {
     /// Give up collecting: the supervisor owns what is left.
     fn hand_over(&mut self) {
         if self.cleanup != Cleanup::Done {
+            if !self.reaped {
+                self.record(Error::DeadlineExceeded);
+            }
             self.handed_over = true;
             self.cleanup = Cleanup::Done;
         }
@@ -735,6 +811,9 @@ pub(crate) struct Processes {
     /// handed-over leaders that may still exit late.
     retiring: Vec<(Resource, Running)>,
     unresolved: BTreeMap<Resource, Error>,
+    /// Runs as the first setup step after a command is spawned.
+    #[cfg(test)]
+    setup: Option<fn(&mut Running) -> Result<()>>,
 }
 
 impl Drop for Processes {
@@ -906,27 +985,65 @@ impl Processes {
         }
         let input = spec.stdin.as_slice().to_vec();
         let process = Running::spawn(spec, dir, limits, None)?;
-        if let Some(pipe) = &process.child.stdin {
+        // Tracked from here on: a setup failure retires the process, so its
+        // cleanup is finished or recorded like any other.
+        let mut job = Job {
+            process,
+            output: Buffer::default(),
+            errors: Buffer::default(),
+            expires: Instant::now()
+                + Duration::from_millis(
+                    u64::from(limits.timeout_ms) + u64::from(Limits::default().reconnect_ms),
+                ),
+            input,
+            input_offset: 0,
+        };
+        if let Err(error) = self.set_up(&mut job.process) {
+            job.process.fail(error);
+            self.retire(Resource::Command(id), job.process);
+            return Err(error);
+        }
+        self.commands.insert(id, job);
+        Ok(CommandId { command: id })
+    }
+
+    /// Make a spawned command's pipes non-blocking.
+    fn set_up(&mut self, process: &mut Running) -> Result<()> {
+        #[cfg(test)]
+        if let Some(setup) = self.setup {
+            setup(process)?;
+        }
+        let child = &process.child;
+        if let Some(pipe) = &child.stdin {
             nonblocking(pipe)?;
         }
-        nonblocking(process.child.stdout.as_ref().ok_or(Error::Io)?)?;
-        nonblocking(process.child.stderr.as_ref().ok_or(Error::Io)?)?;
-        let expires = Instant::now()
-            + Duration::from_millis(
-                u64::from(limits.timeout_ms) + u64::from(Limits::default().reconnect_ms),
-            );
-        self.commands.insert(
-            id,
-            Job {
-                process,
-                output: Buffer::default(),
-                errors: Buffer::default(),
-                expires,
-                input,
-                input_offset: 0,
-            },
-        );
-        Ok(CommandId { command: id })
+        nonblocking(child.stdout.as_ref().ok_or(Error::Io)?)?;
+        nonblocking(child.stderr.as_ref().ok_or(Error::Io)?)
+    }
+
+    /// Stop every command and terminal, collect all of them together for at
+    /// most `DROP_COLLECT`, record what is left as unresolved and return
+    /// every record. Nothing is left to `Drop`.
+    pub fn shutdown(&mut self) -> Vec<UnresolvedCleanup> {
+        let commands = std::mem::take(&mut self.commands)
+            .into_iter()
+            .map(|(id, job)| (Resource::Command(id), job.process));
+        let terminals = std::mem::take(&mut self.terminals)
+            .into_iter()
+            .map(|(id, terminal)| (Resource::Terminal(id), terminal.process));
+        for (resource, process) in commands.chain(terminals).collect::<Vec<_>>() {
+            self.retire(resource, process);
+        }
+        settle(self.retiring.iter_mut().map(|(_, process)| process));
+        for (resource, process) in &self.retiring {
+            if process.handed_over {
+                self.unresolved
+                    .entry(*resource)
+                    .or_insert(process.failure.unwrap_or(Error::Io));
+            }
+        }
+        self.retiring.clear();
+        self.unresolved()
     }
 
     pub fn inspect(&mut self, args: Inspect, limits: &Limits) -> Result<CommandStatus> {
@@ -1140,6 +1257,45 @@ fn session_of(pid: Pid) -> Option<Pid> {
     positive_pid(unsafe { libc::getsid(pid.as_raw_pid()) })
 }
 
+/// Whether this process's `SIGCHLD` disposition leaves exited children
+/// waitable by their parent: not ignored and without `SA_NOCLDWAIT`. With
+/// either, the kernel reaps children itself and their IDs can be reused
+/// while the agent still means to signal them.
+pub fn sigchld_leaves_children_waitable() -> io::Result<bool> {
+    let mut current = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+    // SAFETY: a null new action only reads the current one into `current`,
+    // which is valid for writes.
+    if unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), current.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: sigaction succeeded and filled the zero-initialized struct.
+    let current = unsafe { current.assume_init() };
+    Ok(current.sa_sigaction != libc::SIG_IGN && current.sa_flags & libc::SA_NOCLDWAIT == 0)
+}
+
+/// For agent executables, at startup: reset `SIGCHLD` to its default
+/// disposition, which leaves exited children waitable, and verify it.
+/// Embedders must instead ensure that nothing else in the process collects
+/// the agent's children, since process cleanup relies on that.
+pub fn establish_child_reaping() -> io::Result<()> {
+    // SAFETY: an all-zero sigaction is a valid value: default handler, no
+    // flags, and a mask that sigemptyset then initializes.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = libc::SIG_DFL;
+    // SAFETY: both calls receive valid pointers to initialized values.
+    if unsafe { libc::sigemptyset(&mut action.sa_mask) } != 0
+        || unsafe { libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()) } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if !sigchld_leaves_children_waitable()? {
+        return Err(io::Error::other(
+            "SIGCHLD still reaps children automatically",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1228,23 +1384,248 @@ mod tests {
         assert!(processes.unresolved().is_empty());
     }
 
+    /// A leader the agent collected itself is settled: nothing more is
+    /// signalled and nothing is handed over.
     #[test]
-    fn cleanup_accepts_already_reaped_children() {
-        for cached in [false, true] {
-            let mut running = spawn("/bin/sh", &["-c", "exit 7"]);
-            if cached {
-                assert_eq!(running.child.wait().unwrap().code(), Some(7));
-            } else {
-                process::waitpid(running.leader(), process::WaitOptions::empty())
+    fn cleanup_accepts_a_leader_it_collected() {
+        let mut running = spawn("/bin/sh", &["-c", "exit 7"]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !running.reaped {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+            running.collect();
+        }
+        running.finish(ProcessState::Cancelled).unwrap();
+        assert!(running.settled());
+        assert_eq!(running.code, Some(7));
+        assert_eq!(running.state, ProcessState::Cancelled);
+        assert!(!running.handed_over);
+        assert_eq!(running.numeric_signals, 0);
+        assert!(running.leader().is_none(), "nothing more is signalled");
+    }
+
+    /// Invariant 1 rests on exclusive reaping. A leader collected by
+    /// something else (`ECHILD`), or any other unexpected wait error, means
+    /// the agent no longer holds its ID: no process or group number is
+    /// signalled, and the cleanup is recorded as unresolved.
+    #[test]
+    fn unexpected_wait_error_signals_nothing_and_is_unresolved() {
+        let limits = Limits::default();
+        for external in [true, false] {
+            let mut processes = Processes::default();
+            processes
+                .run(fixture("/bin/sleep", &["30"]), directory(), &limits, 1)
+                .unwrap();
+            let process = &mut processes.commands.get_mut(&1).unwrap().process;
+            let pid = process.leader().unwrap();
+            if external {
+                // Another reaper collects the leader behind the agent's back.
+                process.child.kill().unwrap();
+                process::waitpid(Some(pid), process::WaitOptions::empty())
                     .unwrap()
                     .unwrap();
+            } else {
+                process.wait_error = Some(rustix::io::Errno::INVAL);
             }
-            running.finish(ProcessState::Cancelled).unwrap();
-            assert!(running.settled());
-            assert_eq!(running.code, cached.then_some(7));
-            assert_eq!(running.state, ProcessState::Cancelled);
-            assert!(running.leader().is_none(), "nothing more is signalled");
+            assert!(processes.cancel(CommandId { command: 1 }).is_err());
+            let process = &processes.commands.get(&1).unwrap().process;
+            assert_eq!(process.numeric_signals, 0, "external reaper: {external}");
+            assert!(process.leader().is_none());
+            assert!(process.settled());
+            processes.tick(Instant::now(), &limits).unwrap();
+            assert_eq!(
+                processes.unresolved(),
+                vec![UnresolvedCleanup {
+                    resource: Resource::Command(1),
+                    failure: Error::Io,
+                }]
+            );
+            let status = processes
+                .inspect(
+                    Inspect {
+                        command: 1,
+                        stdout: 0,
+                        stderr: 0,
+                    },
+                    &limits,
+                )
+                .unwrap();
+            assert_eq!(
+                (status.state, status.failure),
+                (ProcessState::Failed, Some(Error::Io))
+            );
+            if !external {
+                // The agent signalled nothing; end the fixture here.
+                let process = &mut processes.commands.get_mut(&1).unwrap().process;
+                process.child.kill().unwrap();
+                process::waitpid(Some(pid), process::WaitOptions::empty()).unwrap();
+            }
         }
+    }
+
+    /// Invariant 3: a setup failure after a successful spawn retires the
+    /// process instead of dropping it. Its cleanup runs on later ticks, and
+    /// a cleanup that cannot finish is recorded.
+    #[test]
+    fn post_spawn_setup_failure_is_tracked_and_reported() {
+        let limits = Limits::default();
+        for cleanup_fails in [false, true] {
+            let mut processes = Processes::default();
+            processes.setup = Some(if cleanup_fails {
+                |process: &mut Running| {
+                    process.step_errors = u8::MAX;
+                    Err(Error::Io)
+                }
+            } else {
+                |_: &mut Running| Err(Error::Io)
+            });
+            assert_eq!(
+                processes.run(
+                    fixture("/bin/sh", &["-c", "/bin/sleep 30 & /bin/sleep 30; wait"]),
+                    directory(),
+                    &limits,
+                    1
+                ),
+                Err(Error::Io)
+            );
+            assert!(processes.commands.is_empty());
+            assert_eq!(
+                processes.retiring.len(),
+                1,
+                "the spawned process is tracked"
+            );
+            let group = processes.retiring[0].1.leader().unwrap();
+            tick_until(&mut processes, |processes| processes.retiring.is_empty());
+            assert!(group_gone(group), "the command's group survived");
+            let expected = cleanup_fails.then_some(UnresolvedCleanup {
+                resource: Resource::Command(1),
+                failure: Error::Io,
+            });
+            assert_eq!(processes.unresolved(), Vec::from_iter(expected));
+        }
+    }
+
+    /// `shutdown` stops every process, collects within the bounded window
+    /// and returns what is left, including a leader that does not exit and
+    /// records made earlier, before the registry is destroyed.
+    #[test]
+    fn shutdown_returns_unresolved_cleanup() {
+        let limits = Limits::default();
+        let mut processes = Processes::default();
+        for id in 1..=2 {
+            processes
+                .run(fixture("/bin/sleep", &["30"]), directory(), &limits, id)
+                .unwrap();
+        }
+        processes.commands.get_mut(&2).unwrap().process.hold = true;
+        let open = TerminalOpen {
+            process: fixture("/bin/sleep", &["30"]),
+            rows: 24,
+            cols: 80,
+        };
+        processes
+            .open_terminal(open, directory(), &limits, 3)
+            .unwrap();
+        let pids: Vec<_> = processes
+            .commands
+            .values()
+            .map(|job| job.process.leader().unwrap())
+            .chain([processes.terminals[&3].process.leader().unwrap()])
+            .collect();
+        processes.unresolved.insert(Resource::Command(9), Error::Io);
+        let started = std::time::Instant::now();
+        let unresolved = processes.shutdown();
+        assert!(started.elapsed() < DROP_COLLECT * 10, "shutdown is bounded");
+        for record in [
+            UnresolvedCleanup {
+                resource: Resource::Command(2),
+                failure: Error::DeadlineExceeded,
+            },
+            UnresolvedCleanup {
+                resource: Resource::Command(9),
+                failure: Error::Io,
+            },
+        ] {
+            assert!(unresolved.contains(&record), "{record:?} in {unresolved:?}");
+        }
+        // A loaded host can also miss the window for the others; they are
+        // then reported the same way, never dropped.
+        assert!(unresolved.iter().all(|record| matches!(
+            record,
+            UnresolvedCleanup {
+                resource: Resource::Command(1 | 2) | Resource::Terminal(3),
+                failure: Error::DeadlineExceeded,
+            } | UnresolvedCleanup {
+                resource: Resource::Command(9),
+                failure: Error::Io,
+            }
+        )));
+        assert_eq!(processes.unresolved(), unresolved);
+        assert!(processes.commands.is_empty() && processes.terminals.is_empty());
+        assert!(processes.retiring.is_empty());
+        drop(processes);
+        // Every leader was signalled; reap those the window missed.
+        for pid in pids {
+            let _ = process::waitpid(Some(pid), process::WaitOptions::empty());
+        }
+    }
+
+    /// The executable's `SIGCHLD` disposition leaves children waitable.
+    /// Changing it here would let the kernel reap other tests' children, so
+    /// the check runs in a forked child that calls only async-signal-safe
+    /// functions and reports through its exit status.
+    #[test]
+    fn sigchld_disposition_is_checked_and_established() {
+        // SAFETY: the child below calls only sigaction, fork, waitpid and
+        // _exit, and allocates nothing on these paths.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            let mut failures = 0;
+            // SAFETY: zeroed sigaction values are valid; pointers are valid.
+            unsafe {
+                let mut ignore: libc::sigaction = std::mem::zeroed();
+                ignore.sa_sigaction = libc::SIG_IGN;
+                libc::sigaction(libc::SIGCHLD, &ignore, std::ptr::null_mut());
+                if !matches!(sigchld_leaves_children_waitable(), Ok(false)) {
+                    failures |= 1;
+                }
+                // With SIGCHLD ignored, the kernel reaps an exited child.
+                let grandchild = libc::fork();
+                if grandchild == 0 {
+                    libc::_exit(0);
+                }
+                let mut status = 0;
+                if libc::waitpid(grandchild, &mut status, 0) != -1 {
+                    failures |= 2;
+                }
+                let mut no_wait: libc::sigaction = std::mem::zeroed();
+                no_wait.sa_sigaction = libc::SIG_DFL;
+                no_wait.sa_flags = libc::SA_NOCLDWAIT;
+                libc::sigaction(libc::SIGCHLD, &no_wait, std::ptr::null_mut());
+                if !matches!(sigchld_leaves_children_waitable(), Ok(false)) {
+                    failures |= 4;
+                }
+                if establish_child_reaping().is_err()
+                    || !matches!(sigchld_leaves_children_waitable(), Ok(true))
+                {
+                    failures |= 8;
+                }
+                let grandchild = libc::fork();
+                if grandchild == 0 {
+                    libc::_exit(0);
+                }
+                if libc::waitpid(grandchild, &mut status, 0) != grandchild {
+                    failures |= 16;
+                }
+                libc::_exit(failures);
+            }
+        }
+        let mut status = 0;
+        // SAFETY: waits for the child forked above.
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 0, "failed checks");
     }
 
     #[test]
