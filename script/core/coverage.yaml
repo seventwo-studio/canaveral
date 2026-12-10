@@ -663,6 +663,11 @@ coverage:
           - coverage-checker::job missing from ci-required fails
           - coverage-checker::job skipped on pull requests fails
           - coverage-checker::test command removed from the workflow fails
+          - coverage-checker::lease inventory rejects a missing suite or duplicate check
+          - coverage-checker::lease inventory rejects a missing configuration before starting TLC
+          - coverage-checker::removing a mapped lease mutation fails coverage
+          - coverage-checker::a hosted lease check without a capability mapping fails coverage
+          - coverage-checker::an uncovered capability requires a reason and cannot also be covered
           - coverage-checker::undeclared skipped test fails
           - coverage-checker::expired quarantine fails
   - capabilities:
@@ -863,6 +868,200 @@ coverage:
           - canaveral_vm::qemu::args::tests::kernel_kvm_arguments
           - canaveral_vm::qemu::args::tests::firmware_tcg_arguments
           - canaveral_vm::qemu::args::tests::rejects_options_and_artifact_collisions
+  - capabilities:
+      - apple-message:Request.Hello
+      - apple-message:Request.Attach
+      - apple-message:Request.Configure
+      - apple-message:Request.Arm
+      - apple-message:Request.Start
+      - apple-message:Request.Pause
+      - apple-message:Request.Resume
+      - apple-message:Request.Stop
+      - apple-message:Request.Observe
+      - apple-message:Request.Unknown
+      - apple-message:Reply.Hello
+      - apple-message:Reply.Ack
+      - apple-message:Reply.Attached
+      - apple-message:Reply.Observed
+      - apple-message:Reply.Stopped
+      - apple-message:Reply.Error
+      - apple-message:Reply.Unknown
+    checks:
+      - job: core/vm-driver
+        tests: [contract::apple_protocol_v1_frames]
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testSharedWireFixtures
+          - CanaveralVMHelperTests::ProtocolTests.testFutureRequestAndSpecAreUnknownWithoutClosingTheChannel
+  - capabilities:
+      - apple-state:configured
+      - apple-state:running
+      - apple-state:paused
+      - apple-state:stopping
+      - apple-state:stopped
+      - apple-state:unknown
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::SupervisorTests.testStartsOnlyAfterArmingAndRejectsLowerEpoch
+          - CanaveralVMHelperTests::SupervisorTests.testForceStopReportsOnlyProvedStop
+          - CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions
+          - CanaveralVMHelperTests::SupervisorTests.testUnknownGuestStateDoesNotProveStop
+  - capabilities:
+      - apple-refusal:staleEpoch
+      - apple-refusal:expired
+      - apple-refusal:unarmed
+      - apple-refusal:transition
+      - apple-refusal:unproven
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::SupervisorTests.testStartsOnlyAfterArmingAndRejectsLowerEpoch
+          - CanaveralVMHelperTests::SupervisorTests.testWakeStaysPausedAndExpiredWakeStops
+          - CanaveralVMHelperTests::SupervisorTests.testUnarmedSleepDoesNotPauseOrFence
+          - CanaveralVMHelperTests::SupervisorTests.testRefusesConcurrentTransitionAndUnprovedPause
+  - capabilities:
+      - feature:vm-apple-driver-lifecycle
+      - feature:vm-apple-driver-refusals
+      - feature:vm-apple-helper-exit-uncertainty
+    checks:
+      - job: core/vm-driver
+        tests:
+          - apple_driver::apple_driver_conforms
+          - apple_driver::prepare_refuses_unsupported_boot_specs_and_conflicting_owners
+          - apple_driver::faults_cannot_confirm_a_running_or_stale_guest_stopped
+          - apple_driver::helper_exit_cannot_authorize_stop_acknowledgement_or_destroy
+  - capabilities:
+      - feature:vm-apple-launch-failure-proof
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::launch_refused_before_any_helper_permits_retry_and_destroy]
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_launch_failure_permits_retry_and_destroy
+          - apple_native::native_reaped_unrequested_helper_never_ran
+          - CanaveralVMHelperTests::ProtocolTests.testGuestIsCreatedOnlyByConfigure
+  - capabilities:
+      - feature:vm-apple-instance-locks
+    checks:
+      - job: core/vm-driver
+        tests:
+          - apple_driver::configuring_one_instance_does_not_block_observe_or_stop_of_another
+          - apple_driver::destroy_reclaims_lock_and_old_handle_cannot_touch_recreated_instance
+          - apple_driver::held_instance_lock_reports_uncertainty
+          - canaveral_vm::apple::tests::unknown_handles_do_not_allocate_locks_or_session_entries
+  - capabilities:
+      - feature:vm-apple-recovered-helper-identity
+      - feature:vm-apple-native-descriptor-cleanup
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_recovery_and_descriptor_cleanup
+  - capabilities:
+      - feature:vm-apple-independent-deadline
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions
+          - CanaveralVMHelperTests::SupervisorTests.testIndependentDeadlineAndStopProof
+          - CanaveralVMHelperTests::WatchdogProcessTests.testRealHardExitWithBlockedActor
+  - capabilities:
+      - feature:vm-apple-parent-loss
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::parent_loss_recovery_follows_the_helpers_proof]
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions
+          - CanaveralVMHelperTests::WatchdogProcessTests.testRealParentExitReachesObserverWithBlockedActor
+  - capabilities:
+      - feature:vm-apple-sleep-wake
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::SupervisorTests.testSleepAcknowledgementWaitsForPause
+          - CanaveralVMHelperTests::SupervisorTests.testUnacknowledgedWakeFencesRunningGuest
+          - CanaveralVMHelperTests::SupervisorTests.testWakeDuringPausePreventsResumeAndStopsAfterPauseCompletes
+          - CanaveralVMHelperTests::SupervisorTests.testWakeStaysPausedAndExpiredWakeStops
+  - capabilities:
+      - feature:vm-apple-attach-tickets-fifos
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testAcceptedAttachRevokesThePreviousFIFOSessionInTheRequestLoop
+          - CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions
+          - CanaveralVMHelperTests::ProtocolTests.testGarbledFIFOFrameCanBeFollowedByANewFrameAndReplacedFIFOIsRejected
+  - capabilities:
+      - feature:vm-apple-fifo-owner-only-permissions
+    checks:
+      - job: core/apple-helper
+        tests:
+          - canaveral_vm::apple::native::tests::fifo_permissions_are_owner_only_at_creation_and_before_use
+          - apple_native::native_reaped_unrequested_helper_never_ran
+          - CanaveralVMHelperTests::ProtocolTests.testFIFOWireRefusesWiderPermissions
+  - capabilities:
+      - feature:vm-apple-attach-revokes-previous-channel
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_accepted_attach_revokes_the_previous_channel
+          - CanaveralVMHelperTests::ProtocolTests.testAcceptedAttachRevokesThePreviousFIFOSessionInTheRequestLoop
+  - capabilities:
+      - feature:vm-apple-revoked-controller-never-signals-helper
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::a_channel_without_control_never_signals_the_helper]
+      - job: core/apple-helper
+        tests: [apple_native::native_revoked_channel_never_signals_the_helper]
+  - capabilities:
+      - feature:vm-apple-fifo-loop-exit-detaches
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testFIFOInvalidatedBetweenRequestsDetachesTheController
+          - CanaveralVMHelperTests::ProtocolTests.testFIFOInvalidatedInsideARequestDetachesTheController
+          - CanaveralVMHelperTests::ProtocolTests.testPoisonedOrStalledFIFOFrameDetachesAndAReattachKeepsControl
+          - CanaveralVMHelperTests::ProtocolTests.testFIFOReplyWriteFailureDetachesTheController
+  - capabilities:
+      - feature:vm-apple-fifo-frame-limit
+    checks:
+      - job: core/vm-driver
+        tests: [contract::apple_fifo_frames_fit_pipe_buf_and_larger_frames_are_refused]
+      - job: core/apple-helper
+        tests: [CanaveralVMHelperTests::ProtocolTests.testFIFOFramesAreLimitedToPipeBuf]
+  - capabilities:
+      - feature:vm-apple-same-parent-reattach
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_recovery_and_descriptor_cleanup
+          - apple_native::native_broken_stdio_recovers_over_fifos
+          - CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions
+  - capabilities:
+      - feature:vm-apple-control-confirmation-and-lease-independence
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_control_state_transitions
+          - CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions
+          - CanaveralVMHelperTests::ProtocolTests.testLongGuestOperationDoesNotExpireTheControlChannel
+  - capabilities:
+      - feature:vm-apple-start-confirms-running
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::start_requires_a_running_guest_after_ack]
+      - job: core/apple-helper
+        tests: [CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions]
+  - capabilities:
+      - feature:vm-apple-overlay-identity
+    checks:
+      - job: core/apple-helper
+        tests: [CanaveralVMHelperTests::ProtocolTests.testExistingOverlayRejectsReplacement]
+  - capabilities:
+      - feature:vm-apple-agent-relay
+    checks:
+      - job: core/apple-helper
+        tests: [CanaveralVMHelperTests::SupervisorTests.testRelaySwitchesAnInheritedNonblockingSocket]
   - capabilities:
       - trait:Adapter.capabilities
       - mesh-operation:Mesh.capabilities
@@ -1444,6 +1643,568 @@ coverage:
         tests:
           - canaverald-bin::private_file::tests::node_state_directory_rejects_unsafe_ancestors_and_leaf
 
+
+  # Bounded model evidence. The lease acceptance table records the remaining gates.
+  - capabilities:
+      - feature:lease-model-proof-ordinary-renewal
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/OrdinaryRenewal/none/pass
+  - capabilities:
+      - feature:lease-model-mutation-ordinary-renewal-deadline
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/OrdinaryRenewal/receipt-clock/Deadline
+  - capabilities:
+      - feature:lease-model-mutation-ordinary-renewal-signing
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/OrdinaryRenewal/ignore-effective/Certified
+          - lease-model::mutations/OrdinaryRenewal/sign-inherited/Certified
+  - capabilities:
+      - feature:lease-model-witness-ordinary-renewal-delivery
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/OrdinaryRenewal/none/NoDelayed/NoDelayed
+          - lease-model::witnesses/OrdinaryRenewal/none/NoReorder/NoReorder
+  - capabilities:
+      - feature:lease-model-witness-ordinary-renewal-turnover
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/OrdinaryRenewal/none/NoInherited/NoInherited
+          - lease-model::witnesses/OrdinaryRenewal/none/NoTermRetry/NoTermRetry
+          - lease-model::witnesses/OrdinaryRenewal/none/NoCommittedBeforeReplyCrash/NoCommittedBeforeReplyCrash
+  - capabilities:
+      - feature:lease-model-witness-ordinary-renewal-roster-refusal
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/OrdinaryRenewal/none/NoJointInFlight/NoJointInFlight
+          - lease-model::witnesses/OrdinaryRenewal/none/NoLearnerAfterRestart/NoLearnerAfterRestart
+          - lease-model::witnesses/OrdinaryRenewal/none/NoOverwrittenAfterRestart/NoOverwrittenAfterRestart
+  - capabilities:
+      - feature:lease-model-proof-reservation-kernel
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/KernelBase/none/pass
+          - lease-model::full/KernelInduction/none/pass
+          - lease-model::full/KernelRun/none/pass
+          - lease-model::full/KernelPairBase/none/pass
+          - lease-model::full/KernelPairInduction/none/pass
+  - capabilities:
+      - feature:lease-model-proof-slot-refinement
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/StoreRefinement/none/pass
+          - lease-model::full/DecisionRefinement/none/pass
+  - capabilities:
+      - feature:lease-model-proof-adapter-admission
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/AdapterAdmission/none/pass
+  - capabilities:
+      - feature:lease-model-proof-epoch-and-revocation-replay
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/EpochAdmission/none/pass
+  - capabilities:
+      - feature:lease-model-proof-joint-clock-bounds
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/JointTiming/none/pass
+  - capabilities:
+      - feature:lease-model-proof-durable-target-pins
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/PinBase/none/pass
+          - lease-model::full/PinInduction/none/pass
+          - lease-model::full/RebootedMinority/none/pass
+  - capabilities:
+      - feature:lease-model-proof-timed-surrender-and-recovery
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/RecoveryProofBase/none/pass
+          - lease-model::full/RecoveryProofInduction/none/pass
+          - lease-model::full/RecoveryProofRun/none/pass
+          - lease-model::full/RecoveryPairBase/none/pass
+          - lease-model::full/RecoveryPairInduction/none/pass
+          - lease-model::full/RecoveryCrash/none/pass
+          - lease-model::full/DelayedSurrender/none/pass
+  - capabilities:
+      - feature:lease-model-proof-recovery-cut
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/RecoveryJointBase/none/pass
+          - lease-model::full/RecoveryJointInduction/none/pass
+          - lease-model::full/RecoveryJointRun/none/pass
+          - lease-model::full/RecoveryWeakCut/none/pass
+          - lease-model::full/RecoverySingleFence/none/pass
+  - capabilities:
+      - feature:lease-model-proof-promise-hold-timing
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/PromiseTimingBase/none/pass
+          - lease-model::full/PromiseTimingInduction/none/pass
+          - lease-model::full/PromiseTimingRun/none/pass
+  - capabilities:
+      - feature:lease-model-proof-loss-timing-and-stop-tail
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/TimingWide4/none/pass/TimingPermit
+          - lease-model::full/TimingWide4Base/none/pass
+          - lease-model::full/TimingWide4Induction/none/pass
+          - lease-model::full/TimingReal4/none/pass/TimingPermit
+          - lease-model::full/TimingReal4Base/none/pass
+          - lease-model::full/TimingReal4Induction/none/pass
+          - lease-model::full/BoundWide/none/pass
+          - lease-model::full/BoundRealistic/none/pass
+  - capabilities:
+      - feature:lease-model-proof-bounded-wire-projection
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/RaftProjection/none/pass
+          - lease-model::full/RaftSmallFree/none/pass
+          - lease-model::full/RaftProjectionFree/none/pass
+          - lease-model::full/RaftProjectionPair/none/pass
+          - lease-model::full/RaftProjectionPairSix/none/pass
+  - capabilities:
+      - feature:lease-model-proof-ordinary-grant-cutoff-and-replay
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/GrantRace/none/pass
+          - lease-model::full/InheritedGrant/none/pass
+          - lease-model::full/DelayedGrant/none/pass
+  - capabilities:
+      - feature:lease-model-proof-signing-freshness
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/StaleGrant/none/pass/NoIsolatedGrant
+  - capabilities:
+      - feature:lease-model-proof-isolated-grant-delivery
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/SameTickGrant/none/pass
+  - capabilities:
+      - feature:lease-model-proof-loss-storage-and-inheritance
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/LeaderStorage/none/pass
+          - lease-model::full/FollowerStorage/none/pass
+          - lease-model::full/MinorityCommit/none/pass
+  - capabilities:
+      - feature:lease-model-proof-term-fencing
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/DeposedHeartbeat/none/pass
+  - capabilities:
+      - feature:lease-model-proof-abort-and-retry
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/OverwrittenMinority/none/pass
+          - lease-model::full/RetryLaterIndex/none/pass
+  - capabilities:
+      - feature:lease-model-proof-joint-wire-and-seal-refusal
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/JointAbort/none/pass
+          - lease-model::full/JointBlocking/none/pass
+          - lease-model::full/JointBlockingProjection/none/pass
+          - lease-model::full/UnsealedFinal/none/pass
+          - lease-model::full/JointLeaderLoss/none/pass
+  - capabilities:
+      - feature:lease-model-proof-blocking-set-threshold
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/ThreeBlocking/none/pass
+  - capabilities:
+      - feature:lease-model-proof-fresh-contact-and-drain
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/MajoritySilence/none/pass/NoMajorityPromise
+          - lease-model::full/MajorityDrain/none/pass/NoRefreshedStall
+  - capabilities:
+      - feature:lease-model-proof-bounded-return
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/ReturnVoter/none/pass
+  - capabilities:
+      - feature:lease-model-proof-two-voter-split
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/TwoSplit/none/pass
+  - capabilities:
+      - feature:lease-model-proof-recovery-fence-and-roster-refusal
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/JointRecovery/none/pass
+  - capabilities:
+      - feature:lease-model-mutation-slot-refinement
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/DecisionRefinement/wrong-key-apply/Persistence
+  - capabilities:
+      - feature:lease-model-mutation-adapter-admission
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/AdapterAdmission/serialize-probe/IndependentProgress
+          - lease-model::mutations/AdapterAdmission/write-held/Exclusion
+          - lease-model::mutations/AdapterAdmission/vote/FenceReplies
+          - lease-model::mutations/AdapterAdmission/covered-snapshot/FenceReplies
+  - capabilities:
+      - feature:lease-model-mutation-epoch-and-revocation-replay
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/EpochAdmission/ignore-epoch/Guarantee
+          - lease-model::mutations/EpochAdmission/ignore-incarnation/Guarantee
+          - lease-model::mutations/EpochAdmission/ignore-generation/Guarantee
+          - lease-model::mutations/EpochAdmission/skip-revocations/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-joint-clock-bounds
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/JointTiming/unscaled/Guarantee
+          - lease-model::mutations/JointTiming/only-old/Guarantee
+          - lease-model::mutations/JointTiming/one-short/pass
+  - capabilities:
+      - feature:lease-model-mutation-reservation-kernel
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/KernelInduction/reserve-over-pin/Inv
+          - lease-model::mutations/KernelSafety/reserve-over-pin/Guarantee
+          - lease-model::mutations/KernelInduction/timed-pin/Inv
+          - lease-model::mutations/KernelSafety/timed-pin/Guarantee
+          - lease-model::mutations/KernelInduction/store-over-reserve/Inv
+          - lease-model::mutations/KernelSafety/store-over-reserve/Guarantee
+          - lease-model::mutations/KernelInduction/insufficient-blockers/Inv
+          - lease-model::mutations/KernelSafety/insufficient-blockers/Guarantee
+          - lease-model::mutations/KernelInduction/early-append/Inv
+          - lease-model::mutations/KernelSafety/early-append/Guarantee
+          - lease-model::mutations/KernelInduction/expire-support/Inv
+          - lease-model::mutations/KernelSafety/expire-support/Guarantee
+          - lease-model::mutations/KernelInduction/carry-starts/Inv
+          - lease-model::mutations/KernelSafety/carry-starts/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-scoped-membership
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/KernelInduction/unsealed/Inv
+          - lease-model::mutations/KernelSafety/unsealed/Guarantee
+          - lease-model::mutations/KernelInduction/no-seal/Inv
+          - lease-model::mutations/KernelSafety/no-seal/Guarantee
+          - lease-model::mutations/KernelInduction/old-only/Inv
+          - lease-model::mutations/KernelSafety/old-only/Guarantee
+          - lease-model::mutations/KernelInduction/untagged/Inv
+          - lease-model::mutations/KernelSafety/untagged/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-durable-target-pins
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/PinInduction/volatile-pin/Retention
+          - lease-model::mutations/PinInduction/forget-on-overwrite/Retention
+          - lease-model::mutations/PinInduction/reserve-over-pin/Inv
+          - lease-model::mutations/PinInduction/store-over-reserve/Inv
+          - lease-model::mutations/RebootedMinority/volatile-pin/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-recovery-cut
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/RecoveryWeakCut/ignore-cut/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-timed-surrender-and-recovery
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/RecoveryProofSafety/repeat-surrender/Guarantee
+          - lease-model::mutations/RecoveryProofSafety/forget-surrender/Guarantee
+          - lease-model::mutations/RecoveryProofSafety/missing-reply/Guarantee
+          - lease-model::mutations/RecoveryProofSafety/skip-recovery-wait/Guarantee
+          - lease-model::mutations/RecoveryCrashSafety/missing-reply/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-single-recovery
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/RecoverySingle/missing-reply/SingleRecovery
+          - lease-model::mutations/RecoverySingle/repeat-surrender/SingleRecovery
+          - lease-model::mutations/RecoverySingle/forget-surrender/SingleRecovery
+          - lease-model::mutations/RecoveryCrash/missing-reply/SingleRecovery
+  - capabilities:
+      - feature:lease-model-mutation-recovery-fence-and-roster-refusal
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/RecoveryProofSafety/joint-recovery/Guarantee
+          - lease-model::mutations/RecoveryProofSafety/false-list/Guarantee
+          - lease-model::mutations/FalseList/false-list/Guarantee
+          - lease-model::mutations/ExceptionTwo/false-list/NoDuplicatePhysical
+          - lease-model::mutations/JointRecovery/joint-recovery/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-promise-hold-timing
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/PromiseTimingSafety/unscaled-promise/Guarantee
+          - lease-model::mutations/PromiseTimingSafety/one-short/pass
+  - capabilities:
+      - feature:lease-model-mutation-loss-timing-and-stop-tail
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/TimingWide4/short-wait/Guarantee
+          - lease-model::mutations/TimingWide4/no-latency/Guarantee
+          - lease-model::mutations/TimingReal4/short-wait/Guarantee
+          - lease-model::mutations/TimingReal4/no-latency/Guarantee
+          - lease-model::mutations/TimingWide4/no-step/Guarantee
+          - lease-model::mutations/TimingWide4/resume-expired/Guarantee
+          - lease-model::mutations/TimingWide4Induction/short-wait/Inv
+          - lease-model::mutations/TimingWide4Induction/no-latency/Inv
+          - lease-model::mutations/TimingWide4Induction/no-step/Inv
+          - lease-model::mutations/TimingWide4Induction/resume-expired/Inv
+          - lease-model::mutations/BoundWide/one-unit-short/SafeRelease
+          - lease-model::mutations/BoundRealistic/one-unit-short/SafeRelease
+  - capabilities:
+      - feature:lease-model-mutation-watchdog-and-wake
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/TimingWide4/late-watch/Guarantee
+          - lease-model::mutations/TimingWide4/unsafe-wake/Guarantee
+          - lease-model::mutations/TimingReal4/late-watch/Guarantee
+          - lease-model::mutations/TimingReal4/unsafe-wake/Guarantee
+          - lease-model::mutations/TimingWide4/sleep-stalls-watch/Guarantee
+          - lease-model::mutations/TimingWide4Induction/late-watch/Inv
+          - lease-model::mutations/TimingWide4Induction/unsafe-wake/Inv
+          - lease-model::mutations/TimingWide4Induction/sleep-stalls-watch/Inv
+  - capabilities:
+      - feature:lease-model-mutation-joint-wire-and-seal-refusal
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/JointBlocking/joint-old-only/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-target-pin-isolation
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/TargetPin/global-pin/pass/NoUnrelatedCarry
+  - capabilities:
+      - feature:lease-model-mutation-blocking-set-threshold
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/ThreeBlocking/single-promise/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-fresh-contact-and-drain
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/MajoritySilence/promise-with-majority/NoMajorityPromise/NoMajorityPromise
+          - lease-model::mutations/MajorityDrain/promise-with-majority/NoRefreshedStall/NoRefreshedStall
+  - capabilities:
+      - feature:lease-model-mutation-signing-freshness
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/StaleGrant/stale-sign/NoIsolatedGrant/NoIsolatedGrant
+  - capabilities:
+      - feature:lease-model-mutation-stale-sign-delivery
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/StaleGrant/stale-sign/pass
+  - capabilities:
+      - feature:lease-model-mutation-own-term-signing
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/InheritedGrant/sign-inherited/OwnTermGrant
+  - capabilities:
+      - feature:lease-model-mutation-loss-storage-and-inheritance
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/InheritedMinority/timed-pin/Guarantee
+          - lease-model::mutations/EarlyMajority/legacy-gates/Guarantee
+          - lease-model::mutations/LeaderStorage/leader-over-promise/Guarantee
+          - lease-model::mutations/FollowerStorage/follower-over-promise/Guarantee
+          - lease-model::mutations/MinorityCommit/commit-minority/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-ordinary-grant-cutoff-and-replay
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/GrantRaceSafety/ignore-grant-cutoff/Guarantee
+          - lease-model::mutations/DelayedGrant/receipt-clock/Guarantee
+  - capabilities:
+      - feature:lease-model-mutation-term-fencing
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/DeposedHeartbeat/stale-append/Guarantee
+  - capabilities:
+      - feature:lease-model-witness-reservation-kernel
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/KernelRun/none/NoPendingMembership/NoPendingMembership
+  - capabilities:
+      - feature:lease-model-witness-adapter-admission
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/AdapterAdmission/none/NoOtherProgress/NoOtherProgress
+  - capabilities:
+      - feature:lease-model-witness-epoch-and-revocation-replay
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/EpochAdmission/none/NoPromoted/NoPromoted
+  - capabilities:
+      - feature:lease-model-witness-recovery-cut
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/RecoveryJointRun/none/NoJointStart/NoJointStart
+  - capabilities:
+      - feature:lease-model-witness-promise-hold-timing
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/PromiseTimingRun/none/NoRelease/NoRelease
+  - capabilities:
+      - feature:lease-model-witness-loss-storage-and-inheritance
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/InheritedMinority/none/NoInherited/NoInherited
+  - capabilities:
+      - feature:lease-model-witness-ordinary-grant-cutoff-and-replay
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/InheritedGrant/none/NoReplaced/NoReplaced
+  - capabilities:
+      - feature:lease-model-witness-fresh-signed-renewal
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/GrantRace/none/NoRenewal/NoRenewal
+  - capabilities:
+      - feature:lease-model-witness-same-reading-signature
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/SameTickGrant/none/NoIsolatedGrant/NoIsolatedGrant
+          - lease-model::witnesses/SameTickGrant/none/NoRenewal/NoRenewal
+          - lease-model::witnesses/SameTickGrant/none/NoReplaced/NoReplaced
+  - capabilities:
+      - feature:lease-model-witness-term-fencing
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/DeposedHeartbeat/none/NoDeposedAttempt/NoDeposedAttempt
+          - lease-model::witnesses/HigherTermOnly/none/NoTermRiseWithoutVote/NoTermRiseWithoutVote
+  - capabilities:
+      - feature:lease-model-witness-bounded-wire-projection
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/RaftProjectionPair/none/NoSecondLeader/NoSecondLeader
+          - lease-model::witnesses/RaftProjectionPairSix/none/NoFollowerLossStore/NoFollowerLossStore
+  - capabilities:
+      - feature:lease-model-witness-joint-wire-and-seal-refusal
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/JointAbort/none/NoJointAbort/NoJointAbort
+          - lease-model::witnesses/UnsealedFinal/none/NoUnsealedFinalAttempt/NoUnsealedFinalAttempt
+          - lease-model::witnesses/JointLeaderLoss/none/NoReplaced/NoReplaced
+  - capabilities:
+      - feature:lease-model-witness-abort-and-retry
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/RetryLaterIndex/none/NoRetryAfterAbort/NoRetryAfterAbort
+  - capabilities:
+      - feature:lease-model-witness-target-pin-isolation
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/TargetPin/none/NoUnrelatedCarry/NoUnrelatedCarry
+          - lease-model::witnesses/TargetPin/none/NoTargetStopped/NoTargetStopped
+  - capabilities:
+      - feature:lease-model-witness-fresh-contact-and-drain
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/MajorityDrain/none/NoReplaced/NoReplaced
+  - capabilities:
+      - feature:lease-model-witness-bounded-return
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/ReturnVoter/none/NoReturnedVoter/NoReturnedVoter
+  - capabilities:
+      - feature:lease-model-witness-recovery-snapshot-position
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/RecoveryCrash/none/NoRecoveredSnapshot/NoRecoveredSnapshot
+  - capabilities:
+      - feature:lease-model-witness-timed-surrender-and-recovery
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/DelayedSurrender/none/NoRecoveredSnapshot/NoRecoveredSnapshot
+  - capabilities:
+      - feature:lease-model-witness-two-voter-split
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/TwoSplit/none/NoContinuedSplit/NoContinuedSplit
+  - capabilities:
+      - feature:lease-model-witness-watchdog-and-wake
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/TimingWide4/none/NoAwakeReplacement/NoAwakeReplacement
+
   - capabilities:
       - mesh-linux-operation:LinuxAdapter.open
       - mesh-linux-operation:LinuxAdapter.configure
@@ -1922,3 +2683,20 @@ unhosted:
     reason: The installer that loads the block anchor at boot is specified, not built; the hosted fixture provisions pf itself
   - capability: macos-mesh-packet-filter-real-interfaces-and-third-party-filters
     reason: Real Wi-Fi or Ethernet egress, third-party VPNs, network extensions and MDM pf configuration need an approved real Mac
+  - capability: vm-apple-native-boot-and-guest-relay
+    reason: Requires an authorized physical Mac, an entitled helper, and pinned Linux boot inputs
+  - capability: vm-apple-native-fencing-sleep-and-failover
+    reason: Requires physical host sleep, Virtualization XPC lifetime measurements, and guest and disk progress evidence from the Apple trial
+
+uncovered:
+  # These packages remain gated in the lease acceptance table.
+  - capability: feature:lease-declare-loss
+    reason: Exact-entry matching-prefix induction and the composed grant cutoff are still open.
+  - capability: feature:lease-promises
+    reason: Repeated challenges and independently drifting clocks still need to compose with the wire protocol.
+  - capability: feature:lease-control-membership
+    reason: Seal production and new-only final activation are absent from the concrete wire proof.
+  - capability: feature:lease-failover-execution
+    reason: Controller authority does not yet compose with native physical stop, mesh, placement and storage fencing.
+  - capability: feature:lease-recovery-and-return
+    reason: Authenticated roster discovery, recovered-group voting and native return are still open.

@@ -90,7 +90,7 @@ jobs:
           node-version: '24.11.0'
       - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
       - run: cargo clippy -p canaveral-vm --all-targets --all-features --locked -- -D warnings
-      - run: cargo test -p canaveral-vm --features testing --lib --test contract --locked
+      - run: cargo test -p canaveral-vm --features testing --lib --test contract --test apple_driver --locked
       - run: node script/core/check-coverage.mjs --job core/vm-driver
 
   vm-linux:
@@ -151,9 +151,6 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    # The unmutated suite plus 14 mutation runs, each a full namespace
-    # fixture against one prebuilt binary, take about 10 minutes, and the
-    # cache save follows. The script prints each run's duration.
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -177,6 +174,31 @@ jobs:
       - run: node --test script/core/linux-mesh-fixture.test.mjs
       - run: bash script/test_mesh_linux.sh
       - run: node script/core/check-coverage.mjs --job core/linux-mesh-wire
+
+  apple-helper:
+    runs-on: macos-26
+    timeout-minutes: 20
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: apple-helper-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: cargo test -p canaveral-vm --features testing --lib --test apple_native --locked
+      - run: swift build --package-path VirtualMachines --disable-sandbox --target CanaveralVMHelper --jobs 2
+      - run: swift test --package-path VirtualMachines --disable-sandbox --jobs 2 --filter 'SupervisorTests|ProtocolTests|WatchdogProcessTests'
+      - run: node script/core/check-coverage.mjs --job core/apple-helper
 
   macos-mesh-wire:
     name: macOS mesh wire
@@ -205,3 +227,25 @@ jobs:
 
   # Add package-group jobs here. The reusable workflow's caller is required
   # by ci-required, so new mandatory jobs need no change to validate.yaml.
+  lease-protocol-model:
+    name: Lease protocol model (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      LEASE_HEAP_GB: '2'
+      LEASE_WORKERS: '2'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: models/lease/.cache
+          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/lease/check.sh') }}
+      - run: models/lease/check.sh full
+      - run: models/lease/check.sh mutations
+      - run: models/lease/check.sh witnesses
