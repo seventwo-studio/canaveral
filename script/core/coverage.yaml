@@ -867,18 +867,21 @@ coverage:
         tests:
           - canaveral_store::replication::tests::learner_refuses_what_needs_a_voter_before_forwarding
   - capabilities:
-      - replication-limit:MAX_COMMAND_CLOCK_AHEAD
-      - trait:Clock.unix_seconds
-      - feature:replication-command-time
+      - feature:replicated-clock-driver
+      - feature:replicated-command-time-ignored
     checks:
       - job: core/foundation
         tests:
-          - canaveral_store::replication::tests::leader_bounds_all_proposals_by_its_own_clock
-          - canaveral_store::tests::standalone_store_bounds_proposal_time
-          - canaveral_store::replication::tests::forwarded_control_authority_needs_a_committed_voter
-          - canaveral_domain::apply::clock_tests::refused_actor_leaves_clock_sessions_and_pruning_untouched
-          - canaveral_domain::apply::clock_tests::past_time_acts_at_the_durable_clock
-          - canaveral_domain::apply::clock_tests::replaying_the_log_gives_the_same_state
+          - canaveral_store::replication::tests::clock_ticks_once_per_second_from_the_leader_across_a_leader_change
+  - capabilities:
+      - feature:replicated-ephemeral-admission
+      - feature:replicated-ephemeral-invariants
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::admission::tests::every_forwarded_mutation_has_a_rule_and_its_denials
+          - canaveral_store::replication::admission::tests::relative_lifetime_takes_the_rule_of_the_wrapped_mutation
+          - canaveral_store::replication::tests::clock_ticks_once_per_second_from_the_leader_across_a_leader_change
   - capabilities:
       - feature:replication-certificate-lifetime
     checks:

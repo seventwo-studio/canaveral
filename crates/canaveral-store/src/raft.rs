@@ -690,14 +690,19 @@ impl RaftStateMachine<Types> for Backend {
                                 }
                             };
                             Some(if admitted {
-                                apply(
+                                let outcome = apply(
                                     &mut Rows::new(
                                         &tx,
                                         #[cfg(test)]
                                         handle.fault.as_ref(),
                                     ),
                                     command,
-                                )?
+                                )?;
+                                // Every test checks the whole ephemeral state
+                                // after each command, as the domain does.
+                                #[cfg(test)]
+                                crate::tests::assert_ephemeral_invariants(&tx, &outcome);
+                                outcome
                             } else {
                                 // The forwarding member lost the authority it
                                 // was admitted with. Nothing applies.

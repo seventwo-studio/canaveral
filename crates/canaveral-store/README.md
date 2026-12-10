@@ -241,17 +241,20 @@ encoding; forwarded entries wrap it with the member's identity.
 
 | Mutation | Who may forward it | What the leader verifies | What a learner can do |
 | --- | --- | --- | --- |
-| `EnrolNode`, `ConfigureNode`, `SetNodeDefaults`, `CreateJoinToken`, `RevokeJoinToken`, `RemoveNode`, `EditInstallation`, `EditNode`, `CreateOrganisation`, `EditOrganisation`, `CreateOrganisationMember`, `EditOrganisationMember`, `IssueSetup`, `IssueFirstOwnerSetup`, `CreateProject`, `EditProject`, `CreateProjectMember`, `EditProjectMember`, `CreateProjectKey`, `Delete`, `EditMe`, `RedeemSetup`, `AcceptSetup`, `SignOut` | A voter, with a session, project key, setup or join credential | The member is a voter; the domain checks the credential | Nothing: refused, because its replica holds every verifier |
+| `EnrolNode`, `ConfigureNode`, `SetNodeDefaults`, `SetEphemeralCeiling`, `SetEphemeralPolicy`, `SubmitEphemeral`, `CancelEphemeral`, `RenewEphemeral`, `ReleaseEphemeral`, `CreateJoinToken`, `RevokeJoinToken`, `RemoveNode`, `EditInstallation`, `EditNode`, `CreateOrganisation`, `EditOrganisation`, `CreateOrganisationMember`, `EditOrganisationMember`, `IssueSetup`, `IssueFirstOwnerSetup`, `CreateProject`, `EditProject`, `CreateProjectMember`, `EditProjectMember`, `CreateProjectKey`, `Delete`, `EditMe`, `RedeemSetup`, `AcceptSetup`, `SignOut` | A voter, with a session, project key, setup or join credential | The member is a voter; the domain checks the credential | Nothing: refused, because its replica holds every verifier |
 | `RotateNodeIdentity` with an operator session | A voter | The member is a voter; the domain checks the session | Nothing: refused |
 | `RotateNodeIdentity` as a node | The member's own node | The node and incarnation are the member's own | Rotate its own node's identity |
 | `ReportInventory` for itself | The member's own node | The node and incarnation are the member's own | Report its own inventory |
 | `ReportInventory` relayed | A voter, for a node outside the replication membership | The member is a voter; the reported node is no member when the entry applies | Nothing: refused |
 | `ActivateNode`, `ReplaceNodeEnrolmentKey` | A voter acting as its own node | The member is a voter; the domain checks its control role and, for activation, that the issuer is its CA | Nothing: refused |
 | `Assign`, `Unassign`, `SetPlacementHold` | A voter acting as its own node, as the scheduler, for any target node | The member is a voter; the domain checks its active control role and the target's ledger revision | Nothing: refused, because the target may be any node |
+| `AdmitEphemeral`, `ExpireEphemeral`, `NoticeEphemeralPreemption`, `CancelEphemeralPreemption`, `FinishEphemeralPreemption` | A voter acting as its own node, as the ephemeral scheduler | The member is a voter; the domain checks its active control role | Nothing: refused, because the lease may be on any node |
+| `ReadyEphemeral`, `FailEphemeral`, `DestroyEphemeral` | The member's own node, as the lease's host | The node and incarnation are the member's own; the domain binds the command to the lease assigned to that node | Act on a lease assigned to its own node |
 | `PublishControlCa` | A voter, for its own node | The member is a voter; the domain checks its control role | Nothing: refused, because a CA is a trust anchor for every node |
 | `Initialise` | A member, internal, for its own installation and node | The installation and node are the member's own | Initialise only an empty store as itself |
 | `SignIn` | A voter, internal | The member is a voter; the domain checks the account version the voter verified the password against | Nothing: refused |
-| `RefreshOperatorSetup` | Nobody | — | Nothing: refused |
+| `RefreshOperatorSetup`, `AdvanceClock` | Nobody | — | Nothing: refused |
+| `RelativeTime` | Whoever may forward the wrapped mutation | The rule of the wrapped mutation; a nested wrapper is refused | What the wrapped mutation allows |
 
 Every other combination is refused, including a command acting as another
 incarnation of the member's own node, internal authority for any other
@@ -302,7 +305,8 @@ and the union of the voter sets for eligibility.
 | `view` | Committed member, voter or learner | The local incarnation is a member of this replica's committed membership; returns that membership, the effective one and any pending transition from the same observation, and no domain state | `learner_transport_admits_only_its_own_proposals`, `disjoint_transition_resumes_after_an_interruption_at_each_step` |
 | `add_learner` | Leader with control voter authority | Local authority, peer identity, limits and exact membership revision in `membership` | `learner_transport_admits_only_its_own_proposals`, `rejects_lagging_promotion_and_serializes_leader_removal` |
 | `transition` | Leader with control voter authority. Any Raft leader of a committed joint configuration can finish the pending change or re-target it. | Exact revision, target, progress of joining voters, a re-target naming only voters of the joint configuration, the leader's confirmation that every other target voter stores the joint entry before the final configuration, and Raft leadership in `membership`. A failure after the joint configuration commits returns `Interrupted` with its revision, or `InProgress` while a target voter lacks the joint entry | `joint_leader_in_only_one_set_cannot_serve_clients`, `rejects_lagging_promotion_and_serializes_leader_removal`, `interrupted_transition_resumes_on_the_old_leader`, `interrupted_transition_resumes_after_a_leader_change`, `interrupted_leader_removal_resumes_and_service_returns`, `disjoint_transition_resumes_after_an_interruption_at_each_step`, `disjoint_transition_resumes_after_a_leader_change`, `manual_retry_finishes_a_disjoint_transition_after_the_leader_stops_before_followers_learn_the_joint_commit`, `a_failed_joint_append_reports_a_committed_joint_configuration`, `a_joint_append_whose_reply_outlasts_the_deadline_reports_interrupted`, `final_configuration_waits_for_a_joining_voter_that_missed_the_joint_entry`, `final_configuration_waits_for_a_continuing_voter_that_missed_the_joint_entry`, `a_new_leader_confirms_every_joining_voter_before_the_final_configuration`, `an_operator_retargets_a_joint_configuration_without_a_stranded_voter`, `a_retarget_keeps_every_member_that_stored_the_joint_entry_able_to_follow`, `membership_transitions_stay_live_under_random_faults` |
-| `propose` | Control voter, or an enrolled member acting for its own node as listed above | `proposal_route`, leader admission, time bound at submission and deterministic apply check for forwarded commands | `learner_refuses_what_needs_a_voter_before_forwarding`, `forwarded_control_authority_needs_a_committed_voter`, `leader_bounds_all_proposals_by_its_own_clock` |
+| `ephemeral_clock_available` | Local clock driver, including learners | True only on the leader with voter authority, read from local Raft state; on a store without replication, only for its sole voter | `clock_ticks_once_per_second_from_the_leader_across_a_leader_change`, `clock_proposals_are_local_to_standalone_until_term_provenance_exists` |
+| `propose` | Control voter, or an enrolled member acting for its own node as listed above. An internal clock tick only from this store's own driver while `ephemeral_clock_available` holds | `proposal_route`, leader admission and deterministic apply check for forwarded commands; a tick is refused before Raft unless this store drives the clock | `learner_refuses_what_needs_a_voter_before_forwarding`, `forwarded_control_authority_needs_a_committed_voter`, `clock_ticks_once_per_second_from_the_leader_across_a_leader_change` |
 | `read` | Control voter | Shared `barrier` before the SQLite snapshot, then domain authorization | `learner_transport_admits_only_its_own_proposals`, `elect_forward_and_restart_three` |
 | `changes` | Control voter | Shared `barrier` before each watch/change scan, then domain authorization | `learner_transport_admits_only_its_own_proposals`, `domain_conformance` |
 | `barrier` (internal) | Control voter | `require_voter` and leader ReadIndex, with the boundary applied locally before reading | `learner_transport_admits_only_its_own_proposals`, `joint_leader_in_only_one_set_cannot_serve_clients` |
@@ -321,7 +325,7 @@ for domain operations and has no replicated membership API.
 | `Voters` | Current member, or a voter vouched for | `request_policy`. The responder reports the Raft voters of its committed and effective configurations, which every member holds. The asker believes the answer only from a Raft voter it lists or already vouched for. | `only_a_listed_voter_vouches_and_only_for_voters`, `a_replaced_voter_that_returns_admits_the_new_leader_through_a_voter_it_lists` |
 | `Progress` | Control voter | `request_policy` checks committed and effective voter authority. The receiver reports only its own applied position. | `learner_transport_admits_only_its_own_proposals`, `rejects_lagging_promotion_and_serializes_leader_removal` |
 | `Barrier` | Control voter | `request_policy` and post-ReadIndex recheck for the sender. The leader checks its own voter authority before and after the barrier. | `learner_transport_admits_only_its_own_proposals`, `joint_leader_in_only_one_set_cannot_serve_clients` |
-| `Propose` | Current member, with the authority in the mutation table | `request_policy`, committed and effective admission, leader authority and time at submission, then committed admission at apply | `forwarded_control_authority_needs_a_committed_voter`, `leader_bounds_all_proposals_by_its_own_clock` |
+| `Propose` | Current member, with the authority in the mutation table | `request_policy`, committed and effective admission and leader authority at submission, then committed admission at apply. A clock tick has no rule and is always refused | `forwarded_control_authority_needs_a_committed_voter`, `clock_ticks_once_per_second_from_the_leader_across_a_leader_change` |
 | `Reply` | Authenticated peer with a pending correlation ID | `Session` verifies the envelope and correlates the reply. RPC completion rechecks responder membership. Reads and proposals require a control voter reply. | `frame_and_membership_identity_are_checked_before_dispatch`, `slow_snapshot_install_keeps_channel_live_and_rechecks_removed_peer` |
 | `Keepalive` | Authenticated channel peer | `Envelope` checks identities and an empty body. `Session` consumes it without Raft dispatch or authority. | `frame_and_membership_identity_are_checked_before_dispatch` |
 
@@ -531,8 +535,7 @@ configuration follows only its committed joint configuration.
   for another member, `add_learner` and `transition` from one voter set,
   needs a voter of every set of both the committed and effective
   configurations in the member's own log, as before. Vouching never grants
-  it, learners serve no client API, and the 30-second command time bound
-  holds.
+  it, and learners serve no client API.
 
 **Liveness.** Whenever a majority of the old set and a majority of the
 target set are online and mutually connected, a leader is elected and the
@@ -604,22 +607,27 @@ authority serves client reads, watches and writes; followers forward to it.
 
 ### Command time
 
-Time is not the caller's to set. The domain keeps a durable clock that only
-moves forward: apply raises a command's time to it, and expiry of sessions,
-setups and receipts and pruning follow it. Apply reads no wall clock, so it
-depends only on the log and committed state, and every replica replays the
-same log to the same state.
+Time is not the caller's to set. The domain keeps a committed clock that
+only internal `AdvanceClock` ticks move, and apply judges every command at
+that clock, whatever time the command names (only `Initialise` of an empty
+store sets the starting time). Expiry of sessions, setups, join tokens and
+receipts, replay windows, pruning and ephemeral deadlines all follow it.
+Apply reads no wall clock, so every replica replays the same log to the same
+state. A store therefore needs no bound on command time.
 
-- The proposing leader rejects any command more than 30 seconds
-  (`MAX_COMMAND_CLOCK_AHEAD`) ahead of its own wall clock before submitting
-  the batch. The standalone store uses the same bound. Local and forwarded
-  commands use the same check, including retries after leadership changes.
-  The store preserves a permitted command time. Apply raises past times to
-  the durable clock, so they cannot revive an expired credential.
-- The domain checks the actor before the clock moves. A command whose actor
-  is refused writes nothing: it neither advances the clock nor expires
-  sessions nor advances pruning, whatever time it names. A refused forwarded
-  entry does not reach the domain at all.
+- Only the leader with voter authority drives the clock: there
+  `ephemeral_clock_available` is true, and the daemon's driver proposes one
+  tick per elapsed second (at most five at once) from the committed time it
+  read. Followers and learners refuse a tick before Raft, and forwarded
+  admission has no rule for one, so no peer can forward it.
+- A tick carries the committed time it expects and does nothing unless the
+  clock is still there. A duplicate, or an earlier leader's tick committed
+  late, cannot move time twice, and time never runs back.
+- After a leader change the new leader's driver starts within a second of
+  winning, from the committed time its first ReadIndex barrier shows. Time
+  stands still from the last committed tick until then, and while no leader
+  holds voter authority, such as a joint configuration led by a voter of
+  only one set; it does not catch up afterwards.
 
 ### Consensus gate
 

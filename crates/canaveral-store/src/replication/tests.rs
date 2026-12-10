@@ -2570,66 +2570,154 @@ async fn forwarded_control_authority_needs_a_committed_voter() {
     group.close().await;
 }
 
+/// An internal clock tick that expects the committed clock at `expected_at`.
+fn tick(expected_at: u64, elapsed_seconds: u8) -> Command {
+    Command::V2(canaveral_domain::CommandV2 {
+        actor: canaveral_domain::Actor::Internal,
+        at: 0,
+        if_match: None,
+        operation: None,
+        mutation: canaveral_domain::Mutation::AdvanceClock {
+            expected_at,
+            elapsed_seconds,
+        },
+    })
+}
+
+/// One second of the daemon's clock driver on every running member: each
+/// member that may drive the clock reads committed time and proposes one
+/// tick from it. Returns the members that proposed.
+async fn drive_clock_once(group: &Group) -> Vec<usize> {
+    use canaveral_domain::{Actor, Query, QueryKind, View};
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut proposed = Vec::new();
+    for index in 0..group.nodes.len() {
+        let Some(store) = group.nodes[index].as_ref() else {
+            continue;
+        };
+        if !matches!(store.ephemeral_clock_available().await, Ok(true)) {
+            continue;
+        }
+        let Ok(Ok(reply)) = store
+            .read(Query {
+                actor: Actor::Internal,
+                at: 0,
+                kind: QueryKind::Clock,
+            })
+            .await
+        else {
+            continue;
+        };
+        let View::Clock(expected_at) = reply.value else {
+            panic!("seed {}: clock query", group.seed);
+        };
+        proposed.push(index);
+        let _ = store.propose(tick(expected_at, 1)).await;
+    }
+    proposed
+}
+
 #[tokio::test(start_paused = true)]
-async fn leader_bounds_all_proposals_by_its_own_clock() {
+async fn clock_ticks_once_per_second_from_the_leader_across_a_leader_change() {
     use canaveral_domain::{Applied, ErrorCode};
     let seed = 35;
-    let group = Group::start(seed, 3).await;
-    group.converge(0).await;
-    let leader = group.node(0);
-    let lane = leader.replication.as_ref().unwrap();
-    let voter = group.identities[1];
-    let now = lane.clock().unix_seconds();
-    let clock = durable_clock(leader).await;
-    let before = leader.health().await.unwrap().last_applied;
-    // Too far ahead: refused before it reaches the log.
-    let ahead = now + MAX_COMMAND_CLOCK_AHEAD + 60;
-    let result = lane
-        .dispatch(voter, Request::Propose(sign_in_at(50, ahead)), &mut None)
-        .await;
+    let mut group = Group::start(seed, 3).await;
+    let leader = group.leader(usize::MAX).await;
+    group.converge(leader).await;
+    for index in 0..3 {
+        assert_eq!(
+            group.node(index).ephemeral_clock_available().await.unwrap(),
+            index == leader,
+            "seed {seed}: only the leader drives the clock"
+        );
+    }
+    let base = durable_clock(group.node(leader)).await.at;
+    // A follower refuses a tick before Raft, and the leader refuses one
+    // forwarded by a voter: no rule lets a peer forward a tick.
+    let follower = (leader + 1) % 3;
+    let before = group.node(leader).health().await.unwrap().last_applied;
     assert_eq!(
-        result.err().map(|error| error.to_string()).as_deref(),
-        Some(UNTIMELY),
-        "seed {seed}: a time ahead of the leader"
+        group.node(follower).propose(tick(base, 1)).await,
+        Ok(Applied::Rejected(ErrorCode::InvalidRequest).into()),
+        "seed {seed}: a follower's tick"
     );
-    assert_eq!(leader.health().await.unwrap().last_applied, before);
-    assert_eq!(durable_clock(leader).await, clock);
-    assert_eq!(
-        leader.propose(sign_in_at(50, ahead)).await,
-        Err(StoreError::Unavailable)
-    );
-    assert_eq!(leader.health().await.unwrap().last_applied, before);
-    assert_eq!(durable_clock(leader).await, clock);
-    // Within the bound: admitted, and the durable clock follows it.
-    let near = now + 5;
+    let lane = group.node(leader).replication.as_ref().unwrap();
     assert!(
-        matches!(
-            lane.dispatch(voter, Request::Propose(sign_in_at(51, near)), &mut None)
-                .await,
-            Ok(Response::Outcome(Outcome::V1(Applied::Session(_))))
-        ),
-        "seed {seed}: a time within the bound"
+        lane.dispatch(
+            group.identities[follower],
+            Request::Propose(tick(base, 1)),
+            &mut None
+        )
+        .await
+        .is_err(),
+        "seed {seed}: a forwarded tick"
     );
-    assert_eq!(durable_clock(leader).await.at, near);
-    // In the past: admitted, and it acts at the durable clock, so a session
-    // that would already have expired there is refused.
     assert_eq!(
-        rejected(
-            lane.dispatch(
-                voter,
-                Request::Propose(sign_in_at(52, now - 3_600)),
-                &mut None
-            )
-            .await
-        ),
-        Some(ErrorCode::InvalidRequest),
-        "seed {seed}: a time in the past"
+        group.node(leader).health().await.unwrap().last_applied,
+        before
     );
-    assert_eq!(durable_clock(leader).await.at, near);
-    // Every replica replays the same log to the same state.
-    group.converge(0).await;
-    for index in 1..3 {
-        assert_eq!(durable_clock(group.node(index)).await.at, near);
+    assert_eq!(durable_clock(group.node(leader)).await.at, base);
+
+    // Each second exactly the leader proposes, and committed time follows.
+    for second in 1..=5 {
+        assert_eq!(
+            drive_clock_once(&group).await,
+            [leader],
+            "seed {seed}: second {second}"
+        );
+        assert_eq!(durable_clock(group.node(leader)).await.at, base + second);
+    }
+    let before_change = base + 5;
+    // A command's own time moves nothing, however far ahead it is.
+    group
+        .node(follower)
+        .propose(sign_in_at(60, before_change + 1_000_000))
+        .await
+        .expect("seed {seed}: a far-future sign-in");
+    assert_eq!(durable_clock(group.node(leader)).await.at, before_change);
+
+    // The leader stops. Nobody drives the clock until a new leader is
+    // elected; then the new leader resumes from the committed time.
+    group.stop(leader).await;
+    let next = group.leader(leader).await;
+    assert_eq!(
+        durable_clock(group.node(next)).await.at,
+        before_change,
+        "seed {seed}: the clock survives the leader change"
+    );
+    // The old leader's tick, delivered late, cannot move time again.
+    assert_eq!(
+        group.node(next).propose(tick(base + 4, 1)).await,
+        Ok(Applied::Empty.into())
+    );
+    assert_eq!(durable_clock(group.node(next)).await.at, before_change);
+    let mut at = before_change;
+    for second in 1..=5 {
+        assert_eq!(
+            drive_clock_once(&group).await,
+            [next],
+            "seed {seed}: second {second} after the change"
+        );
+        at += 1;
+        assert_eq!(durable_clock(group.node(next)).await.at, at);
+    }
+    // The old leader returns as a follower and never proposes a tick.
+    group.restart(leader).await;
+    group.converge(next).await;
+    assert!(!group
+        .node(leader)
+        .ephemeral_clock_available()
+        .await
+        .unwrap());
+    assert_eq!(drive_clock_once(&group).await, [next]);
+    at += 1;
+    group.converge(next).await;
+    for index in 0..3 {
+        assert_eq!(
+            durable_clock(group.node(index)).await.at,
+            at,
+            "seed {seed}: replica {index}"
+        );
     }
     group.close().await;
 }

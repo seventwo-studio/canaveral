@@ -3,7 +3,7 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 pub type Task<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -12,15 +12,6 @@ pub type Task<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait Clock: Send + Sync {
     fn now(&self) -> Instant;
     fn sleep(&self, duration: Duration) -> Task<'_, ()>;
-
-    /// Wall-clock seconds since the Unix epoch. Only the leader reads it,
-    /// to bound a command time before proposing it. Apply
-    /// never reads wall time.
-    fn unix_seconds(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs())
-    }
 }
 
 #[derive(Default)]

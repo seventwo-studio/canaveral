@@ -25,8 +25,9 @@
 //!   for another member, `add_learner` and `transition` from one voter set,
 //!   needs a voter of every set of both the committed and effective
 //!   configurations, read from this replica's own log. Vouching never grants
-//!   it. Learners serve no client API, and a leader rejects any command more
-//!   than 30 seconds ahead of its clock.
+//!   it. Learners serve no client API. A command's own time moves nothing:
+//!   apply judges it at committed time, which only the leader's clock ticks
+//!   advance.
 //!
 //! **Liveness.** Whenever a majority of the old set and a majority of the
 //! target set are online and mutually connected, a leader is elected and the
@@ -118,7 +119,6 @@ const ELECTION_JITTER_MS: u64 = 350;
 const DEFER_MIN: Duration = Duration::from_millis(20);
 const DEFER_MAX: Duration = Duration::from_millis(160);
 const REFUSED: &str = "replication peer identity refused";
-const UNTIMELY: &str = "command time is ahead of the leader";
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -544,6 +544,18 @@ impl Replication {
         }
     }
 
+    /// Whether this member leads with voter authority: the only member that
+    /// may drive the clock.
+    pub(crate) async fn leads(&self) -> io::Result<bool> {
+        let local = self.local;
+        self.node()?
+            .with_raft_state(move |state| {
+                state.server_state.is_leader() && voter_authority(local, state)
+            })
+            .await
+            .map_err(|_| unavailable())
+    }
+
     pub(crate) async fn require_voter(&self) -> io::Result<()> {
         let local = self.local;
         self.node()?
@@ -685,21 +697,7 @@ impl Replication {
         if !can_propose {
             return Err(refused());
         }
-        let now = self.clock().unix_seconds();
-        let (commands, replies): (Vec<_>, Vec<_>) = batch
-            .into_iter()
-            .filter_map(|(prepared, reply)| {
-                if timely(&prepared.command, now) {
-                    Some((prepared, reply))
-                } else {
-                    let _ = reply.send(Err(untimely()));
-                    None
-                }
-            })
-            .unzip();
-        if commands.is_empty() {
-            return Err(untimely());
-        }
+        let (commands, replies): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
         let options = WriteOption::expect_leader(vote.leader_id().to_committed());
         let (expected, mut flushed, options) = if self.database.gate().is_some() {
             let mut flushed = self.database.flushed_appends();
@@ -1431,18 +1429,6 @@ fn deferred() -> RPCError<Types> {
     NetworkError::from_string("consensus admission deferred").into()
 }
 
-/// How far ahead of the leader's clock a command may be.
-/// The domain's durable clock only moves forward, so a command from further
-/// ahead would expire sessions and setups early and advance pruning for the
-/// whole cluster. An earlier time is accepted: apply raises it to the
-/// durable clock, which depends only on the committed log.
-const MAX_COMMAND_CLOCK_AHEAD: u64 = 30;
-
-/// Whether a command's time is within the bound of `now`.
-pub(crate) fn timely(Command::V2(command): &Command, now: u64) -> bool {
-    command.at <= now.saturating_add(MAX_COMMAND_CLOCK_AHEAD)
-}
-
 pub(crate) fn bounded_command(command: &Command) -> bool {
     wire::encode(command, MAX_COMMAND_BYTES).is_ok()
 }
@@ -1558,10 +1544,6 @@ fn mix(mut value: u64) -> u64 {
 
 fn refused() -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, REFUSED)
-}
-
-fn untimely() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, UNTIMELY)
 }
 
 fn invalid() -> io::Error {

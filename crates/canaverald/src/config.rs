@@ -364,8 +364,10 @@ impl Serve {
 }
 
 async fn drive_clock(store: &impl Store, signal: Option<&canaverald::ChangeSignal>) {
-    // The durable store in this branch has one voter. A future multi-voter
-    // driver must start this interval only after acquiring leadership.
+    // The store allows ticks only on its sole voter or on the replicated
+    // leader with voter authority, so one member drives the clock and a new
+    // leader starts within a second of winning. Intervals pass while this
+    // member cannot tick, so it never catches up on time it did not drive.
     let mut previous = tokio::time::Instant::now();
     loop {
         tokio::time::sleep_until(previous + std::time::Duration::from_secs(1)).await;

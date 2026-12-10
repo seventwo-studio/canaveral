@@ -48,6 +48,19 @@ impl Relay {
 
 /// The rule for `peer` forwarding `command`, or `None` when no member may.
 pub(crate) fn requirement(Command::V2(command): &Command, peer: PeerIdentity) -> Option<Relay> {
+    // A relative lifetime changes when the inner mutation expires, measured
+    // from committed time at apply, not who may send it. One level only: the
+    // domain refuses a nested wrapper.
+    if let Mutation::RelativeTime { mutation, .. } = &command.mutation {
+        if matches!(**mutation, Mutation::RelativeTime { .. }) {
+            return None;
+        }
+        let inner = CommandV2 {
+            mutation: (**mutation).clone(),
+            ..command.clone()
+        };
+        return requirement(&Command::V2(inner), peer);
+    }
     let own = NodeActor {
         node_id: peer.node_id,
         incarnation: peer.incarnation,
@@ -116,6 +129,19 @@ fn node_bound(actor: NodeActor, command: &CommandV2) -> Option<Relay> {
         Mutation::Assign { .. } | Mutation::Unassign { .. } | Mutation::SetPlacementHold { .. } => {
             Some(Relay::Voter)
         }
+        // The actor is the control node acting as the ephemeral scheduler.
+        // The lease may be on any node; the domain checks the actor's active
+        // control role.
+        Mutation::AdmitEphemeral { .. }
+        | Mutation::ExpireEphemeral { .. }
+        | Mutation::NoticeEphemeralPreemption { .. }
+        | Mutation::CancelEphemeralPreemption { .. }
+        | Mutation::FinishEphemeralPreemption { .. } => Some(Relay::Voter),
+        // The actor is the host of the lease; the domain binds the command
+        // to the lease assigned to that node and incarnation.
+        Mutation::ReadyEphemeral { .. }
+        | Mutation::FailEphemeral { .. }
+        | Mutation::DestroyEphemeral { .. } => Some(Relay::OwnNode),
         _ => None,
     }
 }
@@ -159,7 +185,20 @@ fn credential_authorized(mutation: &Mutation) -> bool {
         | Mutation::Assign { .. }
         | Mutation::SetPlacementHold { .. }
         | Mutation::Unassign { .. }
-        | Mutation::SignIn { .. } => false,
+        | Mutation::SignIn { .. }
+        // Clock ticks are never forwarded: only the leader's own driver
+        // proposes them.
+        | Mutation::AdvanceClock { .. }
+        | Mutation::AdmitEphemeral { .. }
+        | Mutation::ReadyEphemeral { .. }
+        | Mutation::ExpireEphemeral { .. }
+        | Mutation::NoticeEphemeralPreemption { .. }
+        | Mutation::CancelEphemeralPreemption { .. }
+        | Mutation::FinishEphemeralPreemption { .. }
+        | Mutation::FailEphemeral { .. }
+        | Mutation::DestroyEphemeral { .. } => false,
+        // `requirement` unwraps a relative lifetime before this match.
+        Mutation::RelativeTime { .. } => false,
         Mutation::EnrolNode { .. }
         | Mutation::ConfigureNode { .. }
         | Mutation::SetNodeDefaults { .. }
@@ -184,7 +223,13 @@ fn credential_authorized(mutation: &Mutation) -> bool {
         | Mutation::EditMe { .. }
         | Mutation::RedeemSetup { .. }
         | Mutation::AcceptSetup { .. }
-        | Mutation::SignOut => true,
+        | Mutation::SignOut
+        | Mutation::SetEphemeralCeiling { .. }
+        | Mutation::SetEphemeralPolicy { .. }
+        | Mutation::SubmitEphemeral { .. }
+        | Mutation::CancelEphemeral { .. }
+        | Mutation::RenewEphemeral { .. }
+        | Mutation::ReleaseEphemeral { .. } => true,
     }
 }
 
@@ -200,7 +245,16 @@ mod tests {
         match kind {
             "refresh_operator_setup" => None,
             "initialise" | "report_inventory" | "rotate_node_identity" => Some(Relay::OwnNode),
-            "activate_node"
+            "ready_ephemeral" | "fail_ephemeral" | "destroy_ephemeral" => Some(Relay::OwnNode),
+            "advance_clock" => None,
+            // The fixture wraps an internal sign-in.
+            "relative_time" => Some(Relay::Voter),
+            "admit_ephemeral"
+            | "expire_ephemeral"
+            | "notice_ephemeral_preemption"
+            | "cancel_ephemeral_preemption"
+            | "finish_ephemeral_preemption"
+            | "activate_node"
             | "assign"
             | "publish_control_ca"
             | "replace_node_enrolment_key"
@@ -326,7 +380,7 @@ mod tests {
         let learner = peer(3, 1);
         let commands = fixtures();
         let kinds: BTreeSet<_> = commands.iter().map(|(kind, _)| kind.as_str()).collect();
-        assert_eq!(kinds.len(), 35, "the fixture names every mutation kind");
+        assert_eq!(kinds.len(), 51, "the fixture names every mutation kind");
         for (kind, command) in &commands {
             let rule = table(kind);
             // The originator's own command follows the table.
@@ -391,7 +445,7 @@ mod tests {
                 permitted(&other_incarnation, current, &voters),
                 // Neither initialise nor sign-in names an incarnation.
                 matches!(rule, Some(Relay::Credential))
-                    || matches!(kind.as_str(), "initialise" | "sign_in"),
+                    || matches!(kind.as_str(), "initialise" | "sign_in" | "relative_time"),
                 "{kind} for another incarnation of its own node"
             );
             // Nor for another member's node, whether it is a voter or a
@@ -401,7 +455,8 @@ mod tests {
                 assert_eq!(
                     permitted(&from(command, other), sender, &voters),
                     sender == voter
-                        && (matches!(rule, Some(Relay::Credential)) || kind == "sign_in"),
+                        && (matches!(rule, Some(Relay::Credential))
+                            || matches!(kind.as_str(), "sign_in" | "relative_time")),
                     "{kind} naming another member, from {label}"
                 );
             }
@@ -412,7 +467,7 @@ mod tests {
                     voter,
                     &voters
                 ),
-                matches!(kind.as_str(), "initialise" | "sign_in"),
+                matches!(kind.as_str(), "initialise" | "sign_in" | "relative_time"),
                 "{kind} as internal"
             );
             // A member that is not a voter refuses what needs one itself.
@@ -437,6 +492,44 @@ mod tests {
         assert!(super::voter(voter, &voters));
         for (sender, members) in [(learner, &voters), (voter, &joint), (peer(2, 1), &voters)] {
             assert!(!super::voter(sender, members), "{sender:?}");
+        }
+    }
+
+    #[test]
+    fn relative_lifetime_takes_the_rule_of_the_wrapped_mutation() {
+        let voters = membership(&[&[1, 2]], &[3]);
+        let voter = peer(1, 1);
+        let learner = peer(3, 1);
+        let wrap = |command: &Command| {
+            let Command::V2(mut command) = command.clone();
+            command.mutation = Mutation::RelativeTime {
+                seconds: Some(60),
+                mutation: Box::new(command.mutation),
+            };
+            Command::V2(command)
+        };
+        for (kind, command) in fixtures() {
+            if kind == "relative_time" {
+                continue;
+            }
+            for sender in [voter, learner] {
+                let own = from(&command, sender);
+                assert_eq!(
+                    requirement(&wrap(&own), sender),
+                    requirement(&own, sender),
+                    "{kind} wrapped"
+                );
+                assert_eq!(
+                    permitted(&wrap(&own), sender, &voters),
+                    permitted(&own, sender, &voters),
+                    "{kind} wrapped, from {sender:?}"
+                );
+                assert_eq!(
+                    requirement(&wrap(&wrap(&own)), sender),
+                    None,
+                    "{kind} wrapped twice"
+                );
+            }
         }
     }
 

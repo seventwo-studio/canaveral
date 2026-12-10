@@ -577,16 +577,26 @@ impl SqliteStore {
 }
 
 impl Store for SqliteStore {
+    /// A replicated store drives the clock only from the leader that holds
+    /// voter authority, the authority that serves client writes; followers
+    /// and learners never do. A store without replication drives it only as
+    /// its sole voter.
     async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
-        raft::is_only_voter(&self.raft, self.marker.node_id)
-            .await
-            .map_err(|_| StoreError::Unavailable)
+        match &self.replication {
+            Some(lane) => lane.leads().await.map_err(|_| StoreError::Unavailable),
+            None => raft::is_only_voter(&self.raft, self.marker.node_id)
+                .await
+                .map_err(|_| StoreError::Unavailable),
+        }
     }
 
     async fn propose(&self, command: Command) -> StorageResult<Outcome> {
-        // Clock advancement currently has no authenticated proposer and
-        // accepting term in the replicated command. Only the single-voter
-        // store may submit an internal tick, directly to its local Raft.
+        // An internal tick has no rule in forwarded admission, so no peer
+        // can forward one and the leader proposes only its own. This store
+        // submits one only while it can drive the clock: as the sole voter,
+        // or as the replicated leader with voter authority, whose submission
+        // is pinned to its term. `expected_at` turns a duplicate or stale
+        // tick from an earlier leader into a no-op.
         let internal_tick = matches!(&command, Command::V2(command) if command.actor == Actor::Internal
                 && matches!(command.mutation, Mutation::AdvanceClock { .. }));
         let local_clock = internal_tick && self.ephemeral_clock_available().await?;
@@ -611,12 +621,6 @@ impl Store for SqliteStore {
                 }
             })
             .await;
-        }
-        if !replication::timely(
-            &command,
-            replication::Clock::unix_seconds(&replication::TokioClock),
-        ) {
-            return Err(StoreError::Unavailable);
         }
         self.raft
             .client_write(raft::Prepared::local(command))

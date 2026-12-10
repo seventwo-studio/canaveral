@@ -92,6 +92,29 @@ pub(super) fn initialise(identity: Identity) -> Command {
     )
 }
 
+/// Runs the domain's ephemeral invariant check over every record in `tx`.
+pub(crate) fn assert_ephemeral_invariants(
+    tx: &rusqlite::Transaction<'_>,
+    after: &canaveral_domain::Outcome,
+) {
+    use canaveral_domain::{Record, RecordKey};
+    let mut statement = tx.prepare("SELECT key, data FROM records").unwrap();
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .unwrap()
+        .map(|row| {
+            let (key, data) = row.unwrap();
+            (
+                database::decode::<RecordKey>(&key).unwrap(),
+                database::decode::<Record>(&data).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    canaveral_domain::testing::assert_ephemeral_invariants(rows, after);
+}
+
 async fn seed_clock(store: &SqliteStore, at: u64) {
     store
         .database
@@ -2946,27 +2969,6 @@ async fn kill_on_both_sides_of_snapshot_install_commit() {
         reopened.shutdown().await.unwrap();
     }
     source.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn standalone_store_bounds_proposal_time() {
-    let directory = tempdir().unwrap();
-    let store = create(&directory.path().join("store.db")).await;
-    bootstrap(&store).await;
-    let before = store.health().await.unwrap().last_applied;
-    let mut far_future = edit(1);
-    let Command::V2(command) = &mut far_future;
-    command.at = u64::MAX;
-    assert_eq!(
-        store.propose(far_future).await,
-        Err(StoreError::Unavailable)
-    );
-    assert_eq!(store.health().await.unwrap().last_applied, before);
-    assert!(matches!(
-        store.propose(edit(1)).await,
-        Ok(Outcome::V1(Applied::Resource(_)))
-    ));
-    store.shutdown().await.unwrap();
 }
 
 #[tokio::test]
