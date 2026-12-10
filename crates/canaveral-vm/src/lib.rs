@@ -7,6 +7,8 @@ use uuid::Uuid;
 #[cfg(any(target_os = "macos", feature = "testing"))]
 pub mod apple;
 pub mod apple_protocol;
+mod engine_store;
+pub mod firecracker;
 #[cfg(target_os = "linux")]
 pub mod qemu;
 #[cfg(any(test, target_os = "linux"))]
@@ -41,7 +43,14 @@ pub enum Boot {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Network {
     None,
+    Isolated,
     NamedAttachment(String),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum AdditionalDevice {
+    Graphics,
+    UsbController,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -54,6 +63,8 @@ pub struct VmSpec {
     pub network: Network,
     pub serial_log: bool,
     pub agent_channel: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_devices: Vec<AdditionalDevice>,
 }
 
 #[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
@@ -343,6 +354,13 @@ pub enum ErrorCode {
     DeadlineUnsupported,
     ProtectedHelperProtocolUnsupported,
     ExitNotAcknowledgeable,
+    FirecrackerEngineUnverified,
+    FirecrackerIdentityExhausted,
+    FirecrackerIdentityRangeInvalid,
+    FirecrackerIdentityInUse,
+    FirecrackerIdentityLookupFailed,
+    LegacyIsolatedAttachment,
+    SandboxHostCredentialsNotAccepted,
     HypervisorDidNotChangeState,
     InstanceAlreadyRunning,
     InstanceDirectoryIsNotPrivate,
