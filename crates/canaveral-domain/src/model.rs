@@ -911,6 +911,7 @@ errors! {
     EphemeralAdmissionChanged => ("ephemeral_admission_changed", 409, "Fair admission candidate or revision changed"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
+    VoterRequired => ("voter_required", 503, "Send the request to a control voter"),
 }
 
 /// Safe RFC 9457 body. Adapters return the same representation for all 404s.

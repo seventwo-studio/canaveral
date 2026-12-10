@@ -60,7 +60,7 @@ pub(super) fn command(
     })
 }
 
-fn initialise(identity: Identity) -> Command {
+pub(super) fn initialise(identity: Identity) -> Command {
     command(
         Actor::Internal,
         0,
@@ -90,6 +90,29 @@ fn initialise(identity: Identity) -> Command {
             },
         },
     )
+}
+
+/// Runs the domain's ephemeral invariant check over every record in `tx`.
+pub(crate) fn assert_ephemeral_invariants(
+    tx: &rusqlite::Transaction<'_>,
+    after: &canaveral_domain::Outcome,
+) {
+    use canaveral_domain::{Record, RecordKey};
+    let mut statement = tx.prepare("SELECT key, data FROM records").unwrap();
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .unwrap()
+        .map(|row| {
+            let (key, data) = row.unwrap();
+            (
+                database::decode::<RecordKey>(&key).unwrap(),
+                database::decode::<Record>(&data).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    canaveral_domain::testing::assert_ephemeral_invariants(rows, after);
 }
 
 async fn seed_clock(store: &SqliteStore, at: u64) {
@@ -156,7 +179,25 @@ async fn sign_in(store: &SqliteStore, account_id: Uuid, session: Verifier) {
     assert!(matches!(result, Ok(Outcome::V1(Applied::Session(_)))));
 }
 
-fn edit(seq: u64) -> Command {
+/// A sign-in for the operator account with a fresh session.
+pub(super) fn sign_in_command(seq: u64) -> Command {
+    let session: Verifier =
+        serde_json::from_value(serde_json::to_value([seq as u8; 32]).unwrap()).unwrap();
+    command(
+        Actor::Internal,
+        seq,
+        None,
+        Mutation::SignIn {
+            account_id: operator_id(),
+            checked_version: 1,
+            session_id: Uuid::from_u128(seq.into()),
+            verifier: session,
+            expires_at: AT + 100,
+        },
+    )
+}
+
+pub(super) fn edit(seq: u64) -> Command {
     command(
         operator(),
         seq,
@@ -178,7 +219,7 @@ fn installed(outcome: Outcome) -> Installation {
     value
 }
 
-async fn read_installation(store: &SqliteStore) -> Versioned<View> {
+pub(super) async fn read_installation(store: &SqliteStore) -> Versioned<View> {
     store
         .read(Query {
             actor: operator(),
@@ -1638,7 +1679,7 @@ async fn snapshots_round_trip_conformance() {
         for boundary in (65_536..length).step_by(65_536) {
             snapshot.snapshot.rewind().unwrap();
             let mut prefix = tempfile::tempfile().unwrap();
-            std::io::copy(&mut (&mut snapshot.snapshot).take(boundary), &mut prefix).unwrap();
+            std::io::copy(&mut (&mut *snapshot.snapshot).take(boundary), &mut prefix).unwrap();
             assert!(
                 snapshot::install(&receiver.database, snapshot.meta.clone(), prefix)
                     .await

@@ -7,7 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   assertFixtureRequiresSetup, checkRegistry, checkSkippedTests, configLimits, leaseInventories, parseLeaseInventory,
-  repositoryWorkflows, rustInventory, rustMembers, selectRustTests, swiftTestNames, triggerIssues,
+  replicationCapabilities, repositoryWorkflows, rustInventory, rustMembers, selectRustTests, swiftTestNames, triggerIssues,
 } from './check-coverage.mjs';
 import { concurrencyGroup, condition, coreJobsInput, coreResultsOutput, gateEnv, gateName } from './ci-plan.mjs';
 import { rustRuns as vmRuns } from './vm.coverage.mjs';
@@ -90,6 +90,16 @@ test('snapshot receiver and compaction limits are derived from Rust', () => {
   assert.ok(limits.includes('compaction.entries'));
   assert.ok(limits.includes('compaction.bytes'));
   assert.ok(limits.includes('compaction.retained_entries'));
+});
+
+test('replication traits, limits, membership and gate changes are derived from Rust', () => {
+  const names = replicationCapabilities();
+  assert.ok(names.trait.includes('ConsensusGate.authorize'));
+  assert.ok(names.trait.includes('ReceiveFrames.receive_frame'));
+  assert.ok(names['membership-op'].includes('transition'));
+  assert.ok(names['membership-error'].includes('LearnerBehind'));
+  assert.ok(names['gate-change'].includes('Purge'));
+  assert.ok(names['replication-limit'].includes('MAX_IN_FLIGHT'));
 });
 
 test('unserved API route can be declared uncovered with an owner and reason', () => {

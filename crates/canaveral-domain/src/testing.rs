@@ -52,6 +52,19 @@ pub fn advance_fixture_clock(tx: &mut impl Transaction, at: Timestamp) -> Storag
     crate::apply::advance_fixture_clock(tx, at)
 }
 
+/// Panics if `rows`, a store's complete committed record set, breaks a
+/// state invariant. Durable stores call this in their tests after every
+/// command they apply, as the memory store does.
+pub fn assert_ephemeral_invariants(
+    rows: impl IntoIterator<Item = (RecordKey, Record)>,
+    after: &dyn std::fmt::Debug,
+) {
+    crate::apply::assert_invariants(
+        &crate::store::MemoryTransaction::from_rows(rows),
+        after,
+    );
+}
+
 /// Advance a prepared memory fixture by one maintenance batch.
 pub fn advance_memory_fixture_clock(store: &MemoryStore, at: Timestamp) {
     store.advance_fixture_clock(at).expect("advance test clock");

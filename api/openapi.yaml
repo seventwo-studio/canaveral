@@ -3523,7 +3523,10 @@ components:
                   code:
                     enum: [internal]
     Problem503:
-      description: The store or ephemeral clock is unavailable.
+      description: >-
+        The store or ephemeral clock is unavailable, or the node holds no
+        voter's authority for the write (`voter_required`). Retry with
+        backoff; for `voter_required`, send the request to a control voter.
       content:
         application/problem+json:
           schema:
@@ -3533,7 +3536,7 @@ components:
                   status:
                     const: 503
                   code:
-                    enum: [unavailable, ephemeral_clock_unavailable]
+                    enum: [unavailable, ephemeral_clock_unavailable, voter_required]
   schemas:
     ImageRef:
       type: object
@@ -4452,6 +4455,7 @@ components:
         - ephemeral_admission_changed
         - internal
         - unavailable
+        - voter_required
     EnrolmentProblem:
       description: Internal refusal when an issuing control node or CA fingerprint does not match the trust bundle.
       allOf:

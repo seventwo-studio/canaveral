@@ -171,6 +171,7 @@
     {"version":"1","outcome":{"kind":"rejected","value":"ephemeral_unsatisfiable"}},
     {"version":"1","outcome":{"kind":"rejected","value":"ephemeral_admission_changed"}},
     {"version":"1","outcome":{"kind":"rejected","value":"internal"}},
-    {"version":"1","outcome":{"kind":"rejected","value":"unavailable"}}
+    {"version":"1","outcome":{"kind":"rejected","value":"unavailable"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"voter_required"}}
   ]
 }

@@ -34,6 +34,9 @@ smoke test must report an explicit skip when the device is absent and fail
 when an available device cannot run the test. [GitHub-hosted runner support](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners)
 and [Ubuntu 24.04 runner image](https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md).
 
+The [Linux rehearsal lab](lab.md) runs privileged Linux suites in disposable
+Lima guests on Apple silicon, including nested KVM when available.
+
 ## Required pull request jobs
 
 [Validate Canaveral](../../.github/workflows/validate.yaml) calls the
@@ -129,8 +132,8 @@ boundaries before killing it.
 
 The [scheduled workflow](../../.github/workflows/core-soak.yaml) has a
 30-minute limit per Linux or macOS runner. It repeats every store and daemon
-test binary three times, runs the extended seeded crash soak and runs the
-two ignored store measurements. The summary records each run's result and
+test binary three times, runs the extended crash and replication schedules,
+and runs the two ignored store measurements. The summary records each run's result and
 seed. A measurement is diagnostic and has no shared-runner throughput gate.
 Reproduce with `CANAVERAL_TEST_SEED=1729 bash script/core/repeat-tests.sh`.
 
