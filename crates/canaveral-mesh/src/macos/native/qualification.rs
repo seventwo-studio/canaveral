@@ -495,12 +495,103 @@ fn dropped(tunnel: &mut Tunnel, senders: &[&UdpSocket], destination: IpAddr, lab
     }
 }
 
+/// The kernel's strong end-system check on input
+/// (`net.inet.ip.check_interface`), turned off while it lives so that only
+/// the packet filter decides what enters from another interface, and put
+/// back as found when dropped.
+struct WeakHost(Option<String>);
+
+impl WeakHost {
+    const NAME: &'static str = "net.inet.ip.check_interface";
+
+    fn set(value: &str) -> bool {
+        Command::new("/usr/sbin/sysctl")
+            .arg(format!("{}={value}", Self::NAME))
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    fn start() -> Self {
+        let found = Command::new("/usr/sbin/sysctl")
+            .args(["-n", Self::NAME])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned());
+        println!("STEP {} as found: {found:?}", Self::NAME);
+        match found {
+            Some(found) if found != "0" => {
+                assert!(Self::set("0"), "turn off {} for the check", Self::NAME);
+                Self(Some(found))
+            }
+            _ => Self(None),
+        }
+    }
+}
+
+impl Drop for WeakHost {
+    fn drop(&mut self) {
+        if let Some(found) = self.0.take() {
+            let restored = Self::set(&found);
+            println!("STEP {} restored to {found}: {restored}", Self::NAME);
+        }
+    }
+}
+
+/// The runner's primary IPv4 address: the source the unscoped default
+/// route would use.
+fn primary_address() -> IpAddr {
+    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+    socket.connect("192.0.2.1:9").unwrap();
+    socket.local_addr().unwrap().ip()
+}
+
+/// Read `payload` from `from` on `receiver` within two seconds, counting
+/// up to `sent` datagrams.
+fn received(receiver: &UdpSocket, from: SocketAddr, payload: &[u8], sent: usize) -> usize {
+    receiver.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut buffer = [0; 128];
+    let mut received = 0;
+    while Instant::now() < deadline && received < sent {
+        match nonblocking(receiver.recv_from(&mut buffer)).unwrap() {
+            Some((size, source)) if buffer[..size] == *payload && source == from => received += 1,
+            Some(_) => {}
+            None => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    received
+}
+
 /// Write overlay-sourced datagrams for `receiver`, which is bound to a node's
 /// overlay address, into `tunnel`, an interface the adapter does not own,
 /// and require that the packet filter let none of them in. Only datagrams
 /// the receiver read qualify a mutation run.
 fn ingress_dropped(tunnel: &mut Tunnel, receiver: &UdpSocket, label: &str) {
     const SENT: usize = 3;
+    let _weak = WeakHost::start();
+    // Control: a datagram from outside the prefix for the runner's own
+    // address arrives through the same interface, so a drop below is the
+    // packet filter's and not the kernel's.
+    let control = UdpSocket::bind(SocketAddr::new(primary_address(), 0)).unwrap();
+    let outside = SocketAddr::new([198, 18, 222, 9].into(), 9);
+    let payload = next_payload();
+    let written = tunnel.write(&udp_packet(
+        outside,
+        control.local_addr().unwrap(),
+        &payload,
+    ));
+    println!(
+        "STEP {label} control write from {outside} to {}: {written:?}",
+        control.local_addr().unwrap()
+    );
+    assert_eq!(
+        received(&control, outside, &payload, 1),
+        1,
+        "fixture failure: a datagram written into {} did not reach {}",
+        tunnel.name().to_string_lossy(),
+        control.local_addr().unwrap()
+    );
     let to = receiver.local_addr().unwrap();
     let from = SocketAddr::new(ip(78), 9);
     let payload = next_payload();
@@ -511,17 +602,8 @@ fn ingress_dropped(tunnel: &mut Tunnel, receiver: &UdpSocket, label: &str) {
             tunnel.name().to_string_lossy()
         );
     }
-    receiver.set_nonblocking(true).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut buffer = [0; 128];
-    let mut received = 0;
-    while Instant::now() < deadline && received < SENT {
-        match nonblocking(receiver.recv_from(&mut buffer)).unwrap() {
-            Some((size, source)) if buffer[..size] == payload && source == from => received += 1,
-            Some(_) => {}
-            None => thread::sleep(Duration::from_millis(5)),
-        }
-    }
+    let received = received(receiver, from, &payload, SENT);
+    pfctl(&["-a", &pass_anchor(2), "-v", "-s", "rules"], None);
     println!(
         "EVIDENCE {label}: {received} of {SENT} overlay datagrams written into {} reached {to}",
         tunnel.name().to_string_lossy()
