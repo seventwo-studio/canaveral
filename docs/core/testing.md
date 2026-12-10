@@ -18,7 +18,7 @@ platform. The foundation daemon and store currently target Linux and macOS.
 | Multi-process integration | Start the real `canaverald` executable on loopback with an ephemeral port and isolated state. Drive it with the real CLI and prove that acknowledged writes survive kill and restart. Wait for structured readiness and verify the restarted state independently. | Core foundation |
 | Browser end to end | Drive the built dashboard and generated SDK against the real daemon. Test sign-in, tenant selection, a mutation, watch recovery and same-origin assets in a browser. | Add with the core dashboard and SDK |
 | Installer | Use a fake root and service manager to verify install, repair, upgrade and rollback, permissions, bootstrap credential delivery and removal. Run the daemon separately to check the contract at the service boundary. | Add with the installer |
-| Model checking | Run bounded TLA+ configurations for node and lease protocols. Check invariants for fencing and forced recovery, and keep counterexamples as replayable regressions. | Add with each model. Check small configurations on pull requests and larger ones on the schedule. |
+| Model checking | Run bounded TLA+ configurations for node and lease protocols. Check invariants for fencing and forced recovery, and keep counterexamples as replayable regressions. | Core lease protocol model, Linux. Runs the full, mutation and witness suites. |
 | Privileged Linux | Create a disposable network namespace and verify loopback inside it. Add mesh dataplane tests in isolated namespaces and KVM smoke tests on runners where the device is usable. | Core Linux capability job |
 | Hardware trials | Record real boot, guest isolation, host loss, suspend and resume, partition, failover timing and storage writer exclusion as specified in the architecture. | Explicit trials on real Linux and Apple hardware, recorded separately from CI coverage |
 
@@ -41,6 +41,15 @@ The foundation group's fixture tests and license/advisory checks keep their
 30-minute bound. The Linux capability job is bounded to 5 minutes. The
 `validate` job has 15 minutes, including compilation of test binaries to
 list their names. The jobs run in parallel.
+
+The lease protocol model job has a 15-minute bound. It verifies the
+checksum of the cached TLC artifact before running the three suites.
+The coverage checker lists the model checks using the same shell
+dispatch as the hosted job, without starting TLC. It rejects missing
+configuration files, removed checks, and checks without a coverage
+mapping. The runner also rejects a configuration whose specification,
+invariants or properties differ from the list pinned in `check.sh`. Mutation and witness runs assert their expected TLC result in
+the runner.
 
 Add a bounded, unconditional package job at the marker in `core.yaml`.
 Use the supported runner matrix, pinned action commits and cache keys scoped
@@ -83,6 +92,10 @@ skipped or TODO JavaScript tests cannot supply coverage. A
 missing capability, missing test, missing or conditional job, or missing
 required dependency fails validation. An entry establishes that the named
 test runs. Reviewers check that its assertions prove the capability.
+
+Record a gated feature under `uncovered` with its `capability` ID and
+a `reason` explaining the missing evidence. These entries are reported
+separately and do not count as hosted coverage.
 
 Run locally from the repository root.
 
