@@ -249,6 +249,8 @@ pub struct PublicNodeIdentity {
     pub certificate_fingerprint: Option<String>,
     pub certificate_issuer: Option<ControlCaIssuer>,
     pub mesh_public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrolment_public_key: Option<String>,
     pub endpoints: Vec<String>,
     pub revision: Version,
 }

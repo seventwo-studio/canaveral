@@ -5,6 +5,7 @@ mod config;
 #[cfg(any(feature = "installer", test))]
 mod install_cli;
 mod local_status;
+mod node_enrolment;
 mod private_file;
 
 use clap::{CommandFactory, Parser};

@@ -108,6 +108,11 @@ enum Endpoint {
     Diagnostics,
     Nodes,
     Node,
+    RemoveNode,
+    NodeIdentity,
+    NodeDefaults,
+    JoinTokens,
+    JoinToken,
     Organisations,
     Organisation,
     OrganisationMembers,
@@ -136,7 +141,16 @@ macro_rules! routes {
 
         fn register<S: Store + 'static>() -> Router<Arc<State<S>>> {
             Router::new()$(.route($path, on(MethodFilter::$method,
-                |state, request| dispatch(Endpoint::$endpoint, Method::$method, state, request)
+                |state, request| async move {
+                    let endpoint = Endpoint::$endpoint;
+                    dispatch(endpoint, Method::$method, state, request).await.map_err(|error| {
+                        if endpoint.hides_unauthenticated() && error.0.status() == 401 {
+                            ErrorCode::NotFound.into()
+                        } else {
+                            error
+                        }
+                    })
+                }
             )))*
         }
     }
@@ -149,6 +163,13 @@ routes! {
     GET "/nodes" => Nodes,
     GET "/nodes/{nodeId}" => Node,
     PATCH "/nodes/{nodeId}" => Node,
+    DELETE "/nodes/{nodeId}" => RemoveNode,
+    PATCH "/nodes/{nodeId}/identity" => NodeIdentity,
+    GET "/installation/node-defaults" => NodeDefaults,
+    PATCH "/installation/node-defaults" => NodeDefaults,
+    GET "/join-tokens" => JoinTokens,
+    PUT "/join-tokens/{joinTokenId}" => JoinToken,
+    DELETE "/join-tokens/{joinTokenId}" => JoinToken,
     GET "/organisations" => Organisations,
     GET "/organisations/{organisationId}" => Organisation,
     PUT "/organisations/{organisationId}" => Organisation,
@@ -276,6 +297,7 @@ async fn request_log(mut request: Request, next: Next, limits: Limits) -> Respon
 #[serde(rename_all = "camelCase")]
 struct Ids {
     node_id: Option<Uuid>,
+    join_token_id: Option<Uuid>,
     organisation_id: Option<Uuid>,
     organisation_member_id: Option<Uuid>,
     setup_id: Option<Uuid>,
@@ -303,9 +325,21 @@ impl Ids {
 }
 
 impl Endpoint {
+    fn hides_unauthenticated(self) -> bool {
+        matches!(
+            self,
+            Self::NodeIdentity
+                | Self::NodeDefaults
+                | Self::JoinTokens
+                | Self::JoinToken
+                | Self::RemoveNode
+        )
+    }
+
     fn collection(self, ids: &Ids) -> ApiResult<Collection> {
         Ok(match self {
             Self::Node | Self::Nodes => Collection::Nodes,
+            Self::JoinTokens => Collection::JoinTokens,
             Self::Organisation | Self::Organisations => Collection::Organisations,
             Self::OrganisationMember | Self::OrganisationMembers => {
                 Collection::OrganisationMembers {
@@ -390,17 +424,20 @@ async fn dispatch<S: Store + 'static>(
     } else {
         None
     };
-    let node_incarnation = if matches!(endpoint, Endpoint::Node) {
+    let node = if matches!(
+        endpoint,
+        Endpoint::Node | Endpoint::NodeIdentity | Endpoint::RemoveNode
+    ) {
         let snapshot = state
             .read(
                 credentials.actor,
-                QueryKind::Get(Subject::Object(endpoint.object(&ids)?)),
+                QueryKind::Get(Subject::Object(Endpoint::Node.object(&ids)?)),
             )
             .await?;
         let View::Resource(Resource::Node(node)) = snapshot.value else {
             return Err(ErrorCode::Internal.into());
         };
-        Some(node.cluster.incarnation)
+        Some(node)
     } else {
         None
     };
@@ -420,7 +457,7 @@ async fn dispatch<S: Store + 'static>(
     } else {
         (
             credentials.actor,
-            input::mutation(endpoint, &expected, ids, node_incarnation, request).await?,
+            input::mutation(endpoint, &expected, ids, node, request).await?,
         )
     };
     let fingerprint = input::fingerprint(&mutation, actor, if_match)?;
@@ -536,10 +573,12 @@ async fn get<S: Store>(
 ) -> ApiResult<Response> {
     let kind = match endpoint {
         Endpoint::Installation => QueryKind::Get(Subject::Installation),
+        Endpoint::NodeDefaults => QueryKind::NodeDefaults,
         Endpoint::Me => QueryKind::Me,
         Endpoint::Diagnostics => return diagnostics::get(state, actor).await,
         Endpoint::GrantCandidates => return grant_candidates(state, actor, ids, query).await,
         Endpoint::Nodes
+        | Endpoint::JoinTokens
         | Endpoint::Organisations
         | Endpoint::OrganisationMembers
         | Endpoint::Projects

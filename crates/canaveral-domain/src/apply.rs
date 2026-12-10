@@ -691,6 +691,11 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
             }
             return Err(ErrorCode::OperationConflict.into());
         }
+        if matches!(&binding_replay, Some(Outcome::V1(Applied::Resource(Resource::Node(node))))
+            if node.cluster.state == NodeState::Active)
+        {
+            return Ok(binding_replay.expect("active enrolment replay"));
+        }
         receipt_count = maintenance::count(tx, key.principal)?;
         if receipt_count >= RECEIPT_QUOTA {
             return Err(ErrorCode::ReceiptQuotaExceeded.into());
@@ -821,6 +826,33 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
         QueryKind::LocalNode { node_id } => {
             check(reader, identity, Action::Internal, Target::Public)?;
             View::Resource(required(reader, obj(Collection::Nodes, node_id))?)
+        }
+        QueryKind::LocalCluster => {
+            check(reader, identity, Action::Internal, Target::Public)?;
+            let Some(Resource::Installation(installation)) =
+                resource(reader, Subject::Installation)?
+            else {
+                return Err(ErrorCode::NotFound.into());
+            };
+            let mut nodes = Vec::new();
+            let mut after = None;
+            loop {
+                let rows = reader.objects(Collection::Nodes, after, MAX_PAGE_SIZE.into())?;
+                let done = rows.len() < MAX_PAGE_SIZE.into();
+                for (object, record) in rows {
+                    after = Some(object.id);
+                    if let Record::Resource(Resource::Node(node)) = record {
+                        nodes.push(node);
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+            View::LocalCluster {
+                installation_id: installation.id,
+                nodes,
+            }
         }
         QueryKind::NodeDefaults => {
             check(
