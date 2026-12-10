@@ -80,7 +80,7 @@ route!(
     "PATCH",
     "/nodes/{nodeId}",
     "editNode",
-    "Mutation::EditNode",
+    "Mutation::EditNode | Mutation::ConfigureNode",
     [EditNode]
 );
 route!(
@@ -357,6 +357,13 @@ route!(
     [ReadInstallationDiagnostics]
 );
 pub const HTTP_ROUTES: &[HttpRoute] = &[
+    DELETE_NODE,
+    ROTATE_NODE_IDENTITY,
+    GET_NODE_DEFAULTS,
+    SET_NODE_DEFAULTS,
+    LIST_JOIN_TOKENS,
+    CREATE_JOIN_TOKEN,
+    REVOKE_JOIN_TOKEN,
     LIST_GRANT_CANDIDATES,
     GET_INSTALLATION_DIAGNOSTICS,
     GET_INSTALLATION,
@@ -398,3 +405,60 @@ pub const HTTP_ROUTES: &[HttpRoute] = &[
     SIGN_OUT,
     WATCH_RESOURCES,
 ];
+
+route!(
+    DELETE_NODE,
+    "DELETE",
+    "/nodes/{nodeId}",
+    "removeNode",
+    "Mutation::RemoveNode",
+    [ManageCluster]
+);
+route!(
+    ROTATE_NODE_IDENTITY,
+    "PATCH",
+    "/nodes/{nodeId}/identity",
+    "rotateNodeIdentity",
+    "Mutation::RotateNodeIdentity",
+    [ManageCluster]
+);
+route!(
+    GET_NODE_DEFAULTS,
+    "GET",
+    "/installation/node-defaults",
+    "getNodeDefaults",
+    "QueryKind::NodeDefaults",
+    [ManageCluster]
+);
+route!(
+    SET_NODE_DEFAULTS,
+    "PATCH",
+    "/installation/node-defaults",
+    "setNodeDefaults",
+    "Mutation::SetNodeDefaults",
+    [ManageCluster]
+);
+route!(
+    LIST_JOIN_TOKENS,
+    "GET",
+    "/join-tokens",
+    "listJoinTokens",
+    "QueryKind::List(JoinTokens)",
+    [ManageCluster]
+);
+route!(
+    CREATE_JOIN_TOKEN,
+    "PUT",
+    "/join-tokens/{joinTokenId}",
+    "createJoinToken",
+    "Mutation::CreateJoinToken",
+    [ManageCluster]
+);
+route!(
+    REVOKE_JOIN_TOKEN,
+    "DELETE",
+    "/join-tokens/{joinTokenId}",
+    "revokeJoinToken",
+    "Mutation::RevokeJoinToken",
+    [ManageCluster]
+);
