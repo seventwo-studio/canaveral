@@ -20,6 +20,14 @@ static void check(int ok, const char *what)
     }
 }
 
+static void host_reachable(int fd)
+{
+    /* Confirm reachability to the TAP canary before PID 1 exits. */
+    check(send(fd, "!", 1, MSG_NOSIGNAL) == 1, "confirm host TCP reachability");
+    fputs("host TCP was reachable\n", stderr);
+    exit(1);
+}
+
 static void check_network(void)
 {
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
@@ -38,7 +46,9 @@ static void check_network(void)
 
     struct sockaddr_in host = { .sin_family = AF_INET, .sin_port = htons(1024) };
     inet_pton(AF_INET, "192.0.2.1", &host.sin_addr);
-    check(connect(fd, (struct sockaddr *)&host, sizeof(host)) == -1, "host TCP was reachable");
+    if (connect(fd, (struct sockaddr *)&host, sizeof(host)) == 0) {
+        host_reachable(fd);
+    }
     check(errno == EINPROGRESS, "send TCP probe through guest NIC");
     struct pollfd pending = { .fd = fd, .events = POLLOUT };
     int events = poll(&pending, 1, 1500);
@@ -46,8 +56,10 @@ static void check_network(void)
     if (events > 0) {
         int error = 0;
         socklen_t len = sizeof(error);
-        check(getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) == 0 && error != 0,
-              "host TCP was reachable");
+        check(getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) == 0, "read TCP probe status");
+        if (error == 0) {
+            host_reachable(fd);
+        }
     }
     close(fd);
 }
