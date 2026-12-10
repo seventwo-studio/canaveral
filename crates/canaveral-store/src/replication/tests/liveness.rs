@@ -633,22 +633,36 @@ impl Run {
             .copied()
             .filter(|index| finished.contains(&self.group.id(*index)))
             .collect();
+        // A leader cut off before healing can still report itself in an
+        // older term until it hears the current one: take only a leader
+        // whose term no other online final voter has passed.
         let leader = tokio::time::timeout(TEST_TIMEOUT, async {
             loop {
-                for &index in &candidates {
-                    let metrics = self
-                        .group
-                        .node(index)
-                        .raft
-                        .metrics()
-                        .borrow_watched()
-                        .clone();
+                let metrics: Vec<_> = candidates
+                    .iter()
+                    .map(|&index| {
+                        let metrics = self
+                            .group
+                            .node(index)
+                            .raft
+                            .metrics()
+                            .borrow_watched()
+                            .clone();
+                        (index, metrics)
+                    })
+                    .collect();
+                let term = metrics
+                    .iter()
+                    .map(|(_, metrics)| metrics.current_term)
+                    .max();
+                for (index, metrics) in &metrics {
                     if metrics.state == ServerState::Leader
+                        && Some(metrics.current_term) == term
                         && metrics.last_applied.is_some_and(|applied| {
                             applied.committed_leader_id().term() == metrics.current_term
                         })
                     {
-                        return index;
+                        return *index;
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
