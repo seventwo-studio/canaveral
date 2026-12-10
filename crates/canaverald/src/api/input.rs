@@ -227,21 +227,21 @@ pub(super) async fn mutation(
         (Node, &Method::PATCH) => {
             let patch: NodePatch = body(request).await?;
             let node = node_actor()?;
-            let name = patch.name.map(name).transpose()?;
-            match (name, patch.roles, patch.budgets, patch.tenancy) {
-                (Some(name), None, None, None) => Mutation::EditNode {
+            let new_name = patch.name.map(name).transpose()?;
+            if patch.roles.is_none() && patch.budgets.is_none() && patch.tenancy.is_none() {
+                Mutation::EditNode {
                     node_id: node.node_id,
                     incarnation: node.incarnation,
-                    name,
-                },
-                (None, None, None, None) => return Err(ErrorCode::InvalidRequest.into()),
-                (name, roles, budgets, tenancy) => Mutation::ConfigureNode {
+                    name: new_name.ok_or(ErrorCode::InvalidRequest)?,
+                }
+            } else {
+                Mutation::ConfigureNode {
                     node,
-                    name,
-                    roles,
-                    budgets,
-                    tenancy,
-                },
+                    name: new_name,
+                    roles: patch.roles,
+                    budgets: patch.budgets,
+                    tenancy: patch.tenancy,
+                }
             }
         }
         (NodeDefaults, &Method::PATCH) => {

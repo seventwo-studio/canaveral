@@ -135,7 +135,7 @@ async fn sign_in(store: &SqliteStore, account_id: Uuid, session: Verifier) {
     assert!(matches!(result, Ok(Outcome::V1(Applied::Session(_)))));
 }
 
-pub(super) fn edit(seq: u64) -> Command {
+fn edit(seq: u64) -> Command {
     command(
         operator(),
         seq,
@@ -157,7 +157,7 @@ fn installed(outcome: Outcome) -> Installation {
     value
 }
 
-pub(super) async fn read_installation(store: &SqliteStore) -> Versioned<View> {
+async fn read_installation(store: &SqliteStore) -> Versioned<View> {
     store
         .read(Query {
             actor: operator(),
@@ -398,11 +398,9 @@ async fn foreign_or_newer_store_refused() {
         (4, 2),
         (5, 2),
         (6, 3),
-        (7, 4),
-        (8, 5),
-        (9, 6),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
+        (database::SCHEMA_VERSION, 3),
         (database::SCHEMA_VERSION, 99),
     ] {
         let db = Connection::open(&path).unwrap();
@@ -411,14 +409,22 @@ async fn foreign_or_newer_store_refused() {
             .unwrap();
         drop(db);
         let before = fs::read(&path).unwrap();
+        let error = SqliteStore::open(&path, OpenOptions::default())
+            .await
+            .err()
+            .unwrap();
         assert_eq!(
-            SqliteStore::open(&path, OpenOptions::default()).await.err(),
-            Some(OpenError::UnsupportedRaftFormat {
-                found,
-                supported: database::RAFT_FORMAT
-            }),
-            "schema {schema}, Raft format {found}"
+            error,
+            OpenError::UnsupportedRaftFormat {
+                found_schema: schema,
+                expected_schema: 7,
+                found_format: found,
+                expected_format: 4,
+            }
         );
+        assert_eq!(error.to_string(), format!(
+            "store has schema {schema} and Raft format {found}, expected schema 7 and Raft format 4. Recreate the store in a fresh state directory."
+        ));
         assert!(before == fs::read(&path).unwrap());
     }
 
@@ -1244,159 +1250,6 @@ async fn measure_quick_check() {
 }
 
 #[tokio::test]
-async fn plan_placement_loads_full_sqlite_snapshot() {
-    use canaveral_domain::{
-        Bucket, CapacityLedger, Collection, HostRole, Node, NodeActor, NodeBudgets, NodeCluster,
-        Object, PlacementDecision, PlacementRequest, ReservationRequest, Resources, Transaction,
-        WorkloadKind,
-    };
-
-    let directory = tempdir().unwrap();
-    let control = Uuid::from_u128(10_000);
-    let store = SqliteStore::create(
-        directory.path().join("store.db"),
-        OpenOptions {
-            installation_id: Some(control),
-            node_id: Some(control),
-        },
-    )
-    .await
-    .unwrap();
-    store.propose(initialise(store.identity())).await.unwrap();
-    // Load the large fixture in one transaction. Only the subsequent public
-    // Store::read calls are measured, including Raft's read barrier and decoding.
-    store
-        .database
-        .run(|handle| {
-            let tx = handle
-                .connection
-                .unchecked_transaction()
-                .map_err(database::sql_error)?;
-            let mut rows = Rows::new(&tx, None);
-            for index in 1..=1_000u128 {
-                let node_id = Uuid::from_u128(index);
-                let budget = Resources {
-                    cpu_millicores: 1_000,
-                    ..Resources::default()
-                };
-                let node = Node {
-                    id: node_id,
-                    name: "Placement fixture".into(),
-                    created_at: AT,
-                    version: 101,
-                    inventory: NodeInventory {
-                        platform: HostPlatform::Linux,
-                        architecture: "aarch64".into(),
-                        logical_cpus: 2,
-                        memory_bytes: 4096,
-                        disk: None,
-                        os_name: None,
-                        os_version: None,
-                        virtualisation: None,
-                        health: None,
-                        gpu_memory_bytes: None,
-                        reported_at: AT,
-                    },
-                    cluster: Box::new(NodeCluster {
-                        ledger_revision: 101,
-                        budgets: NodeBudgets {
-                            permanent: budget,
-                            ..NodeBudgets::default()
-                        },
-                        ..NodeCluster::default()
-                    }),
-                };
-                let mut ledger = CapacityLedger {
-                    revision: 101,
-                    ..CapacityLedger::default()
-                };
-                for job in 0..100u128 {
-                    let workload_id = Uuid::from_u128(100 * index + job);
-                    ledger.reservations.insert(
-                        workload_id,
-                        ReservationRequest {
-                            workload_id,
-                            architecture: "aarch64".into(),
-                            role: HostRole::Vm,
-                            bucket: Bucket::Permanent,
-                            organisation_id: None,
-                            workload_kind: WorkloadKind::General,
-                            preemptible: false,
-                            resources: Resources {
-                                cpu_millicores: 1,
-                                ..Resources::default()
-                            },
-                            borrowed: Resources::default(),
-                        },
-                    );
-                    rows.put(
-                        RecordKey::AssignmentNode(workload_id),
-                        Record::AssignmentNode(node_id),
-                    )?;
-                }
-                rows.put(
-                    RecordKey::Subject(Subject::Object(Object {
-                        collection: Collection::Nodes,
-                        id: node_id,
-                    })),
-                    Record::Resource(Resource::Node(node)),
-                )?;
-                rows.put(
-                    RecordKey::CapacityLedger(node_id),
-                    Record::CapacityLedger(ledger),
-                )?;
-            }
-            tx.commit().map_err(database::sql_error)
-        })
-        .await
-        .unwrap();
-
-    let request = PlacementRequest {
-        architecture: "aarch64".into(),
-        role: HostRole::Vm,
-        bucket: Bucket::Permanent,
-        organisation_id: None,
-        workload_kind: WorkloadKind::General,
-        preemptible: false,
-        resources: Resources {
-            cpu_millicores: 1,
-            ..Resources::default()
-        },
-        failover: false,
-        required_node: None,
-        excluded_nodes: Default::default(),
-    };
-    let start = Instant::now();
-    for _ in 0..3 {
-        let result = store
-            .read(Query {
-                actor: Actor::Node(NodeActor {
-                    node_id: control,
-                    incarnation: 1,
-                }),
-                at: AT,
-                kind: QueryKind::PlanPlacement {
-                    workload_id: Uuid::from_u128(1),
-                    request: request.clone(),
-                },
-            })
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            matches!(result.value, View::PlacementDecision(PlacementDecision::Place {
-            node, expected_revision: 101, ..
-        }) if node.node_id == Uuid::from_u128(1))
-        );
-    }
-    eprintln!(
-        "SQLite PlanPlacement, 1000 nodes and 100000 reservations, 3 reads: {:?}",
-        start.elapsed()
-    );
-    store.shutdown().await.unwrap();
-}
-
-#[tokio::test]
 async fn empty_member_startup_and_identity() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("store.db");
@@ -1572,7 +1425,7 @@ async fn snapshots_round_trip_conformance() {
         for boundary in (65_536..length).step_by(65_536) {
             snapshot.snapshot.rewind().unwrap();
             let mut prefix = tempfile::tempfile().unwrap();
-            std::io::copy(&mut (&mut *snapshot.snapshot).take(boundary), &mut prefix).unwrap();
+            std::io::copy(&mut (&mut snapshot.snapshot).take(boundary), &mut prefix).unwrap();
             assert!(
                 snapshot::install(&receiver.database, snapshot.meta.clone(), prefix)
                     .await
@@ -1811,7 +1664,7 @@ async fn snapshot_install_enforces_configured_receive_limits() {
 }
 
 #[tokio::test]
-async fn combined_layout_can_snapshot_and_restore() {
+async fn current_layout_can_snapshot_and_restore() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("store.db");
     let store = create(&path).await;
@@ -1828,7 +1681,7 @@ async fn combined_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 10 is newer than supported schema 2"
+        "store schema 7 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();
@@ -2738,4 +2591,247 @@ async fn kill_on_both_sides_of_snapshot_install_commit() {
         reopened.shutdown().await.unwrap();
     }
     source.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn plan_placement_loads_full_sqlite_snapshot() {
+    use canaveral_domain::{
+        Bucket, CapacityLedger, Collection, HostRole, Node, NodeActor, NodeBudgets, NodeCluster,
+        Object, PlacementDecision, PlacementRequest, ReservationRequest, Resources, Transaction,
+        WorkloadKind,
+    };
+
+    let directory = tempdir().unwrap();
+    let control = Uuid::from_u128(10_000);
+    let store = SqliteStore::create(
+        directory.path().join("store.db"),
+        OpenOptions {
+            installation_id: Some(control),
+            node_id: Some(control),
+        },
+    )
+    .await
+    .unwrap();
+    store.propose(initialise(store.identity())).await.unwrap();
+    // Load the large fixture in one transaction. Only the subsequent public
+    // Store::read calls are measured, including Raft's read barrier and decoding.
+    store
+        .database
+        .run(|handle| {
+            let tx = handle
+                .connection
+                .unchecked_transaction()
+                .map_err(database::sql_error)?;
+            let mut rows = Rows::new(&tx, None);
+            for index in 1..=1_000u128 {
+                let node_id = Uuid::from_u128(index);
+                let budget = Resources {
+                    cpu_millicores: 1_000,
+                    ..Resources::default()
+                };
+                let node = Node {
+                    id: node_id,
+                    name: "Placement fixture".into(),
+                    created_at: AT,
+                    version: 101,
+                    inventory: NodeInventory {
+                        platform: HostPlatform::Linux,
+                        architecture: "aarch64".into(),
+                        logical_cpus: 2,
+                        memory_bytes: 4096,
+                        disk: None,
+                        os_name: None,
+                        os_version: None,
+                        virtualisation: None,
+                        health: None,
+                        gpu_memory_bytes: None,
+                        reported_at: AT,
+                    },
+                    cluster: Box::new(NodeCluster {
+                        ledger_revision: 101,
+                        budgets: NodeBudgets {
+                            permanent: budget,
+                            ..NodeBudgets::default()
+                        },
+                        ..NodeCluster::default()
+                    }),
+                };
+                let mut ledger = CapacityLedger {
+                    revision: 101,
+                    ..CapacityLedger::default()
+                };
+                for job in 0..100u128 {
+                    let workload_id = Uuid::from_u128(100 * index + job);
+                    ledger.reservations.insert(
+                        workload_id,
+                        ReservationRequest {
+                            workload_id,
+                            architecture: "aarch64".into(),
+                            role: HostRole::Vm,
+                            bucket: Bucket::Permanent,
+                            organisation_id: None,
+                            workload_kind: WorkloadKind::General,
+                            preemptible: false,
+                            resources: Resources {
+                                cpu_millicores: 1,
+                                ..Resources::default()
+                            },
+                            borrowed: Resources::default(),
+                        },
+                    );
+                    rows.put(
+                        RecordKey::AssignmentNode(workload_id),
+                        Record::AssignmentNode(node_id),
+                    )?;
+                }
+                rows.put(
+                    RecordKey::Subject(Subject::Object(Object {
+                        collection: Collection::Nodes,
+                        id: node_id,
+                    })),
+                    Record::Resource(Resource::Node(node)),
+                )?;
+                rows.put(
+                    RecordKey::CapacityLedger(node_id),
+                    Record::CapacityLedger(ledger),
+                )?;
+            }
+            tx.commit().map_err(database::sql_error)
+        })
+        .await
+        .unwrap();
+
+    let request = PlacementRequest {
+        architecture: "aarch64".into(),
+        role: HostRole::Vm,
+        bucket: Bucket::Permanent,
+        organisation_id: None,
+        workload_kind: WorkloadKind::General,
+        preemptible: false,
+        resources: Resources {
+            cpu_millicores: 1,
+            ..Resources::default()
+        },
+        failover: false,
+        required_node: None,
+        excluded_nodes: Default::default(),
+    };
+    let start = Instant::now();
+    for _ in 0..3 {
+        let result = store
+            .read(Query {
+                actor: Actor::Node(NodeActor {
+                    node_id: control,
+                    incarnation: 1,
+                }),
+                at: AT,
+                kind: QueryKind::PlanPlacement {
+                    workload_id: Uuid::from_u128(1),
+                    request: request.clone(),
+                },
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(result.value, View::PlacementDecision(PlacementDecision::Place {
+            node, expected_revision: 101, ..
+        }) if node.node_id == Uuid::from_u128(1))
+        );
+    }
+    eprintln!(
+        "SQLite PlanPlacement, 1000 nodes and 100000 reservations, 3 reads: {:?}",
+        start.elapsed()
+    );
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
+    use canaveral_domain::{NodeActor, Transaction};
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("store.db");
+    let store = create(&path).await;
+    let marker = store.marker();
+    let Outcome::V1(Applied::Resource(Resource::Node(node))) =
+        store.propose(initialise(store.identity())).await.unwrap()
+    else {
+        panic!("initialise did not return the node");
+    };
+    // A scheduler row written at the final format survives a restart.
+    let workload_id = Uuid::from_u128(77);
+    store
+        .database
+        .run(move |handle| {
+            let tx = handle
+                .connection
+                .unchecked_transaction()
+                .map_err(database::sql_error)?;
+            Rows::new(&tx, None).put(
+                RecordKey::AssignmentNode(workload_id),
+                Record::AssignmentNode(node.id),
+            )?;
+            tx.commit().map_err(database::sql_error)
+        })
+        .await
+        .unwrap();
+    store.shutdown().await.unwrap();
+
+    let db =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let version: u32 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!((version, database::SCHEMA_VERSION), (7, 7));
+    // Schema 3 epoch, schema 4 bootstrap flag, then the scheduler's Raft format.
+    let (epoch, bootstrap_pending, raft_format): (i64, bool, u32) = db
+        .query_row(
+            "SELECT epoch, bootstrap_pending, raft_format FROM identity WHERE singleton = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (epoch, bootstrap_pending, raft_format),
+        (database::sql_index(marker.epoch).unwrap(), false, 4)
+    );
+    for table in [
+        "identity",
+        "raft_log",
+        "raft_state",
+        "snapshot_chunks",
+        "records",
+        "changes",
+        "change_bounds",
+    ] {
+        let exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+                [table],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(exists, "missing table {table}");
+    }
+    drop(db);
+
+    let reopened = SqliteStore::open(&path, marker).await.unwrap();
+    let result = reopened
+        .read(Query {
+            actor: Actor::Node(NodeActor {
+                node_id: marker.node_id,
+                incarnation: 1,
+            }),
+            at: AT,
+            kind: QueryKind::AssignmentNode { workload_id },
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        result.value,
+        View::AssignmentNode(Some(NodeActor { node_id, .. })) if node_id == marker.node_id
+    ));
+    reopened.shutdown().await.unwrap();
 }

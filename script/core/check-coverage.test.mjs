@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, configLimits, replicationCapabilities, swiftTestNames } from './check-coverage.mjs';
+import { checkRegistry, checkSkippedTests, configLimits, selectRustTests } from './check-coverage.mjs';
+
+test('privileged inventory selects only its explicitly launched ignored cases', () => {
+  const all = ['portable', 'preflight', 'wire', 'unrelated'];
+  const ignored = ['preflight', 'wire', 'unrelated'];
+  assert.deepEqual(selectRustTests(all, ignored, ['preflight', 'wire']), {
+    names: ['preflight', 'wire'], skipped: [],
+  });
+  assert.throws(() => selectRustTests(all, ignored, ['missing']), /Missing explicit ignored test/);
+  assert.throws(() => selectRustTests(all, ignored, ['portable']), /Missing explicit ignored test/);
+});
 
 function fixture() {
   const command = 'cargo test --locked';
@@ -26,6 +36,15 @@ test('missing derived capability fails', () => {
   assert.throws(() => checkRegistry(data), /Missing capability api:list/);
 });
 
+test('snapshot receiver and compaction limits are derived from Rust', () => {
+  const limits = configLimits();
+  assert.ok(limits.includes('snapshot_total_bytes'));
+  assert.ok(limits.includes('snapshot_frame_bytes'));
+  assert.ok(limits.includes('compaction.entries'));
+  assert.ok(limits.includes('compaction.bytes'));
+  assert.ok(limits.includes('compaction.retained_entries'));
+});
+
 test('unserved API route can be declared uncovered with an owner and reason', () => {
   const data = fixture();
   data.sources.api.push('api:future');
@@ -41,25 +60,6 @@ test('unserved API route can be declared uncovered with an owner and reason', ()
   data.sources.error = ['error:missing'];
   data.map.uncovered[0].capability = 'error:missing';
   assert.throws(() => checkRegistry(data), /Unknown or non-API uncovered capability error:missing/);
-});
-
-test('snapshot receiver and compaction limits are derived from Rust', () => {
-  const limits = configLimits();
-  assert.ok(limits.includes('snapshot_total_bytes'));
-  assert.ok(limits.includes('snapshot_frame_bytes'));
-  assert.ok(limits.includes('compaction.entries'));
-  assert.ok(limits.includes('compaction.bytes'));
-  assert.ok(limits.includes('compaction.retained_entries'));
-});
-
-test('replication traits, limits, membership and gate changes are derived from Rust', () => {
-  const names = replicationCapabilities();
-  assert.ok(names.trait.includes('ConsensusGate.authorize'));
-  assert.ok(names.trait.includes('ReceiveFrames.receive_frame'));
-  assert.ok(names['membership-op'].includes('transition'));
-  assert.ok(names['membership-error'].includes('LearnerBehind'));
-  assert.ok(names['gate-change'].includes('Purge'));
-  assert.ok(names['replication-limit'].includes('MAX_IN_FLIGHT'));
 });
 
 test('missing or ignored test fails', () => {
@@ -129,10 +129,4 @@ test('platform inventory must run in its job and rejects missing tests there', (
   assert.throws(() => checkRegistry({ ...data, selectedJob: 'core/foundation' }), /Unknown or ignored test http::verified/);
   suite.tests.add('http::verified');
   assert.doesNotThrow(() => checkRegistry({ ...data, selectedJob: 'core/foundation' }));
-});
-
-
-test('platform test inventory honors the selected Swift target and filter', () => {
-  const output = 'Canaveral.DriverTests/boots\nCanaveral.DriverTests/ignores\nOther.DriverTests/boots';
-  assert.deepEqual(swiftTestNames(output, 'Canaveral', 'boots$'), ['Canaveral::DriverTests.boots']);
 });

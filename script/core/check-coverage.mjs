@@ -13,12 +13,11 @@ const caller = 'core';
 const foundation = 'core/foundation';
 const domain = 'crates/canaveral-domain/src';
 const daemon = 'crates/canaverald/src';
-const store = 'crates/canaveral-store/src';
-const replication = `${store}/replication`;
 const packages = await Promise.all(readdirSync(new URL('.', import.meta.url))
   .filter(name => name.endsWith('.coverage.mjs'))
   .sort()
   .map(name => import(new URL(name, import.meta.url))));
+const store = 'crates/canaveral-store/src';
 const rustRuns = [
   {
     job: foundation,
@@ -48,7 +47,6 @@ const nodeRuns = [
   },
   ...packages.flatMap(pkg => pkg.nodeRuns ?? []),
 ];
-const swiftRuns = packages.flatMap(pkg => pkg.swiftRuns ?? []);
 
 function rustMembers(path, declaration, memberPattern) {
   // These declarations use rustfmt's top-level layout. Match only member
@@ -66,25 +64,6 @@ export function configLimits() {
     ...rustMembers(`${store}/lib.rs`, 'pub struct CompactionOptions', /^    pub (\w+):/gm)
       .map(name => `compaction.${name}`),
   ];
-}
-
-export function replicationCapabilities() {
-  const methods = /^    (?:pub )?(?:async )?fn (\w+)\b/gm;
-  const variants = /^    ([A-Z][A-Za-z0-9_]*)[ \t]*[({,=]/gm;
-  return {
-    trait: [
-      ...['Clock', 'SendFrames', 'ReceiveFrames', 'Transport'].flatMap(name =>
-        rustMembers(`${replication}/transport.rs`, `pub trait ${name}\\b`, methods)
-          .map(method => `${name}.${method}`)),
-      ...rustMembers(`${replication}/mod.rs`, 'pub trait ConsensusGate', methods)
-        .map(method => `ConsensusGate.${method}`),
-    ],
-    'membership-op': rustMembers(`${replication}/membership.rs`, 'impl SqliteStore', /^    pub async fn (\w+)\b/gm),
-    'membership-error': rustMembers(`${replication}/membership.rs`, 'pub enum MembershipError', variants),
-    'gate-change': rustMembers(`${replication}/persistence.rs`, 'pub enum DurableChange', variants),
-    'replication-limit': [...read(`${replication}/mod.rs`).matchAll(/^(?:pub )?const (MAX_\w+):/gm)]
-      .map(match => match[1]),
-  };
 }
 
 function deriveCapabilities(contract, cli) {
@@ -122,14 +101,10 @@ function deriveCapabilities(contract, cli) {
     [`${domain}/apply.rs`, 'Transaction'],
     // Register the public driver and adapter traits as their packages land.
   ];
-  const replicationSurface = replicationCapabilities();
   add('trait', traits.flatMap(([path, name]) =>
     rustMembers(path, `pub trait ${name}\\b`, /^    (?:async )?fn (\w+)\b/gm)
       .map(method => `${name}.${method}`),
-  ).concat(replicationSurface.trait));
-  for (const [kind, names] of Object.entries(replicationSurface)) {
-    if (kind !== 'trait') add(kind, names);
-  }
+  ));
   for (const pkg of packages) pkg.derive?.(add, rustMembers, read);
   const ids = Object.values(sources).flat();
   if (new Set(ids).size !== ids.length) throw new Error('Duplicate derived capabilities');
@@ -208,8 +183,8 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
     }
   }
   const uncovered = new Set();
-  for (const { capability, package: owner, reason } of selectedJob ? [] : map.uncovered ?? []) {
-    if (!capability?.startsWith('api:') || !known.has(capability)) {
+  for (const { capability, package: owner, reason } of map.uncovered ?? []) {
+    if (!capability?.startsWith('api:') || (!selectedJob && !known.has(capability))) {
       issues.push(`Unknown or non-API uncovered capability ${capability}`);
     }
     if (typeof owner !== 'string' || !owner.trim() || typeof reason !== 'string' || !reason.trim()) {
@@ -244,9 +219,20 @@ function rustTests(binary, args = []) {
     .map(line => line.slice(0, -': test'.length));
 }
 
-function rustInventory({ targets, command, suffix = '', env, cwd, customTargets = [] }, cli) {
+export function selectRustTests(all, ignored, explicitIgnored) {
+  const skipped = new Set(ignored);
+  if (explicitIgnored) {
+    for (const name of explicitIgnored) {
+      if (!all.includes(name) || !skipped.has(name)) throw new Error(`Missing explicit ignored test ${name}`);
+    }
+    return { names: explicitIgnored, skipped: [] };
+  }
+  return { names: all.filter(name => !skipped.has(name)), skipped: ignored };
+}
+
+function rustInventory({ targets, command, inventoryCommand = command, suffix = '', env, cwd, customTargets = [], explicitIgnored }, cli) {
   const output = invoke('cargo', [
-    ...command.split(' ').slice(1), '--no-run', '--message-format=json',
+    ...inventoryCommand.split(' ').slice(1), '--no-run', '--message-format=json',
   ], env, cwd);
   const names = new Set();
   const skipped = new Set();
@@ -257,11 +243,10 @@ function rustInventory({ targets, command, suffix = '', env, cwd, customTargets 
     const target = artifact.target.kind.includes('bin') ? `${artifact.target.name}-bin` : artifact.target.name;
     if (!targets.includes(target)) continue;
     found.add(target);
-    const ignored = new Set(customTargets.includes(target) ? [] : rustTests(artifact.executable, ['--ignored']));
-    for (const name of rustTests(artifact.executable)) {
-      const inventory = ignored.has(name) ? skipped : names;
-      inventory.add(`${target}${suffix}::${name}`);
-    }
+    const listed = selectRustTests(rustTests(artifact.executable),
+      customTargets.includes(target) ? [] : rustTests(artifact.executable, ['--ignored']), explicitIgnored);
+    for (const name of listed.names) names.add(`${target}${suffix}::${name}`);
+    for (const name of listed.skipped) skipped.add(`${target}${suffix}::${name}`);
     if (target === 'canaverald-bin') {
       const inventory = invoke(artifact.executable, ['--exact', 'cli::tests::subcommand_inventory', '--nocapture']);
       const line = inventory.split('\n').find(line => line.startsWith('CORE_CLI_SUBCOMMANDS='));
@@ -293,23 +278,6 @@ async function nodeInventory({ files, target, cwd = '.' }) {
     process.chdir(original);
   }
   return { names, skipped };
-}
-
-export function swiftTestNames(output, target, filter) {
-  const selected = new RegExp(filter);
-  return output.split('\n').flatMap(line => {
-    const match = /^(\w+)\.(\w+)\/(\w+)$/.exec(line.trim());
-    if (match?.[1] !== target || !selected.test(line.trim())) return [];
-    return [`${target}::${match[2]}.${match[3]}`];
-  });
-}
-
-function swiftInventory({ command, target, cwd, env }) {
-  const args = command.split(' ');
-  const packagePath = args[args.indexOf('--package-path') + 1];
-  const filter = args[args.indexOf('--filter') + 1].replace(/^'|'$/g, '');
-  const output = invoke('swift', ['test', '--package-path', packagePath, '--disable-sandbox', 'list', '--skip-build'], env, cwd);
-  return { names: swiftTestNames(output, target, filter), skipped: [] };
 }
 
 export function checkSkippedTests({ quarantine, extended }, skipped, today) {
@@ -344,7 +312,7 @@ async function main() {
   const inventories = {};
   const skipped = new Set();
   const cli = new Set();
-  for (const [runs, inventoryFor] of [[rustRuns, rustInventory], [nodeRuns, nodeInventory], [swiftRuns, swiftInventory]]) {
+  for (const [runs, inventoryFor] of [[rustRuns, rustInventory], [nodeRuns, nodeInventory]]) {
     for (const spec of runs) {
       const { job, command, cwd = '.', platformJob = false } = spec;
       const suite = inventories[job] ??= { commands: [], tests: new Set(), deferred: platformJob };
@@ -359,9 +327,7 @@ async function main() {
     }
   }
   const quarantine = readYaml('script/core/quarantine.yaml');
-  const relevant = ({ job }) => selectedJob
-    ? job === selectedJob || (!job && selectedJob === foundation)
-    : !job;
+  const relevant = ({ job }) => selectedJob ? job === selectedJob : !job;
   checkSkippedTests({
     quarantine: quarantine.quarantine.filter(relevant),
     extended: quarantine.extended.filter(relevant),

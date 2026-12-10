@@ -425,6 +425,32 @@ impl CapacityLedger {
             })
     }
 
+    pub(crate) fn non_preemptible_usage(&self) -> Resources {
+        self.reservations
+            .values()
+            .filter(|item| item.bucket == Bucket::Ephemeral && !item.preemptible)
+            .fold(Resources::default(), |total, item| {
+                total.add(item.resources)
+            })
+    }
+
+    /// Only preemptible environments may occupy the failover reserve (owner
+    /// decision, 10 December 2026). In every resource dimension, non-preemptible
+    /// ephemeral usage must stay within the ephemeral budget minus the reserve,
+    /// so a failover can always claim the whole reserve, at worst after
+    /// preempting preemptible environments. Unlike other budget reductions,
+    /// a budget change that breaks this is refused rather than left
+    /// over-committed, because non-preemptible usage only shrinks at deadlines.
+    pub fn check_reserve_cap(&self, budgets: NodeBudgets) -> Result<(), ErrorCode> {
+        let cap = budgets
+            .ephemeral
+            .saturating_subtract(budgets.failover_reserve.unwrap_or_default());
+        match self.non_preemptible_usage().shortage(cap) {
+            Some(_) => Err(ErrorCode::FailoverReserveOccupied),
+            None => Ok(()),
+        }
+    }
+
     fn check_usage(&self, budgets: NodeBudgets, capacity: Resources) -> Result<(), ErrorCode> {
         let (permanent, ephemeral, borrowed) = self.usage();
         self.check_totals(budgets, capacity, permanent, ephemeral, borrowed)
@@ -444,6 +470,7 @@ impl CapacityLedger {
         {
             return Err(ErrorCode::InsufficientFailoverReserve);
         }
+        self.check_reserve_cap(budgets)?;
         permanent
             .shortage(budgets.permanent)
             .or_else(|| ephemeral.shortage(budgets.ephemeral))

@@ -539,7 +539,7 @@ coverage:
           - canaveral_store::tests::corrupt_store_refused
           - durable::flat_store_is_refused_without_provisioning
           - durable::state_format_version_is_a_standalone_probe
-          - canaveral_store::tests::combined_layout_can_snapshot_and_restore
+          - canaveral_store::tests::current_layout_can_snapshot_and_restore
   - capabilities:
       - feature:snapshot-format
     checks:
@@ -652,210 +652,12 @@ coverage:
         tests:
           - canaverald::api::tests::saturated_setup_pool_cannot_starve_sign_in_or_spend_account_budget
   - capabilities:
-      - trait:Clock.now
-      - trait:Clock.sleep
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::elect_forward_and_restart_three
-          - canaveral_store::replication::tests::five_nodes_recover_from_one_way_cut_and_lost_reply
-  - capabilities:
-      - trait:Transport.identity
-      - trait:Transport.open
-      - trait:Transport.accept
-      - trait:SendFrames.send
-      - trait:ReceiveFrames.receive
-      - trait:ReceiveFrames.receive_frame
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::tls_processes::three_tls_processes_fail_over_and_restore_wiped_member
-          - canaveral_store::replication::memory::tests::directional_faults_are_ordered_and_seeded
-  - capabilities:
-      - trait:ConsensusGate.check
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::authenticated_leader_is_gated_and_failed_preflight_cannot_change_vote
-          - canaveral_store::replication::tests::local_campaign_can_defer_bootstrap
-  - capabilities:
-      - trait:ConsensusGate.requires_durable_admission
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::session::pending_requests_are_bounded_and_cancel_releases_capacity
-  - capabilities:
-      - trait:ConsensusGate.authorize
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::durable_gate_records_self_vote_and_holds_through_apply
-          - canaveral_store::replication::tests::suffix_deferral_stalls_quorum_until_released
-  - capabilities:
-      - trait:ConsensusGate.persisted
-      - gate-change:Vote
-      - gate-change:Append
-      - gate-change:AppendAcknowledgement
-      - gate-change:Truncate
-      - gate-change:Purge
-      - gate-change:Snapshot
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::every_durable_gate_change_is_observed_once_after_commit
-  - capabilities:
-      - membership-op:view
-      - membership-op:add_learner
-      - membership-op:transition
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::elect_forward_and_restart_three
-          - canaveral_store::replication::tests::resume_joint_configuration_after_leader_restart
-          - canaveral_store::replication::tests::rejects_lagging_promotion_and_serializes_leader_removal
-  - capabilities:
-      - membership-error:Unavailable
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::resume_joint_configuration_after_leader_restart
-  - capabilities:
-      - membership-error:StaleRevision
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::elect_forward_and_restart_three
-  - capabilities:
-      - membership-error:InProgress
-      - membership-error:LearnerBehind
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::rejects_lagging_promotion_and_serializes_leader_removal
-  - capabilities:
-      - membership-error:InvalidConfiguration
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::frame_and_membership_identity_are_checked_before_dispatch
-  - capabilities:
-      - replication-limit:MAX_IN_FLIGHT
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::session::pending_requests_are_bounded_and_cancel_releases_capacity
-  - capabilities:
-      - replication-limit:MAX_FRAME_BYTES
-      - replication-limit:MAX_APPEND_BYTES
-      - replication-limit:MAX_APPEND_ENTRIES
-      - replication-limit:MAX_PEERS
-      - replication-limit:MAX_COMMAND_BYTES
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::replication_bounds_frames_appends_commands_and_peers
-  - capabilities:
-      - feature:authenticated-replication
-      - feature:replication-peer-fencing
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::frame_and_membership_identity_are_checked_before_dispatch
-          - canaveral_store::replication::tests::stale_voter_cannot_elect_with_a_wiped_incarnation
-          - canaveral_store::replication::tests::tls_processes::three_tls_processes_fail_over_and_restore_wiped_member
-  - capabilities:
-      - feature:replication-trust-replacement
-      - feature:replication-handshake-isolation
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::tls_processes::trust_bundle_replacement_disconnects_removed_authority
-          - canaveral_store::replication::tests::tls_processes::stalled_tls_handshake_leaves_capacity_for_a_valid_peer
-  - capabilities:
-      - feature:replication-failover
-      - feature:replication-seeded-faults
-      - feature:replication-receipt-replay
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::five_nodes_recover_from_one_way_cut_and_lost_reply
-          - canaveral_store::replication::tests::tls_processes::three_tls_processes_fail_over_and_restore_wiped_member
-  - capabilities:
-      - feature:replication-forwarded-reads-and-writes
-      - feature:replication-read-index
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::elect_forward_and_restart_three
-          - canaveral_store::replication::tests::five_nodes_recover_from_one_way_cut_and_lost_reply
-          - canaveral_store::replication::tests::replication_has_no_clock_lease_authority
-  - capabilities:
-      - feature:replication-session-recovery
-      - feature:replication-snapshot-transfer
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::lagging_member_restarts_cut_snapshot_stream
-          - canaveral_store::replication::tests::slow_snapshot_install_keeps_channel_live_and_rechecks_removed_peer
-          - canaveral_store::replication::tests::reopen_cleans_only_reserved_snapshot_receive_files
-  - capabilities:
-      - feature:replication-joint-membership
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::resume_joint_configuration_after_leader_restart
-          - canaveral_store::replication::tests::rejects_lagging_promotion_and_serializes_leader_removal
-  - capabilities:
-      - feature:replication-gate-repeated-replies
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::durable_hold_defers_duplicate_vote
-          - canaveral_store::replication::tests::durable_hold_defers_already_covered_snapshot_at_finish
-  - capabilities:
-      - feature:replication-gate-deferral
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::suffix_deferral_keeps_matching_prefix_and_other_quorum_progressing
-          - canaveral_store::replication::tests::suffix_deferral_stalls_quorum_until_released
-          - canaveral_store::replication::session::suffix_backoff_survives_calls_and_caps
-  - capabilities:
-      - feature:replication-local-durable-admission
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::local_durable_hold_refuses_before_append_and_allows_other_writes
-  - capabilities:
-      - feature:replication-gate-disagreement
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::inconsistent_gate_fails_closed_and_recovers_on_restart
-  - capabilities:
-      - feature:replication-higher-vote-propagation
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::raft_applies_higher_vote_from_rejected_append
-  - capabilities:
-      - feature:replication-durable-batching-and-replay
-    checks:
-      - job: core/foundation
-        tests:
-          - canaveral_store::replication::tests::concurrent_writes_share_one_full_log_commit
-          - canaveral_store::replication::tests::durable_log_replays_after_state_machine_checkpoint_loss
-  - capabilities:
       - feature:coverage-registry
     checks:
       - job: validate
         tests:
           - coverage-checker::missing derived capability fails
-          - coverage-checker::test commands match their effective checkout-relative working directory
-          - coverage-checker::platform inventory must run in its job and rejects missing tests there
-          - coverage-checker::platform test inventory honors the selected Swift target and filter
           - coverage-checker::snapshot receiver and compaction limits are derived from Rust
-          - coverage-checker::replication traits, limits, membership and gate changes are derived from Rust
           - coverage-checker::missing or ignored test fails
           - coverage-checker::nonexistent hosted job fails
           - coverage-checker::job missing from ci-required fails
@@ -863,6 +665,467 @@ coverage:
           - coverage-checker::test command removed from the workflow fails
           - coverage-checker::undeclared skipped test fails
           - coverage-checker::expired quarantine fails
+  - capabilities:
+      - trait:Driver.probe
+      - trait:Driver.list
+      - trait:Driver.prepare
+      - trait:Driver.start
+      - trait:Driver.start_paused
+      - trait:Driver.continuous_now
+      - trait:Driver.arm_deadline
+      - trait:Driver.pause
+      - trait:Driver.resume
+      - trait:Driver.force_stop
+      - trait:Driver.observe
+      - trait:Driver.acknowledge_exit
+      - trait:Driver.destroy
+      - trait:Driver.stop_bound
+    checks:
+      - job: core/vm-driver
+        tests:
+          - canaveral_vm::testing::tests::memory_conforms
+          - canaveral_vm::testing::tests::every_operation_accepts_before_and_after_failure_injection
+  - capabilities:
+      - state:VmState.Stopped
+      - state:VmState.Running
+      - state:VmState.Paused
+      - state:VmState.LaunchUnknown
+      - state:VmState.ExitedUnverified
+      - state:VmState.NotOwned
+      - state:VmState.Unknown
+      - state:StopOutcome.Stopped
+      - state:StopOutcome.ExitedUnverified
+      - state:StopOutcome.Unknown
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+          - canaveral_vm::testing::tests::memory_conforms
+  - capabilities:
+      - state:VmState.Suspended
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+      - job: core/vm-linux
+        tests:
+          - linux_driver::QMP transport faults and S3
+  - capabilities:
+      - error:VmErrorCode.BaseImageVerificationFailed
+      - error:VmErrorCode.CgroupDelegationUnavailable
+      - error:VmErrorCode.CgroupKillUnavailable
+      - error:VmErrorCode.CloseRangeUnavailable
+      - error:VmErrorCode.PidNamespaceUnverified
+      - error:VmErrorCode.CannotConfirmDurableInstanceDeletion
+      - error:VmErrorCode.CannotConfirmDurableInstanceDirectory
+      - error:VmErrorCode.CannotConfirmLaunchIntentRemoval
+      - error:VmErrorCode.CannotDetachInstanceDirectory
+      - error:VmErrorCode.CannotEmptyInstanceCgroup
+      - error:VmErrorCode.CannotLaunchWatchdog
+      - error:VmErrorCode.CannotObserveHypervisorState
+      - error:VmErrorCode.CannotPersistHaltConfirmation
+      - error:VmErrorCode.CannotPersistLaunchIntent
+      - error:VmErrorCode.CannotReadBootId
+      - error:VmErrorCode.CannotReadHaltConfirmation
+      - error:VmErrorCode.CannotReadLaunchRecord
+      - error:VmErrorCode.CannotReadOwnershipRecord
+      - error:VmErrorCode.CannotRemoveDetachedInstanceFiles
+      - error:VmErrorCode.CannotRemoveEmptyInstanceCgroup
+      - error:VmErrorCode.CannotStageInstanceDeletion
+      - error:VmErrorCode.CannotStageInstanceDiskOrBootFiles
+      - error:VmErrorCode.CannotVerifyEmptyInstanceCgroup
+      - error:VmErrorCode.CannotVerifyProcessIdentity
+      - error:VmErrorCode.CannotVerifyWorkloadStop
+      - error:VmErrorCode.DeadlineEpochStale
+      - error:VmErrorCode.DeadlineIsOutOfRange
+      - error:VmErrorCode.DeadlineOrLaunchGenerationExpired
+      - error:VmErrorCode.DeadlineRequired
+      - error:VmErrorCode.DeadlineUnsupported
+      - error:VmErrorCode.ExitNotAcknowledgeable
+      - error:VmErrorCode.HypervisorDidNotChangeState
+      - error:VmErrorCode.InstanceAlreadyRunning
+      - error:VmErrorCode.InstanceDirectoryIsNotPrivate
+      - error:VmErrorCode.InstanceIsStopped
+      - error:VmErrorCode.InstanceListUnavailable
+      - error:VmErrorCode.InstanceLockUnavailable
+      - error:VmErrorCode.InstanceNotOwned
+      - error:VmErrorCode.InstanceOwnershipOrSpecDiffers
+      - error:VmErrorCode.InstanceStillHasALiveProcess
+      - error:VmErrorCode.InstanceStopIsInProgress
+      - error:VmErrorCode.InterruptedLaunch
+      - error:VmErrorCode.InvalidCgroupV2Subtree
+      - error:VmErrorCode.InvalidHostPath
+      - error:VmErrorCode.KvmIsUnavailable
+      - error:VmErrorCode.KvmRequiresANativeGuestArchitecture
+      - error:VmErrorCode.LaunchNotConfirmedWithinStartupWindow
+      - error:VmErrorCode.LaunchPending
+      - error:VmErrorCode.LaunchWasCancelled
+      - error:VmErrorCode.NoLiveInstanceToArm
+      - error:VmErrorCode.PowerdownUnconfirmed
+      - error:VmErrorCode.ProcessExitedWithoutConfirmedVcpuHalt
+      - error:VmErrorCode.QmpStateChangeUnconfirmed
+      - error:VmErrorCode.QmpUnavailable
+      - error:VmErrorCode.RunContainmentUnverified
+      - error:VmErrorCode.ScriptedFailure
+      - error:VmErrorCode.StaleRun
+      - error:VmErrorCode.StateDirectoryMustBeOwnerOnly
+      - error:VmErrorCode.StopTimedOut
+      - error:VmErrorCode.UnsupportedBoot
+      - error:VmErrorCode.UnsupportedOrInvalidVmSpec
+      - error:VmErrorCode.WatchdogAcknowledgementUnavailable
+      - error:VmErrorCode.Unknown
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+  - capabilities:
+      - limit:VmLimits.vcpus
+      - limit:VmLimits.memory_mib
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::contract_v1_json
+          - canaveral_vm::testing::tests::memory_conforms
+  - capabilities:
+      - feature:vm-wire-contract
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::contract_v1_json
+          - contract::future_wire_values_stay_unknown
+          - contract::complete_wire_vocabulary_roundtrips
+  - capabilities:
+      - feature:vm-memory-lifecycle
+      - feature:vm-memory-recovery
+      - feature:vm-suspend-aware-deadline
+    checks:
+      - job: core/vm-driver
+        tests:
+          - canaveral_vm::testing::tests::memory_conforms
+          - canaveral_vm::testing::tests::every_operation_accepts_before_and_after_failure_injection
+          - canaveral_vm::testing::tests::simulated_suspend_counts_toward_deadline
+  - capabilities:
+      - feature:vm-linux-qmp
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::QMP transport faults and S3
+  - capabilities:
+      - feature:vm-linux-ownership
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::script refusal
+          - linux_driver::owned process identity
+          - linux_driver::PID namespace mismatch
+          - linux_driver::invalid cgroup configuration
+  - capabilities:
+      - feature:vm-linux-descriptor-handoff
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::base validation on launch
+          - linux_driver::verified descriptor after pathname swap
+          - linux_driver::inherited FD cleanup
+          - linux_driver::digest cache across reopen
+          - linux_driver::observation during hashing
+  - capabilities:
+      - feature:vm-linux-restart-cuts
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::driver conformance
+          - linux_driver::durable startup failures
+          - linux_driver::interrupted stop proof persistence
+          - linux_driver::launcher death
+  - capabilities:
+      - feature:vm-linux-watchdog
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::independent deadline
+          - linux_driver::held instance lock
+          - linux_driver::bounded caller stop with stalled proof
+          - linux_driver::watchdog with stalled proof
+          - linux_driver::stop escalation
+  - capabilities:
+      - feature:vm-linux-pidfd-process-cleanup
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::process group cleanup
+          - canaveral_vm::qemu::process::tests::only_independent_members_are_excluded_after_leader_exit
+  - capabilities:
+      - feature:vm-linux-qemu-args
+    checks:
+      - job: core/vm-linux
+        tests:
+          - canaveral_vm::qemu::args::tests::kernel_kvm_arguments
+          - canaveral_vm::qemu::args::tests::firmware_tcg_arguments
+          - canaveral_vm::qemu::args::tests::rejects_options_and_artifact_collisions
+  - capabilities:
+      - trait:Adapter.capabilities
+      - mesh-operation:Mesh.capabilities
+      - error:MeshError.UnsupportedPlan
+    checks:
+      - job: core/mesh-control
+        tests: [mesh::unsupported_overlap_preserves_live_gate_and_does_not_reserve_revision]
+  - capabilities:
+      - trait:Adapter.bind_relay
+      - trait:Adapter.receive_relay
+      - trait:Adapter.kernel_endpoints
+      - trait:Adapter.uninstall
+      - mesh-operation:Mesh.bind_relay
+      - mesh-operation:Mesh.receive_relay
+      - mesh-operation:Mesh.kernel_endpoints
+      - mesh-operation:Mesh.uninstall
+    checks:
+      - job: core/mesh-control
+        tests: [mesh::mesh_exposes_native_listener_endpoint_and_uninstall_lifecycle]
+
+  - capabilities:
+      - trait:Adapter.configure
+      - trait:Adapter.set_gate
+      - trait:Adapter.install
+      - trait:Adapter.read_back
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::marks_only_live_read_back_as_applied
+          - mesh::startup_fences_live_adapter_before_corrupt_journal_reopen
+  - capabilities:
+      - trait:Adapter.peer_stats
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::cuts_active_flow_and_backlog_on_removal
+  - capabilities:
+      - trait:Adapter.set_path
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::path_evidence_is_bound_to_the_current_plan_identity_candidate_and_time
+  - capabilities:
+      - trait:Adapter.revoke_relay
+      - trait:Adapter.send_relay
+      - trait:RelayAuthority.authorize_registration
+      - trait:RelayAuthority.authorize_revoke
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_enforces_pair_packets_source_bytes_registration_expiry_and_revoke
+          - mesh::network::relay_binds_pair_revision_and_source_and_drops_on_lease_expiry
+  - capabilities:
+      - trait:ContinuousClock.now
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::gate_waits_for_required_revision_and_drops_after_simulated_suspend
+  - capabilities:
+      - trait:ContinuousClock.boot_id
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::rotation_retries_after_failed_install_and_survives_same_boot_restart
+          - mesh::revision_floor_survives_reopen_including_uncertain_apply_and_epoch_change
+  - capabilities:
+      - trait:RevisionStore.load
+      - trait:RevisionStore.save
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::failed_journal_saves_never_allow_forwarding_or_acknowledge
+          - mesh::revision_floor_survives_reopen_including_uncertain_apply_and_epoch_change
+  - capabilities:
+      - mesh-operation:Mesh.new
+      - mesh-operation:FileRevisionStore.initialize
+      - mesh-operation:FileRevisionStore.initialize_reconciled
+      - mesh-operation:FileRevisionStore.open
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::startup_fences_live_adapter_before_corrupt_journal_reopen
+          - mesh::revision_floor_survives_reopen_including_uncertain_apply_and_epoch_change
+  - capabilities:
+      - mesh-operation:Mesh.apply
+      - mesh-operation:Mesh.enforced
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::marks_only_live_read_back_as_applied
+  - capabilities:
+      - mesh-operation:Mesh.set_gate
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::gate_waits_for_required_revision_and_drops_after_simulated_suspend
+  - capabilities:
+      - mesh-operation:Mesh.peer
+      - mesh-operation:Mesh.peer_stats
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::cuts_active_flow_and_backlog_on_removal
+  - capabilities:
+      - mesh-operation:Mesh.observe_path
+      - mesh-operation:Mesh.refresh_path
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::path_evidence_is_bound_to_the_current_plan_identity_candidate_and_time
+          - mesh::network::one_way_cut_uses_relay_then_recovers_direct_without_flapping
+  - capabilities:
+      - mesh-operation:Relay.new
+      - mesh-operation:Relay.register
+      - mesh-operation:Relay.revoke
+      - mesh-operation:Relay.forward
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_enforces_pair_packets_source_bytes_registration_expiry_and_revoke
+  - capabilities:
+      - error:MeshError.WrongScope
+      - error:MeshError.InvalidPlan
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::scope_mismatch_and_old_incarnation_do_not_disturb_current_plan
+  - capabilities:
+      - error:MeshError.StaleRevision
+      - error:MeshError.ReadBackMismatch
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::marks_only_live_read_back_as_applied
+  - capabilities:
+      - error:MeshError.InvalidEvidence
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::path_evidence_is_bound_to_the_current_plan_identity_candidate_and_time
+  - capabilities:
+      - error:MeshError.Adapter
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::gate_close_and_path_mutation_errors_invalidate_verified_state
+  - capabilities:
+      - error:MeshError.Journal
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::failed_journal_saves_never_allow_forwarding_or_acknowledge
+  - capabilities:
+      - error:RelayError.Unauthorized
+      - error:RelayError.InvalidRegistration
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_binds_pair_revision_and_source_and_drops_on_lease_expiry
+  - capabilities:
+      - error:RelayError.StaleRegistration
+      - error:RelayError.Capacity
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_enforces_pair_packets_source_bytes_registration_expiry_and_revoke
+  - capabilities:
+      - error:RelayError.Mesh
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::zero_limits_drop_and_a_failed_revocation_fences_the_revision
+  - capabilities:
+      - state:MeshPeer.Unknown
+      - state:MeshPeer.Revoking
+      - state:MeshPeer.Revoked
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::cuts_active_flow_and_backlog_on_removal
+          - mesh::random_plans_and_fault_schedules_never_admit_a_partial_plan_or_absent_peer
+  - capabilities:
+      - state:MeshPeer.Planned
+      - state:MeshPeer.Enforced
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::marks_only_live_read_back_as_applied
+          - mesh::slow_install_closes_old_traffic_and_observes_elapsed_deadline
+  - capabilities:
+      - limit:RelayLimits.per_pair
+      - limit:RelayLimits.per_source
+      - limit:RelayLimits.registrations
+      - limit:RelayLimits.sources
+      - limit:Quota.packets
+      - limit:Quota.bytes
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_enforces_pair_packets_source_bytes_registration_expiry_and_revoke
+          - mesh::network::zero_limits_drop_and_a_failed_revocation_fences_the_revision
+  - capabilities:
+      - feature:mesh-rotation-cutover
+      - feature:mesh-rotation-no-grace-extension
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::rotation_releases_only_fresh_inbound_sessions_and_cannot_extend_grace
+          - mesh::rotation_retries_after_failed_install_and_survives_same_boot_restart
+  - capabilities:
+      - feature:mesh-journal-integrity
+    checks:
+      - job: core/mesh-control
+        tests:
+          - canaveral_mesh::journal::tests::checksums_cover_each_bit_of_every_field
+          - mesh::missing_and_corrupt_journal_never_bootstrap_on_reopen
+  - capabilities:
+      - feature:mesh-journal-fail-closed
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::startup_fences_live_adapter_before_corrupt_journal_reopen
+          - mesh::failed_journal_saves_never_allow_forwarding_or_acknowledge
+  - capabilities:
+      - feature:mesh-path-selection-and-nat
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::observed_addresses_and_outbound_probes_connect_full_cone_and_restricted_nodes
+          - mesh::network::one_way_cut_uses_relay_then_recovers_direct_without_flapping
+  - capabilities:
+      - feature:mesh-relay-revocation-history
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_registration_cannot_skip_a_removal_or_key_change
+  - capabilities:
+      - feature:mesh-relay-payload-bounds
+      - feature:mesh-relay-registration-ttl
+      - mesh-operation:Pair.new
+      - mesh-operation:Pair.peers
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::relay_binds_pair_revision_and_source_and_drops_on_lease_expiry
+  - capabilities:
+      - feature:mesh-relay-loop-prevention
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::network::rejects_local_listeners_in_both_registration_orders_and_own_interface
+  - capabilities:
+      - feature:mesh-host-prefixes
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::native_address_projection_rejects_wider_and_invalid_prefixes
+  - capabilities:
+      - feature:mesh-seeded-plan-faults
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::random_plans_and_fault_schedules_never_admit_a_partial_plan_or_absent_peer
   - capabilities:
       - command:ConfigureNode
       - command:SetNodeDefaults
@@ -964,7 +1227,6 @@ coverage:
       - job: core/foundation
         tests:
           - http::openapi_conformance
-
   - capabilities:
       - api:explainPlacement
     checks:
@@ -1007,7 +1269,24 @@ coverage:
         tests:
           - canaveral_domain::apply::cluster_tests::preemptible_capacity_is_reported_without_evicting
           - canaveral_domain::apply::cluster_tests::failover_prefers_free_permanent_budget_and_never_uses_occupied_ephemeral_space
-          - canaveral_domain::scheduler::tests::both_ephemeral_reserve_policies
+          - canaveral_domain::scheduler::tests::only_preemptible_environments_occupy_the_failover_reserve
+  - capabilities:
+      - feature:failover-reserve-preemptible-only
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::scheduler::tests::only_preemptible_environments_occupy_the_failover_reserve
+          - canaveral_domain::apply::cluster_tests::only_preemptible_environments_may_occupy_the_failover_reserve
+          - canaveral_domain::apply::cluster_tests::generated_cluster_commands_preserve_capacity
+  - capabilities:
+      - error:failover_reserve_occupied
+      - feature:failover-reserve-cap-holds-after-every-command
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::budget_changes_cannot_push_non_preemptible_usage_into_the_reserve
+          - canaveral_domain::apply::cluster_tests::generated_cluster_commands_preserve_capacity
+          - command_roundtrip::command_roundtrip
   - capabilities:
       - error:node_tenancy_mismatch
       - error:platform_mismatch
@@ -1030,6 +1309,15 @@ coverage:
       - job: core/foundation
         tests:
           - canaveral_store::tests::foreign_or_newer_store_refused
+          - canaveral_store::tests::fresh_store_reaches_the_scheduler_format_with_earlier_state
+  - capabilities:
+      - error:reservation_limit_exceeded
+      - feature:node-reservation-count-limit
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::reservation_limit_bounds_fencing_cleanup
+          - http::edit_node_budget_refusal_matches_contract
   - capabilities:
       - api:removeNode
       - api:getNodeDefaults
@@ -1107,7 +1395,7 @@ coverage:
       - job: core/foundation
         tests:
           - canaverald-bin::node_enrolment::control::tests::handshake_prefix_slots_are_bounded_and_released
-          - canaverald-bin::node_enrolment::control::tests::listener_handshake_pool_admits_32_and_refuses_33
+          - canaverald-bin::node_enrolment::control::tests::listener_handshake_pool_holds_32_permits
           - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
   - capabilities:
       - feature:enrolment-pinned-tls
@@ -1130,18 +1418,20 @@ coverage:
           - canaverald-bin::node_enrolment::control::recovery_tests::enrolment_survives_sigkill_at_every_durable_boundary
           - durable::joined_daemon_reports_over_mtls_and_survives_restart
   - capabilities:
-      - feature:enrolment-monotonic-trust
-      - feature:enrolment-committed-endpoints
+      - feature:enrolment-member-trust-fails-closed
     checks:
       - job: core/foundation
         tests:
-          - canaverald-bin::node_enrolment::member::tests::member_accepts_only_monotonic_overlapping_trust_and_updates_endpoints
+          - canaverald-bin::node_enrolment::member::tests::member_refuses_a_removed_control_trust_proposal
+          - canaverald-bin::node_enrolment::member::tests::member_accepts_the_committed_view_that_matches_its_pins
+          - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
   - capabilities:
-      - feature:enrolment-trust-overlap-known-limit
+      - feature:enrolment-expired-token-recovery
     checks:
       - job: core/foundation
         tests:
-          - canaverald-bin::node_enrolment::member::tests::former_control_can_forge_a_higher_revision_until_quorum_proofs_exist
+          - canaveral_domain::apply::cluster_tests::bound_join_replays_recover_after_token_expiry_only_with_the_bound_key
+          - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_a_lost_activation_reply_after_token_expiry
   - capabilities:
       - feature:enrolment-private-state-path
     checks:
@@ -1150,10 +1440,118 @@ coverage:
           - canaverald-bin::private_file::tests::node_state_directory_rejects_unsafe_ancestors_and_leaf
 
   - capabilities:
-      - error:reservation_limit_exceeded
-      - feature:node-reservation-count-limit
+      - mesh-linux-operation:LinuxAdapter.open
+      - mesh-linux-operation:LinuxAdapter.configure
+      - mesh-linux-operation:LinuxAdapter.uninstall
+      - mesh-linux-operation:LinuxAdapter.resume_uninstall
+      - mesh-linux-operation:LinuxConfig.ownership_marker
+      - mesh-linux-operation:LinuxConfig.owner_directory
+      - feature:linux-mesh-ownership
+      - feature:linux-mesh-fenced-restart
+      - feature:linux-mesh-refuses-unproven-adoption
+      - feature:linux-mesh-interrupted-creation-recovery
     checks:
-      - job: core/foundation
+      - job: core/linux-mesh-wire
+        tests: [canaveral_mesh::linux::native::qualification::linux_wire_fixture]
+      - job: core/mesh-control
         tests:
-          - canaveral_domain::apply::cluster_tests::reservation_limit_bounds_fencing_cleanup
-          - http::edit_node_budget_refusal_matches_contract
+          - canaveral_mesh::linux::wire::tests::wireguard_ownership_distinguishes_existing_and_unmarked_links
+          - canaveral_mesh::linux::wire::tests::abandoned_link_requires_matching_intent_and_inert_native_state
+          - canaveral_mesh::linux::wire::tests::creation_intent_binds_boot_interface_and_nonce
+  - capabilities:
+      - feature:linux-mesh-private-key-buffer-scrub
+    checks:
+      - job: core/mesh-control
+        tests:
+          - canaveral_mesh::linux::wire::tests::device_key_buffer_is_exact_and_private_key_is_not_copied_out
+  - capabilities:
+      - mesh-linux-operation:LinuxAdapter.install
+      - mesh-linux-operation:LinuxAdapter.capabilities
+      - mesh-linux-operation:LinuxAdapter.read_back
+      - mesh-linux-operation:LinuxAdapter.peer_stats
+      - mesh-linux-operation:LinuxAdapter.set_path
+      - mesh-linux-operation:LinuxAdapter.kernel_endpoints
+      - feature:linux-mesh-key-rotation-zero-overlap
+      - feature:linux-mesh-native-read-back
+    checks:
+      - job: core/linux-mesh-wire
+        tests: [canaveral_mesh::linux::native::qualification::linux_wire_fixture]
+  - capabilities:
+      - feature:linux-mesh-reconnect-after-session-flush
+      - feature:linux-mesh-wire-grant-after-drift-recovery
+      - feature:linux-mesh-live-drift-fence-at-release
+    checks:
+      - job: core/linux-mesh-wire
+        tests:
+          - canaveral_mesh::linux::native::qualification::linux_wire_fixture
+          - linux-mesh-fixture::a rebuilt WireGuard peer initiates before reverse delivery is tested
+          - linux-mesh-fixture::the fixture grants the acknowledged revision after drift recovery
+          - linux-mesh-fixture::the drift probe uses a fresh capture only after the fence acknowledgement
+          - linux-mesh-fixture::failure footer identifies the assertion command status and stderr
+  - capabilities:
+      - mesh-linux-operation:LinuxAdapter.set_gate
+      - mesh-linux-operation:LinuxClock.open
+      - mesh-linux-operation:LinuxClock.now
+      - mesh-linux-operation:LinuxClock.boot_id
+      - feature:linux-mesh-kernel-default-drop
+      - feature:linux-mesh-kernel-deadline-and-revision
+      - feature:linux-mesh-deny-outlives-daemon
+      - feature:linux-mesh-managed-queue-release-fence
+      - feature:linux-mesh-live-renewal
+      - feature:linux-mesh-egress-mutation-checks
+      - feature:linux-mesh-event-bounded-wire-captures
+      - feature:linux-mesh-pin-integrity
+      - feature:linux-mesh-downstream-qdisc-refusal
+      - feature:linux-mesh-restart-capture-before-start
+      - feature:linux-mesh-kernel-renewal-commit
+      - feature:linux-mesh-adapter-level-wire-mutations
+      - feature:linux-mesh-overlay-mtu
+    checks:
+      - job: core/linux-mesh-wire
+        tests:
+          - canaveral_mesh::linux::native::qualification::linux_kernel_preflight
+          - canaveral_mesh::linux::native::qualification::linux_wire_fixture
+      - job: core/mesh-control
+        tests:
+          - canaveral_mesh::linux::wire::tests::renews_only_across_continuous_admission
+          - canaveral_mesh::linux::wire::tests::downstream_accepts_only_one_owned_queue_free_uplink
+          - canaveral_mesh::linux::wire::tests::sets_and_reads_back_the_mesh_mtu
+          - canaveral_mesh::linux::program::tests::renewal_commit_checks_kernel_clock_and_expected_state_before_update
+          - canaveral_mesh::linux::program::tests::paused_renewal_cannot_revive_a_queued_packet_of_an_expired_grant
+  - capabilities:
+      - mesh-linux-operation:LinuxAdapter.bind_relay
+      - mesh-linux-operation:LinuxAdapter.receive_relay
+      - mesh-linux-operation:LinuxAdapter.send_relay
+      - mesh-linux-operation:LinuxAdapter.revoke_relay
+    checks:
+      - job: core/linux-mesh-wire
+        tests: [canaveral_mesh::linux::native::qualification::linux_wire_fixture]
+  - capabilities:
+      - feature:linux-mesh-netlink-codec
+      - feature:linux-mesh-gate-rule-generation
+    checks:
+      - job: core/mesh-control
+        tests:
+          - canaveral_mesh::linux::wire::tests::encodes_exclusive_owned_link_and_validates_frames
+          - canaveral_mesh::linux::wire::tests::capped_ack_validates_request_header_and_exposes_extended_error
+          - canaveral_mesh::linux::wire::tests::peer_batches_replace_once_and_preserve_every_host_route
+          - canaveral_mesh::linux::wire::tests::decodes_wireguard_dump_and_rejects_wider_native_prefix
+          - canaveral_mesh::linux::program::tests::gate_program_checks_deadline_revision_epoch_generation_and_relay_permit
+          - canaveral_mesh::linux::program::tests::relay_expiry_mutation_has_no_unreachable_instructions
+          - canaveral_mesh::linux::program::tests::renewal_commit_checks_kernel_clock_and_expected_state_before_update
+
+unhosted:
+  - capability: vm-native-kvm-boot
+    reason: Requires approved Linux KVM hardware and pinned native QEMU and boot inputs
+  - capability: vm-native-firmware-tap-cgroup
+    reason: Requires native firmware, networking and delegated cgroup trials on approved hosts
+  - capability: linux-mesh-physical-suspend
+    reason: Architecture trial 3 needs real suspend and resume with packets queued before the deadline
+  - capability: linux-mesh-downstream-nic-buffering
+    reason: The namespace fixture measures the managed veth queue and cannot observe physical NIC buffering
+  - capability: linux-mesh-integrated-trials
+    reason: The authority lane and VM supervisor must run together on approved hosts for trials 5 and 9
+  - capability: mesh-native-packet-enforcement
+    reason: Native macOS WireGuard and full real-machine fencing trials are outside this package
+  - capability: mesh-physical-nat-and-durability
+    reason: Physical NAT, firewall and power-loss behavior need approved real machines

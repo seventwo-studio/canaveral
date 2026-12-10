@@ -576,7 +576,9 @@ memory.
   pools. The operator may let permanent workloads that are failing over take
   a stated part of a node's ephemeral budget, which is what preemptible
   environments make room for. Without a reserve, a failover needs free
-  permanent budget on the target node.
+  permanent budget on the target node. Only preemptible environments may
+  occupy the reserve, so a failover is never blocked until a non-preemptible
+  environment's deadline.
 
 CPU architecture is a hard placement constraint: a workload runs only on a
 node whose architecture matches its image. GPU and unified memory are

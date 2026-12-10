@@ -78,8 +78,8 @@ When the server lands, replace the entry with checks that drive the route.
 
 The checker builds the Rust test targets using the job's package and feature
 arguments and reads their libtest inventories. It runs the registered
-JavaScript tests and collects their names from Node's test events. Ignored
-Rust tests and skipped or TODO JavaScript tests cannot supply coverage. A
+JavaScript tests and collects their names from Node's test events. Rust tests skipped by their registered command and
+skipped or TODO JavaScript tests cannot supply coverage. A
 missing capability, missing test, missing or conditional job, or missing
 required dependency fails validation. An entry establishes that the named
 test runs. Reviewers check that its assertions prove the capability.
@@ -109,8 +109,8 @@ boundaries before killing it.
 
 The [scheduled workflow](../../.github/workflows/core-soak.yaml) has a
 30-minute limit per Linux or macOS runner. It repeats every store and daemon
-test binary three times, runs the extended crash and replication schedules,
-and runs the two ignored store measurements. The summary records each run's result and
+test binary three times, runs the extended seeded crash soak and runs the
+two ignored store measurements. The summary records each run's result and
 seed. A measurement is diagnostic and has no shared-runner throughput gate.
 Reproduce with `CANAVERAL_TEST_SEED=1729 bash script/core/repeat-tests.sh`.
 
@@ -136,3 +136,24 @@ listed in the schedule and provide additional evidence.
 | SQLite failed apply recovery | Bounded polling waits for OpenRaft to report the core stopped. | Await an OpenRaft metrics change or shutdown completion once the test observes that signal. |
 | SQLite crash window sampling | Seed-derived delay follows the child's `GO` marker. Fixed crash points already park on explicit events. | Keep seeded sampling for scheduler interleavings. Convert any reproducible failure to a parked boundary test. |
 | Listener accept backoff | The unit test verifies a monotonic minimum delay inside a two-second outer timeout. | Drive the retry timer with paused Tokio time and assert the retry sequence. |
+
+### Package-specific inventories
+
+Register package-specific sources and suites in a file ending in
+`.coverage.mjs` next to the checker. A registration that sets
+`platformJob: true` must run `node script/core/check-coverage.mjs --job core/JOB`
+after its tests. The central check verifies that the required job has both
+commands. The job inventories its own tests on each runner in its matrix.
+Register a command's checkout-relative `cwd` if it runs below the root.
+Custom Rust harnesses list their executed cases with `--list --format terse`
+and a `: test` suffix on each name.
+For a privileged libtest harness, gate its entry points behind a dedicated
+Cargo feature and explicitly launch them in the hosted script. Register the
+script as the job command, the feature build as `inventoryCommand`, and the
+exact launched test names as `explicitIgnored`. Only those names count
+toward that job's coverage.
+
+Record hardware evidence outside CI in the map's `unhosted` list with a
+`capability` and `reason`. These entries are excluded from coverage totals.
+An ignored libtest native trial also belongs in the quarantine file's
+`extended` list, with its platform job if the central inventory cannot see it.

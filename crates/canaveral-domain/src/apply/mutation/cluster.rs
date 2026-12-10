@@ -84,18 +84,23 @@ fn authenticate_join(
     let target = object_resource(reader, node_object(node_id))?;
 
     let decision = match (token_id, token, bound) {
-        (Some(_), Some(Record::Resource(Resource::JoinToken(token))), bound)
-            if at < token.expires_at =>
-        {
+        (Some(_), Some(Record::Resource(Resource::JoinToken(token))), bound) => {
+            let unexpired = at < token.expires_at;
             match (token.state, bound) {
                 (JoinTokenState::Available, None)
-                    if (target.is_none()
-                        || matches!(&target, Some(Resource::Node(value)) if value.cluster.state == NodeState::Removed)) =>
+                    if unexpired
+                        && (target.is_none()
+                            || matches!(&target, Some(Resource::Node(value)) if value.cluster.state == NodeState::Removed)) =>
                 {
                     Some((token, None))
                 }
+                // Expiry limits new claims only. A replay of a claim that was
+                // bound before expiry must recover a lost reply, so after
+                // expiry it needs the bound enrolment key, whose possession
+                // the transport proves over the TLS session.
                 (JoinTokenState::Used, Some(Record::JoinBinding(node)))
                     if node.id == node_id
+                        && (unexpired || enrolment_public_key.is_some())
                         && node.cluster.identity.mesh_public_key == mesh_public_key
                         && node.cluster.identity.enrolment_public_key.as_deref()
                             == enrolment_public_key =>
@@ -422,6 +427,7 @@ pub(super) fn prepare(
             }
             if let Some(budgets) = budgets {
                 budgets.validate(value.inventory.capacity())?;
+                ledger.check_reserve_cap(*budgets)?;
                 value.cluster.budgets = *budgets;
             }
             ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
