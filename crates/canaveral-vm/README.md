@@ -166,6 +166,44 @@ process exits and the grace period ends unattached. Resuming requires an
 explicit request and the existing deadline remains effective throughout.
 Grace defaults to zero.
 
+### How a control channel ends
+
+Every way a control channel can end leaves the run in exactly one of three
+outcomes. **Control**: the legitimate controller keeps control, or regains it
+by attaching with the current ticket. **Self-stop**: the helper detaches,
+which clears the session, pauses the guest and starts the grace period, and
+it force-stops the guest when the grace period ends unattached, as on parent
+loss. **Uncertain**: the driver reports `OutcomeUnknown` or a refusal and does
+not touch the helper.
+
+A driver's channel holds evidence of control while `attach.json` still
+carries the ticket it saw when it took control: the launch ticket for the
+launching parent, or the ticket read after the attach acknowledgement and
+confirmed by the following `hello`. Every accepted attach rotates the ticket,
+so a later controller always removes that evidence. A stop that fails may
+fall back to terminating the helper only through a channel that still holds
+it. A stop the helper refuses as `instance_not_owned` never does. A refused
+call records nothing; the driver's next call attaches afresh with the current
+ticket and so becomes the controller again.
+
+| Exit | Guest | Session | Driver records | Outcome | Tests |
+| --- | --- | --- | --- | --- | --- |
+| The helper receives a request with a revoked or missing session | Unchanged | Current session kept; the request is refused as `instance_not_owned` | Nothing | Control | `ProtocolTests.testAcceptedAttachRevokesThePreviousFIFOSessionInTheRequestLoop`, `ProtocolTests.testPoisonedOrStalledFIFOFrameDetachesAndAReattachKeepsControl` |
+| The driver is refused as not owned during `force_stop`, `pause`, `resume`, `observe` or `destroy` | Never signalled | Driver drops its channel; the helper keeps the other controller's session | Run record unchanged; the call returns `Refused(InstanceNotOwned)` | Control (the other controller) | `apple_driver::a_channel_without_control_never_signals_the_helper`, `apple_native::native_revoked_channel_never_signals_the_helper` |
+| Another attach in the driver process supersedes a channel | Never signalled | The poisoned channel never writes again; the next call attaches afresh | Nothing | Control | `apple_native::native_accepted_attach_revokes_the_previous_channel` |
+| The helper reads a malformed FIFO frame (poisoned channel) | Paused | Cleared; a controller with the current ticket may attach within the grace period | Nothing | Self-stop unless re-attached | `ProtocolTests.testPoisonedOrStalledFIFOFrameDetachesAndAReattachKeepsControl`, `ProtocolTests.testGarbledFIFOFrameCanBeFollowedByANewFrameAndReplacedFIFOIsRejected` |
+| The driver reads a malformed reply | Not touched | Channel broken; the next call re-attaches from the watched process | `OutcomeUnknown`, run record unchanged | Uncertain, then control | `apple_native::native_recovery_and_descriptor_cleanup` (garble), `apple_driver::faults_cannot_confirm_a_running_or_stale_guest_stopped` |
+| A FIFO frame stalls or is truncated for over a second in the helper | Paused | Cleared, as above | Nothing | Self-stop unless re-attached | `ProtocolTests.testPoisonedOrStalledFIFOFrameDetachesAndAReattachKeepsControl` |
+| A driver exchange times out, or a lost acknowledgement leaves an attach unanswered | Not touched, except that a failed stop with evidence of control terminates the helper | Channel broken; the next call re-attaches from the watched process | `OutcomeUnknown`; a stop without evidence reports `CannotVerifyWorkloadStop`, with it `RunContainmentUnverified` | Uncertain, then control | `apple_native::native_recovery_and_descriptor_cleanup` (slow observe, lost acknowledgement, hung stop), `apple_native::native_revoked_channel_never_signals_the_helper`, `apple_driver::a_channel_without_control_never_signals_the_helper` |
+| A reply carries another request's ID | Not touched | Channel broken; the next call re-attaches | `OutcomeUnknown` | Uncertain, then control | `apple_native::native_recovery_and_descriptor_cleanup` (wrong reply ID) |
+| The FIFOs become invalid between two requests (loop guard) | Paused | Cleared; no FIFO is left to attach through | Nothing | Self-stop | `ProtocolTests.testFIFOInvalidatedBetweenRequestsDetachesTheController`, `ProtocolTests.testAcceptedAttachRevokesThePreviousFIFOSessionInTheRequestLoop` |
+| The FIFOs become invalid inside a request | Paused | Cleared; no FIFO is left to attach through | Nothing | Self-stop | `ProtocolTests.testFIFOInvalidatedInsideARequestDetachesTheController` |
+| The driver finds a FIFO or the directory replaced or widened | Not touched | The driver refuses to write; an attach is refused | `OutcomeUnknown` | Uncertain; the helper's own check detaches it | `canaveral_vm::apple::native::tests::fifo_permissions_are_owner_only_at_creation_and_before_use`, `ProtocolTests.testFIFOWireRefusesWiderPermissions` |
+| The watched parent exits, or standard I/O ends or carries a malformed frame | Paused with grace; without grace, force-stopped, with a stop proof only if the stop is verified | Cleared | A successor recovers by the helper's proof or attaches | Self-stop unless re-attached | `SupervisorTests.testGracePausesBeforeAttachAndNeverResumesAutomatically`, `WatchdogProcessTests.testRealParentExitReachesBlockedActorWatchdog`, `apple_driver::parent_loss_recovery_follows_the_helpers_proof` |
+| The helper exits: after a verified stop, at the end of grace, at the deadline or by its hard exit | Stopped with a framework stop proof, or indeterminate | Gone | `Stopped` with the proof; otherwise `OutcomeUnknown(RunContainmentUnverified)` and never reused | Self-stop or uncertain | `apple_driver::helper_exit_cannot_authorize_stop_acknowledgement_or_destroy`, `apple_native::native_recovery_and_descriptor_cleanup`, `WatchdogProcessTests.testRealHardExitWithBlockedActor` |
+| The instance directory is not owner-only at launch | None was created | None | Launch refused before spawning and recorded as never run | Control (nothing ran) | `apple_native::native_reaped_unrequested_helper_never_ran`, `canaveral_vm::apple::native::tests::fifo_permissions_are_owner_only_at_creation_and_before_use` |
+| The helper cannot publish the next ticket while accepting an attach | Force-stopped, with a stop proof only if the stop is verified; the helper exits | Gone | `Stopped` with the proof; otherwise `OutcomeUnknown` | Self-stop | None hosted: the helper exits its own process |
+
 A launch the backend refuses before any helper can have run (the helper
 cannot be spawned, the instance directory is not owner-only, or the helper
 was killed and reaped before any request reached it) is recorded as stopped

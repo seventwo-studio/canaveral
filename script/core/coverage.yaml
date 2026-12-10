@@ -1000,6 +1000,21 @@ coverage:
           - apple_native::native_accepted_attach_revokes_the_previous_channel
           - CanaveralVMHelperTests::ProtocolTests.testAcceptedAttachRevokesThePreviousFIFOSessionInTheRequestLoop
   - capabilities:
+      - feature:vm-apple-revoked-controller-never-signals-helper
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::a_channel_without_control_never_signals_the_helper]
+      - job: core/apple-helper
+        tests: [apple_native::native_revoked_channel_never_signals_the_helper]
+  - capabilities:
+      - feature:vm-apple-fifo-loop-exit-detaches
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testFIFOInvalidatedBetweenRequestsDetachesTheController
+          - CanaveralVMHelperTests::ProtocolTests.testFIFOInvalidatedInsideARequestDetachesTheController
+          - CanaveralVMHelperTests::ProtocolTests.testPoisonedOrStalledFIFOFrameDetachesAndAReattachKeepsControl
+  - capabilities:
       - feature:vm-apple-fifo-frame-limit
     checks:
       - job: core/vm-driver
