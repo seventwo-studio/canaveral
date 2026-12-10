@@ -144,13 +144,20 @@ revision. For example, an assignment blocked by a reservation on another
 node can succeed once that reservation is released. Other command quotas
 and windows keep their foundation values.
 
-### Open placement decisions
+### Failover reserve admission
 
-The owner has yet to decide whether non-preemptible ephemeral environments
-may occupy the failover reserve. Today they may use it while it is free and
-keep their allocation until the deadline. The alternative caps their usage
-at the ephemeral budget minus the reserve. One admission function implements
-both readings, with the shared policy selected today.
+Decided by the owner on 10 December 2026: only preemptible environments may
+occupy the failover reserve. Non-preemptible ephemeral usage is capped at the
+ephemeral budget minus the reserve; a request beyond that cap is refused at
+admission with the dimension's `insufficient_*` code, and the ephemeral
+queue, which is outside this package, keeps it waiting. Preemptible
+environments may use any free ephemeral budget, including the reserve.
+Reason: a non-preemptible environment keeps its allocation until its
+deadline, so letting it into the reserve could block a failover until then.
+A failover can always claim the reserve, at worst after preempting
+preemptible environments (`preemption_required`).
+
+### Open placement decisions
 
 Borrowed charges stay on the ledger until release. The architecture leaves
 open whether to transfer an existing charge back to permanent budget when
