@@ -69,13 +69,12 @@ fn uncovered_operations() -> &'static BTreeSet<String> {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .map(|entry| {
+            .filter_map(|entry| {
                 entry["capability"]
                     .as_str()
                     .unwrap()
                     .strip_prefix("api:")
-                    .unwrap()
-                    .to_owned()
+                    .map(str::to_owned)
             })
             .collect()
     })
