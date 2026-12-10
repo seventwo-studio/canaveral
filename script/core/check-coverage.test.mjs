@@ -51,7 +51,8 @@ function fixture() {
     },
     core: { on: { workflow_call: { outputs: { results: { value: coreResultsOutput } } } },
       jobs: { foundation: { if: condition('core/foundation'), steps: [{ run: command }] } } },
-    scopes: { paths: { core: [] }, jobs: { 'core/foundation': ['core'] } },
+    // The fixture area covers the whole Cargo workspace, as its commands read it.
+    scopes: { paths: { core: [] }, cargo: { core: { workspaceExcept: [] } }, jobs: { 'core/foundation': ['core'] } },
   };
 }
 

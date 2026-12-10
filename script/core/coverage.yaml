@@ -2308,7 +2308,10 @@ coverage:
           - ci-scoping::an unscoped job in a merging core branch always runs
           - coverage-checker::a registered area flag is a sanctioned hosted job condition
           - coverage-checker::scoped jobs must have at least one known area
-          - ci-scoping::checker sources, helpers and tests select inventory jobs and no product-only jobs
+          - ci-scoping::checker helpers and tests select inventory jobs and no product-only jobs
+          - ci-scoping::coverage checker changes run the full suite
+          - ci-scoping::member manifests select the workspace graph jobs
+          - ci-scoping::a job running a workspace-wide or globbed command must have an area that covers what it reads
           - ci-scoping::planner changes run the full suite
           - ci-scoping::planner helper changes run the full suite
           - ci-scoping::gate source changes run the full suite
@@ -2341,6 +2344,8 @@ coverage:
           - ci-scoping::the actual full gate ignores an undersized planner output and rejects skips
           - coverage-checker::a sibling job outside coverage must still be accounted for
           - coverage-checker::repository workflows use full action pins and valid reusable calls
+          - coverage-checker::every caller grants each permission its called workflows request
+          - coverage-checker::the permission check rejects a callee that exceeds any caller, at any depth
           - coverage-checker::action pins reject a truncated SHA before GitHub loads the workflow
           - coverage-checker::caller jobs reject step keys, missing inputs and wrong literal types
           - ci-scoping::a reusable browser image job needs its completion proof

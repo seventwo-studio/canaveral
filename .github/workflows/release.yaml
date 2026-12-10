@@ -21,9 +21,12 @@ concurrency:
   cancel-in-progress: false
 jobs:
   validation:
+    # A called workflow may not request more than its caller grants: detection
+    # reads earlier runs (actions) and the gate re-reads the pull request.
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     uses: ./.github/workflows/validate.yaml
   qualification:
     needs: validation

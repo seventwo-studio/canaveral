@@ -168,6 +168,9 @@
       ]
     }
   },
+  "workspaceGraph": [
+    "foundation"
+  ],
   "jobs": {
     "typescript-parallel-1": [
       "typescript",

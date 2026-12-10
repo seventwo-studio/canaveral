@@ -76,3 +76,101 @@ test('caller jobs reject step keys, missing inputs and wrong literal types', () 
   caller.jobs.core.with = { jobs: false };
   assert.deepEqual(check(), ['validate.yaml job core passes the wrong type for jobs']);
 });
+
+// A called workflow may request only permissions its caller grants; GitHub
+// otherwise rejects the whole run at startup, before any job reports.
+// https://docs.github.com/en/actions/sharing-automations/reusing-workflows#access-and-permissions
+const levels = { none: 0, read: 1, write: 2 };
+const scopes = ['actions', 'attestations', 'checks', 'contents', 'deployments', 'discussions', 'id-token', 'issues',
+  'models', 'packages', 'pages', 'pull-requests', 'repository-projects', 'security-events', 'statuses'];
+
+function permissionSet(value, label, issues) {
+  if (value === undefined) return undefined;
+  if (value === 'read-all' || value === 'write-all') {
+    return Object.fromEntries(scopes.map(scope => [scope, value === 'read-all' ? 1 : 2]));
+  }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    issues.push(label + ' has unsupported permissions ' + JSON.stringify(value));
+    return {};
+  }
+  const set = {};
+  for (const [scope, level] of Object.entries(value)) {
+    if (!Object.hasOwn(levels, level)) issues.push(label + ' has unsupported level ' + level + ' for ' + scope);
+    else set[scope] = levels[level];
+  }
+  return set;
+}
+
+export function permissionErrors(workflows) {
+  const issues = [];
+  const name = level => Object.keys(levels).find(key => levels[key] === level);
+  function within(requested, granted, label) {
+    for (const [scope, level] of Object.entries(requested ?? {})) {
+      if (level > (granted[scope] ?? 0)) {
+        issues.push(`${label} requests ${scope}: ${name(level)} but its caller grants ${name(granted[scope] ?? 0)}`);
+      }
+    }
+  }
+  // Checks one call edge and every call the callee makes in turn, with the
+  // permissions it can actually hold.
+  function visit(target, granted, path) {
+    const callee = workflows[target];
+    if (!callee || path.includes(target)) return;
+    const label = [...path, target].join(' -> ');
+    const top = permissionSet(callee.permissions, label, issues);
+    within(top, granted, label);
+    for (const [id, job] of Object.entries(callee.jobs ?? {})) {
+      const own = permissionSet(job.permissions, `${label} job ${id}`, issues);
+      within(own, granted, `${label} job ${id}`);
+      const nested = /^\.\/\.github\/workflows\/([\w.-]+\.ya?ml)$/.exec(job.uses ?? '')?.[1];
+      if (nested) visit(nested, own ?? top ?? granted, [...path, target]);
+    }
+  }
+  for (const [file, workflow] of Object.entries(workflows)) {
+    if (Object.hasOwn(workflow.on ?? {}, 'workflow_call') && Object.keys(workflow.on).length === 1) continue;
+    const top = permissionSet(workflow.permissions, file, issues);
+    for (const [id, job] of Object.entries(workflow.jobs ?? {})) {
+      const target = /^\.\/\.github\/workflows\/([\w.-]+\.ya?ml)$/.exec(job.uses ?? '')?.[1];
+      if (!target) continue;
+      const granted = permissionSet(job.permissions, `${file} job ${id}`, issues) ?? top;
+      // The default token permissions are a repository setting this check cannot read.
+      if (!granted) { issues.push(`${file} job ${id} must declare the permissions it grants ${target}`); continue; }
+      visit(target, granted, [`${file} job ${id}`]);
+    }
+  }
+  return issues;
+}
+
+test('every caller grants each permission its called workflows request', () => {
+  const files = readdirSync(directory).filter(file => /\.ya?ml$/.test(file));
+  const workflows = Object.fromEntries(files.map(file => [file, parse(readFileSync(new URL(file, directory), 'utf8'))]));
+  assert.deepEqual(permissionErrors(workflows), []);
+  // Nightly and release validation call the full validation workflow.
+  const callers = Object.entries(workflows).flatMap(([file, workflow]) => Object.entries(workflow.jobs ?? {})
+    .filter(([, job]) => job.uses === './.github/workflows/validate.yaml').map(([id]) => `${file}/${id}`));
+  assert.deepEqual(callers.sort(), ['core-soak.yaml/validation', 'release.yaml/validation']);
+});
+
+test('the permission check rejects a callee that exceeds any caller, at any depth', () => {
+  const caller = { on: { schedule: [] }, permissions: { contents: 'write' },
+    jobs: { call: { uses: './.github/workflows/middle.yaml', permissions: { contents: 'read', actions: 'read' } } } };
+  const middle = { on: { workflow_call: {} }, permissions: { contents: 'read' },
+    jobs: { detect: { permissions: { actions: 'read' } }, inner: { uses: './.github/workflows/leaf.yaml' } } };
+  const leaf = { on: { workflow_call: {} }, jobs: { gate: { permissions: { contents: 'read', 'pull-requests': 'read' } } } };
+  const check = () => permissionErrors({ 'caller.yaml': caller, 'middle.yaml': middle, 'leaf.yaml': leaf });
+  assert.deepEqual(check(), [
+    'caller.yaml job call -> middle.yaml -> leaf.yaml job gate requests pull-requests: read but its caller grants none',
+  ]);
+  leaf.jobs.gate.permissions['pull-requests'] = 'none';
+  assert.deepEqual(check(), []);
+  // The inner call inherits the middle workflow's own set, not the outer grant.
+  leaf.jobs.gate.permissions.actions = 'read';
+  assert.deepEqual(check(), ['caller.yaml job call -> middle.yaml -> leaf.yaml job gate requests actions: read but its caller grants none']);
+  delete leaf.jobs.gate.permissions.actions;
+  middle.permissions = 'write-all';
+  assert.match(check().join('\n'), /middle\.yaml requests actions: write but its caller grants read/);
+  middle.permissions = { contents: 'read' };
+  delete caller.jobs.call.permissions;
+  caller.permissions = undefined;
+  assert.deepEqual(check(), ['caller.yaml job call must declare the permissions it grants middle.yaml']);
+});

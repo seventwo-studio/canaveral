@@ -12,9 +12,12 @@ env:
   CARGO_BUILD_JOBS: '2'
 jobs:
   validation:
+    # A called workflow may not request more than its caller grants: detection
+    # reads earlier runs (actions) and the gate re-reads the pull request.
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     uses: ./.github/workflows/validate.yaml
   repeat:
     name: Repeat and soak (${{ matrix.os }})

@@ -102,6 +102,8 @@ test('Git planner reads both lock and member graphs and widens on graph errors',
   const newGraph = { directory: cwd, metadata: metadata(cwd) };
   const compare = (head, graph) => classifyCheckout(cwd, start, head, cwd, { ...workflows, oldGraph, newGraph: graph });
   assert.equal(compare(lock, newGraph).areas.models, true);
+  // cargo deny reads the whole lock, so any lock change selects its job.
+  assert.equal(compare(lock, newGraph).areas.foundation, true);
   const removed = compare(member, newGraph);
   assert.equal(removed.areas.rust, true);
   assert.equal(removed.areas.models, false);
@@ -471,8 +473,10 @@ test('unchanged-input events neither cancel nor satisfy the full run', async () 
     ['ready base change', pr(false, 'edited', { changes: { base: { ref: { from: 'old' } } } }), true, 'ci-required'],
     ['ready title edit', pr(false, 'edited', { changes: { title: { from: 'old' } } }), false, 'ci-unchanged'],
     ['ready body edit', pr(false, 'edited', { changes: { body: { from: 'old' } } }), false, 'ci-unchanged'],
-    ['ready label', pr(false, 'labeled', { label: { name: 'ci:full' } }), false, 'ci-unchanged'],
-    ['draft label', pr(true, 'labeled', { label: { name: 'ci:full' } }), true, 'ci-draft'],
+    ['ready label', pr(false, 'labeled', { label: { name: 'documentation' } }), false, 'ci-unchanged'],
+    ['ready full label', pr(false, 'labeled', { label: { name: 'ci:full' } }), true, 'ci-required'],
+    ['draft label', pr(true, 'labeled', { label: { name: 'documentation' } }), true, 'ci-draft'],
+    ['draft full label', pr(true, 'labeled', { label: { name: 'ci:full' } }), true, 'ci-draft'],
     ['draft edit', pr(true, 'edited', { changes: { title: { from: 'old' } } }), true, 'ci-draft'],
   ]) {
     assert.equal(!!evaluate(activeEvent, context), active, label);
@@ -509,6 +513,9 @@ test('the workflow check rejects step skips, allowed failures and unproven reusa
     ['nested core step', (v, c) => { step(c.jobs.foundation, 'cargo test').if = 'false'; }, /Job core\/foundation/],
     ['nested core step failure', (v, c) => { step(c.jobs.foundation, 'cargo test')['continue-on-error'] = '${{ true }}'; }, /allowed to fail/],
     ['job allowed to fail', v => { v.jobs.rust['continue-on-error'] = false; }, /Job rust is allowed to fail/],
+    ['workspace formatting in a scoped job', v => { v.jobs.rust.steps.push({ run: 'cargo fmt --all --check' }); }, /Job rust runs workspace-wide `cargo fmt`/],
+    ['workspace graph check outside its area', (v, c) => { c.jobs['mesh-control'].steps.push({ run: 'cargo deny --locked check' }); }, /Job core\/mesh-control runs cargo deny/],
+    ['reusable workflow command outside the area', (v, c, w) => { w[shard].jobs.test.steps.splice(1, 0, { run: 'cargo test -p canaveral-mesh' }); }, /Job typescript-parallel-1 runs `cargo test` on canaveral-mesh/],
     ['inner job condition', (v, c, w) => { w[browser].jobs.build.if = "github.event_name == 'push'"; }, /condition for job browser-vm-image\/build/],
     ['inner job failure', (v, c, w) => { w[shard].jobs.test['continue-on-error'] = true; }, /typescript-parallel-1\/test is allowed to fail/],
     ['inner step condition', (v, c, w) => { step(w[shard].jobs.test, 'npm run build').if = "inputs.group == 'timed'"; }, /Unsanctioned step condition in Job typescript-timed-1\/test/],

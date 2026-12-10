@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { changedCoverageJobs, changedLockPackages, changedMembers, packageKey, workflowJobs } from './ci-inputs.mjs';
-import { classify, diffPaths, lockAreas, planJobs, rustAreas } from './ci-plan.mjs';
+import { classify, commandScopeIssues, diffPaths, lockAreas, planJobs, rustAreas } from './ci-plan.mjs';
 
 const cwd = '/repo';
 const packageAt = (name, source = null) => ({ id: name, name, version: '1', source, manifest_path: `/repo/crates/${name}/Cargo.toml` });
@@ -53,6 +53,8 @@ for (const [label, paths, enabled, full, inputs] of [
   ['input discovery changes run the full suite', ['script/core/ci-discovery.mjs'], [], true],
   ['draft history changes run the full suite', ['script/core/ci-history.mjs'], [], true],
   ['code owners run the full suite', ['.github/CODEOWNERS'], [], true],
+  ['coverage checker changes run the full suite', ['script/core/check-coverage.mjs'], [], true],
+  ['member manifests select the workspace graph jobs', ['crates/canaveral-domain/Cargo.toml'], ['foundation', 'core', 'images'], false],
   ['full event or failed comparison', null, [], true],
 ]) test(label, () => {
   const result = classify(paths, cargo, inputs);
@@ -61,7 +63,7 @@ for (const [label, paths, enabled, full, inputs] of [
   assert.deepEqual(selected.sort(), (full ? Object.keys(result.areas) : enabled).sort());
 });
 
-test('checker sources, helpers and tests select inventory jobs and no product-only jobs', () => {
+test('checker helpers and tests select inventory jobs and no product-only jobs', () => {
   const validate = { jobs: {
     validate: { steps: [{ run: 'node --test script/core/check-coverage.test.mjs' },
       { run: "node script/core/check-coverage.mjs\necho checked" }] },
@@ -73,7 +75,7 @@ test('checker sources, helpers and tests select inventory jobs and no product-on
     foundation: { steps: [{ run: 'node script/core/check-coverage.mjs --job core/foundation' }] },
     'linux-capabilities': { steps: [{ run: 'bash script/core/check-linux.sh' }] },
   } };
-  for (const file of ['check-coverage.mjs', 'check-coverage.test.mjs', 'vm.coverage.mjs', 'linux-mesh.coverage.mjs']) {
+  for (const file of ['check-coverage.test.mjs', 'vm.coverage.mjs', 'linux-mesh.coverage.mjs']) {
     const scope = classify(['script/core/' + file], cargo);
     assert.equal(scope.full, false, file);
     const plan = planJobs(scope, validate, core);
@@ -82,7 +84,7 @@ test('checker sources, helpers and tests select inventory jobs and no product-on
     assert.equal(plan.validate.rust, false, file);
     assert.equal(plan.validate['workflow-lint'], true, file);
   }
-  const combined = planJobs(classify(['script/core/check-coverage.mjs', 'fixtures/migration/model-job.json'], cargo), validate, core);
+  const combined = planJobs(classify(['script/core/vm.coverage.mjs', 'fixtures/migration/model-job.json'], cargo), validate, core);
   assert.equal(combined.validate.rust, true);
 });
 
@@ -176,4 +178,45 @@ test('a workflow reading a changed input maps to its caller jobs', () => {
   const core = { jobs: { foundation: {}, future: {} } };
   assert.deepEqual(workflowJobs('.github/workflows/shard.yaml', validate, core), ['caller']);
   assert.deepEqual(workflowJobs('.github/workflows/core.yaml', validate, core), ['core/foundation', 'core/future']);
+});
+
+test('a job running a workspace-wide or globbed command must have an area that covers what it reads', () => {
+  const scopes = {
+    paths: { rust: [], mesh: [], foundation: [], images: [], tooling: ['script/tool.mjs'], docs: ['docs/'] },
+    cargo: {
+      rust: { workspaceExcept: ['canaveral-mesh'] },
+      mesh: { packages: ['canaveral-mesh'] },
+      foundation: { packages: ['canaveral-domain'] },
+      images: { workspaceExcept: [], binsOnly: true },
+    },
+    workspaceGraph: ['foundation'],
+    jobs: { rust: ['rust'], mesh: ['mesh'], foundation: ['foundation'], images: ['images'], tools: ['tooling'] },
+  };
+  const check = (commands, options = {}) => commandScopeIssues(commands, { scopes, ...options });
+  // The reported case: formatting every crate from a job whose area leaves one out.
+  assert.deepEqual(check({ rust: ['rustup show\ncargo fmt --all --check'] }),
+    ['Job rust runs workspace-wide `cargo fmt` but no area covers every workspace member it reads']);
+  assert.deepEqual(check({ rust: ['cargo fmt --all --check'] }, { always: ['rust'] }), []);
+  assert.deepEqual(check({ rust: ['cargo clippy --workspace --exclude canaveral-mesh --all-targets -- -D warnings'] }), []);
+  assert.equal(check({ rust: ['cargo test --workspace --locked'] }).length, 1);
+  assert.equal(check({ rust: ['CARGO_TERM_COLOR=always cargo build --locked'] }).length, 1, 'no package list reads the workspace');
+  assert.deepEqual(check({ rust: ['cargo check -p canaveral-store --target x'] }), []);
+  assert.deepEqual(check({ mesh: ['cargo test -p canaveral-mesh && cargo test -p canaveral-store'] }),
+    ['Job mesh runs `cargo test` on canaveral-store outside its areas']);
+  assert.deepEqual(check({ mesh: ['cargo deny --locked check'] }),
+    ['Job mesh runs cargo deny over the workspace graph but has no area in workspaceGraph']);
+  assert.deepEqual(check({ foundation: ['cargo deny --locked check advisories licenses'] }), []);
+  // Binary-only areas cover `--workspace --bins` builds, as the Dockerfile runs, and nothing else.
+  assert.deepEqual(check({ images: ['docker buildx build .', 'FROM rust\nRUN cargo build --release --workspace --bins --locked'] }), []);
+  assert.equal(check({ images: ['RUN cargo build --release --workspace --locked'] }).length, 1);
+  assert.equal(check({ images: ['cargo fmt --all --check'] }).length, 1);
+  // Globbed test runners, including root npm scripts, read every file they
+  // match. Files are classified with the repository's area map; an
+  // unclassified file selects the full suite and needs no area.
+  const tracked = ['script/publish_release.test.mjs', 'script/unclassified.test.mjs', 'script/nested/x.test.mjs'];
+  const scripts = { 'test:tools': 'node --test script/*.test.mjs' };
+  assert.deepEqual(check({ tools: ['npm run test:tools'] }, { tracked, scripts }), []);
+  assert.deepEqual(check({ mesh: ['npm run test:tools'] }, { tracked, scripts }),
+    ['Job mesh runs script/publish_release.test.mjs through script/*.test.mjs but no area of the job contains it']);
+  assert.deepEqual(check({ mesh: ['npm --prefix dashboard run test:tools'] }, { tracked, scripts }), []);
 });

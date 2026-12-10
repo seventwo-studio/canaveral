@@ -11,12 +11,14 @@ import { archivedMetadata, changedCoverageJobs, changedLockPackages, changedMemb
 export const config = JSON.parse(readFileSync(new URL('./ci-areas.json', import.meta.url), 'utf8'));
 export const draftFeedback = "github.event_name == 'pull_request' && github.event.pull_request.draft == true";
 export const fullValidation = "github.event_name != 'pull_request' || github.event.pull_request.draft != true";
-// On a ready pull request, a label or a title or body edit changes no
-// validation input. That run must not cancel or repeat the full run for the
-// same head and base: it has its own concurrency group, skips every job and
-// reports `ci-unchanged`, which cannot satisfy the required check. A base
-// change (`changes.base`) is an input change and runs in full.
-export const activeEvent = "github.event_name != 'pull_request' || github.event.pull_request.draft == true || github.event.action != 'labeled' && (github.event.action != 'edited' || github.event.changes.base)";
+// On a ready pull request, a label other than `ci:full` or a title or body
+// edit changes no validation input. That run must not cancel or repeat the
+// full run for the same head and base: it has its own concurrency group, skips
+// every job and reports `ci-unchanged`, which cannot satisfy the required
+// check. A base change (`changes.base`) is an input change and runs in full.
+// Adding `ci:full` asks for a full run: on a ready pull request it restarts
+// the full run for the head, and on a draft the planner selects every job.
+export const activeEvent = "github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)";
 export const concurrencyGroup = "validate-${{ github.event_name == 'pull_request' && format('{0}-{1}', github.event.pull_request.number, (" + activeEvent + ") && 'run' || 'unchanged') || github.run_id }}";
 export const gateName = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true && 'ci-draft' || (" + activeEvent + ") && 'ci-required' || 'ci-unchanged' }}";
 export const unchangedInput = '${{ !(' + activeEvent + ') }}';
@@ -96,9 +98,11 @@ const workflowFile = path => /^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(path);
 // A workflow that reads a changed input is a reader, not a change: its jobs
 // are selected through readerJobs. A changed workflow is a global path.
 const refined = path => ['Cargo.lock', 'Cargo.toml', 'script/core/coverage.yaml'].includes(path) || workflowFile(path);
-// Any workflow, the planner, the gate and the area map decide what runs, so a
-// change to one of them runs the full suite. Everything under .github/ counts.
-const globalPath = path => path.startsWith('.github/') ||
+// Any workflow, the planner, the gate, the area map and the coverage checker
+// decide what runs or what passes, so a change to one of them runs the full
+// suite. Everything under .github/ counts. Package inventories (*.coverage.mjs)
+// and the checker's tests select the jobs that run the inventory instead.
+export const globalPath = path => path.startsWith('.github/') || path === 'script/core/check-coverage.mjs' ||
   path.startsWith('script/core/') && !coverageCheckerInput(path) && !Object.values(config.paths).flat().some(entry => matches(path, entry)) ||
   /^(?:package(?:-lock)?\.json|rust-toolchain(?:\.toml)?|\.cargo\/.*|\.nvmrc|\.node-version)$/.test(path);
 
@@ -112,7 +116,7 @@ export function classify(paths, cargo, docInputs = new Map()) {
     for (const [prefix, rust] of cargo) if (path.startsWith(prefix)) found.push(...rust);
     if (found.length && /^crates\/(?:canaveral-[^/]+|canaverald)\//.test(path)) found.push('core');
     // cargo-deny checks licenses and advisories for the workspace graph.
-    if (found.length && /^crates\/[^/]+\/Cargo\.toml$/.test(path)) found.push('foundation');
+    if (found.length && /^crates\/[^/]+\/Cargo\.toml$/.test(path)) found.push(...config.workspaceGraph);
     return found;
   }
   for (const path of paths) {
@@ -240,6 +244,8 @@ export function classifyCheckout(cwd, base, head, graphRoot = cwd, {
       for (const job of changedCoverageJobs(readAt(start, 'script/core/coverage.yaml'), readAt(head, 'script/core/coverage.yaml'))) jobs.add(job);
     }
     if (paths.includes('Cargo.lock') || paths.includes('Cargo.toml')) {
+      // Jobs that read the whole graph (cargo deny) are due on any change to it.
+      for (const area of config.workspaceGraph) scope.areas[area] = true;
       try {
         const previous = () => (oldGraph ??= archivedMetadata(cwd, start, readMetadata));
         if (paths.includes('Cargo.lock')) {
@@ -315,6 +321,71 @@ export function planDraft(cwd, base, tree, validate, core, options = {}) {
     console.error('Draft input proofs unavailable, running every job:', error.message);
     return all();
   }
+}
+
+// A job is selected by its areas, so every file its commands read must fall
+// in one of them. Commands that read a whole workspace or a glob of files are
+// checked here: Cargo commands without a package list, cargo-deny, Cargo
+// package lists and `node --test` globs, including root npm scripts and the
+// RUN lines of a Dockerfile that a job builds. Jobs that run on every event
+// need no area. Commands inside called shell or Node scripts are not parsed.
+export function commandScopeIssues(commands, { scopes = config, always = [], tracked = [], scripts = {} } = {}) {
+  const issues = [];
+  const selectors = id => (scopes.jobs?.[id] ?? scopes.optionalJobs?.[id] ?? []).map(area => [area, scopes.cargo?.[area]]);
+  const covers = (selector, name) => selector && !selector.binsOnly && (selector.workspaceExcept
+    ? !selector.workspaceExcept.includes(name)
+    : selector.packages?.includes(name) || selector.prefixes?.some(prefix => name.startsWith(prefix)));
+  const glob = pattern => new RegExp('^' + pattern.split('*').map(part => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[^/]*') + '$');
+  for (const [id, runs] of Object.entries(commands)) {
+    if (always.includes(id)) continue;
+    const areas = selectors(id);
+    const segments = runs.flatMap(text => text.split(/\n|&&|\|\||;|\|/)).map(part => part.trim().replace(/^RUN\s+/, ''))
+      .map(part => {
+        const npm = /^npm run ([\w:-]+)(.*)$/.exec(part);
+        return npm && Object.hasOwn(scripts, npm[1]) ? scripts[npm[1]] + npm[2] : part;
+      });
+    for (const part of segments) {
+      const tokens = part.split(/\s+/).filter(Boolean);
+      const at = tokens.indexOf('cargo');
+      if (at >= 0 && tokens.slice(0, at).every(token => /^\w+=/.test(token))) {
+        const args = tokens.slice(at + 1).filter(token => !token.startsWith('+'));
+        const command = args.find(token => !token.startsWith('-'));
+        const values = flag => args.flatMap((token, index) => token === flag ? [args[index + 1]]
+          : token.startsWith(flag + '=') ? [token.slice(flag.length + 1)] : []);
+        const packages = [...values('-p'), ...values('--package')];
+        const excluded = values('--exclude');
+        if (command === 'deny') {
+          if (!areas.some(([area]) => scopes.workspaceGraph?.includes(area))) {
+            issues.push(`Job ${id} runs cargo deny over the workspace graph but has no area in workspaceGraph`);
+          }
+        } else if (args.includes('--workspace') || args.includes('--all') || !packages.length) {
+          // Without a package list, Cargo reads every workspace member.
+          const wide = areas.some(([, selector]) => selector?.workspaceExcept?.every(name => excluded.includes(name))
+            && (!selector.binsOnly || command !== 'fmt' && args.includes('--bins')));
+          if (!wide) issues.push(`Job ${id} runs workspace-wide \`cargo ${command}\` but no area covers every workspace member it reads`);
+        } else {
+          for (const name of packages) {
+            if (!areas.some(([, selector]) => covers(selector, name))) {
+              issues.push(`Job ${id} runs \`cargo ${command}\` on ${name} outside its areas`);
+            }
+          }
+        }
+        continue;
+      }
+      const test = tokens.indexOf('--test');
+      if (tokens[0] !== 'node' || test < 0) continue;
+      for (const pattern of tokens.slice(test + 1).filter(token => token.includes('*') && !token.startsWith('-'))) {
+        const match = glob(pattern.replace(/^\.\//, ''));
+        for (const file of tracked.filter(path => match.test(path))) {
+          const scope = classify([file], new Map());
+          if (!scope.full && !areas.some(([area]) => scope.areas[area])) {
+            issues.push(`Job ${id} runs ${file} through ${pattern} but no area of the job contains it`);
+          }
+        }
+      }
+    }
+  }
+  return issues;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

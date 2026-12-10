@@ -5,7 +5,7 @@ import { run } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { proofJobs, stepConditions, failureUpload } from './ci-gate.mjs';
-import { activeEvent, concurrencyGroup, condition, config, coreJobsInput, coreResultsOutput, draftFeedback, fullValidation, gateEnv, gateName } from './ci-plan.mjs';
+import { activeEvent, commandScopeIssues, concurrencyGroup, condition, config, coreJobsInput, coreResultsOutput, draftFeedback, fullValidation, gateEnv, gateName } from './ci-plan.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const read = path => readFileSync(resolve(root, path), 'utf8');
@@ -186,8 +186,39 @@ export function calledWorkflows(validate) {
 // row), the coverage and workflow checks, and the operator-requested TLS check.
 const fixedJobs = new Set(['detect', 'core', 'validate', 'workflow-lint', 'remote-tls-acceptance']);
 
-export function checkScopes(validate, core, scopes = config, called = calledWorkflows(validate), workflows = repositoryWorkflows()) {
+export function repositoryFiles() {
+  return {
+    tracked: execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean),
+    scripts: JSON.parse(read('package.json')).scripts ?? {},
+    dockerfile: read('Dockerfile'),
+  };
+}
+
+// The commands each job runs, with the jobs of the workflow it calls and the
+// Dockerfile it builds. A root npm script is expanded only at the root.
+export function jobCommands(validate, core, called, dockerfile = '') {
+  const runs = job => (job.steps ?? []).flatMap(step => {
+    if (typeof step.run !== 'string') return [];
+    const directory = step['working-directory'] ?? job.defaults?.run?.['working-directory'];
+    const text = directory ? step.run.replace(/\bnpm run /g, `npm --prefix ${directory} run `) : step.run;
+    return /\bdocker (?:buildx )?build \./.test(text) ? [text, dockerfile] : [text];
+  });
+  const commands = {};
+  for (const [id, job] of Object.entries(validate.jobs)) {
+    const file = workflowFile(job.uses);
+    const inner = file && file !== 'core.yaml' ? Object.values(called[file]?.jobs ?? {}) : [];
+    commands[id] = [...runs(job), ...inner.flatMap(runs)];
+  }
+  for (const [id, job] of Object.entries(core.jobs)) commands['core/' + id] = runs(job);
+  return commands;
+}
+
+export function checkScopes(validate, core, scopes = config, called = calledWorkflows(validate), workflows = repositoryWorkflows(), files = repositoryFiles()) {
   const issues = triggerIssues(workflows);
+  // Jobs that run on every event, or only on operator request, need no area.
+  const always = ['detect', 'core', 'ci-required', 'validate', 'workflow-lint', 'remote-tls-acceptance',
+    ...Object.entries(core.jobs).filter(([, job]) => job.if === undefined).map(([id]) => 'core/' + id)];
+  issues.push(...commandScopeIssues(jobCommands(validate, core, called, files.dockerfile), { scopes, always, ...files }));
   const top = validate.jobs;
   const gate = top['ci-required'];
   const needs = new Set([gate?.needs ?? []].flat());
