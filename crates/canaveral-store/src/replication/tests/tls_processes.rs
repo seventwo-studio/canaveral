@@ -13,7 +13,7 @@ use std::{
     os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::Stdio,
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
@@ -34,7 +34,22 @@ fn certificate(
     issuer: &CertifiedIssuer<'_, KeyPair>,
     identity: PeerIdentity,
 ) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+    certificate_until(issuer, identity, None)
+}
+
+/// A leaf certificate, valid until `not_after` seconds after the Unix epoch
+/// when given.
+fn certificate_until(
+    issuer: &CertifiedIssuer<'_, KeyPair>,
+    identity: PeerIdentity,
+    not_after: Option<u64>,
+) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
     let mut params = CertificateParams::new(vec![identity.certificate_dns_name()]).unwrap();
+    if let Some(seconds) = not_after {
+        params.not_after = x509_parser::time::ASN1Time::from_timestamp(seconds as i64)
+            .unwrap()
+            .to_datetime();
+    }
     params
         .subject_alt_names
         .push(SanType::URI(identity.certificate_uri().try_into().unwrap()));
@@ -673,15 +688,21 @@ async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
         node_id: Uuid::from_u128(900),
         ..target.identity
     };
-    for (ca, identity) in [
-        (&rogue_ca, outsider),
+    // The last leaf passes TLS and the installation check, so only
+    // membership can refuse it: the handshake completes and the target
+    // closes without a reply.
+    for (label, ca, identity, membership_only) in [
+        ("untrusted authority", &rogue_ca, outsider, false),
         (
+            "other installation",
             &fixture.issuer,
             PeerIdentity {
                 installation_id: Uuid::from_u128(901),
                 ..outsider
             },
+            false,
         ),
+        ("not a member", &fixture.issuer, outsider, true),
     ] {
         let (leaf, key) = certificate(ca, identity);
         let mut config =
@@ -705,11 +726,21 @@ async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
             connection.read_u32().await
         })
         .await
-        .unwrap_or_else(|_| panic!("seed {SEED}: foreign peer was not closed"));
-        assert!(
-            result.is_err(),
-            "seed {SEED}: foreign certificate received a reply"
-        );
+        .unwrap_or_else(|_| panic!("seed {SEED}: {label}: foreign peer was not closed"));
+        if membership_only {
+            // A refused TLS handshake ends with an alert; this connection
+            // ends at the transport after the handshake.
+            assert!(
+                matches!(&result, Err(error) if matches!(error.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe)),
+                "seed {SEED}: {label}: expected a completed handshake and a close, got {result:?}"
+            );
+        } else {
+            assert!(
+                result.is_err(),
+                "seed {SEED}: {label}: foreign certificate received a reply"
+            );
+        }
     }
 }
 
@@ -768,6 +799,79 @@ async fn trust_bundle_replacement_disconnects_removed_authority() {
         REFUSED,
         "seed {seed}: removed CA reconnected"
     );
+}
+
+#[tokio::test]
+async fn open_channel_closes_when_a_certificate_expires() {
+    let seed = 199;
+    let ca = issuer();
+    let identity = |node| PeerIdentity {
+        installation_id: Uuid::from_u128(199),
+        node_id: Uuid::from_u128(node),
+        epoch: 1,
+        incarnation: 1,
+    };
+    // Certificate validity has whole seconds; leave at least two for the
+    // handshake and the first frames.
+    let expiry = (SystemTime::now() + Duration::from_secs(3))
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let expires = UNIX_EPOCH + Duration::from_secs(expiry);
+    let (lasting, lasting_key) = certificate(&ca, identity(1));
+    let (short, short_key) = certificate_until(&ca, identity(2), Some(expiry));
+    let address = "127.0.0.1:0".parse().unwrap();
+    let first = TlsTransport::bind(address, roots(ca.der().clone()), vec![lasting], lasting_key)
+        .await
+        .unwrap();
+    let second = TlsTransport::bind(address, roots(ca.der().clone()), vec![short], short_key)
+        .await
+        .unwrap();
+    let peer = Peer {
+        identity: first.identity(),
+        addresses: vec![first.local_addr().unwrap()],
+    };
+    let (inbound, outbound) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(first.accept(), second.open(&peer))
+    })
+    .await
+    .unwrap();
+    let mut inbound = inbound.unwrap();
+    let mut outbound = outbound.unwrap();
+    outbound.send.send(vec![1]).await.unwrap();
+    assert_eq!(inbound.receive.receive().await.unwrap(), [1], "seed {seed}");
+    inbound.send.send(vec![2]).await.unwrap();
+    assert_eq!(
+        outbound.receive.receive().await.unwrap(),
+        [2],
+        "seed {seed}"
+    );
+    // The trust bundle stays the same and both ends wait for a frame: the
+    // first closes when the peer's certificate expires, the second when its
+    // own does.
+    let (from_second, from_first) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(inbound.receive.receive(), outbound.receive.receive())
+    })
+    .await
+    .unwrap_or_else(|_| panic!("seed {seed}: an open channel outlived its certificate"));
+    assert!(
+        SystemTime::now() + Duration::from_millis(50) >= expires,
+        "seed {seed}: channel closed before the certificate expired"
+    );
+    for (label, result) in [("first", from_second), ("second", from_first)] {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            REFUSED,
+            "seed {seed}: {label} end received after expiry"
+        );
+    }
+    for (label, send) in [("first", &mut inbound.send), ("second", &mut outbound.send)] {
+        assert_eq!(
+            send.send(vec![3]).await.unwrap_err().to_string(),
+            REFUSED,
+            "seed {seed}: {label} end sent after expiry"
+        );
+    }
 }
 
 struct StalledHandshakeClock;

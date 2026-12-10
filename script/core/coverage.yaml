@@ -764,6 +764,19 @@ coverage:
           - canaveral_store::replication::tests::stale_voter_cannot_elect_with_a_wiped_incarnation
           - canaveral_store::replication::tests::tls_processes::three_tls_processes_fail_over_and_restore_wiped_member
   - capabilities:
+      - feature:replication-peer-command-binding
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::admission::tests::peer_commands_with_node_authority_are_bound_to_the_peer
+          - canaveral_store::replication::tests::peer_cannot_propose_node_authority_for_another_node
+  - capabilities:
+      - feature:replication-certificate-lifetime
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::tls_processes::open_channel_closes_when_a_certificate_expires
+  - capabilities:
       - feature:replication-trust-replacement
       - feature:replication-handshake-isolation
     checks:

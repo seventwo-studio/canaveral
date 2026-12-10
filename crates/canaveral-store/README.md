@@ -159,7 +159,10 @@ join with no advertised address if it can reach the other voters. Each node
 allows 16 concurrent incoming handshakes and caps them at two per source IP.
 `TlsTransport::replace_trust_roots` replaces the whole trust bundle while the
 listener runs. A replacement closes existing channels and authenticates
-reconnects against the new anchors.
+reconnects against the new anchors. An open channel also closes when the
+earlier of the two leaf certificates expires, so a short-lived certificate
+bounds the channel as well as the handshake. Renew a node's certificate
+before it expires and bind a new transport with it.
 
 On TLS, a four-byte network-order length prefixes each `CNV1` frame. The
 frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
@@ -184,7 +187,14 @@ membership, applied position and snapshot. An append reply follows SQLite's
 durable vote and log flush. A granted vote follows durable persistence of that
 vote. Pre-vote probes do not write a vote. Client replies follow committed,
 durably applied commands and receipts. A follower forwards writes with the
-original operation ID and forwards read authorization to the leader. It waits
+original operation ID and forwards read authorization to the leader. The
+leader admits a forwarded write only under an explicit rule for its
+mutation. A command acting as a node must come from that node and name it.
+Internal authority is limited to the sender's own `Initialise`, `Reserve`
+and `Release`, and to `SignIn` after the forwarding daemon verified the
+password. Session, key, setup and join credentials are relayed for the domain
+to check, and never carry node or internal authority. Anything else is
+refused. It waits
 for the leader's ReadIndex boundary to apply locally before reading SQLite.
 Transport failures and missing leaders surface as retryable unavailability.
 

@@ -12,6 +12,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -25,12 +26,15 @@ const IDENTITY_PREFIX: &str = "urn:canaveral:store:";
 
 /// Mutual TLS 1.3. In addition to trust chains and key possession, the lane
 /// checks the identity URI from the peer's authenticated leaf certificate.
+/// An open channel ends when the trust bundle changes or when either side's
+/// leaf certificate expires, whichever comes first.
 pub struct TlsTransport {
     listener: TcpListener,
     credentials: Mutex<Credentials>,
     trust_revision: tokio::sync::watch::Sender<u64>,
     handshakes: Mutex<HashMap<IpAddr, usize>>,
     identity: PeerIdentity,
+    expires: SystemTime,
 }
 
 struct Credentials {
@@ -67,7 +71,7 @@ impl TlsTransport {
     ) -> io::Result<Self> {
         let [leaf]: [CertificateDer<'static>; 1] =
             certificates.try_into().map_err(|_| refused())?;
-        let identity = certificate_identity(&leaf)?;
+        let (identity, expires) = certificate_identity(&leaf)?;
         let credentials = Credentials::new(authorities, leaf, key)?;
         let (trust_revision, _) = tokio::sync::watch::channel(0);
         Ok(Self {
@@ -76,6 +80,7 @@ impl TlsTransport {
             trust_revision,
             handshakes: Mutex::default(),
             identity,
+            expires,
         })
     }
 
@@ -174,11 +179,12 @@ impl Transport for TlsTransport {
                     .await
                     .map_err(|_| refused())?;
                 let (_, tls) = stream.get_ref();
-                let identity = tls_identity(tls.peer_certificates(), tls.alpn_protocol())?;
+                let (identity, expires) =
+                    tls_identity(tls.peer_certificates(), tls.alpn_protocol())?;
                 if identity != peer.identity {
                     return Err(refused());
                 }
-                return channel(identity, stream, revision);
+                return channel(identity, stream, revision, self.expires.min(expires));
             }
             Err(unavailable())
         })
@@ -195,11 +201,11 @@ impl Transport for TlsTransport {
             socket.set_nodelay(true)?;
             let stream = server.accept(socket).await.map_err(|_| refused())?;
             let (_, tls) = stream.get_ref();
-            let identity = tls_identity(tls.peer_certificates(), tls.alpn_protocol())?;
+            let (identity, expires) = tls_identity(tls.peer_certificates(), tls.alpn_protocol())?;
             if !self.identity.same_group(identity) {
                 return Err(refused());
             }
-            channel(identity, stream, revision)
+            channel(identity, stream, revision, self.expires.min(expires))
         })
     }
 }
@@ -220,7 +226,7 @@ impl PeerIdentity {
 fn tls_identity(
     certificates: Option<&[CertificateDer<'_>]>,
     alpn: Option<&[u8]>,
-) -> io::Result<PeerIdentity> {
+) -> io::Result<(PeerIdentity, SystemTime)> {
     if alpn != Some(ALPN) {
         return Err(refused());
     }
@@ -230,7 +236,8 @@ fn tls_identity(
     certificate_identity(leaf)
 }
 
-fn certificate_identity(leaf: &CertificateDer<'_>) -> io::Result<PeerIdentity> {
+/// The identity in a leaf certificate and the end of its validity.
+fn certificate_identity(leaf: &CertificateDer<'_>) -> io::Result<(PeerIdentity, SystemTime)> {
     let (tail, certificate) = parse_x509_certificate(leaf.as_ref()).map_err(|_| refused())?;
     if !tail.is_empty() {
         return Err(refused());
@@ -257,7 +264,9 @@ fn certificate_identity(leaf: &CertificateDer<'_>) -> io::Result<PeerIdentity> {
     if fields.next().is_some() || identities.next().is_some() || !identity.valid() {
         return Err(refused());
     }
-    Ok(identity)
+    let not_after =
+        u64::try_from(certificate.validity().not_after.timestamp()).map_err(|_| refused())?;
+    Ok((identity, UNIX_EPOCH + Duration::from_secs(not_after)))
 }
 
 fn parse<'a, T: std::str::FromStr>(fields: &mut impl Iterator<Item = &'a str>) -> io::Result<T> {
@@ -272,41 +281,81 @@ fn channel(
     identity: PeerIdentity,
     stream: impl AsyncRead + AsyncWrite + Send + 'static,
     revision: tokio::sync::watch::Receiver<u64>,
+    expires: SystemTime,
 ) -> io::Result<Channel> {
-    current_trust(&revision)?;
+    let lifetime = Lifetime::new(revision, expires)?;
     let (receive, send) = tokio::io::split(stream);
     Ok(Channel {
         peer: identity,
-        send: Box::new(TlsSend(send, revision.clone())),
-        receive: Box::new(TlsReceive(receive, revision)),
+        send: Box::new(TlsSend(send, lifetime.clone())),
+        receive: Box::new(TlsReceive(receive, lifetime)),
     })
 }
 
-fn current_trust(revision: &tokio::sync::watch::Receiver<u64>) -> io::Result<()> {
-    if !matches!(revision.has_changed(), Ok(false)) {
-        return Err(refused());
-    }
-    Ok(())
+/// How long an authenticated channel stays usable: until the trust bundle
+/// changes or the earlier of the two leaf certificates expires.
+#[derive(Clone)]
+struct Lifetime {
+    revision: tokio::sync::watch::Receiver<u64>,
+    expires: SystemTime,
+    deadline: tokio::time::Instant,
 }
 
-struct TlsSend<W>(W, tokio::sync::watch::Receiver<u64>);
+impl Lifetime {
+    fn new(revision: tokio::sync::watch::Receiver<u64>, expires: SystemTime) -> io::Result<Self> {
+        let remaining = expires
+            .duration_since(SystemTime::now())
+            .map_err(|_| refused())?;
+        let now = tokio::time::Instant::now();
+        let lifetime = Self {
+            revision,
+            expires,
+            // Far enough for any certificate; the wall clock is rechecked on use.
+            deadline: now
+                .checked_add(remaining)
+                .unwrap_or_else(|| now + Duration::from_secs(365 * 24 * 60 * 60)),
+        };
+        lifetime.check()?;
+        Ok(lifetime)
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if !matches!(self.revision.has_changed(), Ok(false))
+            || SystemTime::now() >= self.expires
+            || tokio::time::Instant::now() >= self.deadline
+        {
+            return Err(refused());
+        }
+        Ok(())
+    }
+
+    /// Resolves when the channel must close.
+    async fn ended(&mut self) {
+        tokio::select! {
+            _ = self.revision.changed() => {}
+            () = tokio::time::sleep_until(self.deadline) => {}
+        }
+    }
+}
+
+struct TlsSend<W>(W, Lifetime);
 
 impl<W: AsyncWrite + Send + Unpin> SendFrames for TlsSend<W> {
     fn send(&mut self, frame: Vec<u8>) -> Task<'_, io::Result<()>> {
         Box::pin(async move {
-            current_trust(&self.1)?;
+            self.1.check()?;
             if frame.is_empty() || frame.len() > MAX_FRAME_BYTES {
                 return Err(invalid());
             }
             self.0.write_u32(frame.len() as u32).await?;
             self.0.write_all(&frame).await?;
             self.0.flush().await?;
-            current_trust(&self.1)
+            self.1.check()
         })
     }
 }
 
-struct TlsReceive<R>(R, tokio::sync::watch::Receiver<u64>);
+struct TlsReceive<R>(R, Lifetime);
 
 impl<R: AsyncRead + Send + Unpin> ReceiveFrames for TlsReceive<R> {
     fn receive(&mut self) -> Task<'_, io::Result<Vec<u8>>> {
@@ -320,10 +369,10 @@ impl<R: AsyncRead + Send + Unpin> ReceiveFrames for TlsReceive<R> {
     ) -> Task<'a, io::Result<Vec<u8>>> {
         Box::pin(async move {
             let mut size = [0; 4];
-            current_trust(&self.1)?;
+            self.1.check()?;
             tokio::select! {
                 biased;
-                _ = self.1.changed() => return Err(refused()),
+                () = self.1.ended() => return Err(refused()),
                 result = self.0.read_exact(&mut size[..1]) => { result?; }
             }
             super::deadline(clock, timeout, async {
@@ -334,7 +383,7 @@ impl<R: AsyncRead + Send + Unpin> ReceiveFrames for TlsReceive<R> {
                 }
                 let mut frame = vec![0; size];
                 self.0.read_exact(&mut frame).await?;
-                current_trust(&self.1)?;
+                self.1.check()?;
                 Ok(frame)
             })
             .await
