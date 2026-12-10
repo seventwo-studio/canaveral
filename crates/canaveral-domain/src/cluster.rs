@@ -11,7 +11,13 @@ use x509_parser::parse_x509_certificate;
 pub const DEFAULT_JOIN_TTL_SECONDS: u32 = 900;
 pub const MIN_JOIN_TTL_SECONDS: u32 = 60;
 pub const MAX_JOIN_TTL_SECONDS: u32 = 86_400;
+/// Bounds the work of one fencing commit, which clears every reservation and
+/// assignment index of the fenced node.
 pub const MAX_NODE_RESERVATIONS: usize = 1_024;
+/// Slots of [`MAX_NODE_RESERVATIONS`] that only failover claims may use, so
+/// ordinary reservations can never leave a failover without a slot. Ordinary
+/// reservations may use at most `MAX_NODE_RESERVATIONS - FAILOVER_RESERVATION_SLOTS`.
+pub const FAILOVER_RESERVATION_SLOTS: usize = 64;
 pub const MAX_API_INTEGER: u64 = 9_007_199_254_740_991;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -487,18 +493,32 @@ impl CapacityLedger {
         self.check_usage(budgets, capacity).is_err()
     }
 
-    pub(crate) fn check_reservation_limit(&self) -> Result<(), ErrorCode> {
-        if self.reservations.len() >= MAX_NODE_RESERVATIONS {
+    /// A failover claim may take any of the node's slots. Every other
+    /// reservation leaves the last [`FAILOVER_RESERVATION_SLOTS`] free, on
+    /// every node, whether or not it has a failover reserve today: a reserve
+    /// added later, or a failover into free permanent budget, still finds a
+    /// slot. Counting preemptible environments as ordinary means a failover
+    /// never needs to preempt one to obtain a slot.
+    pub(crate) fn check_reservation_limit(&self, failover: bool) -> Result<(), ErrorCode> {
+        let limit = if failover {
+            MAX_NODE_RESERVATIONS
+        } else {
+            MAX_NODE_RESERVATIONS - FAILOVER_RESERVATION_SLOTS
+        };
+        if self.reservations.len() >= limit {
             return Err(ErrorCode::ReservationLimitExceeded);
         }
         Ok(())
     }
 
+    /// `failover` marks a placement that claims the failover reserve's slots;
+    /// see [`Self::check_reservation_limit`].
     pub fn reserve(
         &mut self,
         node: &crate::Node,
         expected_revision: Version,
         request: ReservationRequest,
+        failover: bool,
     ) -> Result<(), ErrorCode> {
         if self.revision != expected_revision {
             return Err(ErrorCode::VersionConflict);
@@ -509,7 +529,7 @@ impl CapacityLedger {
         if self.reservations.contains_key(&request.workload_id) {
             return Err(ErrorCode::AlreadyExists);
         }
-        self.check_reservation_limit()?;
+        self.check_reservation_limit(failover)?;
         if request.architecture != node.inventory.architecture {
             return Err(ErrorCode::ArchitectureMismatch);
         }

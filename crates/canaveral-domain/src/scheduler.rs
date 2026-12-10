@@ -238,7 +238,7 @@ pub(crate) fn allocation(
         return Err(ErrorCode::NoRole.into());
     }
 
-    ledger.check_reservation_limit()?;
+    ledger.check_reservation_limit(request.failover)?;
     let budgets = node.cluster.budgets;
     let capacity = node.inventory.capacity();
     let (permanent, ephemeral, borrowed) = ledger.usage();

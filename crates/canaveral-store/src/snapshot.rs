@@ -5,7 +5,8 @@ use crate::{
     StoreMarker,
 };
 use canaveral_domain::{
-    ChangeRecord, Record, RecordKey, Resource, Subject, Transaction, PHASE_ZERO_CHANGE_RETENTION,
+    ChangeRecord, Record, RecordKey, Resource, Subject, Transaction, MAX_NODE_RESERVATIONS,
+    PHASE_ZERO_CHANGE_RETENTION,
 };
 use openraft::type_config::alias::{SnapshotMetaOf, SnapshotOf};
 use rusqlite::{params, Connection};
@@ -659,6 +660,15 @@ fn visit(
                     && !matches!(value, Record::Resource(Resource::Installation(installation)) if installation.id == header.installation)
                 {
                     return Err(invalid("snapshot installation row does not match header"));
+                }
+                // Admission never writes a larger ledger, and a fencing commit's
+                // work is bounded by this limit, so a snapshot cannot add one.
+                if let Record::CapacityLedger(ledger) = value {
+                    if ledger.reservations.len() > MAX_NODE_RESERVATIONS {
+                        return Err(invalid(
+                            "snapshot ledger exceeds the node reservation limit",
+                        ));
+                    }
                 }
                 previous_key = encoded;
                 records += 1;

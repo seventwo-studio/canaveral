@@ -1317,7 +1317,30 @@ coverage:
       - job: core/foundation
         tests:
           - canaveral_domain::apply::cluster_tests::reservation_limit_bounds_fencing_cleanup
+          - canaveral_domain::apply::cluster_tests::reserve_enforces_the_slot_limits_without_the_scheduler
           - http::edit_node_budget_refusal_matches_contract
+  - capabilities:
+      - feature:failover-reservation-slots
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::failover_slots_stay_free_when_ordinary_reservations_reach_their_cap
+          - canaveral_domain::apply::cluster_tests::reserve_enforces_the_slot_limits_without_the_scheduler
+          - http::edit_node_budget_refusal_matches_contract
+  - capabilities:
+      - feature:reservation-limit-restore-and-fencing
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::snapshot_with_a_ledger_past_the_reservation_limit_is_refused
+          - canaveral_domain::apply::cluster_tests::fencing_completes_on_a_ledger_past_the_limit
+  - capabilities:
+      - feature:reservation-limit-store-format-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::foreign_or_newer_store_refused
+          - canaveral_store::tests::fresh_store_reaches_the_scheduler_format_with_earlier_state
   - capabilities:
       - api:removeNode
       - api:getNodeDefaults
