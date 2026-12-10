@@ -24,6 +24,20 @@ export const requiredJobs = Object.freeze([
   'model-conformance', 'runner-conformance', 'apple-satellite-conformance', 'native-compile',
   'remote-tls-acceptance', 'workflow-lint', 'container-images',
 ]);
+// The only jobs a ready pull request may omit, and only when the planner finds
+// that GitHub's merge tree leaves every input in their areas unchanged
+// against the tested base. Each is a build-only lane or a self-contained suite
+// whose inputs are closed within its areas: the browser VM disk, the macOS and
+// Android native builds, the release container targets, and the lease TLC
+// suites, which read only models/lease/ and a checksum-pinned TLC release.
+// Every other job runs on every ready pull request. Main, merge queue groups,
+// nightly and release validation and ci:full run all of them. Adding a job here
+// is a policy change that needs review.
+export const readyScoped = Object.freeze([
+  'browser-vm-image', 'native-compile', 'container-images',
+  'core/lease-proofs', 'core/lease-projection', 'core/lease-mutations', 'core/lease-witnesses',
+]);
+
 // Every core job the area map requires. A full run must report each one, so a
 // core job cannot pass by being absent from the reusable workflow's results.
 // The coverage check fails when a workflow job has no row in the area map.
@@ -63,7 +77,17 @@ export function jobCheckpoint(results) {
   return { version: 2, ...plan.checkpoint, fingerprints: plan.fingerprints ?? {}, passed, pending: [...pending].sort() };
 }
 
-export function gateErrors(results, cancelled = false, { full = false, tls = false, requireCheckpoint = false } = {}) {
+// The ready-scoped jobs a ready pull request's run may skip: those its plan
+// omits, for the merge commit this run tested. A plan for another commit, a
+// draft plan and a plan without an omission list excuse nothing.
+export function readyOmissions(plan, sha) {
+  if (!object(plan) || !/^[\da-f]{40}$/i.test(sha ?? '') || plan.ready?.tree !== sha || plan.checkpoint
+      || !Array.isArray(plan.omitted) || !object(plan.validate) || !object(plan.core)) return [];
+  return plan.omitted.filter(id => readyScoped.includes(id)
+    && (id.startsWith('core/') ? plan.core[id.slice(5)] : plan.validate[id]) === false);
+}
+
+export function gateErrors(results, cancelled = false, { full = false, tls = false, requireCheckpoint = false, ready } = {}) {
   if (cancelled) return ['The validation run was cancelled.'];
   if (results?.detect?.result !== 'success') return ['Change detection did not succeed.'];
   const reportedCore = decode(results.core?.outputs?.results);
@@ -71,6 +95,12 @@ export function gateErrors(results, cancelled = false, { full = false, tls = fal
     validate: Object.fromEntries(requiredJobs.map(id => [id, id !== 'remote-tls-acceptance' || tls])),
     core: Object.fromEntries([...new Set([...requiredCoreJobs, ...Object.keys(reportedCore ?? {})])].map(id => [id, true])),
   } : decode(results.detect.outputs?.plan);
+  if (full && ready) {
+    for (const id of readyOmissions(decode(results.detect.outputs?.plan), ready.sha)) {
+      if (id.startsWith('core/')) plan.core[id.slice(5)] = false;
+      else plan.validate[id] = false;
+    }
+  }
   if (!object(plan?.validate) || !object(plan?.core)
       || !['validate', 'workflow-lint', 'core', ...shards].every(id => Object.hasOwn(plan.validate, id))
       || plan.validate.validate !== true || plan.validate['workflow-lint'] !== true
@@ -175,9 +205,21 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   }
   const results = decode(process.env.RESULTS);
   const full = process.env.DRAFT_FEEDBACK !== 'true';
+  // BASE_CHECK marks a ready pull request, the one full event that may omit
+  // ready-scoped jobs its plan found unaffected.
+  const ready = full && process.env.BASE_CHECK === 'true' ? { sha: process.env.GITHUB_SHA } : undefined;
   const errors = gateErrors(results, process.env.RUN_CANCELLED === 'true', {
-    full, tls: process.env.TLS_REQUESTED === 'true', requireCheckpoint: !full,
+    full, tls: process.env.TLS_REQUESTED === 'true', requireCheckpoint: !full, ready,
   });
+  if (ready && process.env.GITHUB_STEP_SUMMARY) {
+    const omitted = readyOmissions(decode(results?.detect?.outputs?.plan), ready.sha);
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
+      '## Ready validation',
+      '- Omitted as unaffected by the merge tree: ' + (omitted.join(', ') || 'none'),
+      '- Every other required job must succeed.',
+      '',
+    ].join('\n'));
+  }
   if (!full && process.env.GITHUB_STEP_SUMMARY) {
     const plan = decode(results?.detect?.outputs?.plan);
     const nested = decode(results?.core?.outputs?.results) ?? {};

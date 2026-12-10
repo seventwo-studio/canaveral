@@ -47,6 +47,7 @@
       "script/core/run-firecracker-fixture.sh"
     ],
     "supervisor": [],
+    "capability": [],
     "images": [
       "Dockerfile",
       ".dockerignore",
@@ -118,7 +119,10 @@
         "canaverald",
         "canaveral-vm",
         "canaveral-mesh",
-        "canaveral-supervisor"
+        "canaveral-supervisor",
+        "canaveral-capability",
+        "canaveral-agent-protocol",
+        "canaveral-agent"
       ]
     },
     "images": {
@@ -171,6 +175,13 @@
     "supervisor": {
       "packages": [
         "canaveral-supervisor"
+      ]
+    },
+    "capability": {
+      "packages": [
+        "canaveral-capability",
+        "canaveral-agent-protocol",
+        "canaveral-agent"
       ]
     },
     "foundation": {
@@ -239,6 +250,9 @@
     "core/macos-mesh-wire": [
       "mesh"
     ],
+    "core/vm-firecracker": [
+      "vm"
+    ],
     "core/lease-proofs": [
       "lease-model"
     ],
@@ -250,6 +264,12 @@
     ],
     "core/lease-witnesses": [
       "lease-model"
+    ],
+    "core/capability-agent": [
+      "capability"
+    ],
+    "core/capability-windows": [
+      "capability"
     ],
     "legacy-validation": [
       "typescript",

@@ -5,7 +5,7 @@ import { run } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { proofJobs, stepConditions, failureUpload } from './ci-gate.mjs';
-import { activeEvent, commandScopeIssues, concurrencyGroup, condition, config, coreJobsInput, coreResultsOutput, draftFeedback, fullValidation, gateEnv, gateName } from './ci-plan.mjs';
+import { activeEvent, commandScopeIssues, concurrencyGroup, condition, config, coreJobsInput, coreResultsOutput, draftFeedback, gateEnv, gateName, planEvent } from './ci-plan.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const read = path => readFileSync(resolve(root, path), 'utf8');
@@ -133,7 +133,9 @@ function workflowCommands(job) {
 
 const workflowFile = uses => /^\.\/\.github\/workflows\/([\w.-]+\.ya?ml)$/.exec(uses ?? '')?.[1];
 const expression = value => typeof value === 'string' ? value.trim().replace(/^\$\{\{\s*([\s\S]*?)\s*\}\}$/, '$1') : String(value);
-const detectStepConditions = [draftFeedback, draftFeedback + " && github.event.action != 'ready_for_review'", fullValidation];
+// Change detection checks out and plans every active pull request event, keeps
+// draft checkpoints, and only reports on other events.
+const detectStepConditions = [planEvent, draftFeedback + " && github.event.action != 'ready_for_review'", "github.event_name != 'pull_request'"];
 const gateStepConditions = ['always() && !cancelled() && ' + draftFeedback, 'cancelled()'];
 const proofStep = 'echo \'completed=true\' >> "$GITHUB_OUTPUT"';
 

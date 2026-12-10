@@ -4,7 +4,7 @@ import { dirname, posix, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { mergeInputReaders, repositoryInputs, treeInputs, undeclaredInputs } from './ci-discovery.mjs';
-import { jobCheckpoint } from './ci-gate.mjs';
+import { jobCheckpoint, readyScoped } from './ci-gate.mjs';
 import { carryJobs, chooseMode, fingerprintJobs, readDraftHistory } from './ci-history.mjs';
 import { archivedMetadata, changedCoverageJobs, changedLockPackages, changedMembers, coverageCheckerInput, inventoryJobs, packageKey, workflowJobs } from './ci-inputs.mjs';
 
@@ -32,14 +32,21 @@ export const gateEnv = Object.freeze({
   PR_NUMBER: '${{ github.event.pull_request.number }}',
   GATE_TOKEN: '${{ github.token }}',
 });
+// Change detection plans every active pull request event: a draft gets its
+// scoped selection and a ready pull request its ready-scoped omissions.
+export const planEvent = "github.event_name == 'pull_request' && (" + activeEvent + ")";
 export const remoteCondition = "github.event_name == 'workflow_dispatch' && inputs.tls_controller_url != ''";
-export const coreJobsInput = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true && toJSON(fromJSON(needs.detect.outputs.plan).core) || '' }}";
+// Drafts and ready pull requests pass the planned core flags. Every other
+// event passes the empty input, which selects every core job.
+export const coreJobsInput = "${{ github.event_name == 'pull_request' && toJSON(fromJSON(needs.detect.outputs.plan).core) || '' }}";
 export const coreResultsOutput = '${{ toJSON(jobs) }}';
+// A ready-scoped job follows the plan on every pull request event, draft or
+// ready; any other scoped job follows it on drafts only.
 export const condition = id => id.startsWith('core/')
   ? `inputs.jobs == '' || fromJSON(inputs.jobs)['${id.slice(5)}'] == true`
   : id === 'remote-tls-acceptance' ? remoteCondition
     : ['validate', 'workflow-lint'].includes(id) ? activeEvent
-      : `(${activeEvent}) && (${fullValidation} || fromJSON(needs.detect.outputs.plan).validate['${id}'] == true)`;
+      : `(${activeEvent}) && (${readyScoped.includes(id) ? "github.event_name != 'pull_request'" : fullValidation} || fromJSON(needs.detect.outputs.plan).validate['${id}'] == true)`;
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const run = (cwd, cmd, args) => execFileSync(cmd, args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 120_000 });
@@ -321,6 +328,57 @@ export function planDraft(cwd, base, tree, validate, core, options = {}) {
     console.error('Draft input proofs unavailable, running every job:', error.message);
     return all();
   }
+}
+
+// A ready pull request runs every required job except the ready-scoped ones
+// (readyScoped in ci-gate.mjs) whose areas GitHub's merge tree leaves
+// unchanged against the base it merged onto. It reads no earlier run, so no
+// draft proof, checkpoint or carried job can stand in for a job. A fork, the
+// ci:full label, a rerun, an unverified merge checkout, and any change the
+// planner cannot classify (a workflow, the planner, gate, area map or coverage
+// checker, an unknown path, an undeclared input edge) run every job.
+export function planReady(cwd, event, validate, core, { sha, attempt = 1, discovery, newGraph } = {}) {
+  const pr = event?.pull_request;
+  const full = reason => readyPlan(planJobs(classify(null, new Map()), validate, core), reason);
+  const sameRepository = typeof pr?.head?.repo?.full_name === 'string'
+    && pr.head.repo.full_name === pr?.base?.repo?.full_name;
+  if (!sameRepository) return full('fork or unknown head repository');
+  if (pr.labels?.some(label => label?.name === 'ci:full')) return full('ci:full label');
+  if (attempt > 1) return full('rerun');
+  let tested;
+  try {
+    const [tree, base, head, ...extra] = run(cwd, 'git', ['rev-list', '--parents', '-n', '1', 'HEAD']).trim().split(' ');
+    // The tested base is the merge commit's first parent. The event's
+    // base.sha can be older when GitHub has already remade the merge commit on
+    // a newer base tip; the gate checks this parent against the live base.
+    if (!extra.length && [tree, base, head].every(id => /^[\da-f]{40}$/i.test(id ?? '')) && tree === sha && head === pr.head?.sha) {
+      tested = { base, head, tree };
+    }
+  } catch {
+    // Reported below as an unverified checkout.
+  }
+  if (!tested) return full('merge checkout unverified');
+  try {
+    discovery ??= mergeInputReaders(treeInputs(cwd, tested.base), treeInputs(cwd, tested.tree));
+    const scope = classifyCheckout(cwd, tested.base, tested.tree, cwd, { incremental: true, validate, core, discovery, newGraph });
+    return readyPlan(planJobs(scope, validate, core), scope.full ? scope.reason : 'merge tree against tested base', tested);
+  } catch (error) {
+    console.error('Ready scope unavailable, running every job:', error.message);
+    return full('scope unavailable');
+  }
+}
+
+function readyPlan(selected, reason, tested) {
+  const flag = id => id.startsWith('core/') ? selected.core[id.slice(5)] : selected.validate[id];
+  const omitted = selected.full || !tested ? [] : readyScoped.filter(id => flag(id) === false);
+  const validate = Object.fromEntries(Object.keys(selected.validate)
+    .map(id => [id, id !== 'remote-tls-acceptance' && !omitted.includes(id)]));
+  const core = Object.fromEntries(Object.keys(selected.core).map(id => [id, !omitted.includes('core/' + id)]));
+  validate.core = Object.values(core).some(Boolean);
+  return {
+    areas: selected.areas, full: selected.full, reason, jobs: selected.jobs ?? [], validate, core, omitted,
+    ...tested ? { ready: tested } : {},
+  };
 }
 
 // A job is selected by its areas, so every file its commands read must fall
@@ -1153,6 +1211,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const selection = base || head ? { mode: 'whole PR', why: 'explicit comparison' }
     : chooseMode(process.env.GITHUB_EVENT_NAME, event, prior, ancestor, attempt, advancedBase);
   const isDraftRun = pr?.draft === true && !base && !head;
+  const isReadyRun = process.env.GITHUB_EVENT_NAME === 'pull_request' && pr && pr.draft !== true && !base && !head;
   let plan;
   if (isDraftRun) {
     let commit = 'HEAD';
@@ -1170,6 +1229,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       uncertain: historyUncertain || (!!prior && !compatible),
       full: selection.mode === 'full',
     }) : carryJobs(planJobs(classify(null, new Map()), validate, core), undefined, true);
+  } else if (isReadyRun) {
+    plan = planReady(root, event, validate, core, { sha: process.env.GITHUB_SHA, attempt });
+    selection.mode = plan.full ? 'full' : 'ready';
+    selection.why = 'ready pull request: ' + plan.reason;
   } else {
     plan = planJobs(selection.mode === 'full' ? classify(null, new Map())
       : classifyCheckout(root, base, head, root, { validate, core }), validate, core, {
@@ -1197,6 +1260,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       `- Changed areas: ${Object.keys(plan.areas).filter(area => plan.areas[area]).join(', ') || 'none'}`,
       `- Workflow or coverage jobs: ${plan.jobs?.join(', ') || 'none'}`,
       `- Selected: detect, ${selected.join(', ')}, ${isDraftRun ? 'ci-draft' : 'ci-required'}`,
+      ...isReadyRun ? [`- Omitted on this ready pull request: ${plan.omitted?.join(', ') || 'none'}`] : [],
       `- Carried forward: ${plan.carried?.join(', ') || 'none'}${historyUncertain ? ' (history could not establish prior results)' : ''}`, '',
     ].join('\n'));
   }

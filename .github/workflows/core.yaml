@@ -272,6 +272,7 @@ jobs:
       - run: node script/core/check-coverage.mjs --job core/macos-mesh-wire
 
   vm-firecracker:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['vm-firecracker'] == true
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -384,6 +385,7 @@ jobs:
       - run: models/lease/check.sh witnesses
 
   capability-agent:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['capability-agent'] == true
     name: Capability agent (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -407,6 +409,7 @@ jobs:
         env:
           RUST_TEST_NOCAPTURE: '1'
   capability-windows:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['capability-windows'] == true
     name: Capability contracts (Windows)
     runs-on: windows-2025
     timeout-minutes: 15
