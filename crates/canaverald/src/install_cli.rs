@@ -23,8 +23,9 @@ pub(crate) struct Uninstall {
 }
 
 /// The state formats compiled into this build. The installer compares them
-/// with the installed release without executing the candidate image.
-#[cfg(feature = "installer")]
+/// with the installed release without executing the candidate image. The
+/// store, and with it the state, exists only where a node can run.
+#[cfg(all(feature = "installer", unix))]
 pub(crate) fn state_format() -> canaveral_install::StateFormat {
     canaveral_install::StateFormat {
         schema: canaveral_store::STATE_FORMAT_VERSION,
@@ -44,7 +45,17 @@ impl ServiceCommand {
     pub(crate) fn run(&self) -> canaveral_install::Result<Option<serde_json::Value>> {
         self.run_with(
             |version, options| {
-                canaveral_install::install_current_with_options(version, state_format(), options)
+                #[cfg(unix)]
+                return canaveral_install::install_current_with_options(
+                    version,
+                    state_format(),
+                    options,
+                );
+                #[cfg(not(unix))]
+                {
+                    let _ = (version, options);
+                    Err(canaveral_install::Error::Unsupported)
+                }
             },
             canaveral_install::uninstall_current,
         )
