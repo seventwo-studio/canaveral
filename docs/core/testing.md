@@ -170,6 +170,10 @@ Register package-specific sources and suites in a file ending in
 after its tests. The central check verifies that the required job has both
 commands. The job inventories its own tests on each runner in its matrix.
 Register a command's checkout-relative `cwd` if it runs below the root.
+Register Vitest and Playwright suites as `webRuns` with a `format` and
+the `jobs` that run the command. The checker collects each inventory once
+and credits it to every listed job. `foundation-web.coverage.mjs` also
+derives an `sdk-method` capability for every OpenAPI operation.
 Custom Rust harnesses list their executed cases with `--list --format terse`
 and a `: test` suffix on each name.
 On macOS, the Apple helper job inventories the built XCTest package with
