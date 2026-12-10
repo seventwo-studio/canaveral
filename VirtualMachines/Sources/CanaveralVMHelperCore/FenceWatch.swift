@@ -14,6 +14,8 @@ public final class FenceWatch: @unchecked Sendable {
     private var parentLimit: UInt64?
     private var parentToken: UUID?
     private var parentGone = false
+    private var controlLimit: UInt64?
+    private var controlNoticeSent = false
     private var sleepLimit: UInt64?
     private var sleepCycle: UInt64 = 0
     private var sleepWasAcknowledged = false
@@ -85,9 +87,29 @@ public final class FenceWatch: @unchecked Sendable {
         }
     }
 
-    public func parentAttached() {
+    /// Renew control only before the previous deadline. A confirmed pause
+    /// allows a new controller to take over within the original grace.
+    public func renewControl(until: UInt64, recoveringUntil: UInt64? = nil) -> Bool {
         lock.withLock {
-            if !parentGone { parentLimit = nil }
+            let time = now()
+            guard !exited, !parentGone, stopLimit == nil,
+                  parentLimit.map({ time < $0 }) ?? true,
+                  recoveringUntil.map({ time < $0 }) ?? (controlLimit.map { time < $0 } ?? true)
+            else { return false }
+            controlLimit = until
+            controlNoticeSent = false
+            parentLimit = nil
+            return true
+        }
+    }
+
+    public func controlLost() {
+        lock.withLock {
+            let time = now()
+            let hardLimit = min(time, controlLimit ?? time) + 1_000_000_000
+            parentLimit = min(parentLimit ?? .max, hardLimit)
+            controlLimit = nil
+            parentGone = true
         }
     }
     public func sleepPending() -> UInt64 {
@@ -114,6 +136,7 @@ public final class FenceWatch: @unchecked Sendable {
     public var permitsResume: Bool {
         lock.withLock {
             !exited && !parentGone && sleepLimit == nil && stopLimit == nil
+                && (controlLimit.map { now() < $0 } ?? true)
                 && (deadline.map { now() < $0 } ?? true)
         }
     }
@@ -126,9 +149,12 @@ public final class FenceWatch: @unchecked Sendable {
         let actions = lock.withLock {
             let time = now()
             let expired = deadline.map { time >= $0 } ?? false
-            let notify = expired && !fired
+            let controlExpired = controlLimit.map { time >= $0 } ?? false
+            let notify = (expired && !fired) || (controlExpired && !controlNoticeSent)
+            controlNoticeSent = controlNoticeSent || controlExpired
             fired = fired || expired
             let hard = deadline.map { time >= $0 && time - $0 >= 1_000_000_000 } == true
+                || controlLimit.map { time >= $0 && time - $0 >= 1_000_000_000 } == true
                 || parentLimit.map { time >= $0 } == true || sleepLimit.map { time >= $0 } == true
                 || stopLimit.map { time >= $0 } == true
             let exit = hard && !exited

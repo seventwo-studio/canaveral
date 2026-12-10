@@ -5,104 +5,192 @@ use crate::{
 };
 use std::{
     os::unix::process::CommandExt,
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, LazyLock,
+        Arc, LazyLock, Weak,
     },
     thread,
     time::Instant,
 };
 
-type Work = (Frame<Request>, mpsc::SyncSender<io::Result<Frame<Reply>>>);
 const FIFO_NAMES: [&str; 2] = ["attach.in", "attach.out"];
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const KEEPALIVE_BOUND: Duration = Duration::from_millis(500);
 
-/// The FIFO controller this process last attached for each generation. An
-/// attach poisons the channel object it supersedes, whichever backend or
-/// driver in this process holds it, so at most one is usable here; the
-/// helper's session check enforces the same across processes.
-static CONTROLLERS: LazyLock<Mutex<HashMap<Uuid, Arc<AtomicBool>>>> = LazyLock::new(Mutex::default);
+/// Serialize the FIFO byte streams within this process. Mark the previous
+/// channel superseded only after the helper acknowledges an attach.
+type Gate = Mutex<Option<Weak<AtomicBool>>>;
+static CONTROLLERS: LazyLock<Mutex<HashMap<Uuid, Weak<Gate>>>> = LazyLock::new(Mutex::default);
 
-/// The rendezvous ticket a channel saw right after it took control. Every
-/// accepted attach rotates the ticket in `attach.json` before acknowledging,
-/// so while the record still carries this ticket no other controller has
-/// attached since. Without a readable record there is no evidence.
-#[derive(Clone)]
-struct ControlEvidence {
-    directory: PathBuf,
-    generation: Uuid,
-    ticket: Option<Uuid>,
+fn gate(generation: Uuid) -> Result<Arc<Gate>> {
+    let mut gates = CONTROLLERS.lock().map_err(|_| unknown())?;
+    gates.retain(|_, gate| gate.strong_count() > 0);
+    if let Some(gate) = gates.get(&generation).and_then(Weak::upgrade) {
+        return Ok(gate);
+    }
+    let gate = Arc::new(Gate::default());
+    gates.insert(generation, Arc::downgrade(&gate));
+    Ok(gate)
 }
 
-impl ControlEvidence {
-    fn ticket(directory: &Path, generation: Uuid) -> Option<Uuid> {
-        load::<Rendezvous>(&directory.join("attach.json"))
-            .ok()
-            .flatten()
-            .filter(|current| current.generation == generation)
-            .map(|current| current.ticket)
-    }
+enum Wire {
+    Stdio {
+        input: ChildStdin,
+        output: ChildStdout,
+    },
+    Fifo(FifoChannel),
+}
 
-    fn current(directory: &Path, generation: Uuid) -> Self {
+enum Process {
+    Child(Mutex<Child>),
+    Watched(HelperIdentity),
+}
+
+struct ControlChannel {
+    wire: Mutex<Option<Wire>>,
+    gate: Arc<Gate>,
+    process: Arc<Process>,
+    broken: Arc<AtomicBool>,
+}
+
+impl ControlChannel {
+    fn new(wire: Wire, gate: Arc<Gate>, process: Process) -> Self {
         Self {
-            directory: directory.to_owned(),
-            generation,
-            ticket: Self::ticket(directory, generation),
+            wire: Mutex::new(Some(wire)),
+            gate,
+            process: Arc::new(process),
+            broken: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn holds(&self) -> bool {
-        self.ticket.is_some() && Self::ticket(&self.directory, self.generation) == self.ticket
+    fn keepalive(channel: &Arc<Self>) -> io::Result<()> {
+        let channel = Arc::downgrade(channel);
+        thread::Builder::new().spawn(move || loop {
+            thread::sleep(KEEPALIVE_INTERVAL);
+            let Some(channel) = channel.upgrade() else {
+                break;
+            };
+            if channel.broken.load(Ordering::Acquire) {
+                break;
+            }
+            // Traffic and keepalive share the same gate. Skip a busy wire
+            // rather than adding work behind an in-flight operation.
+            let Ok(_gate) = channel.gate.try_lock() else {
+                continue;
+            };
+            let result = channel.exchange_locked(
+                Frame {
+                    id: Uuid::new_v4().as_u64_pair().0,
+                    session: None,
+                    message: Request::Hello {
+                        versions: vec![VERSION],
+                    },
+                },
+                KEEPALIVE_BOUND,
+            );
+            if !matches!(
+                result,
+                Ok(Frame {
+                    message: Reply::Hello { version: VERSION },
+                    ..
+                })
+            ) {
+                channel.close();
+                break;
+            }
+        })?;
+        Ok(())
+    }
+
+    fn exchange_locked(&self, frame: Frame<Request>, limit: Duration) -> io::Result<Frame<Reply>> {
+        let mut wire = self.wire.lock().map_err(|_| io::ErrorKind::Other)?;
+        if self.broken.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let deadline = Instant::now() + limit;
+        let id = frame.id;
+        let result = match wire.as_mut().ok_or(io::ErrorKind::NotConnected)? {
+            Wire::Stdio { input, output } => apple_protocol::write(
+                Budgeted {
+                    file: input,
+                    deadline,
+                },
+                &frame,
+            )
+            .and_then(|_| {
+                apple_protocol::read(Budgeted {
+                    file: output,
+                    deadline,
+                })
+            }),
+            Wire::Fifo(fifo) => fifo.exchange(frame, limit),
+        };
+        let result = result.and_then(|reply| {
+            if reply.id == id {
+                Ok(reply)
+            } else {
+                Err(io::ErrorKind::InvalidData.into())
+            }
+        });
+        if result.as_ref().is_err()
+            || result.as_ref().is_ok_and(|reply| {
+                reply.message == Reply::Error(DriverError::Refused(ErrorCode::InstanceNotOwned))
+            })
+        {
+            self.broken.store(true, Ordering::Release);
+            wire.take();
+        }
+        result
+    }
+
+    fn close(&self) {
+        self.broken.store(true, Ordering::Release);
+        if let Ok(mut wire) = self.wire.lock() {
+            wire.take();
+        }
     }
 }
 
-#[derive(Clone)]
-struct ProcessChannel {
-    child: Arc<Mutex<Child>>,
-    sender: mpsc::SyncSender<Work>,
-    control: ControlEvidence,
+impl Drop for ControlChannel {
+    fn drop(&mut self) {
+        if matches!(&*self.process, Process::Child(_)) {
+            reap_in_background(self.process.clone());
+        }
+    }
 }
 
-impl Channel for ProcessChannel {
+impl Channel for Arc<ControlChannel> {
     fn exchange(&mut self, frame: Frame<Request>, limit: Duration) -> io::Result<Frame<Reply>> {
-        let (send, receive) = mpsc::sync_channel(1);
-        self.sender
-            .try_send((frame, send))
-            .map_err(io::Error::other)?;
-        receive.recv_timeout(limit).map_err(io::Error::other)?
+        let started = Instant::now();
+        let _gate = self.gate.lock().map_err(|_| io::ErrorKind::Other)?;
+        self.exchange_locked(frame, limit.saturating_sub(started.elapsed()))
     }
 
-    /// The launching parent loses control once any attach over the FIFOs
-    /// succeeded, which it can only see as a rotated ticket.
-    fn holds_control(&mut self) -> bool {
-        self.control.holds()
+    fn broken(&self) -> bool {
+        self.broken.load(Ordering::Acquire)
     }
 
     fn reaped(&mut self) -> io::Result<bool> {
-        Ok(self
-            .child
-            .lock()
-            .map_err(|_| io::ErrorKind::Other)?
-            .try_wait()?
-            .is_some())
-    }
-
-    fn terminate(&mut self, limit: Duration) -> io::Result<bool> {
-        let deadline = Instant::now() + limit;
-        if self.reaped()? {
-            return Ok(true);
-        }
-        self.child
-            .lock()
-            .map_err(|_| io::ErrorKind::Other)?
-            .kill()?;
-        while Instant::now() < deadline {
-            if self.reaped()? {
-                return Ok(true);
+        match &*self.process {
+            Process::Child(child) => Ok(child
+                .lock()
+                .map_err(|_| io::ErrorKind::Other)?
+                .try_wait()?
+                .is_some()),
+            Process::Watched(helper) => {
+                helper_identity(helper.pid).map(|current| current != Some(*helper))
             }
-            thread::sleep(Duration::from_millis(5));
         }
-        Ok(false)
+    }
+}
+
+fn name_controller(current: &mut Option<Weak<AtomicBool>>, channel: &ControlChannel) {
+    if let Some(previous) = current
+        .replace(Arc::downgrade(&channel.broken))
+        .and_then(|previous| previous.upgrade())
+    {
+        previous.store(true, Ordering::Release);
     }
 }
 
@@ -112,8 +200,8 @@ impl Channel for ProcessChannel {
 pub struct NativeBackend {
     helper: PathBuf,
     grace: Duration,
-    live: Arc<Mutex<HashMap<Uuid, ProcessChannel>>>,
-    attached: Arc<Mutex<HashMap<Uuid, SharedFifo>>>,
+    live: Arc<Mutex<HashMap<Uuid, Arc<ControlChannel>>>>,
+    attached: Arc<Mutex<HashMap<Uuid, Arc<ControlChannel>>>>,
     #[cfg(feature = "testing")]
     test_boot_session: Option<Uuid>,
 }
@@ -125,7 +213,7 @@ impl NativeBackend {
         }
         Ok(Self {
             helper,
-            grace: Duration::ZERO,
+            grace: Duration::from_secs(5),
             live: Arc::default(),
             attached: Arc::default(),
             #[cfg(feature = "testing")]
@@ -209,12 +297,10 @@ impl Backend for NativeBackend {
 
     fn launch(&self, run: &RunRef, directory: &Path) -> Result<Box<dyn Channel>> {
         let mut fifos = Vec::new();
-        if !self.grace.is_zero() {
-            // Nothing has been spawned yet, so refusing here proves the
-            // generation never ran.
-            private_directory(directory)
-                .map_err(|_| DriverError::Failed(ErrorCode::StateDirectoryMustBeOwnerOnly))?;
-        }
+        // Nothing has been spawned yet, so refusing here proves the
+        // generation never ran.
+        private_directory(directory)
+            .map_err(|_| DriverError::Failed(ErrorCode::StateDirectoryMustBeOwnerOnly))?;
         for name in FIFO_NAMES {
             let path = directory.join(name);
             if let Err(error) = fs::remove_file(&path) {
@@ -227,20 +313,13 @@ impl Backend for NativeBackend {
                 fifos.push(FifoIdentity::of(&file.metadata().map_err(|_| unknown())?));
             }
         }
-        // The launching parent controls the helper until an attach over the
-        // FIFOs rotates this ticket.
-        let ticket = Uuid::new_v4();
-        let control = ControlEvidence {
-            directory: directory.to_owned(),
-            generation: run.generation,
-            ticket: Some(ticket),
-        };
+        let gate = gate(run.generation)?;
         save(
             &directory.join("attach.json"),
             &Rendezvous {
                 generation: run.generation,
                 boot: self.boot_session()?,
-                ticket,
+                ticket: Uuid::new_v4(),
                 grace_nanos: self.grace.as_nanos() as u64,
                 fifos,
             },
@@ -284,31 +363,35 @@ impl Backend for NativeBackend {
                     &(run.generation, helper),
                 )
             });
-        if let Err(error) = record_identity {
-            return Err(abandon(&mut child, error));
-        }
-        let mut input = child.stdin.take().ok_or_else(unknown)?;
-        let mut output = child.stdout.take().ok_or_else(unknown)?;
-        let (sender, receiver) = mpsc::sync_channel::<Work>(1);
-        let worker = thread::Builder::new().spawn(move || {
-            while let Ok((frame, reply)) = receiver.recv() {
-                let result = apple_protocol::write(&mut input, &frame)
-                    .and_then(|_| apple_protocol::read(&mut output));
-                let failed = result.is_err();
-                let _ = reply.send(result);
-                if failed {
-                    break;
+        let wire = record_identity.and_then(|_| {
+            let input = child.stdin.take().ok_or_else(unknown)?;
+            let output = child.stdout.take().ok_or_else(unknown)?;
+            use std::os::fd::AsRawFd;
+            for fd in [input.as_raw_fd(), output.as_raw_fd()] {
+                // SAFETY: fd is an open, owned pipe endpoint.
+                if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+                    return Err(unknown());
                 }
             }
+            Ok(Wire::Stdio { input, output })
         });
-        if worker.is_err() {
-            return Err(abandon(&mut child, unknown()));
-        }
-        let channel = ProcessChannel {
-            child: Arc::new(Mutex::new(child)),
-            sender,
-            control,
+        let wire = match wire {
+            Ok(wire) => wire,
+            Err(error) => return Err(abandon(child, error)),
         };
+        let channel = Arc::new(ControlChannel::new(
+            wire,
+            gate,
+            Process::Child(Mutex::new(child)),
+        ));
+        {
+            let mut current = channel.gate.lock().map_err(|_| unknown())?;
+            name_controller(&mut current, &channel);
+        }
+        if ControlChannel::keepalive(&channel).is_err() {
+            channel.close();
+            return Err(unknown());
+        }
         self.live
             .lock()
             .map_err(|_| unknown())?
@@ -336,6 +419,8 @@ impl Backend for NativeBackend {
             Some(mut channel) => {
                 if channel.reaped().map_err(|_| unknown())? {
                     Recovery::Reaped
+                } else if channel.broken() {
+                    return self.attach(run, directory);
                 } else {
                     Recovery::Connected(Box::new(channel))
                 }
@@ -346,31 +431,12 @@ impl Backend for NativeBackend {
     fn release(&self, run: &RunRef) {
         if let Ok(mut attached) = self.attached.lock() {
             if let Some(channel) = attached.remove(&run.generation) {
-                channel.broken.store(true, Ordering::Release);
-                if let Ok(mut controllers) = CONTROLLERS.lock() {
-                    if controllers
-                        .get(&run.generation)
-                        .is_some_and(|current| Arc::ptr_eq(current, &channel.broken))
-                    {
-                        controllers.remove(&run.generation);
-                    }
-                }
+                channel.close();
             }
         }
         if let Ok(mut live) = self.live.lock() {
             if let Some(channel) = live.remove(&run.generation) {
-                let child = channel.child.clone();
-                drop(channel);
-                // A terminal generation needs no control channel. Kill any
-                // remaining directly owned child so a blocked pipe read ends.
-                let _ = thread::Builder::new().spawn(move || {
-                    if let Ok(mut child) = child.lock() {
-                        if matches!(child.try_wait(), Ok(None)) {
-                            let _ = child.kill();
-                        }
-                        let _ = child.wait();
-                    }
-                });
+                channel.close();
             }
         }
     }
@@ -379,20 +445,46 @@ impl Backend for NativeBackend {
         if load::<Uuid>(&directory.join("framework-stopped.json"))? == Some(run.generation) {
             return Ok(true);
         }
-        let Some(record) = load::<Rendezvous>(&directory.join("attach.json"))? else {
+        let Some(record) = load_rendezvous(directory)? else {
             return Ok(false);
         };
         Ok(record.generation == run.generation && record.boot != self.boot_session()?)
     }
 }
 
-/// No request has reached the child, so it cannot have configured a guest.
-/// Once it is reaped the generation never ran; otherwise keep the uncertainty.
-fn abandon(child: &mut Child, uncertain: DriverError) -> DriverError {
-    let _ = child.kill();
-    match child.wait() {
-        Ok(_) => DriverError::Failed(ErrorCode::CannotLaunchWatchdog),
-        Err(_) => uncertain,
+fn reap_in_background(process: Arc<Process>) {
+    let _ = thread::Builder::new().spawn(move || {
+        if let Process::Child(child) = &*process {
+            // Poll without holding the child lock while it is still running.
+            loop {
+                let running = child
+                    .lock()
+                    .is_ok_and(|mut child| matches!(child.try_wait(), Ok(None)));
+                if !running {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    });
+}
+
+/// No request reached the helper. Close its input and wait briefly for it
+/// to exit on its own. A surviving helper leaves the launch uncertain.
+fn abandon(mut child: Child, uncertain: DriverError) -> DriverError {
+    drop(child.stdin.take());
+    drop(child.stdout.take());
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while let Ok(None) = child.try_wait() {
+        if Instant::now() >= deadline {
+            reap_in_background(Arc::new(Process::Child(Mutex::new(child))));
+            return uncertain;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    match child.try_wait() {
+        Ok(Some(_)) => DriverError::Failed(ErrorCode::CannotLaunchWatchdog),
+        _ => uncertain,
     }
 }
 
@@ -404,6 +496,28 @@ struct Rendezvous {
     grace_nanos: u64,
     #[serde(default)]
     fifos: Vec<FifoIdentity>,
+}
+
+fn load_rendezvous(directory: &Path) -> Result<Option<Rendezvous>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    private_directory(directory).map_err(|_| unknown())?;
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(directory.join("attach.json"))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(unknown()),
+    };
+    let info = file.metadata().map_err(|_| unknown())?;
+    // SAFETY: geteuid has no arguments or preconditions.
+    if !info.is_file() || info.mode() & 0o077 != 0 || info.uid() != unsafe { libc::geteuid() } {
+        return Err(unknown());
+    }
+    serde_json::from_reader(file)
+        .map(Some)
+        .map_err(|_| unknown())
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
@@ -467,31 +581,6 @@ fn helper_identity(pid: u32) -> io::Result<Option<HelperIdentity>> {
     }))
 }
 
-fn terminate_helper(helper: HelperIdentity, limit: Duration) -> io::Result<bool> {
-    let deadline = Instant::now() + limit;
-    if helper_identity(helper.pid)? != Some(helper) {
-        return Ok(true);
-    }
-    // SAFETY: the PID is the positive PID just checked against the recorded
-    // start time. Darwin's kill still has a check-to-signal scheduling window.
-    if unsafe { libc::kill(helper.pid as i32, libc::SIGKILL) } != 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(error);
-        }
-    }
-    loop {
-        if helper_identity(helper.pid)? != Some(helper) {
-            return Ok(true);
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(false);
-        }
-        thread::sleep(remaining.min(Duration::from_millis(5)));
-    }
-}
-
 fn boot_session() -> Result<Uuid> {
     let mut buffer = [0u8; 64];
     let mut size = buffer.len();
@@ -512,57 +601,6 @@ fn boot_session() -> Result<Uuid> {
         .ok()
         .and_then(|value| value.trim_end_matches('\0').parse().ok())
         .ok_or(DriverError::OutcomeUnknown(ErrorCode::CannotReadBootId))
-}
-
-#[derive(Clone)]
-struct SharedFifo {
-    wire: Arc<Mutex<FifoChannel>>,
-    helper: HelperIdentity,
-    broken: Arc<AtomicBool>,
-    control: ControlEvidence,
-}
-
-impl Channel for SharedFifo {
-    fn exchange(&mut self, frame: Frame<Request>, limit: Duration) -> io::Result<Frame<Reply>> {
-        let id = frame.id;
-        let mut wire = self.wire.lock().map_err(|_| io::ErrorKind::Other)?;
-        // A superseded or failed channel never writes again; the next call
-        // attaches afresh with the current ticket.
-        if self.broken() {
-            return Err(io::ErrorKind::NotConnected.into());
-        }
-        let result = wire.exchange(frame, limit);
-        // The helper refuses a revoked session as not owned: another attach
-        // took control, so this channel is superseded.
-        if result.as_ref().is_err()
-            || result.as_ref().is_ok_and(|reply| {
-                reply.id != id
-                    || reply.message
-                        == Reply::Error(DriverError::Refused(ErrorCode::InstanceNotOwned))
-            })
-        {
-            self.broken.store(true, Ordering::Release);
-        }
-        result
-    }
-
-    fn broken(&self) -> bool {
-        self.broken.load(Ordering::Acquire)
-    }
-
-    /// A broken channel may still hold control: a timeout, an unmatched
-    /// reply or an invalid FIFO does not revoke the session. A later attach
-    /// does, and it rotated the ticket.
-    fn holds_control(&mut self) -> bool {
-        self.control.holds()
-    }
-
-    fn reaped(&mut self) -> io::Result<bool> {
-        helper_identity(self.helper.pid).map(|current| current != Some(self.helper))
-    }
-    fn terminate(&mut self, limit: Duration) -> io::Result<bool> {
-        terminate_helper(self.helper, limit)
-    }
 }
 
 /// FIFOs carry no peer credentials. The attach capability is the ticket in
@@ -642,13 +680,13 @@ impl FifoChannel {
     }
 }
 
-struct Budgeted<'a> {
-    file: &'a mut File,
+struct Budgeted<'a, T> {
+    file: &'a mut T,
     deadline: Instant,
 }
 
-impl Budgeted<'_> {
-    fn retry<T>(&mut self, mut call: impl FnMut(&mut File) -> io::Result<T>) -> io::Result<T> {
+impl<T> Budgeted<'_, T> {
+    fn retry<R>(&mut self, mut call: impl FnMut(&mut T) -> io::Result<R>) -> io::Result<R> {
         loop {
             if Instant::now() >= self.deadline {
                 return Err(io::ErrorKind::TimedOut.into());
@@ -664,12 +702,12 @@ impl Budgeted<'_> {
     }
 }
 
-impl io::Read for Budgeted<'_> {
+impl<T: io::Read> io::Read for Budgeted<'_, T> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.retry(|file| file.read(bytes))
     }
 }
-impl io::Write for Budgeted<'_> {
+impl<T: io::Write> io::Write for Budgeted<'_, T> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.retry(|file| file.write(bytes))
     }
@@ -721,7 +759,7 @@ impl FifoChannel {
     }
 }
 
-impl Channel for FifoChannel {
+impl FifoChannel {
     fn exchange(&mut self, frame: Frame<Request>, limit: Duration) -> io::Result<Frame<Reply>> {
         self.verify()?;
         let deadline = Instant::now() + limit;
@@ -746,13 +784,6 @@ impl Channel for FifoChannel {
             FIFO_FRAME_LIMIT,
         )
     }
-
-    fn reaped(&mut self) -> io::Result<bool> {
-        Ok(false)
-    }
-    fn terminate(&mut self, _: Duration) -> io::Result<bool> {
-        Ok(false)
-    }
 }
 
 impl NativeBackend {
@@ -765,7 +796,9 @@ impl NativeBackend {
     }
 
     fn attach(&self, run: &RunRef, directory: &Path) -> Result<Recovery> {
-        let Some(record) = load::<Rendezvous>(&directory.join("attach.json"))? else {
+        let gate = gate(run.generation)?;
+        let mut current = gate.try_lock().map_err(|_| unknown())?;
+        let Some(record) = load_rendezvous(directory)? else {
             return Ok(Recovery::Unknown);
         };
         if record.generation != run.generation || record.boot != self.boot_session()? {
@@ -806,24 +839,6 @@ impl NativeBackend {
         // parent or, while attached over the FIFO, when the presented parent
         // PID matches the one it watches. The PID is unauthenticated and only
         // keeps honest callers apart; the capability is the current ticket.
-        // An accepted attach revokes the previous session in the helper, and
-        // the channel object it supersedes in this process is poisoned first.
-        let broken = Arc::new(AtomicBool::new(false));
-        if let Some(previous) = CONTROLLERS
-            .lock()
-            .map_err(|_| unknown())?
-            .remove(&run.generation)
-        {
-            previous.store(true, Ordering::Release);
-        }
-        if let Some(previous) = self
-            .attached
-            .lock()
-            .map_err(|_| unknown())?
-            .remove(&run.generation)
-        {
-            previous.broken.store(true, Ordering::Release);
-        }
         let id = Uuid::new_v4().as_u64_pair().0;
         match channel.exchange_fresh(
             Frame {
@@ -839,23 +854,13 @@ impl NativeBackend {
                 ..
             }) if reply_id == id => {
                 channel.session = Some(session);
-                // The helper published the next ticket before acknowledging.
-                // If another attach landed before this read, this session is
-                // already revoked and the hello that opens it is refused.
-                let control = ControlEvidence::current(directory, run.generation);
-                let shared = SharedFifo {
-                    wire: Arc::new(Mutex::new(channel)),
-                    helper,
-                    broken: broken.clone(),
-                    control,
-                };
-                if let Some(previous) = CONTROLLERS
-                    .lock()
-                    .map_err(|_| unknown())?
-                    .insert(run.generation, broken)
-                {
-                    previous.store(true, Ordering::Release);
-                }
+                let shared = Arc::new(ControlChannel::new(
+                    Wire::Fifo(channel),
+                    gate.clone(),
+                    Process::Watched(helper),
+                ));
+                name_controller(&mut current, &shared);
+                ControlChannel::keepalive(&shared).map_err(|_| unknown())?;
                 self.attached
                     .lock()
                     .map_err(|_| unknown())?
@@ -870,7 +875,6 @@ impl NativeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
 
     /// FIFOs give no peer credentials, so the attach capability depends on
@@ -938,45 +942,5 @@ mod tests {
         set(directory, 0o700);
         channel.verify().unwrap();
         private_fifo(&input, false).unwrap();
-    }
-
-    #[test]
-    fn recovered_termination_does_not_signal_a_reused_pid() {
-        const CHILD: &str = "CANAVERAL_APPLE_IDENTITY_CHILD";
-        if std::env::var_os(CHILD).is_some() {
-            let _ = io::stdin().read(&mut [0]);
-            return;
-        }
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "apple::native::tests::recovered_termination_does_not_signal_a_reused_pid",
-            ])
-            .env(CHILD, "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let actual = helper_identity(child.id());
-        let result = actual
-            .as_ref()
-            .ok()
-            .and_then(|identity| *identity)
-            .map(|mut older| {
-                older.start_micros ^= 1;
-                terminate_helper(older, Duration::from_secs(1))
-            });
-        let still_running = child.try_wait().unwrap().is_none();
-        let _ = child.kill();
-        child.wait().unwrap();
-        assert!(
-            matches!(result, Some(Ok(true))),
-            "{actual:?}",
-            actual = actual.map(|id| id.is_some())
-        );
-        assert!(
-            still_running,
-            "the current process with the reused PID was signalled"
-        );
     }
 }

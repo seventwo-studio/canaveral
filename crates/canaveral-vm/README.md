@@ -126,119 +126,76 @@ for wire examples.
 | `stop` | `run` | `stopped` with generation and `StopOutcome` |
 
 Any request can receive `error` carrying `DriverError`. The control channel
-has no listening socket. An optional parent-loss grace of up to five seconds
-allows a successor to attach over two 0600 named pipes in the 0700 instance
-directory.
+uses inherited pipes or two 0600 named pipes in the 0700 instance directory.
+The driver and helper check ownership and permissions on open and before
+use, and verify that the FIFOs retain their recorded device and inode.
+The helper authorizes attaches against its in-memory ticket. It publishes
+a fresh ticket in an owner-only file by atomic rename on every accepted
+attach and every detach. Replaying a ticket from a replaced record fails.
 
-FIFOs carry no peer credentials, so neither side authenticates the writer
-or its process. The attach capability is the generation-bound ticket in
-`attach.json` together with owner-only permissions. The driver refuses to
-launch with reconnect grace, and the driver and helper refuse to create,
-open or use the FIFOs, when the instance directory or either FIFO grants any
-group or other permission or belongs to another user. Both sides also check
-the FIFOs' device and inode identities on open and before every use. The
-helper pauses before accepting the ticket and rotates it before
-acknowledging each attachment.
+### Control ownership
 
-Each accepted attach returns a fresh `session` in `attached`. Every later
-request over the FIFOs must carry it in the frame's `session` field. The
-helper refuses a request with any other session or none, and any further
-request on standard I/O, as `instance_not_owned`. An accepted attach
-therefore revokes the previous channel, so exactly one controller exists at
-a time. In the driver process, an attach poisons the channel object it
-supersedes, whichever backend holds it, and a channel the helper refuses as
-not owned poisons itself. A poisoned channel never writes again; the next
-call attaches afresh. The helper clears the session and detaches after a
-malformed frame, and a successor can retry within the grace period.
+The helper serializes admission and guest operations. The state table is
+the control contract for the Swift helper and the Rust process fixture.
 
-The attach's `parent_pid` is not authenticated and is never evidence by
-itself. After parent loss the helper watches the named process for exit.
-While attached, it admits another attach only when the presented PID
-matches the watched one, which keeps honest callers in different processes
-from displacing each other but is not a security boundary. A re-attach
-from the watched process recovers control when a timeout, a lost
-acknowledgement or an unmatched reply invalidated the driver's side of the
-FIFO channel, which the helper cannot see because peer closure of a FIFO
-opened for reading and writing produces no end of file. The driver discards
-stale reply bytes and skips whole replies with other IDs before accepting
-the acknowledgement. The helper still stops the guest when the watched
-process exits and the grace period ends unattached. Resuming requires an
-explicit request and the existing deadline remains effective throughout.
-Grace defaults to zero.
+| State | Event | Next state and effect |
+| --- | --- | --- |
+| Unattached | Launch | The watched launch parent controls the inherited stdio channel. Only `configure` can create a guest, and it starts the control deadline. |
+| Unattached | Configuration fails before installing a guest | Stopped. Publish the generation-matched proof and report the configuration failure. |
+| Unattached, attached-unconfirmed, attached | Current ticket and run, valid FIFO, same watched PID, no guest command in flight | Attached-unconfirmed. Rotate the ticket, revoke the old channel, return a fresh session and start a five-second confirmation deadline. A same-parent replacement can recover from a broken stdio or FIFO exchange. |
+| Grace | Current ticket and run, valid FIFO, live parent and arrival before grace expires | Attached-unconfirmed. Watch the new parent, rotate the ticket and issue the new session with the same five-second confirmation deadline. |
+| Attached-unconfirmed | Version 1 `hello` with the current session before its deadline | Attached. Start the 30-second control window. A guest paused in grace stays paused until an explicit resume. |
+| Unattached with a configured guest, attached | Valid request on the current channel before its deadline | Remain in the current state and renew the 30-second control window. The driver sends `hello` on an idle channel every five seconds. |
+| Unattached, attached-unconfirmed, attached | Watched parent exit, current control deadline, or current transport failure | Revoke the channel and rotate the ticket. Verify the pause before opening grace. With no grace, an unverified pause or a ticket publication failure, enter stopping instead. |
+| Grace | Another transport failure or stale request | Keep the existing grace deadline. |
+| Unattached, attached | Authorized `stop` after negotiation | Stopping. Refuse further control and ask the framework to force-stop. |
+| Any live state | Expired workload deadline, failed sleep fence, or expired grace | Stopping. Refuse further control and ask the framework to force-stop. |
+| Stopping | Framework confirms stop or the guest was never started | Stopped. Write the generation-matched stop proof. For a requested stop, return `stopped` with the generation. |
+| Stopping | Framework cannot confirm stop before the hard deadline | Exit without proof. The driver keeps the run uncertain. |
 
-### How a control channel ends
+Every FIFO request after attach carries the issued `session`. Requests
+without the current session and stale stdio requests receive
+`instance_not_owned`. The helper checks expiry before admitting a request.
+It uses the suspend-inclusive clock for confirmation, keepalive, grace and
+the independent workload deadline. The 30-second window tolerates short
+controller stalls. Grace defaults to five seconds and can be set to zero.
+A controller that vanishes mid-attach or loses its FIFO endpoints cannot
+keep an unconfirmed or silent session indefinitely, even while its process
+lives. Current transport failure includes stdio EOF, malformed or stalled
+input, invalid FIFO identity or permissions, and a failed reply write.
 
-Every way a control channel can end leaves the run in exactly one of three
-outcomes. **Control**: the legitimate controller keeps control, or regains it
-by attaching with the current ticket. **Self-stop**: the helper detaches,
-which clears the session, pauses the guest and starts the grace period, and
-it force-stops the guest when the grace period ends unattached, as on parent
-loss. **Uncertain**: the driver reports `OutcomeUnknown` or a refusal and does
-not touch the helper.
+In the driver, a matched attach acknowledgement supersedes the previous
+local channel. A refused attach leaves it usable. A timeout, malformed
+reply, wrong reply ID or ownership refusal breaks stdio and FIFO channels.
+Recovery uses a fresh attach for a broken channel. During attach it can
+skip complete late replies for other IDs. A failed stop remains uncertain.
+Only the helper can stop the guest. The driver closes its descriptors and
+reaps its own child without sending the helper a signal.
 
-A driver's channel holds evidence of control while `attach.json` still
-carries the ticket it saw when it took control: the launch ticket for the
-launching parent, or the ticket read after the attach acknowledgement and
-confirmed by the following `hello`. Every accepted attach rotates the ticket,
-so a later controller always removes that evidence. A stop that fails may
-fall back to terminating the helper only through a channel that still holds
-it. A stop the helper refuses as `instance_not_owned` never does. A refused
-call records nothing; the driver's next call attaches afresh with the current
-ticket and so becomes the controller again.
-
-| Exit | Guest | Session | Driver records | Outcome | Tests |
-| --- | --- | --- | --- | --- | --- |
-| The helper receives a request with a revoked or missing session | Unchanged | Current session kept; the request is refused as `instance_not_owned` | Nothing | Control | `ProtocolTests.testAcceptedAttachRevokesThePreviousFIFOSessionInTheRequestLoop`, `ProtocolTests.testPoisonedOrStalledFIFOFrameDetachesAndAReattachKeepsControl` |
-| The driver is refused as not owned during `force_stop`, `pause`, `resume`, `observe` or `destroy` | Never signalled | Driver drops its channel; the helper keeps the other controller's session | Run record unchanged; the call returns `Refused(InstanceNotOwned)` | Control (the other controller) | `apple_driver::a_channel_without_control_never_signals_the_helper`, `apple_native::native_revoked_channel_never_signals_the_helper` |
-| Another attach in the driver process supersedes a channel | Never signalled | The poisoned channel never writes again; the next call attaches afresh | Nothing | Control | `apple_native::native_accepted_attach_revokes_the_previous_channel` |
-| The helper reads a malformed FIFO frame (poisoned channel) | Paused | Cleared; a controller with the current ticket may attach within the grace period | Nothing | Self-stop unless re-attached | `ProtocolTests.testPoisonedOrStalledFIFOFrameDetachesAndAReattachKeepsControl`, `ProtocolTests.testGarbledFIFOFrameCanBeFollowedByANewFrameAndReplacedFIFOIsRejected` |
-| The driver reads a malformed reply | Not touched | Channel broken; the next call re-attaches from the watched process | `OutcomeUnknown`, run record unchanged | Uncertain, then control | `apple_native::native_recovery_and_descriptor_cleanup` (garble), `apple_driver::faults_cannot_confirm_a_running_or_stale_guest_stopped` |
-| A FIFO frame stalls or is truncated for over a second in the helper | Paused | Cleared, as above | Nothing | Self-stop unless re-attached | `ProtocolTests.testPoisonedOrStalledFIFOFrameDetachesAndAReattachKeepsControl` |
-| A driver exchange times out, or a lost acknowledgement leaves an attach unanswered | Not touched, except that a failed stop with evidence of control terminates the helper | Channel broken; the next call re-attaches from the watched process | `OutcomeUnknown`; a stop without evidence reports `CannotVerifyWorkloadStop`, with it `RunContainmentUnverified` | Uncertain, then control | `apple_native::native_recovery_and_descriptor_cleanup` (slow observe, lost acknowledgement, hung stop), `apple_native::native_revoked_channel_never_signals_the_helper`, `apple_driver::a_channel_without_control_never_signals_the_helper` |
-| A reply carries another request's ID | Not touched | Channel broken; the next call re-attaches | `OutcomeUnknown` | Uncertain, then control | `apple_native::native_recovery_and_descriptor_cleanup` (wrong reply ID) |
-| The FIFOs become invalid between two requests (loop guard) | Paused | Cleared; no FIFO is left to attach through | Nothing | Self-stop | `ProtocolTests.testFIFOInvalidatedBetweenRequestsDetachesTheController`, `ProtocolTests.testAcceptedAttachRevokesThePreviousFIFOSessionInTheRequestLoop` |
-| The FIFOs become invalid inside a request | Paused | Cleared; no FIFO is left to attach through | Nothing | Self-stop | `ProtocolTests.testFIFOInvalidatedInsideARequestDetachesTheController` |
-| The driver finds a FIFO or the directory replaced or widened | Not touched | The driver refuses to write; an attach is refused | `OutcomeUnknown` | Uncertain; the helper's own check detaches it | `canaveral_vm::apple::native::tests::fifo_permissions_are_owner_only_at_creation_and_before_use`, `ProtocolTests.testFIFOWireRefusesWiderPermissions` |
-| The watched parent exits, or standard I/O ends or carries a malformed frame | Paused with grace; without grace, force-stopped, with a stop proof only if the stop is verified | Cleared | A successor recovers by the helper's proof or attaches | Self-stop unless re-attached | `SupervisorTests.testGracePausesBeforeAttachAndNeverResumesAutomatically`, `WatchdogProcessTests.testRealParentExitReachesBlockedActorWatchdog`, `apple_driver::parent_loss_recovery_follows_the_helpers_proof` |
-| The helper exits: after a verified stop, at the end of grace, at the deadline or by its hard exit | Stopped with a framework stop proof, or indeterminate | Gone | `Stopped` with the proof; otherwise `OutcomeUnknown(RunContainmentUnverified)` and never reused | Self-stop or uncertain | `apple_driver::helper_exit_cannot_authorize_stop_acknowledgement_or_destroy`, `apple_native::native_recovery_and_descriptor_cleanup`, `WatchdogProcessTests.testRealHardExitWithBlockedActor` |
-| The instance directory is not owner-only at launch | None was created | None | Launch refused before spawning and recorded as never run | Control (nothing ran) | `apple_native::native_reaped_unrequested_helper_never_ran`, `canaveral_vm::apple::native::tests::fifo_permissions_are_owner_only_at_creation_and_before_use` |
-| The helper cannot publish the next ticket while accepting an attach | Force-stopped, with a stop proof only if the stop is verified; the helper exits | Gone | `Stopped` with the proof; otherwise `OutcomeUnknown` | Self-stop | None hosted: the helper exits its own process |
-
-A launch the backend refuses before any helper can have run (the helper
-cannot be spawned, the instance directory is not owner-only, or the helper
-was killed and reaped before any request reached it) is recorded as stopped
-with explicit proof that the generation never ran, so a retry or destroy on
-the same boot needs no helper identity. The last case relies on the helper
-creating a guest only on `configure`; a helper test fails if any other
-request creates one. A launch that may have started a helper stays
-uncertain.
+A spawn refusal or an independently exited child reaped before any
+request could create a guest gives explicit never-launched proof. All
+other launch failures can leave uncertainty. Helper exit alone cannot
+establish stopped vCPUs or a released disk writer because the framework's
+service runs outside the helper. A generation-matched framework stop or a
+recorded prior host boot establishes stopped state. Native qualification
+must establish service lifetime and stop latency before failover or storage
+reuse.
 
 The service UID and root are trusted. A same-UID process can read the fresh
-ticket, attach and so revoke the current controller, write or interleave
-frames, name another process's PID, and tamper with private state. A multi-tenant Mac requires a socket that authenticates
-the peer's audit token and code signature or a dedicated service UID.
+ticket, tamper with private state and present another PID. The PID selects
+the watched process and keeps honest callers apart. A multi-tenant Mac
+requires a socket that authenticates the peer's audit token and code
+signature or a dedicated service UID. Use matching driver and helper builds.
 
-The helper polls the continuous clock off the VM actor every 5 ms. It requests
-a framework stop at expiry and calls `_exit` if still alive one second after
-the deadline. The poll and one-second margin depend on host scheduling.
-The native trial measures the resulting latency. It watches parent exit off
-the actor, with a one-second fallback for stop or a verified pause before
-reconnect grace. The helper acknowledges IOKit sleep after a verified pause or stop. On wake it fences
-an expired guest or one whose sleep was never acknowledged. Resuming a
-guest after an acknowledged sleep requires an explicit request.
-
-The Virtualization framework's XPC service runs outside the helper
-process. Even a reaped helper leaves the guest and its disk writer
-indeterminate. The driver reports `OutcomeUnknown` in that case, and the
-supervisor must withhold failover and storage reuse. Recovery checks the
-helper PID and process start time again immediately before signalling a
-reattached helper. Darwin's PID-based signal leaves a scheduling window
-between the identity check and the signal. Positive stop evidence is
-a generation-matched framework stop or a recorded prior host boot. A
-missing rendezvous record provides no boot evidence. A legacy stopped
-state without corroboration may have come from acknowledging helper exit.
-Native qualification must establish service lifetime and stop latency before
-failover.
+The helper polls the continuous clock off the VM actor every 5 ms. If the
+actor cannot handle loss of control, the helper calls `_exit` one second
+after the control deadline or parent loss. A verified pause extends this
+fallback through grace plus one second. A workload deadline independently
+requests a framework stop with the same one-second hard fallback. Host
+scheduling governs latency. IOKit sleep is acknowledged after a verified
+pause or stop. On wake an expired guest or one whose sleep was never
+acknowledged is fenced. Resuming after acknowledged sleep requires an
+explicit request.
 
 Off the VM actor, the helper hashes an APFS clone of the base descriptor or the bytes
 it copies from that descriptor when cloning is unavailable. It never uses the

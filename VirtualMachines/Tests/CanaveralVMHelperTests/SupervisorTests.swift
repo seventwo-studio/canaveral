@@ -212,6 +212,28 @@ extension SupervisorTests {
         withExtendedLifetime((lease, owner)) {}
     }
 
+    func testControlTimeoutHasIndependentFallbackAndCannotBeRenewedLate() {
+        let clock = Clock()
+        let stopping = DispatchSemaphore(value: 0)
+        let exited = DispatchSemaphore(value: 0)
+        let fence = FenceWatch(now: clock.get, notice: { stopping.signal() }, hardExit: { exited.signal() })
+        XCTAssertTrue(fence.renewControl(until: 30))
+        clock.set(29)
+        fence.check()
+        XCTAssertTrue(fence.permitsResume)
+        clock.set(30)
+        fence.check()
+        XCTAssertEqual(stopping.wait(timeout: .now() + 1), .success)
+        XCTAssertFalse(fence.renewControl(until: 60))
+        XCTAssertFalse(fence.permitsResume)
+        clock.set(1_000_000_029)
+        fence.check()
+        XCTAssertEqual(exited.wait(timeout: .now()), .timedOut)
+        clock.set(1_000_000_030)
+        fence.check()
+        XCTAssertEqual(exited.wait(timeout: .now() + 1), .success)
+    }
+
     func testRelaySwitchesAnInheritedNonblockingSocket() {
         var sockets: [Int32] = [-1, -1]
         XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets), 0)

@@ -226,8 +226,11 @@ struct FIFOWire: ControlWire {
         var bytes = withUnsafeBytes(of: &length) { Data($0) }
         bytes.append(data)
         try bytes.withUnsafeMutableBytes { buffer in
+            // PIPE_BUF writes are all-or-nothing. Refuse an unexpected short
+            // write rather than sending the rest as a second write.
             try transfer(output, events: Int16(POLLOUT), buffer: buffer, allowIdle: false) {
-                Darwin.write(output, $0, $1)
+                let count = Darwin.write(output, $0, $1)
+                return count == $1 || count < 0 ? count : 0
             }
         }
     }

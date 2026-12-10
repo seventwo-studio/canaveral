@@ -951,7 +951,6 @@ coverage:
       - job: core/apple-helper
         tests:
           - apple_native::native_recovery_and_descriptor_cleanup
-          - canaveral_vm::apple::native::tests::recovered_termination_does_not_signal_a_reused_pid
   - capabilities:
       - feature:vm-apple-independent-deadline
     checks:
@@ -982,7 +981,8 @@ coverage:
     checks:
       - job: core/apple-helper
         tests:
-          - CanaveralVMHelperTests::ProtocolTests.testAttachTicketCanOnlyBeUsedOnce
+          - CanaveralVMHelperTests::ProtocolTests.testAcceptedAttachRevokesThePreviousFIFOSessionInTheRequestLoop
+          - CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions
           - CanaveralVMHelperTests::ProtocolTests.testGarbledFIFOFrameCanBeFollowedByANewFrameAndReplacedFIFOIsRejected
   - capabilities:
       - feature:vm-apple-fifo-owner-only-permissions
@@ -1014,6 +1014,7 @@ coverage:
           - CanaveralVMHelperTests::ProtocolTests.testFIFOInvalidatedBetweenRequestsDetachesTheController
           - CanaveralVMHelperTests::ProtocolTests.testFIFOInvalidatedInsideARequestDetachesTheController
           - CanaveralVMHelperTests::ProtocolTests.testPoisonedOrStalledFIFOFrameDetachesAndAReattachKeepsControl
+          - CanaveralVMHelperTests::ProtocolTests.testFIFOReplyWriteFailureDetachesTheController
   - capabilities:
       - feature:vm-apple-fifo-frame-limit
     checks:
@@ -1027,7 +1028,16 @@ coverage:
       - job: core/apple-helper
         tests:
           - apple_native::native_recovery_and_descriptor_cleanup
-          - CanaveralVMHelperTests::ProtocolTests.testOnlyTheLiveFIFOParentCanAttachAgainOutsideTheGracePeriod
+          - apple_native::native_broken_stdio_recovers_over_fifos
+          - CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions
+  - capabilities:
+      - feature:vm-apple-control-confirmation-and-liveness
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_control_state_transitions
+          - CanaveralVMHelperTests::ProtocolTests.testControlOwnershipTransitions
+          - CanaveralVMHelperTests::SupervisorTests.testControlTimeoutHasIndependentFallbackAndCannotBeRenewedLate
   - capabilities:
       - feature:vm-apple-overlay-identity
     checks:

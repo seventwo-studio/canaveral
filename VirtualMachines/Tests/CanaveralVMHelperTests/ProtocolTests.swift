@@ -6,10 +6,26 @@ import XCTest
 
 @MainActor private final class StillGuest: Guest {
     var state: GuestState = .configured
+    var failPause = false
+    var failStop = false
     func start() async throws { state = .running }
-    func pause() async throws { state = .paused }
+    func pause() async throws {
+        if failPause { throw WireError.invalid }
+        state = .paused
+    }
     func resume() async throws { state = .running }
-    func stop() async throws { state = .stopped }
+    func stop() async throws {
+        if failStop { throw WireError.invalid }
+        state = .stopped
+    }
+}
+
+private final class ControlClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var time: UInt64 = 0
+
+    func read() -> UInt64 { lock.withLock { time } }
+    func advance(seconds: UInt64) { lock.withLock { time += seconds * 1_000_000_000 } }
 }
 
 private final class Counter: @unchecked Sendable {
@@ -85,6 +101,7 @@ private final class ScriptedWire: ControlWire, @unchecked Sendable {
         case frame(thenInvalid: Bool = false, ([Data]) throws -> Data)
         /// The frame stalls or is truncated; the FIFOs stay valid.
         case stall
+        case failReply(Data)
         /// The FIFOs become invalid while the request is being read.
         case invalidate
     }
@@ -108,6 +125,7 @@ private final class ScriptedWire: ControlWire, @unchecked Sendable {
         switch step {
         case .frame(_, let make): return try make(replies)
         case .stall: throw WireError.truncated
+        case .failReply(let frame): return frame
         case .invalidate, nil:
             lock.withLock { isValid = false }
             throw WireError.truncated
@@ -115,7 +133,8 @@ private final class ScriptedWire: ControlWire, @unchecked Sendable {
     }
 
     func reply(_ data: Data) throws {
-        lock.withLock {
+        try lock.withLock {
+            if case .failReply = current { throw WireError.truncated }
             written.append(data)
             if case .frame(true, _) = current { isValid = false }
         }
@@ -188,37 +207,6 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(try json(JSONSerialization.jsonObject(with: unknown)), try json(["id": 4, "message": ["kind": "unknown"]]))
         let hello = try await service.handle(json(requests[0]))
         XCTAssertEqual(try json(JSONSerialization.jsonObject(with: hello)), try json(["id": 1, "message": ["kind": "hello", "body": ["version": 1]]]))
-    }
-
-    func testAttachTicketCanOnlyBeUsedOnce() {
-        let first = UUID()
-        var rendezvous = Rendezvous(generation: UUID(), ticket: first, boot: UUID(), grace_nanos: 1, fifos: [])
-        XCTAssertFalse(rendezvous.rotateTicket(UUID()))
-        XCTAssertTrue(rendezvous.rotateTicket(first))
-        XCTAssertFalse(rendezvous.rotateTicket(first))
-        let successor = rendezvous.ticket
-        XCTAssertTrue(rendezvous.rotateTicket(successor))
-        XCTAssertNotEqual(rendezvous.ticket, successor)
-    }
-
-    func testOnlyTheLiveFIFOParentCanAttachAgainOutsideTheGracePeriod() {
-        func decide(lost: Bool, until: UInt64? = nil, now: UInt64 = 10, fifo: Bool = true,
-                    watched: Int32? = 42, presented: Int32? = 42) -> AttachAdmission? {
-            AttachAdmission.decide(parentLost: lost, detachUntil: until, now: now, attachedOverFIFO: fifo,
-                                   watchedPID: watched, presentedPID: presented)
-        }
-        // After parent loss, any parent may attach until the grace period ends.
-        XCTAssertEqual(decide(lost: true, until: 11, presented: 7), .afterParentLoss)
-        XCTAssertNil(decide(lost: true, until: 10, presented: 42))
-        XCTAssertNil(decide(lost: true, until: nil, presented: 42))
-        // A live parent attached over the FIFOs may attach again after its side
-        // invalidated the channel, for example after a lost acknowledgement.
-        XCTAssertEqual(decide(lost: false), .sameParent)
-        XCTAssertNil(decide(lost: false, presented: 7))
-        XCTAssertNil(decide(lost: false, presented: nil))
-        XCTAssertNil(decide(lost: false, watched: nil))
-        // The launching parent on standard I/O never attaches over the FIFOs.
-        XCTAssertNil(decide(lost: false, fifo: false))
     }
 
     func testGarbledFIFOFrameCanBeFollowedByANewFrameAndReplacedFIFOIsRejected() throws {
@@ -397,7 +385,11 @@ final class ProtocolTests: XCTestCase {
         }
         let observe = ["run": run]
 
-        let one = try session(await attach(first))
+        // Detach rotated the launch ticket and published an owner-only file.
+        try XCTAssertReply(await attach(first), notOwned)
+        let permissions = try FileManager.default.attributesOfItem(atPath: record.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(permissions?.intValue, 0o600)
+        let one = try session(await attach(currentTicket()))
         try XCTAssertReply(await exchange("hello", session: one, body: ["versions": [1]]),
                            ["kind": "hello", "body": ["version": 1]])
         let observedOne = try await exchange("observe", session: one, body: observe)
@@ -438,10 +430,9 @@ final class ProtocolTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
-        let ticket = UUID()
         // No FIFOs are recorded, so the helper's own FIFO loop ends at once
         // and the test drives the loop with a scripted wire instead.
-        let service = Service(rendezvous: Rendezvous(generation: generation, ticket: ticket, boot: UUID(),
+        let service = Service(rendezvous: Rendezvous(generation: generation, ticket: UUID(), boot: UUID(),
                                                      grace_nanos: 5_000_000_000, fifos: []), directory: root)
         service.fence = FenceWatch(notice: {}, hardExit: {})
         let guest = StillGuest()
@@ -452,6 +443,7 @@ final class ProtocolTests: XCTestCase {
         XCTAssertTrue(service.watchParent(getpid()))
         await service.parentDied(getpid())
         await service.fifoTask?.value
+        let ticket = try Rendezvous.read(path: root.appendingPathComponent("attach.json").path).ticket
         let attached = try await service.handle(json(attachFrame(run: run, ticket: ticket, id: 50)), over: .fifo)
         let session = try XCTUnwrap(replyMessage(attached)["body"] as? [String: Any])["session"] as? String
         guest.state = .running
@@ -534,6 +526,137 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(messages.map { $0["kind"] as? String }, ["attached", "error", "hello", "attached"])
         XCTAssertEqual(try json(messages[1]), try json(["kind": "error", "body": ["Refused": "instance_not_owned"]]))
         assertDetached(service, guest)
+    }
+
+    @MainActor func testFIFOReplyWriteFailureDetachesTheController() async throws {
+        let (service, guest, session, _, root) = try await attachedHelper()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let wire = ScriptedWire([.failReply(try hello(session, id: 51)), .invalidate])
+        await serveFIFO(service, wire: wire)
+        XCTAssertTrue(wire.replies.isEmpty)
+        assertDetached(service, guest)
+    }
+
+    @MainActor func testControlOwnershipTransitions() async throws {
+        enum Phase: String { case unattached, unconfirmed, attached, grace, stopping, stopped }
+        enum Event {
+            case attach, replace, otherParent, replayTicket, hello, staleHello
+            case advance(UInt64), parentLoss, stdioEOF, brokenFIFO, deadline, stop, failStop, failPause, recoverStop
+        }
+        let cases: [(String, [(Event, Phase)])] = [
+            ("active same-parent attach and lost acknowledgement", [
+                (.attach, .unconfirmed), (.hello, .attached), (.replace, .unconfirmed),
+                (.staleHello, .unconfirmed), (.advance(4), .unconfirmed), (.advance(1), .grace),
+                (.advance(5), .stopped)
+            ]),
+            ("paused guest needs an explicit resume after recovery", [
+                (.parentLoss, .grace), (.replayTicket, .grace), (.otherParent, .unconfirmed),
+                (.hello, .attached), (.advance(29), .attached), (.hello, .attached),
+                (.advance(29), .attached), (.advance(1), .grace), (.advance(5), .stopped)
+            ]),
+            ("stdio EOF only closes the launch channel", [
+                (.attach, .unconfirmed), (.stdioEOF, .unconfirmed), (.hello, .attached),
+                (.otherParent, .attached), (.brokenFIFO, .grace), (.brokenFIFO, .grace),
+                (.attach, .unconfirmed), (.hello, .attached), (.stop, .stopped)
+            ]),
+            ("stdio silence expires", [(.advance(29), .unattached), (.advance(1), .grace), (.advance(5), .stopped)]),
+            ("stdio EOF with no receiver", [(.stdioEOF, .grace), (.advance(5), .stopped)]),
+            ("pause failure fences", [(.failPause, .unattached), (.parentLoss, .stopped)]),
+            ("framework stop needs positive proof", [
+                (.attach, .unconfirmed), (.hello, .attached), (.failStop, .attached),
+                (.deadline, .stopping), (.attach, .stopping), (.recoverStop, .stopped)
+            ]),
+        ]
+        let requests = try XCTUnwrap(fixture()["requests"])
+        let configure = try XCTUnwrap(requests[2]["message"] as? [String: Any])
+        let run = try XCTUnwrap((configure["body"] as? [String: Any])?["run"] as? [String: Any])
+        let generation = try XCTUnwrap(UUID(uuidString: try XCTUnwrap(run["generation"] as? String)))
+        for (name, steps) in cases {
+            let fixture = try FIFOFixture()
+            defer { fixture.remove() }
+            let clock = ControlClock()
+            let rendezvous = Rendezvous(generation: generation, ticket: UUID(), boot: UUID(),
+                                        grace_nanos: 5_000_000_000, fifos: [])
+            let record = fixture.root.appendingPathComponent("attach.json")
+            let service = Service(rendezvous: rendezvous, directory: fixture.root, now: clock.read)
+            service.fence = FenceWatch(now: clock.read, notice: {}, hardExit: {})
+            let guest = StillGuest()
+            service.stageDisk = { _, _ in FileHandle.nullDevice }
+            service.makeGuest = { _, _, _ in guest }
+            try JSONEncoder().encode(rendezvous).write(to: record)
+            XCTAssertTrue(service.watchParent(getpid()), name)
+            _ = try await service.handle(json(requests[0]))
+            _ = try await service.handle(json(requests[2]))
+            guest.state = .running
+            var latest: String?
+            var superseded: String?
+            for (event, expected) in steps {
+                switch event {
+                case .advance(let seconds):
+                    clock.advance(seconds: seconds)
+                    await service.tick()
+                case .parentLoss:
+                    await service.parentDied(getpid())
+                case .stdioEOF:
+                    await service.stdioEnded()
+                case .brokenFIFO:
+                    await service.rejectBrokenAttachment()
+                case .hello, .staleHello:
+                    let session: String?
+                    if case .staleHello = event { session = superseded } else { session = latest }
+                    _ = try await service.handle(hello(try XCTUnwrap(session), id: 25), over: .fifo)
+                case .attach, .replace, .replayTicket, .otherParent:
+                    let published = try Data(contentsOf: record)
+                    var ticket = try JSONDecoder().decode(Rendezvous.self, from: published).ticket
+                    if case .replayTicket = event {
+                        // Replace the on-disk record with a copy carrying the
+                        // old ticket. Only the helper's in-memory ticket counts.
+                        try JSONEncoder().encode(rendezvous).write(to: record, options: .atomic)
+                        ticket = rendezvous.ticket
+                    }
+                    var frame = try attachFrame(run: run, ticket: ticket, id: 26)
+                    if case .otherParent = event {
+                        var message = try XCTUnwrap(frame["message"] as? [String: Any])
+                        var body = try XCTUnwrap(message["body"] as? [String: Any])
+                        body["parent_pid"] = Int(getppid())
+                        message["body"] = body
+                        frame["message"] = message
+                    }
+                    let message = try replyMessage(await service.handle(json(frame), over: .fifo))
+                    if let session = (message["body"] as? [String: Any])?["session"] as? String {
+                        superseded = latest
+                        latest = session
+                    }
+                    if case .replayTicket = event { try published.write(to: record, options: .atomic) }
+                case .stop:
+                    let frame: [String: Any] = ["id": 27, "session": try XCTUnwrap(latest),
+                        "message": ["kind": "stop", "body": ["run": run]]]
+                    _ = try await service.handle(json(frame), over: .fifo)
+                case .deadline:
+                    try service.supervisor?.arm(instant: clock.read(), epoch: 1)
+                    await service.tick()
+                case .failStop:
+                    guest.failStop = true
+                case .failPause:
+                    guest.failPause = true
+                case .recoverStop:
+                    guest.failStop = false
+                    await service.tick()
+                }
+                let actual: Phase = switch service.control {
+                case .unattached: .unattached
+                case .unconfirmed: .unconfirmed
+                case .attached: .attached
+                case .grace: .grace
+                case .stopping: .stopping
+                case .stopped: .stopped
+                }
+                XCTAssertEqual(actual, expected, "\(name): \(event)")
+                if expected == .grace { assertDetached(service, guest) }
+                let proof = fixture.root.appendingPathComponent("framework-stopped.json")
+                XCTAssertEqual(FileManager.default.fileExists(atPath: proof.path), expected == .stopped, name)
+            }
+        }
     }
 
     func testExistingOverlayRejectsReplacement() throws {
