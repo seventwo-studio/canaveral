@@ -93,7 +93,7 @@ impl ConsensusGate for TestGate {
                 }
                 if let Some(held) = state.get("hold-edit")? {
                     if entries.iter().any(|entry| matches!(entry.command,
-                        Some(Command::V1(command)) if matches!(&command.mutation,
+                        Some(Command::V2(command)) if matches!(&command.mutation,
                             canaveral_domain::Mutation::EditInstallation { name } if name.as_bytes() == held
                         )))
                     {
@@ -961,7 +961,7 @@ async fn replication_bounds_frames_appends_commands_and_peers() {
 
     let vote = Vote::new_committed(1, from.node_id);
     let mut command = edit(1);
-    let Command::V1(prepared) = &mut command;
+    let Command::V2(prepared) = &mut command;
     prepared.mutation = canaveral_domain::Mutation::EditInstallation {
         name: "x".repeat(MAX_COMMAND_BYTES),
     };
@@ -1002,23 +1002,31 @@ async fn write_inventory(
     seed: u64,
 ) {
     use canaveral_domain::{
-        Actor, Applied, CommandV1, HostPlatform, Mutation, NodeInventory, Resource,
+        Actor, Applied, CommandV2, HostPlatform, Mutation, NodeActor, NodeInventory, Resource,
+    };
+    // Initialise creates the first node at incarnation 1, and a node may
+    // report only its own inventory.
+    let node = NodeActor {
+        node_id,
+        incarnation: 1,
     };
     let label = (size > 0).then(|| "x".repeat(size));
     for seq in 1..=count {
         let reported_at = base + seq;
-        let command = Command::V1(CommandV1 {
-            actor: Actor::Internal,
+        let command = Command::V2(CommandV2 {
+            actor: Actor::Node(node),
             at: 10,
             operation: None,
             if_match: None,
             mutation: Mutation::ReportInventory {
                 node_id,
+                incarnation: node.incarnation,
                 inventory: NodeInventory {
                     platform: HostPlatform::Linux,
                     architecture: "aarch64".into(),
                     logical_cpus: 1,
                     memory_bytes: 4096,
+                    gpu_memory_bytes: None,
                     reported_at,
                     disk: None,
                     os_name: label.clone(),

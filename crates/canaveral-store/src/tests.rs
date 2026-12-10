@@ -43,7 +43,7 @@ fn operator_id() -> Uuid {
 }
 
 fn command(actor: Actor, seq: u64, if_match: Option<u64>, mutation: Mutation) -> Command {
-    Command::V1(canaveral_domain::CommandV1 {
+    Command::V2(canaveral_domain::CommandV2 {
         actor,
         at: AT,
         operation: Some(Operation {
@@ -70,6 +70,7 @@ fn initialise(identity: Identity) -> Command {
                 architecture: "aarch64".into(),
                 logical_cpus: 1,
                 memory_bytes: 4096,
+                gpu_memory_bytes: None,
                 reported_at: AT,
                 disk: None,
                 os_name: None,
@@ -390,19 +391,40 @@ async fn foreign_or_newer_store_refused() {
     );
     assert!(bytes == fs::read(&path).unwrap());
 
-    let db = Connection::open(&path).unwrap();
-    db.pragma_update(None, "user_version", database::SCHEMA_VERSION)
-        .unwrap();
-    db.execute("UPDATE identity SET raft_format = 1", [])
-        .unwrap();
-    drop(db);
-    assert!(matches!(
-        SqliteStore::open(&path, OpenOptions::default()).await.err(),
-        Some(OpenError::UnsupportedRaftFormat {
-            found: 1,
-            supported: 2
-        })
-    ));
+    // Each prototype format must be refused before replay.
+    for (schema, found) in [
+        (2, 1),
+        (2, 2),
+        (4, 2),
+        (5, 2),
+        (database::SCHEMA_VERSION, 1),
+        (database::SCHEMA_VERSION, 2),
+        (database::SCHEMA_VERSION, 99),
+    ] {
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "user_version", schema).unwrap();
+        db.execute("UPDATE identity SET raft_format = ?1", [found])
+            .unwrap();
+        drop(db);
+        let before = fs::read(&path).unwrap();
+        let error = SqliteStore::open(&path, OpenOptions::default())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error,
+            OpenError::UnsupportedRaftFormat {
+                found_schema: schema,
+                expected_schema: 6,
+                found_format: found,
+                expected_format: 3,
+            }
+        );
+        assert_eq!(error.to_string(), format!(
+            "store has schema {schema} and Raft format {found}, expected schema 6 and Raft format 3. Recreate the store in a fresh state directory."
+        ));
+        assert!(before == fs::read(&path).unwrap());
+    }
 
     let unrelated = directory.path().join("other.db");
     let db = Connection::open(&unrelated).unwrap();
@@ -762,10 +784,10 @@ async fn no_plaintext_credentials() {
         .iter()
         .all(|encoded| contains_bytes(&bytes, encoded)));
 
-    let Command::V1(mut advance) = initialise(store.identity());
+    let Command::V2(mut advance) = initialise(store.identity());
     advance.at += RECEIPT_REPLAY_WINDOW;
     assert_eq!(
-        store.propose(Command::V1(advance)).await,
+        store.propose(Command::V2(advance)).await,
         Ok(Applied::Empty.into())
     );
     store
@@ -1173,7 +1195,9 @@ async fn measure_quick_check() {
         .read(Query {
             actor: Actor::Internal,
             at: AT,
-            kind: QueryKind::LocalNode,
+            kind: QueryKind::LocalNode {
+                node_id: store.identity().node_id,
+            },
         })
         .await
         .unwrap()
@@ -1185,11 +1209,15 @@ async fn measure_quick_check() {
     for seq in 1..=COMMANDS {
         let outcome = store
             .propose(command(
-                Actor::Internal,
+                Actor::Node(canaveral_domain::NodeActor {
+                    node_id: node.id,
+                    incarnation: node.cluster.incarnation,
+                }),
                 seq,
                 None,
                 Mutation::ReportInventory {
                     node_id: node.id,
+                    incarnation: node.cluster.incarnation,
                     inventory: NodeInventory {
                         reported_at: AT + seq,
                         ..node.inventory.clone()
@@ -1452,7 +1480,7 @@ async fn assert_watch_retention(store: &SqliteStore) {
         .await
         .unwrap();
     let session = verifier(CredentialKind::Session);
-    let Command::V1(mut sign_in) = command(
+    let Command::V2(mut sign_in) = command(
         Actor::Internal,
         9_000,
         None,
@@ -1466,7 +1494,7 @@ async fn assert_watch_retention(store: &SqliteStore) {
     );
     sign_in.at = at;
     assert!(matches!(
-        store.propose(Command::V1(sign_in)).await,
+        store.propose(Command::V2(sign_in)).await,
         Ok(Outcome::V1(Applied::Session(_)))
     ));
     let actor = Actor::Session(session);
@@ -1634,7 +1662,7 @@ async fn snapshot_install_enforces_configured_receive_limits() {
 }
 
 #[tokio::test]
-async fn phase_zero_layout_can_snapshot_and_restore() {
+async fn current_layout_can_snapshot_and_restore() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("store.db");
     let store = create(&path).await;
@@ -1642,10 +1670,7 @@ async fn phase_zero_layout_can_snapshot_and_restore() {
     let marker = store.marker();
     store.shutdown().await.unwrap();
 
-    let old = Connection::open(&path).unwrap();
-    old.execute_batch("ALTER TABLE identity DROP COLUMN bootstrap_pending; ALTER TABLE identity DROP COLUMN epoch; DROP TABLE snapshot_chunks; PRAGMA user_version=2;").unwrap();
-    drop(old);
-    let migrated = SqliteStore::open(&path, marker).await.unwrap();
+    let reopened = SqliteStore::open(&path, marker).await.unwrap();
     let newer = Connection::open(&path).unwrap();
     let version = newer
         .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -1654,10 +1679,10 @@ async fn phase_zero_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 4 is newer than supported schema 2"
+        "store schema 6 is newer than supported schema 2"
     );
     drop(newer);
-    let built = snapshot::build(&migrated.database).await.unwrap();
+    let built = snapshot::build(&reopened.database).await.unwrap();
     let target_dir = tempdir().unwrap();
     let restored = SqliteStore::create_empty_member(
         target_dir.path().join("store.db"),
@@ -1673,10 +1698,10 @@ async fn phase_zero_layout_can_snapshot_and_restore() {
         .unwrap();
     assert_eq!(
         restored.health().await.unwrap().last_applied,
-        migrated.health().await.unwrap().last_applied
+        reopened.health().await.unwrap().last_applied
     );
     restored.shutdown().await.unwrap();
-    migrated.shutdown().await.unwrap();
+    reopened.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -2063,7 +2088,9 @@ async fn measure_snapshot_storage() {
             .read(Query {
                 actor: Actor::Internal,
                 at: AT,
-                kind: QueryKind::LocalNode,
+                kind: QueryKind::LocalNode {
+                    node_id: store.identity().node_id,
+                },
             })
             .await
             .unwrap()
@@ -2074,11 +2101,15 @@ async fn measure_snapshot_storage() {
         };
         let report = |seq| {
             command(
-                Actor::Internal,
+                Actor::Node(canaveral_domain::NodeActor {
+                    node_id: node.id,
+                    incarnation: node.cluster.incarnation,
+                }),
                 seq,
                 None,
                 Mutation::ReportInventory {
                     node_id: node.id,
+                    incarnation: node.cluster.incarnation,
                     inventory: NodeInventory {
                         reported_at: AT + seq,
                         ..node.inventory.clone()
