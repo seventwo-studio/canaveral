@@ -1999,6 +1999,19 @@ fn drift_closes(a: &MacosAdapter, label: &str, drift: impl FnOnce()) {
     );
 }
 
+/// After a drift the watcher repairs and checks again, moving the filter
+/// epoch while it does, and a grant decided across that is refused at its
+/// commit. The daemon renews once a check has passed; so does the fixture,
+/// within a bound.
+fn grant_when_verified(a: &mut MacosAdapter, label: &str) {
+    until(
+        &format!("{label}: a passing watcher check before the next grant"),
+        Duration::from_secs(5),
+        || a.packet_filter().last == Some(Ok(())) && a.shared.watched_epoch().is_some(),
+    );
+    grant(a, 1, 60_000);
+}
+
 /// After a drift: the watcher loaded the deny rules again, as the hosted
 /// pfctl reads them back, and has counted `count` repairs.
 fn restored(a: &MacosAdapter, label: &str, count: u64) {
@@ -2059,21 +2072,21 @@ fn macos_packet_filter_fixture() {
         assert!(pfctl(&["-a", &pass, "-f", "-"], Some(&rules_text(&rules))).success);
     });
     // The pass anchor is the adapter's own: the next grant reloads it.
-    grant(&mut a, 1, 60_000);
+    grant_when_verified(&mut a, "extra-pass-rule");
 
     let before = a.packet_filter().restored;
     drift_closes(&a, "removed-block-rule", || {
         pf.load_block(&block_rules(&[prefix()])[1..]);
     });
     restored(&a, "block-restored", before + 1);
-    grant(&mut a, 1, 60_000);
+    grant_when_verified(&mut a, "block-restored");
 
     let before = a.packet_filter().restored;
     drift_closes(&a, "flushed-block-anchor", || {
         assert!(pfctl(&["-a", BLOCK_ANCHOR, "-F", "rules"], None).success);
     });
     restored(&a, "flushed-block-restored", before + 1);
-    grant(&mut a, 1, 60_000);
+    grant_when_verified(&mut a, "flushed-block-restored");
 
     drift_closes(&a, "earlier-anchor", || {
         let rule = "block drop quick inet from any to 192.0.2.99\n";
@@ -2082,7 +2095,7 @@ fn macos_packet_filter_fixture() {
     degraded(&a, "earlier-anchor");
     assert!(a.set_gate(Some(gate(&a, 1, 60_000))).is_err());
     assert!(pfctl(&["-a", "com.apple/000.early", "-F", "rules"], None).success);
-    grant(&mut a, 1, 60_000);
+    grant_when_verified(&mut a, "earlier-anchor");
 
     drift_closes(&a, "anchor-detached", || {
         let detached: String = pf
@@ -2097,7 +2110,7 @@ fn macos_packet_filter_fixture() {
     assert!(a.set_gate(Some(gate(&a, 1, 60_000))).is_err());
     assert!(pfctl(&["-R", "-f", "-"], Some(&pf.main_before)).success);
     assert_eq!(pfctl(&["-s", "rules"], None).stdout, pf.main_before);
-    grant(&mut a, 1, 60_000);
+    grant_when_verified(&mut a, "anchor-detached");
 
     if pf.enabled_before {
         println!("SKIP drift pf-disabled: another holder had pf enabled when the fixture started, and nothing here disables a filter someone else enabled");
@@ -2121,7 +2134,7 @@ fn macos_packet_filter_fixture() {
         );
         assert!(a.packet_filter().reference);
         pf.reprovision();
-        grant(&mut a, 1, 60_000);
+        grant_when_verified(&mut a, "pf-reenabled");
     }
 
     // A reprovisioning for another configuration supersedes this adapter:
@@ -2161,7 +2174,7 @@ fn macos_packet_filter_fixture() {
     // Provisioned for this adapter again.
     write_provisioned(&block_rules(&[prefix()]));
     pf.load_block(&block_rules(&[prefix()]));
-    grant(&mut a, 1, 60_000);
+    grant_when_verified(&mut a, "block-superseded");
 
     println!("ASSERT a released utun name carries no pass rule to its next owner");
     grant(&mut a, 1, 60_000);
