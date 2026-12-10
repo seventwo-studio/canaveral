@@ -621,6 +621,7 @@ pub enum Mutation {
     CancelEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
     },
     AdmitEphemeral {
         expected: EphemeralAdmission,
@@ -629,16 +630,19 @@ pub enum Mutation {
     ReadyEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         lease_id: Uuid,
     },
     RenewEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         deadline: Timestamp,
     },
     ReleaseEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
     },
     IssueLeaseKey {
         scope: LeaseScope,
@@ -648,27 +652,38 @@ pub enum Mutation {
     ExpireEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
     },
     NoticeEphemeralPreemption {
         trigger: EphemeralPreemption,
     },
+    /// Withdraws the failover hold `hold_id` on `node`. A hold that has
+    /// already gone leaves the node alone, even if a later hold for the same
+    /// workload stands there.
     CancelEphemeralPreemption {
         node: NodeActor,
         workload_id: Uuid,
+        hold_id: Uuid,
     },
+    /// Ends the lease under the notice that hold `hold_id` issued, and only
+    /// while that notice is still the current one.
     FinishEphemeralPreemption {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         lease_id: Uuid,
+        hold_id: Uuid,
     },
     FailEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         lease_id: Uuid,
     },
     DestroyEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         lease_id: Uuid,
     },
 }
@@ -702,7 +717,9 @@ pub enum Command {
 pub enum Applied {
     Resource(Resource),
     Session(Session),
-    EphemeralNotices(Vec<crate::EphemeralNotice>),
+    /// The hold a preemption command took or found for its trigger, or none
+    /// when the trigger fits without one or no node can be freed for it.
+    EphemeralHold(Option<crate::EphemeralHoldGrant>),
     Timed {
         outcome: Box<Applied>,
         expires_at: Timestamp,
@@ -785,6 +802,7 @@ errors! {
     PreemptionRequired => ("preemption_required", 409, "Placement requires preempting ephemeral reservations"),
     NodeDraining => ("node_draining", 409, "Node is draining"),
     InsufficientFailoverReserve => ("insufficient_failover_reserve", 409, "Insufficient failover reserve"),
+    FailoverReserveOccupied => ("failover_reserve_occupied", 409, "Non-preemptible usage would occupy the failover reserve"),
     BudgetCpuExceeded => ("budget_cpu_exceeded", 422, "Budget and headroom exceed node CPU"),
     BudgetMemoryExceeded => ("budget_memory_exceeded", 422, "Budget and headroom exceed node memory"),
     BudgetDiskExceeded => ("budget_disk_exceeded", 422, "Budget and headroom exceed node disk"),

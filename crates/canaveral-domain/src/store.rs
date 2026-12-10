@@ -161,6 +161,10 @@ pub enum QueryKind {
     },
     Session,
     WatchCheckpoint(WatchScope),
+    /// The recorded outcome of this command's operation, if it committed.
+    /// Runs the same authentication, authorisation and receipt lookup as
+    /// apply and changes nothing.
+    Replay(Box<crate::CommandV2>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -216,6 +220,7 @@ pub enum View {
     },
     Session(Session),
     WatchCheckpoint(WatchGrant),
+    Replay(Option<Outcome>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -277,6 +282,36 @@ pub(crate) struct MemoryTransaction {
     changes: VecDeque<ChangeRecord>,
     cursor: Cursor,
     floor: Cursor,
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl MemoryTransaction {
+    pub(crate) fn rows(&self) -> &BTreeMap<RecordKey, Record> {
+        &self.rows
+    }
+}
+
+#[cfg(test)]
+impl MemoryTransaction {
+    /// Every row except receipts, their pruning schedule and the clock, so a
+    /// test can assert that a refused or replayed command changed nothing.
+    pub(crate) fn domain_rows(&self) -> BTreeMap<RecordKey, Record> {
+        self.rows
+            .iter()
+            .filter(|(key, _)| {
+                !matches!(
+                    key,
+                    RecordKey::Receipt(_)
+                        | RecordKey::ReceiptCount(_)
+                        | RecordKey::Maintenance
+                        | RecordKey::PruneQueue(_)
+                        | RecordKey::SchedulerMaintenance
+                        | RecordKey::SchedulerPruneQueue(_)
+                )
+            })
+            .map(|(key, row)| (key.clone(), row.clone()))
+            .collect()
+    }
 }
 
 impl Reader for MemoryTransaction {
@@ -350,6 +385,7 @@ impl MemoryStore {
             .map_err(|_| crate::StoreError::Unavailable)?;
         let mut tx = state.clone();
         crate::apply::advance_fixture_clock(&mut tx, at)?;
+        crate::apply::assert_ephemeral_invariants(&tx, &"a fixture clock step");
         *state = tx;
         Ok(())
     }
@@ -364,6 +400,10 @@ impl Store for MemoryStore {
         let mut tx = self.state.lock().map_err(|_| StoreError::Unavailable)?;
         let mut candidate = tx.clone();
         let outcome = apply(&mut candidate, command)?;
+        // Every test and fixture proposal is checked against the whole
+        // ephemeral state, as the domain tests check each applied command.
+        #[cfg(any(test, feature = "testing"))]
+        crate::apply::assert_ephemeral_invariants(&candidate, &outcome);
         *tx = candidate;
         Ok(outcome)
     }
