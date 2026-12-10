@@ -1,4 +1,4 @@
-use crate::{serve_with_tick, ServedTarget};
+use crate::{serve_with_tick, ServedTarget, Shared};
 use canaveral_agent_protocol::{Fault, Result};
 use rustix::io::{fcntl_setfd, FdFlags};
 use rustix::net::{
@@ -65,8 +65,8 @@ fn receive_fd(socket: impl AsFd) -> io::Result<Option<OwnedFd>> {
 /// The supervisor supplies one connected stream per byte 1 using SCM_RIGHTS.
 /// Keep the offered end open until the broker acknowledges it with byte 1.
 /// The broker is an inherited, private socketpair endpoint. This opens no listener.
-pub async fn serve_broker(
-    target: &mut impl ServedTarget,
+pub async fn serve_broker<T: ServedTarget + Send + 'static>(
+    target: &Shared<T>,
     broker: UnixStream,
     generation: u64,
     interval: Duration,
@@ -88,7 +88,7 @@ pub async fn serve_broker(
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            _ = ticks.tick() => target.tick().map_err(|_| Fault::Io)?,
+            _ = ticks.tick() => target.tick().await?,
             ready = broker.readable() => {
                 ready.map_err(|_| Fault::Io)?;
                 let packet = match broker.try_io(Interest::READABLE, || receive_fd(&broker)) {

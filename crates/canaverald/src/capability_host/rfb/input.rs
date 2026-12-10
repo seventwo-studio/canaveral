@@ -173,7 +173,7 @@ impl Held {
             key_event(&mut bytes, key, false);
         }
         for byte in text.text.bytes() {
-            let (base, shifted) = text_key(byte);
+            let (symbol, shifted) = text_key(byte);
             if shifted && !shifts.iter().any(|held| *held) {
                 key_event(&mut bytes, SHIFT[0], true);
                 shifts[0] = true;
@@ -185,15 +185,16 @@ impl Held {
                     }
                 }
             }
-            let key = u32::from(base);
-            let held = self.keys.contains(&key);
+            let key = u32::from(symbol);
+            let physical = u32::from(symbol.to_ascii_lowercase());
+            let held = self.keys.contains(&physical);
             if held {
-                key_event(&mut bytes, key, false);
+                key_event(&mut bytes, physical, false);
             }
             key_event(&mut bytes, key, true);
             key_event(&mut bytes, key, false);
             if held {
-                key_event(&mut bytes, key, true);
+                key_event(&mut bytes, physical, true);
             }
         }
         for ((current, before), key) in shifts.into_iter().zip(original).zip(SHIFT) {
@@ -213,7 +214,8 @@ impl Held {
 
 fn text_key(byte: u8) -> (u8, bool) {
     if byte.is_ascii_uppercase() {
-        (byte.to_ascii_lowercase(), true)
+        // QEMU synchronizes Caps Lock from the letter keysym and the held Shift state.
+        (byte, true)
     } else if let Some(index) = UPPER.iter().position(|&shifted| shifted == byte) {
         (BASE[index], true)
     } else {
@@ -297,23 +299,28 @@ mod tests {
         }
         let events = held.text(Text { text: "A!b".into() }).unwrap();
         let mut typed = Vec::new();
+        let mut caps_lock = false;
         for packet in events.bytes.as_chunks::<8>().0 {
             let key = u32::from_be_bytes(packet[4..8].try_into().unwrap());
             if (32..=126).contains(&key) && packet[1] != 0 {
                 let shift = SHIFT.iter().any(|key| held.keys.contains(key));
                 assert!(!held.keys.contains(&OTHER_MODIFIERS[0]));
                 let byte = key as u8;
+                if byte.is_ascii_alphabetic() && (shift ^ caps_lock) != byte.is_ascii_uppercase() {
+                    caps_lock = !caps_lock;
+                }
                 typed.push(if shift && byte == b'1' {
                     b'!'
-                } else if shift {
+                } else if shift ^ caps_lock {
                     byte.to_ascii_uppercase()
                 } else {
-                    byte
+                    byte.to_ascii_lowercase()
                 });
             }
             held.packet(packet);
         }
         assert_eq!(typed, b"A!b");
+        assert!(!caps_lock);
         assert_eq!(
             held.keys,
             [SHIFT[1], OTHER_MODIFIERS[0]].into_iter().collect()

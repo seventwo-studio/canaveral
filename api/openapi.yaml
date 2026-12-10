@@ -27,6 +27,9 @@ paths:
       x-domain-binding: Mutation::IssueLeaseKey
       summary: Claim the lease key
       description: |
+        The body names the request generation, as for cancel, renew and release. A claim
+        naming another generation of this request ID returns ephemeral_transition and changes
+        nothing.
         Only the submitter can claim the key. After issuance, a claim with the same or a
         different Operation-Id returns lease_key_already_issued. The server cannot recover
         the raw key if the 201 response was lost. A timed-out claim may have committed.
@@ -52,6 +55,11 @@ paths:
         - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
         - {in: path, name: leaseId, required: true, schema: {$ref: '#/components/schemas/Id'}}
         - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EphemeralGeneration'}
       responses:
         "201":
           description: The current key must be kept private. A successful retry returns a newly generated key.
@@ -65,6 +73,8 @@ paths:
         "405": {$ref: '#/components/responses/Problem405'}
         "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
         "429": {$ref: '#/components/responses/Problem429'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
@@ -389,6 +399,7 @@ paths:
       operationId: cancelEphemeral
       x-domain-binding: Mutation::CancelEphemeral
       summary: Cancel a waiting ephemeral request
+      description: Before the queue deadline the request becomes cancelled. At or after the deadline, compared with the committed logical clock at apply, it becomes deadline_passed instead. Either way it stops charging waiting quota.
       x-authorization:
         - action: use_ephemeral
           actors: [project_owner, member, project_key]
@@ -402,6 +413,11 @@ paths:
         - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
         - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
         - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EphemeralGeneration'}
       responses:
         "200":
           description: Success
@@ -435,6 +451,7 @@ paths:
       operationId: renewEphemeral
       x-domain-binding: Mutation::RenewEphemeral
       summary: Renew an ephemeral lease
+      description: ttlSeconds is the remaining time from the committed logical clock at apply. A lease whose deadline has been reached cannot be renewed.
       x-authorization:
         - action: use_ephemeral
           actors: [project_owner, member, project_key]
@@ -486,6 +503,7 @@ paths:
       operationId: releaseEphemeral
       x-domain-binding: Mutation::ReleaseEphemeral
       summary: Release an ephemeral lease
+      description: Before the lease deadline the lease becomes released. At or after the deadline, compared with the committed logical clock at apply, it becomes expired instead. Quota and capacity return when the host confirms destruction.
       x-authorization:
         - action: use_ephemeral
           actors: [project_owner, member, project_key]
@@ -499,6 +517,11 @@ paths:
         - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
         - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
         - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EphemeralGeneration'}
       responses:
         "200":
           description: Success
@@ -2843,7 +2866,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active, lease_key_already_issued, conflict, cancelled]
+                    enum: [ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active, failover_reserve_occupied, lease_key_already_issued, conflict, cancelled]
     Problem410:
       description: Cursor expired
       content:
@@ -2964,7 +2987,11 @@ components:
                   code:
                     enum: [internal]
     Problem503:
-      description: The store, ephemeral clock, or capability session is unavailable, or a lease claim should be retried.
+      description: >-
+        The store, ephemeral clock, or capability session is unavailable, a
+        lease claim should be retried, or the node holds no voter's authority
+        for the write (`voter_required`). Retry with backoff; for
+        `voter_required`, send the request to a control voter.
       headers:
         Retry-After:
           description: For lease_key_claim_raced, wait this many seconds and retry using the same Operation-Id.
@@ -2979,7 +3006,7 @@ components:
                   status:
                     const: 503
                   code:
-                    enum: [unavailable, ephemeral_clock_unavailable, capability_unavailable, capability_remote, capability_channel_lost, lease_key_claim_raced]
+                    enum: [unavailable, ephemeral_clock_unavailable, capability_unavailable, capability_remote, capability_channel_lost, lease_key_claim_raced, voter_required]
     Problem502:
       description: Target capability I/O failed
       content:
@@ -3297,9 +3324,10 @@ components:
       description: Durable request. A refused submission returns this resource with a refusal reason.
       type: object
       additionalProperties: false
-      required: [id, project, spec, createdAt, version, state, refusal, lease]
+      required: [id, generation, project, spec, createdAt, version, state, refusal, lease]
       properties:
         id: {$ref: '#/components/schemas/Id'}
+        generation: {$ref: '#/components/schemas/EphemeralGenerationNumber'}
         project: {$ref: '#/components/schemas/ProjectScope'}
         spec: {$ref: '#/components/schemas/EphemeralSpec'}
         createdAt: {$ref: '#/components/schemas/Timestamp'}
@@ -3325,9 +3353,25 @@ components:
     EphemeralRenew:
       type: object
       additionalProperties: false
-      required: [ttlSeconds]
+      required: [ttlSeconds, generation]
       properties:
         ttlSeconds: {type: integer, minimum: 1, maximum: 86400, description: New remaining lease duration at apply time. Must extend the deadline within its lifetime limit.}
+        generation: {$ref: '#/components/schemas/EphemeralGenerationNumber'}
+    EphemeralGeneration:
+      description: Names the request generation the command acts on.
+      type: object
+      additionalProperties: false
+      required: [generation]
+      properties:
+        generation: {$ref: '#/components/schemas/EphemeralGenerationNumber'}
+    EphemeralGenerationNumber:
+      description: >-
+        Identifies one request among all the project has submitted under any request ID.
+        Generations start at 1 and are never reused. A cancel, renew or release naming another
+        generation than the request's current one returns ephemeral_transition and changes nothing.
+      type: integer
+      minimum: 1
+      maximum: 9007199254740991
     EphemeralPage:
       type: object
       additionalProperties: false
@@ -3499,7 +3543,7 @@ components:
           type: integer
           const: 1024
           readOnly: true
-          description: Maximum number of simultaneous reservations on this node.
+          description: Maximum number of simultaneous ordinary reservations on this node, which is every reservation except failover claims. Failover claims do not count toward it and are never refused by it; they remain subject to capacity, the failover reserve and the other admission checks.
         tenancy: {$ref: "#/components/schemas/NodeTenancy"}
     NodeTenancy:
       oneOf:
@@ -3682,6 +3726,7 @@ components:
         - insufficient_disk
         - insufficient_gpu_memory
         - insufficient_failover_reserve
+        - failover_reserve_occupied
         - budget_cpu_exceeded
         - budget_memory_exceeded
         - budget_disk_exceeded
@@ -3696,6 +3741,7 @@ components:
         - ephemeral_admission_changed
         - internal
         - unavailable
+        - voter_required
     EnrolmentProblem:
       description: Internal refusal when an issuing control node or CA fingerprint does not match the trust bundle.
       allOf:

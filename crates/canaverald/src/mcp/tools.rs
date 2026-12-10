@@ -81,6 +81,7 @@ fn build_list() -> Vec<Value> {
     let cursor = || ("cursor", string(1, MAX_TEXT), false);
     let limit = |max| ("limit", integer(1, max), true);
     let boolean = || json!({"type":"boolean"});
+    let generation = || ("generation", integer(1, MAX_NUMBER), true);
     let request_id = || ("requestId", id(), true);
     let operation = || ("operationId", id(), true);
     vec![
@@ -148,18 +149,19 @@ fn build_list() -> Vec<Value> {
             &[
                 request_id(),
                 operation(),
+                generation(),
                 ("ttlSeconds", integer(1, 86_400), true),
             ],
         ),
         tool(
             "environment_release",
             "Release an environment lease.",
-            &[request_id(), operation()],
+            &[request_id(), operation(), generation()],
         ),
         tool(
             "environment_cancel",
             "Cancel a waiting request.",
-            &[request_id(), operation()],
+            &[request_id(), operation(), generation()],
         ),
         tool(
             "environment_list",
@@ -439,14 +441,24 @@ async fn environment(client: &Client, name: &str, mut args: Map<String, Value>) 
         }
         "environment_release" => {
             let released = client
-                .project(&format!("{path}/release"), operation, None, &[])
+                .project(
+                    &format!("{path}/release"),
+                    operation,
+                    Some(&Value::Object(args)),
+                    &[],
+                )
                 .await?;
             client.forget(request).await;
             Ok(released)
         }
         "environment_cancel" => {
             client
-                .project(&format!("{path}/cancel"), operation, None, &[])
+                .project(
+                    &format!("{path}/cancel"),
+                    operation,
+                    Some(&Value::Object(args)),
+                    &[],
+                )
                 .await
         }
         _ => unreachable!("tool dispatch and schema are paired"),

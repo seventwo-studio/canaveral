@@ -489,7 +489,7 @@ async fn pump(
                     .map_err(|_| ErrorCode::CapabilityIo)?;
             }
             let resized = {
-                let update = framebuffer.update(reader);
+                let update = framebuffer.update(reader, incremental);
                 tokio::pin!(update);
                 loop {
                     tokio::select! {

@@ -209,9 +209,21 @@ impl Framebuffer {
 
     /// An unchanged incremental screen can stay silent indefinitely. Once a
     /// message starts, its complete body must arrive within the I/O deadline.
-    pub async fn update(&mut self, reader: &mut (impl AsyncRead + Unpin)) -> Result<bool> {
+    pub async fn update(
+        &mut self,
+        reader: &mut (impl AsyncRead + Unpin),
+        incremental: bool,
+    ) -> Result<bool> {
+        let first_frame = tokio::time::Instant::now() + IO_TIMEOUT;
         for _ in 0..MAX_NOTICE_MESSAGES {
-            match reader.read_u8().await.map_err(|_| invalid())? {
+            let tag = if incremental {
+                reader.read_u8().await
+            } else {
+                tokio::time::timeout_at(first_frame, reader.read_u8())
+                    .await
+                    .map_err(|_| ErrorCode::CapabilityDeadlineExceeded)?
+            };
+            match tag.map_err(|_| invalid())? {
                 0 => {
                     return timeout(IO_TIMEOUT, self.read_update(reader))
                         .await
@@ -445,14 +457,14 @@ mod tests {
         let mut frame = framebuffer(2, 2);
         let mut raw = header(0, 0, 2, 1, RAW);
         raw.extend([1, 2, 3, 0, 0, 0, 255, 0]);
-        assert!(!frame.update(&mut raw.as_slice()).await.unwrap());
+        assert!(!frame.update(&mut raw.as_slice(), true).await.unwrap());
         assert_eq!(&frame.pixels[..6], &[3, 2, 1, 255, 0, 0]);
         let mut copy = header(0, 1, 2, 1, COPY_RECT);
         copy.extend([0; 4]);
-        frame.update(&mut copy.as_slice()).await.unwrap();
+        frame.update(&mut copy.as_slice(), true).await.unwrap();
         assert_eq!(&frame.pixels[..6], &frame.pixels[6..]);
         assert!(frame
-            .update(&mut header(0, 0, 3, 2, DESKTOP_SIZE).as_slice())
+            .update(&mut header(0, 0, 3, 2, DESKTOP_SIZE).as_slice(), true)
             .await
             .unwrap());
         assert_eq!(frame.size, Size::new(3, 2).unwrap());
@@ -463,7 +475,7 @@ mod tests {
     async fn refuses_oversized_count_sizes_copy_source_and_unrequested_encodings() {
         let mut frame = framebuffer(2, 2);
         assert_eq!(
-            frame.update(&mut [0, 0, 1, 1].as_slice()).await,
+            frame.update(&mut [0, 0, 1, 1].as_slice(), true).await,
             Err(ErrorCode::CapabilityLimitExceeded)
         );
         let mut invalid_copy = header(0, 0, 2, 2, COPY_RECT);
@@ -477,7 +489,7 @@ mod tests {
             header(0, 0, 9, 8, DESKTOP_SIZE),
             invalid_copy,
         ] {
-            assert!(frame.update(&mut bytes.as_slice()).await.is_err());
+            assert!(frame.update(&mut bytes.as_slice(), true).await.is_err());
             assert_eq!(frame.pixels.capacity(), 12);
             assert_eq!(frame.size, Size::new(2, 2).unwrap());
         }
@@ -493,17 +505,32 @@ mod tests {
             packet.extend([0; 16]);
         }
         assert_eq!(
-            frame.update(&mut packet.as_slice()).await,
+            frame.update(&mut packet.as_slice(), true).await,
             Err(ErrorCode::CapabilityLimitExceeded),
         );
         assert_eq!(frame.pixels.capacity(), 12);
     }
 
     #[tokio::test(start_paused = true)]
+    async fn silent_full_frame_times_out_even_after_bell() {
+        let (mut client, mut peer) = tokio::io::duplex(128);
+        peer.write_all(&[2]).await.unwrap();
+        let mut frame = framebuffer(1, 1);
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            timeout(IO_TIMEOUT * 2, frame.update(&mut client, false))
+                .await
+                .expect("full-frame deadline must expire"),
+            Err(ErrorCode::CapabilityDeadlineExceeded)
+        );
+        assert_eq!(start.elapsed(), IO_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn incremental_idle_can_stay_silent_and_interleaved_notices_are_discarded() {
         let (mut client, mut server) = tokio::io::duplex(128);
         let mut frame = framebuffer(1, 1);
-        let update = frame.update(&mut client);
+        let update = frame.update(&mut client, true);
         tokio::pin!(update);
         assert!(timeout(Duration::from_secs(30), &mut update).await.is_err());
         let mut packet = vec![2, 3, 0, 0, 0, 0, 0, 0, 3, b'a', b'b', b'c', 2];
@@ -514,7 +541,7 @@ mod tests {
         let oversized_notice = [3, 0, 0, 0, 0, 1, 0, 1];
         let mut frame = framebuffer(1, 1);
         assert_eq!(
-            frame.update(&mut oversized_notice.as_slice()).await,
+            frame.update(&mut oversized_notice.as_slice(), true).await,
             Err(ErrorCode::CapabilityLimitExceeded),
         );
     }
@@ -548,7 +575,7 @@ mod tests {
         let mut frame = framebuffer(2, 2);
         let start = tokio::time::Instant::now();
         assert_eq!(
-            frame.update(&mut client).await,
+            frame.update(&mut client, true).await,
             Err(ErrorCode::CapabilityDeadlineExceeded)
         );
         assert_eq!(start.elapsed(), IO_TIMEOUT);
@@ -601,7 +628,7 @@ mod tests {
                     _ => {}
                 }
             }
-            let _ = frame.update(&mut packet.as_slice()).await;
+            let _ = frame.update(&mut packet.as_slice(), true).await;
             assert!(frame.pixels.capacity() <= 8 * 8 * 3, "seed {SEED:#x}");
         }
     }

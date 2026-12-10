@@ -23,3 +23,6 @@ extended:
     reason: Local release-mode measurement against SQLite
   - test: http::request_latency
     reason: Local release-mode measurement against the in-memory daemon
+  - test: native::real_qemu_kvm_boot
+    job: core/vm-linux
+    reason: Requires an operator-approved KVM host and pinned boot artifacts

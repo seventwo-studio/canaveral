@@ -537,9 +537,10 @@ async fn mcp_tool_success_and_target_output() {
         before_renew["structuredContent"]["value"]["lease"]["deadline"],
         original_lease.deadline
     );
+    let generation = &before_renew["structuredContent"]["value"]["generation"];
     peer.success(
         "environment_renew",
-        json!({"requestId":request,"operationId":id(4701),"ttlSeconds":900}),
+        json!({"requestId":request,"operationId":id(4701),"generation":generation,"ttlSeconds":900}),
     )
     .await;
     peer.finish(&[&f.key]).await;
@@ -554,16 +555,16 @@ async fn mcp_tool_success_and_target_output() {
     fresh_peer
         .success(
             "environment_release",
-            json!({"requestId":request,"operationId":id(4702)}),
+            json!({"requestId":request,"operationId":id(4702),"generation":generation}),
         )
         .await;
-    fresh_peer
+    let queued = fresh_peer
         .success("environment_request", submit_body(id(4602), id(4703)))
         .await;
     fresh_peer
         .success(
             "environment_cancel",
-            json!({"requestId":id(4602),"operationId":id(4704)}),
+            json!({"requestId":id(4602),"operationId":id(4704),"generation":queued["structuredContent"]["value"]["generation"]}),
         )
         .await;
     let mut impossible = submit_body(id(4603), id(4705));
@@ -711,7 +712,14 @@ async fn mcp_project_scope_and_read_only_denials() {
     .await;
     let auth = Auth::key(&token);
     let denied = server
-        .send(Method::PUT, &format!("{base}/key"), &auth, None, None)
+        .send_id(
+            Method::PUT,
+            &format!("{base}/key"),
+            &auth,
+            Some(generation_body(&f, request).await),
+            None,
+            id(4603),
+        )
         .await
         .json();
     assert!(matches!(
@@ -726,7 +734,7 @@ async fn mcp_project_scope_and_read_only_denials() {
             json!({"requestId":request,"leaseId":lease_id}),
         )
         .await;
-    assert_eq!(capabilities["structuredContent"]["code"], denied["code"]);
+    assert_eq!(capabilities["structuredContent"]["code"], "not_found");
     for (name, argument) in [
         (
             "files_write",
@@ -777,24 +785,21 @@ async fn mcp_project_scope_and_read_only_denials() {
     ] {
         let refusal = peer.call(name, argument).await;
         assert_eq!(refusal["isError"], true, "{name}");
-        assert_eq!(
-            refusal["structuredContent"]["code"], denied["code"],
-            "{name}"
-        );
+        assert_eq!(refusal["structuredContent"]["code"], "not_found", "{name}");
     }
     for (name, argument) in [
         ("environment_request", submit_body(id(4603), id(1))),
         (
             "environment_cancel",
-            json!({"requestId":request,"operationId":id(2)}),
+            json!({"requestId":request,"operationId":id(2),"generation":1}),
         ),
         (
             "environment_release",
-            json!({"requestId":request,"operationId":id(3)}),
+            json!({"requestId":request,"operationId":id(3),"generation":1}),
         ),
         (
             "environment_renew",
-            json!({"requestId":request,"operationId":id(4),"ttlSeconds":900}),
+            json!({"requestId":request,"operationId":id(4),"generation":1,"ttlSeconds":900}),
         ),
     ] {
         let refusal = peer.call(name, argument).await;

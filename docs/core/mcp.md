@@ -40,7 +40,8 @@ to the configured API origin. The process claims each lease key on demand,
 keeps it in memory, and drops it on acknowledged release or process exit.
 The API issues a lease key once. If a process holding it exits, or the successful
 claim reply is lost, release that lease and request a new one to regain target
-access. The server never renews automatically or releases on exit.
+access. The server never renews automatically or releases on exit. Renew, release,
+and cancel calls take the request generation returned by environment status.
 
 ## Tools
 

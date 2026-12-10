@@ -13,7 +13,35 @@ pub mod types;
 pub use bounds::*;
 pub use types::*;
 
-pub const VERSION: u16 = 1;
+/// The newest contract version this crate implements.
+pub const VERSION: u16 = ContractVersion::V1.wire();
+
+/// A contract version this crate implements. Validation is selected by the
+/// negotiated version through exhaustive matches, so adding a variant forces a
+/// decision at every rule that depends on the version.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum ContractVersion {
+    V1,
+}
+
+impl ContractVersion {
+    /// Every implemented version. Only these may be offered or accepted.
+    pub const IMPLEMENTED: &[Self] = &[Self::V1];
+
+    pub const fn wire(self) -> u16 {
+        match self {
+            Self::V1 => 1,
+        }
+    }
+
+    /// `None` for a version this crate does not implement.
+    pub const fn from_wire(version: u16) -> Option<Self> {
+        match version {
+            1 => Some(Self::V1),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,12 +88,12 @@ macro_rules! operations {
 
         impl Request {
             pub fn validate_arguments(&self) -> Result<()> {
-                if self.version != VERSION {
-                    return Err(Error::InvalidRequest);
-                }
-                match self.operation {
-                    $($(Operation::$variant => self.args::<$args>().map(drop),)+)+
-                    Operation::Unknown => Err(Error::CapabilityUnsupported),
+                match ContractVersion::from_wire(self.version) {
+                    Some(ContractVersion::V1) => match self.operation {
+                        $($(Operation::$variant => self.args::<$args>().map(drop),)+)+
+                        Operation::Unknown => Err(Error::CapabilityUnsupported),
+                    },
+                    None => Err(Error::InvalidRequest),
                 }
             }
         }
@@ -153,7 +181,7 @@ pub struct Advertisement {
 
 impl Advertisement {
     pub fn supports(&self, operation: Operation) -> bool {
-        self.version == VERSION
+        ContractVersion::from_wire(self.version).is_some()
             && operation != Operation::Unknown
             && self.operations.contains(&operation)
     }

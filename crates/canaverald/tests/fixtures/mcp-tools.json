@@ -181,6 +181,11 @@
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
+        "generation": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
         "operationId": {
           "format": "uuid",
           "maxLength": 36,
@@ -202,6 +207,7 @@
       "required": [
         "requestId",
         "operationId",
+        "generation",
         "ttlSeconds"
       ],
       "type": "object"
@@ -213,6 +219,11 @@
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
+        "generation": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
         "operationId": {
           "format": "uuid",
           "maxLength": 36,
@@ -228,7 +239,8 @@
       },
       "required": [
         "requestId",
-        "operationId"
+        "operationId",
+        "generation"
       ],
       "type": "object"
     },
@@ -239,6 +251,11 @@
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
+        "generation": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
         "operationId": {
           "format": "uuid",
           "maxLength": 36,
@@ -254,7 +271,8 @@
       },
       "required": [
         "requestId",
-        "operationId"
+        "operationId",
+        "generation"
       ],
       "type": "object"
     },

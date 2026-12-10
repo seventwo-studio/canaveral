@@ -18,11 +18,20 @@ pub(super) enum Mode {
     AuthStall,
     ChannelStall,
     ExecUnknown,
+    CloseWithoutExit,
+    ExitWithoutClose,
+    IgnoreKill,
     SubsystemStall,
     PtyStall,
     SftpVersionStall,
     SftpOversized,
+    SftpNoReplace,
+    SftpRenameLost,
+    RejectPty,
     Rekey,
+    OpenTowardNode,
+    ExitThenTail,
+    SignalThenTail,
 }
 
 pub(super) fn private(seed: u8, comment: &str) -> keys::PrivateKey {
@@ -44,11 +53,17 @@ pub(super) struct Counts {
     pub connected: AtomicUsize,
     pub closed: AtomicUsize,
     pub exec: AtomicUsize,
+    pub channel_opens: AtomicUsize,
+    pub channel_closes: AtomicUsize,
     pub resize: AtomicUsize,
     pub signal: AtomicUsize,
     pub commits: AtomicUsize,
     pub auth: AtomicUsize,
+    pub flooded: AtomicUsize,
+    pub reverse: Mutex<Vec<(&'static str, String)>>,
+    pub windows: Mutex<Vec<(u32, u32)>>,
     pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
 }
 
 pub(super) enum Address {
@@ -217,8 +232,20 @@ impl server::Handler for Handler {
         if self.armed(Mode::ChannelStall) {
             std::future::pending::<()>().await;
         }
+        self.counts.channel_opens.fetch_add(1, Ordering::SeqCst);
         self.channels.insert(channel.id(), channel);
         reply.accept().await;
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.remove(&channel);
+        self.counts.channel_closes.fetch_add(1, Ordering::SeqCst);
+        self.counts.entered.notify_one();
         Ok(())
     }
 
@@ -236,6 +263,9 @@ impl server::Handler for Handler {
         if self.armed(Mode::PtyStall) {
             return Ok(());
         }
+        if self.armed(Mode::RejectPty) {
+            return session.channel_failure(channel);
+        }
         self.terminals.insert(channel);
         session.channel_success(channel)
     }
@@ -251,9 +281,37 @@ impl server::Handler for Handler {
             return Ok(());
         }
         session.channel_success(channel)?;
+        if self.armed(Mode::OpenTowardNode) {
+            tokio::spawn(open_toward_node(session.handle(), self.counts.clone()));
+        }
+        if self.armed(Mode::CloseWithoutExit) {
+            return session.close(channel);
+        }
+        if self.armed(Mode::ExitThenTail) {
+            session.data(channel, b"head".as_slice())?;
+            session.exit_status_request(channel, 0)?;
+            tokio::spawn(tail_on_release(
+                session.handle(),
+                channel,
+                self.counts.clone(),
+            ));
+            return Ok(());
+        }
+        if self.armed(Mode::SignalThenTail) {
+            session.data(channel, b"head".as_slice())?;
+            self.waiting.insert(channel);
+            return Ok(());
+        }
+        if self.armed(Mode::ExitWithoutClose) {
+            return session.exit_status_request(channel, 19);
+        }
         let line = std::str::from_utf8(line).unwrap();
         if self.terminals.contains(&channel) {
             session.data(channel, b"pty ready\n".as_slice())?;
+        } else if line == "cd './' && exec '/bin/echo' 'literal ; arguments'" {
+            session.data(channel, b"literal ; arguments\n".as_slice())?;
+            session.exit_status_request(channel, 0)?;
+            session.close(channel)?;
         } else if line.contains("/bin/echo") {
             assert!(line.starts_with("cd './' && exec '/bin/echo'"));
             assert!(line.ends_with("'literal ; $(still literal)'"));
@@ -261,9 +319,14 @@ impl server::Handler for Handler {
             session.extended_data(channel, 1, b"diagnostic".as_slice())?;
             session.exit_status_request(channel, 17)?;
             session.close(channel)?;
-        } else if line.contains("/bin/yes") {
+        } else if line.contains("/bin/yes") || line.ends_with("'/dev/zero'") {
             session.data(channel, vec![b'X'; 192 * 1024])?;
             self.waiting.insert(channel);
+        } else if line.ends_with("'/dev/urandom'") {
+            tokio::spawn(flood(session.handle(), channel, self.counts.clone()));
+            self.waiting.insert(channel);
+        } else if line.ends_with("'/dev/random'") {
+            tokio::spawn(stream_then_exit(session.handle(), channel));
         } else {
             self.waiting.insert(channel);
         }
@@ -291,7 +354,7 @@ impl server::Handler for Handler {
         _: u32,
         _: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        assert_eq!((cols, rows), (100, 30));
+        self.counts.windows.lock().unwrap().push((cols, rows));
         self.counts.resize.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -304,6 +367,21 @@ impl server::Handler for Handler {
     ) -> Result<(), Self::Error> {
         assert!(matches!(signal, Sig::KILL));
         self.counts.signal.fetch_add(1, Ordering::SeqCst);
+        if self.armed(Mode::IgnoreKill) {
+            return Ok(());
+        }
+        if self.armed(Mode::ExitThenTail) {
+            return Ok(());
+        }
+        if self.armed(Mode::SignalThenTail) {
+            session.exit_signal_request(channel, signal, false, "synthetic termination", "")?;
+            tokio::spawn(tail_on_release(
+                session.handle(),
+                channel,
+                self.counts.clone(),
+            ));
+            return Ok(());
+        }
         self.waiting.remove(&channel);
         session.exit_signal_request(channel, signal, false, "synthetic termination", "")?;
         session.close(channel)
@@ -332,9 +410,85 @@ impl server::Handler for Handler {
             handles: BTreeMap::new(),
             count: 0,
             counts: self.counts.clone(),
+            mode: self.mode.clone(),
         };
         self.files.spawn(sftp_server::run(connection, fs));
         Ok(())
+    }
+}
+
+/// Send output until the channel closes, so a reader that stops reading
+/// falls behind and stalls.
+async fn flood(handle: server::Handle, channel: ChannelId, counts: Arc<Counts>) {
+    const CHUNK: usize = 32 * 1024;
+    while handle.data(channel, vec![b'Z'; CHUNK]).await.is_ok() {
+        counts.flooded.fetch_add(CHUNK, Ordering::SeqCst);
+        counts.entered.notify_one();
+    }
+}
+
+/// Bytes the fixture's `/dev/random` command writes before it exits.
+pub(super) const STREAMED: usize = 1024 * 1024;
+
+/// Write `STREAMED` bytes as the server's window allows, then exit and close.
+async fn stream_then_exit(handle: server::Handle, channel: ChannelId) {
+    for _ in 0..STREAMED / (32 * 1024) {
+        if handle.data(channel, vec![b'B'; 32 * 1024]).await.is_err() {
+            return;
+        }
+    }
+    let _ = handle.exit_status_request(channel, 0).await;
+    let _ = handle.close(channel).await;
+}
+
+/// RFC 4254 lets output follow an exit report. Send it, and then close, when
+/// the test releases it.
+async fn tail_on_release(handle: server::Handle, channel: ChannelId, counts: Arc<Counts>) {
+    counts.release.notified().await;
+    let _ = handle.data(channel, b"tail".to_vec()).await;
+    let _ = handle.close(channel).await;
+}
+
+/// A hostile server opens every channel type the protocol lets it open toward
+/// the client and records how the node answered each one.
+async fn open_toward_node(handle: server::Handle, counts: Arc<Counts>) {
+    type Opened<'a> = std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Channel<server::Msg>, russh::Error>>
+                + Send
+                + 'a,
+        >,
+    >;
+    let attempts: [(&'static str, Opened<'_>); 7] = [
+        ("session", Box::pin(handle.channel_open_session())),
+        ("agent", Box::pin(handle.channel_open_agent())),
+        ("x11", Box::pin(handle.channel_open_x11("127.0.0.1", 6010))),
+        (
+            "direct-tcpip",
+            Box::pin(handle.channel_open_direct_tcpip("169.254.169.254", 80, "127.0.0.1", 1)),
+        ),
+        (
+            "forwarded-tcpip",
+            Box::pin(handle.channel_open_forwarded_tcpip("127.0.0.1", 22, "127.0.0.1", 2)),
+        ),
+        (
+            "direct-streamlocal",
+            Box::pin(handle.channel_open_direct_streamlocal("/var/run/docker.sock")),
+        ),
+        (
+            "forwarded-streamlocal",
+            Box::pin(handle.channel_open_forwarded_streamlocal("/tmp/agent.sock")),
+        ),
+    ];
+    for (kind, attempt) in attempts {
+        let outcome = match timeout(WAIT, attempt).await {
+            Ok(Ok(_)) => "accepted".to_owned(),
+            Ok(Err(russh::Error::ChannelOpenFailure(reason))) => format!("refused {reason:?}"),
+            Ok(Err(error)) => format!("error {error}"),
+            Err(_) => "stalled".to_owned(),
+        };
+        counts.reverse.lock().unwrap().push((kind, outcome));
+        counts.entered.notify_one();
     }
 }
 
@@ -362,6 +516,7 @@ struct Files {
     handles: BTreeMap<sftp::SftpHandle, Open>,
     count: u32,
     counts: Arc<Counts>,
+    mode: watch::Receiver<Mode>,
 }
 
 impl Files {
@@ -427,9 +582,11 @@ impl sftp_server::Handler for Files {
         _: std::collections::HashMap<String, String>,
     ) -> Result<sftp::Version, Self::Error> {
         let mut reply = sftp::Version::new();
-        reply
-            .extensions
-            .insert("posix-rename@openssh.com".into(), "1".into());
+        if *self.mode.borrow() != Mode::SftpNoReplace {
+            reply
+                .extensions
+                .insert("posix-rename@openssh.com".into(), "1".into());
+        }
         Ok(reply)
     }
 
@@ -603,6 +760,9 @@ impl sftp_server::Handler for Files {
                 .map_err(|_| sftp::StatusCode::BadMessage)?;
         std::fs::rename(self.path(&old)?, self.path(&new)?).map_err(file_error)?;
         self.counts.commits.fetch_add(1, Ordering::SeqCst);
+        if *self.mode.borrow() == Mode::SftpRenameLost {
+            std::future::pending::<()>().await;
+        }
         Ok(status(id).into())
     }
 }

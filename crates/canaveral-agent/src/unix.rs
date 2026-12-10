@@ -1,7 +1,7 @@
 use crate::{
-    files::{json, Files},
-    processes::Processes,
-    ServedTarget, OPERATIONS,
+    files::{json, Files, Precondition, Refusal},
+    processes::{Processes, UnresolvedCleanup},
+    ServedTarget, StartError, OPERATIONS,
 };
 use canaveral_agent_protocol::Binding;
 use canaveral_capability::*;
@@ -24,7 +24,15 @@ pub struct Agent {
 impl Agent {
     /// The supervisor launches this process under the configured identity.
     /// No elevation or identity change is performed by capability requests.
-    pub fn new(root: &OsPath, uid: u32, gid: u32, target: Uuid, generation: u64) -> Result<Self> {
+    /// The workspace root must be the root of its own mount; see
+    /// [`StartError::WorkspaceNotMountRoot`].
+    pub fn new(
+        root: &OsPath,
+        uid: u32,
+        gid: u32,
+        target: Uuid,
+        generation: u64,
+    ) -> std::result::Result<Self, StartError> {
         Self::with_limits(root, uid, gid, target, generation, Limits::default())
     }
 
@@ -35,7 +43,51 @@ impl Agent {
         target: Uuid,
         generation: u64,
         limits: Limits,
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, StartError> {
+        Self::build(
+            root,
+            uid,
+            gid,
+            target,
+            generation,
+            limits,
+            Precondition::Verify,
+        )
+    }
+
+    /// Test builds only: serve a temporary directory that is not a mount
+    /// root, where the test itself is the only party that could rename a
+    /// directory out of it. No build without the `unverified-workspace`
+    /// feature has this constructor.
+    #[cfg(any(test, feature = "unverified-workspace"))]
+    pub fn with_unverified_workspace(
+        root: &OsPath,
+        uid: u32,
+        gid: u32,
+        target: Uuid,
+        generation: u64,
+        limits: Limits,
+    ) -> std::result::Result<Self, StartError> {
+        Self::build(
+            root,
+            uid,
+            gid,
+            target,
+            generation,
+            limits,
+            Precondition::Unverified,
+        )
+    }
+
+    fn build(
+        root: &OsPath,
+        uid: u32,
+        gid: u32,
+        target: Uuid,
+        generation: u64,
+        limits: Limits,
+        precondition: Precondition,
+    ) -> std::result::Result<Self, StartError> {
         use rustix::process;
         if uid == 0
             || process::geteuid().as_raw() != uid
@@ -43,17 +95,18 @@ impl Agent {
             || process::getuid().as_raw() != uid
             || process::getgid().as_raw() != gid
         {
-            return Err(Error::PermissionDenied);
+            return Err(StartError::Identity);
         }
         if target.is_nil() || generation == 0 || !valid_limits(&limits) {
-            return Err(Error::InvalidRequest);
+            return Err(StartError::Arguments);
         }
+        let files = Files::new(root, precondition).map_err(start_error)?;
         let mut operations = OPERATIONS.to_vec();
         operations.extend([Operation::NetworkTunnel, Operation::NetworkForward]);
         Ok(Self {
             target,
             generation,
-            files: Files::new(root)?,
+            files,
             processes: Processes::default(),
             advertisement: Advertisement {
                 version: VERSION,
@@ -66,6 +119,23 @@ impl Agent {
             receipts: BTreeMap::new(),
             watermark: 0,
         })
+    }
+
+    /// Process cleanup this incarnation could not complete and left to the
+    /// supervisor, which reaps the workload. Each record also answers the
+    /// resource's `commands.inspect` or terminal read with its failure.
+    pub fn unresolved_cleanup(&self) -> Vec<UnresolvedCleanup> {
+        self.processes.unresolved()
+    }
+
+    /// Stop every command and terminal, collect what exits within the
+    /// bounded window, and return every cleanup that is the supervisor's,
+    /// including those recorded earlier. Call this before dropping the
+    /// agent: `Drop` only signals and polls, and its handed-over processes
+    /// are recorded nowhere, so for a dropped agent the supervisor's
+    /// containment teardown is the required backstop.
+    pub fn shutdown(&mut self) -> Vec<UnresolvedCleanup> {
+        self.processes.shutdown()
     }
 
     fn call(&mut self, request: &Request, id: u64) -> Result<Value> {
@@ -107,8 +177,9 @@ impl Agent {
     }
 
     fn invoke_checked(&mut self, request: Request) -> Result<Reply> {
-        if request.version != VERSION {
-            return Err(Error::InvalidRequest);
+        match ContractVersion::from_wire(request.version) {
+            Some(ContractVersion::V1) => {}
+            None => return Err(Error::InvalidRequest),
         }
         if !self.advertisement.supports(request.operation) {
             return Err(Error::CapabilityUnsupported);
@@ -207,21 +278,64 @@ impl ServedTarget for Agent {
     }
 }
 
+fn start_error(refusal: Refusal) -> StartError {
+    match refusal {
+        Refusal::Open(error) => StartError::Workspace(error),
+        Refusal::NotMountRoot => StartError::WorkspaceNotMountRoot,
+        Refusal::MountUnverified => StartError::WorkspaceMountUnverified,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use canaveral_agent_protocol::{self as wire, Message, NodeDriver, IO_TIMEOUT};
 
+    /// The agent refuses to start on a workspace that is not the root of its
+    /// own mount, with a typed error, and starts on a mount root.
+    #[test]
+    fn agent_refuses_a_workspace_that_is_not_a_mount_root() {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let (uid, gid) = (
+            rustix::process::getuid().as_raw(),
+            rustix::process::getgid().as_raw(),
+        );
+        let target = Uuid::from_u128(1);
+        assert_eq!(
+            Agent::new(root.path(), uid, gid, target, 1).err(),
+            Some(StartError::WorkspaceNotMountRoot)
+        );
+        assert!(Agent::new(OsPath::new("/dev"), uid, gid, target, 1).is_ok());
+    }
+
+    /// A root the kernel could not verify refuses with its own typed error,
+    /// distinct from a root the kernel reports is not a mount root.
+    #[test]
+    fn unverified_mount_root_refuses_with_a_typed_error() {
+        assert_eq!(
+            start_error(Refusal::MountUnverified),
+            StartError::WorkspaceMountUnverified
+        );
+        assert_eq!(
+            start_error(Refusal::NotMountRoot),
+            StartError::WorkspaceNotMountRoot
+        );
+        assert!(StartError::WorkspaceMountUnverified
+            .to_string()
+            .contains("could not be verified"));
+    }
+
     #[tokio::test]
     async fn cleanup_error_is_replied_to_and_status_survives_on_wire() {
         let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let target = Uuid::from_u128(1);
-        let mut agent = Agent::new(
+        let mut agent = Agent::with_unverified_workspace(
             root.path(),
             rustix::process::getuid().as_raw(),
             rustix::process::getgid().as_raw(),
             target,
             1,
+            Limits::default(),
         )
         .unwrap();
         let call = Request::new(
@@ -239,6 +353,7 @@ mod tests {
         .unwrap();
         let command = agent.invoke(call).decode::<CommandId>().unwrap();
         agent.processes.fail_command_cleanup(command.command);
+        let agent = crate::Shared::new(agent);
 
         let binding = Binding {
             target,
@@ -250,7 +365,7 @@ mod tests {
         let (node_read, node_write) = tokio::io::split(node);
         let (served, ()) = tokio::time::timeout(IO_TIMEOUT, async {
             tokio::join!(
-                crate::serve(&mut agent, binding.clone(), guest_read, guest_write),
+                crate::serve(&agent, binding.clone(), guest_read, guest_write),
                 async {
                     let mut driver = NodeDriver::connect(
                         node_read,

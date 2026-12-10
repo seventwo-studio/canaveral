@@ -58,7 +58,7 @@ pub(super) async fn dispatch<S: Store + 'static>(
         };
         auth::origin(&parts.headers, &state.config.origin, false)?;
         if matches!(endpoint, Endpoint::LeaseKey) {
-            return issue(&state, &parts.headers, scope).await;
+            return issue(&state, parts, body, scope).await;
         }
         let verifier = bearer(&parts.headers)?;
         let target =
@@ -101,11 +101,21 @@ pub(super) async fn dispatch<S: Store + 'static>(
     response
 }
 
+/// The claim names the request generation it acts on, as cancel, renew and
+/// release do.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LeaseKeyClaim {
+    generation: u64,
+}
+
 async fn issue<S: Store + 'static>(
     state: &Arc<State<S>>,
-    headers: &HeaderMap,
+    parts: Parts,
+    body: Body,
     scope: LeaseScope,
 ) -> ApiResult<Response> {
+    let headers = &parts.headers;
     let credentials = auth::authenticate(headers)?;
     if credentials.cookie {
         auth::origin(headers, &state.config.origin, true)?;
@@ -113,12 +123,13 @@ async fn issue<S: Store + 'static>(
     let id = auth::single_header(headers, "operation-id", ErrorCode::InvalidRequest)?
         .and_then(|value| Uuid::parse_str(value).ok())
         .ok_or(ErrorCode::InvalidRequest)?;
+    let LeaseKeyClaim { generation } = super::body(Request::from_parts(parts, body)).await?;
     let token = auth::generate(CredentialKind::LeaseKey)?;
     let verifier = auth::token_verifier(CredentialKind::LeaseKey, &token, ErrorCode::Internal)?;
     // The receipt binds the request's scope and principal. The generated
     // verifier and the expected previous digest stay outside the intent hash.
-    let intent =
-        serde_json::to_vec(&("issue_lease_key", scope)).map_err(|_| ErrorCode::Internal)?;
+    let intent = serde_json::to_vec(&("issue_lease_key", scope, generation))
+        .map_err(|_| ErrorCode::Internal)?;
     let fingerprint = Fingerprint::of(&intent);
     state.capability_clock.sample(&*state.store).await?;
     let previous = claim_precondition(state, credentials.actor, scope).await?;
@@ -131,6 +142,7 @@ async fn issue<S: Store + 'static>(
                 if_match: None,
                 mutation: Mutation::IssueLeaseKey {
                     scope,
+                    generation,
                     previous,
                     verifier,
                 },

@@ -2,7 +2,7 @@ use super::ssh_fixture::{private, FixtureSsh, Mode};
 use super::*;
 use canaverald::{
     ProviderBindings, SshBinding, SshCredential, SshHostKey, SshKey, SshProjectSecret, SshProvider,
-    SshSecretResolver,
+    SshSecretResolver, SshTransports, SshUnresolved,
 };
 use russh::keys::ssh_key::LineEnding;
 use std::os::unix::fs::PermissionsExt;
@@ -60,7 +60,29 @@ impl Routes {
         credential: impl FnOnce(ProjectScope) -> SshCredential,
         host_key: Option<SshHostKey>,
     ) -> Self {
-        Self::build(sftp, endpoint, account, credential, host_key, true).await
+        Self::bounded(
+            sftp,
+            endpoint,
+            account,
+            credential,
+            host_key,
+            SshTransports::default(),
+        )
+        .await
+    }
+
+    async fn bounded(
+        sftp: bool,
+        endpoint: Arc<dyn canaverald::SshEndpoint>,
+        account: &str,
+        credential: impl FnOnce(ProjectScope) -> SshCredential,
+        host_key: Option<SshHostKey>,
+        transports: SshTransports,
+    ) -> Self {
+        Self::build(
+            sftp, endpoint, account, credential, host_key, transports, true,
+        )
+        .await
     }
 
     async fn build(
@@ -69,6 +91,7 @@ impl Routes {
         account: &str,
         credential: impl FnOnce(ProjectScope) -> SshCredential,
         host_key: Option<SshHostKey>,
+        transports: SshTransports,
         claim_lease: bool,
     ) -> Self {
         let fixture = Fixture::build().await;
@@ -95,6 +118,7 @@ impl Routes {
             },
             endpoint,
             credential(fixture.project),
+            transports,
         )
         .unwrap();
         let server = start(
@@ -324,6 +348,7 @@ async fn ssh_commands_terminal_replay_exit_and_cancel_over_loopback() {
     assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 3);
     assert_eq!(rig.counts.signal.load(Ordering::SeqCst), 1);
     assert_eq!(rig.counts.resize.load(Ordering::SeqCst), 1);
+    assert_eq!(*rig.counts.windows.lock().unwrap(), [(100, 30)]);
     drop(h);
     routes.server.stop().await;
 }
@@ -589,6 +614,570 @@ fn run_request(mutation: u64) -> cap::Request {
     .unwrap()
 }
 
+/// The shared process checks the agent passes, run over SSH.
+async fn shared_processes(h: &mut Harness<'_>) {
+    conformance::processes(
+        h,
+        process("/bin/echo", &["literal ; arguments"]),
+        process("/bin/cat", &["/dev/zero"]),
+        process("/bin/cat", &[]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn ssh_passes_the_shared_process_checks() {
+    let (key, credential) = key(55);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    timeout(WAIT, shared_processes(&mut h)).await.unwrap();
+    assert_eq!(*rig.counts.windows.lock().unwrap(), [(96, 30)]);
+    assert_eq!(rig.counts.signal.load(Ordering::SeqCst), 1);
+    drop(h);
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_close_without_exit_reports_unknown() {
+    let (key, credential) = key(61);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    rig.mode.send_replace(Mode::CloseWithoutExit);
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    let command = h
+        .invoke::<cap::CommandId>(
+            cap::Operation::CommandsRun,
+            Some(1),
+            process("/bin/sleep", &["100"]),
+        )
+        .await
+        .unwrap()
+        .command;
+    let status = inspect_until_complete(&mut h, command).await;
+    assert_eq!(status.state, cap::ProcessState::Unknown);
+    assert_eq!(status.code, None);
+    assert_eq!(status.failure, None);
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_process_timeout_without_an_exit_report_is_unknown() {
+    let (key, credential) = key(69);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    rig.mode.send_replace(Mode::IgnoreKill);
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    let mut spec = process("/bin/sleep", &["100"]);
+    spec.timeout_ms = 250;
+    timeout(
+        WAIT,
+        conformance::process_timeout(&mut h, spec, cap::ProcessState::Unknown),
+    )
+    .await
+    .unwrap();
+    transports_closed(&rig, 1).await;
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_exit_evidence_survives_deadline_without_channel_close() {
+    let (key, credential) = key(62);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    rig.mode.send_replace(Mode::ExitWithoutClose);
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    let mut spec = process("/bin/sleep", &["100"]);
+    spec.timeout_ms = 250;
+    let command = h
+        .invoke::<cap::CommandId>(cap::Operation::CommandsRun, Some(1), spec)
+        .await
+        .unwrap()
+        .command;
+    let status = inspect_until_complete(&mut h, command).await;
+    assert_eq!(status.state, cap::ProcessState::Exited);
+    assert_eq!(status.code, Some(19));
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_cancel_without_exit_report_cannot_succeed() {
+    let (key, credential) = key(63);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    rig.mode.send_replace(Mode::IgnoreKill);
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let ad = target(&routes.server, &routes.base, &routes.key).await;
+    let mut spec = process("/bin/sleep", &["100"]);
+    spec.timeout_ms = 500;
+    let request = cap::Request::new(cap::Operation::CommandsRun, Some(1), spec).unwrap();
+    let command: cap::CommandId =
+        serde_json::from_value(routes.http_call(ad.channel, request).await.json()).unwrap();
+    let cancel = cap::Request::new(cap::Operation::CommandsCancel, Some(2), command).unwrap();
+    routes
+        .http_call(ad.channel, cancel)
+        .await
+        .code(ErrorCode::CapabilityChannelLost);
+    assert!(rig.counts.signal.load(Ordering::SeqCst) >= 1);
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_cancel_after_an_exit_status_keeps_trailing_output() {
+    use cap::Operation::*;
+    let (key, credential) = key(57);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    rig.mode.send_replace(Mode::ExitThenTail);
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    let id: cap::CommandId = h
+        .invoke(CommandsRun, Some(1), process("/bin/sleep", &["100"]))
+        .await
+        .unwrap();
+    // The command already reported exit status 0; cancel has its evidence.
+    h.invoke::<cap::Empty>(
+        CommandsCancel,
+        Some(2),
+        cap::CommandId {
+            command: id.command,
+        },
+    )
+    .await
+    .unwrap();
+    rig.counts.release.notify_one();
+    let status = inspect_until_complete(&mut h, id.command).await;
+    assert_eq!(status.state, cap::ProcessState::Exited);
+    assert_eq!(status.code, Some(0));
+    assert_eq!(status.stdout.data.as_slice(), b"headtail");
+    assert!(status.stdout.eof);
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_acknowledged_cancel_closes_its_channel_and_transport() {
+    use cap::Operation::*;
+    let (key, credential) = key(58);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    rig.mode.send_replace(Mode::SignalThenTail);
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    let first: cap::CommandId = h
+        .invoke(CommandsRun, Some(1), process("/bin/sleep", &["100"]))
+        .await
+        .unwrap();
+    h.invoke::<cap::Empty>(
+        CommandsCancel,
+        Some(2),
+        cap::CommandId {
+            command: first.command,
+        },
+    )
+    .await
+    .unwrap();
+    // The server reported the signal but never closes the channel.
+    let cancelled: cap::CommandStatus = h
+        .invoke(
+            CommandsInspect,
+            None,
+            cap::Inspect {
+                command: first.command,
+                stdout: 4,
+                stderr: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled.state, cap::ProcessState::Cancelled);
+    // Later output is discarded, so the node closes the channel and the
+    // job's transport itself instead of waiting for the deadline.
+    transports_closed(&rig, 1).await;
+    assert_eq!(rig.counts.channel_closes.load(Ordering::SeqCst), 1);
+    // Evicting the drained command later finds nothing left open, and the
+    // next command dials a transport of its own.
+    for mutation in [3, 4] {
+        let _: cap::CommandId = h
+            .invoke(CommandsRun, Some(mutation), process("/bin/sleep", &["100"]))
+            .await
+            .unwrap();
+    }
+    assert_eq!(rig.counts.connected.load(Ordering::SeqCst), 3);
+    assert_eq!(rig.counts.channel_closes.load(Ordering::SeqCst), 1);
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_finished_commands_keep_their_slot_until_output_is_acknowledged() {
+    use cap::Operation::*;
+    let (key, credential) = key(64);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    let spec = process("/bin/echo", &["literal ; $(still literal)"]);
+    let mut commands = Vec::new();
+    for mutation in 1..=2 {
+        let id: cap::CommandId = h.invoke(CommandsRun, Some(mutation), &spec).await.unwrap();
+        commands.push(id.command);
+    }
+    for &command in &commands {
+        assert_eq!(
+            inspect_until_complete(&mut h, command).await.state,
+            cap::ProcessState::Exited
+        );
+    }
+    assert_eq!(
+        h.invoke::<cap::CommandId>(CommandsRun, Some(3), &spec)
+            .await,
+        Err(cap::Error::LimitExceeded)
+    );
+    let status = inspect_until_complete(&mut h, commands[0]).await;
+    let _: cap::CommandStatus = h
+        .invoke(
+            CommandsInspect,
+            None,
+            cap::Inspect {
+                command: commands[0],
+                stdout: status.stdout.data.as_slice().len() as u64,
+                stderr: status.stderr.data.as_slice().len() as u64,
+            },
+        )
+        .await
+        .unwrap();
+    let _: cap::CommandId = h.invoke(CommandsRun, Some(4), &spec).await.unwrap();
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_pty_bad_dimensions_and_rejection_leave_no_open_channel() {
+    use cap::Operation::*;
+    let (key, credential) = key(65);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    let mut args = cap::TerminalOpen {
+        process: process("/bin/sh", &[]),
+        rows: 0,
+        cols: 80,
+    };
+    assert_eq!(
+        h.invoke::<cap::TerminalId>(TerminalOpen, Some(1), &args)
+            .await,
+        Err(cap::Error::InvalidRequest)
+    );
+    assert_eq!(rig.counts.channel_opens.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.counts.connected.load(Ordering::SeqCst), 0);
+    rig.mode.send_replace(Mode::RejectPty);
+    args.rows = 24;
+    assert_eq!(
+        h.invoke::<cap::TerminalId>(TerminalOpen, Some(2), &args)
+            .await,
+        Err(cap::Error::CapabilityUnsupported)
+    );
+    timeout(WAIT, async {
+        while rig.counts.channel_closes.load(Ordering::SeqCst) != 1 {
+            rig.counts.entered.notified().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(rig.counts.channel_opens.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 0);
+    transports_closed(&rig, 1).await;
+    routes.server.stop().await;
+}
+
+/// Advance the runtime clock one second at a time. The node samples its clock
+/// every second and ends capability sessions when the store clock shows no
+/// progress for five, so one large jump can close the session under test.
+/// Between steps, wait until the wall clock has moved so the next sample
+/// observes store-clock progress.
+async fn advance_with_fresh_clock(seconds: u64) {
+    for _ in 0..seconds {
+        let wall = std::time::SystemTime::now();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        while wall.elapsed().unwrap_or_default() < Duration::from_millis(2) {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// Moving the runtime clock makes the node's last clock sample stale, so it
+/// refuses new capability streams with `ephemeral_clock_unavailable` until its
+/// sampler runs again. Open the next socket once the node admits it.
+async fn socket_after_clock_jump(h: &mut Harness<'_>) {
+    h.change_socket().await;
+    let socket = timeout(WAIT, async {
+        loop {
+            match ws_protocol(h.server, &h.base, &h.key, STREAM_PROTOCOL).await {
+                Ok(socket) => break socket,
+                Err(tokio_tungstenite::tungstenite::Error::Http(response))
+                    if response.status() == 503
+                        && response.body().as_ref().is_some_and(|body| {
+                            String::from_utf8_lossy(body).contains("ephemeral_clock_unavailable")
+                        }) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("capability stream refused: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("the node must sample its clock again after the jump");
+    h.socket = Some(socket);
+}
+
+#[tokio::test]
+async fn ssh_both_terminal_routes_refuse_a_stale_reattachment() {
+    use cap::Operation::*;
+    let (key, credential) = key(66);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    let mut other = routes.client().await;
+    let mut spec = process("/bin/sh", &[]);
+    spec.timeout_ms = 80_000;
+    let terminal: cap::TerminalId = h
+        .invoke(
+            TerminalOpen,
+            Some(1),
+            cap::TerminalOpen {
+                process: spec,
+                rows: 24,
+                cols: 80,
+            },
+        )
+        .await
+        .unwrap();
+    let request = cap::TerminalRead {
+        session: terminal.session,
+        cursor: 0,
+    };
+    let _: cap::TerminalOutput = h.invoke(TerminalAttach, None, &request).await.unwrap();
+
+    advance_with_fresh_clock(20).await;
+    socket_after_clock_jump(&mut other).await;
+    let _: cap::TerminalOutput = other.invoke(TerminalAttach, None, &request).await.unwrap();
+    h.change_socket().await;
+    other.change_socket().await;
+
+    advance_with_fresh_clock(10).await;
+    socket_after_clock_jump(&mut h).await;
+    socket_after_clock_jump(&mut other).await;
+    assert_eq!(
+        h.invoke::<cap::TerminalOutput>(TerminalAttach, None, &request)
+            .await,
+        Err(cap::Error::CursorExpired)
+    );
+    assert_eq!(
+        other
+            .invoke::<cap::TerminalOutput>(TerminalReconnect, Some(2), &request)
+            .await,
+        Err(cap::Error::CursorExpired)
+    );
+    routes.server.stop().await;
+}
+
+fn write_request(mutation: u64) -> cap::Request {
+    cap::Request::new(
+        cap::Operation::FilesWrite,
+        Some(mutation),
+        cap::Write {
+            path: "existing".into(),
+            mode: 0o600,
+            replace: true,
+            data: bytes(b"new"),
+        },
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn ssh_sftp_lost_rename_reply_is_held_without_a_second_commit() {
+    let (key, credential) = key(67);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    std::fs::write(rig.root.join("existing"), b"old").unwrap();
+    let routes = Routes::new(true, &rig, credential, None).await;
+    let ad = target(&routes.server, &routes.base, &routes.key).await;
+    rig.mode.send_replace(Mode::SftpRenameLost);
+    routes
+        .http_call(ad.channel, write_request(1))
+        .await
+        .code(ErrorCode::CapabilityChannelLost);
+    assert_eq!(std::fs::read(rig.root.join("existing")).unwrap(), b"new");
+    rig.mode.send_replace(Mode::Ready);
+    let replacement = target(&routes.server, &routes.base, &routes.key).await;
+    assert_ne!(replacement.channel, ad.channel);
+    routes
+        .http_call(replacement.channel, write_request(1))
+        .await
+        .code(ErrorCode::CapabilityUnavailable);
+    assert_eq!(rig.counts.commits.load(Ordering::SeqCst), 1);
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_unresolved_records_are_read_before_removal_and_removal_waits_for_providers() {
+    let (key, credential) = key(54);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    std::fs::write(rig.root.join("existing"), b"old").unwrap();
+    let routes = Routes::new(true, &rig, credential, None).await;
+    let ad = target(&routes.server, &routes.base, &routes.key).await;
+    rig.mode.send_replace(Mode::ExecUnknown);
+    routes
+        .http_call(ad.channel, run_request(1))
+        .await
+        .code(ErrorCode::CapabilityChannelLost);
+    rig.mode.send_replace(Mode::SftpRenameLost);
+    let files = target(&routes.server, &routes.base, &routes.key).await;
+    routes
+        .http_call(files.channel, write_request(2))
+        .await
+        .code(ErrorCode::CapabilityChannelLost);
+    let execution = id(2702);
+    let private = routes._private.path().to_path_buf();
+    // The bound provider holds the execution; removal is refused.
+    assert_eq!(
+        SshProvider::remove_execution(&private, execution)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let Routes {
+        server, _private, ..
+    } = routes;
+    server.stop().await;
+
+    let held = [
+        format!("ssh-{execution}.exec-0.pending"),
+        format!("ssh-{execution}.host-key"),
+        format!("ssh-{execution}.lock"),
+        format!("ssh-{execution}.publish-0.pending"),
+    ];
+    assert_eq!(private_state(&private), held);
+    // Another execution's state in the same directory is left alone.
+    let other = id(2703);
+    std::fs::write(private.join(format!("ssh-{other}.host-key")), [0; 32]).unwrap();
+
+    // Reading changes nothing, so a crash before the supervisor records the
+    // outcomes loses nothing.
+    let unresolved = SshProvider::unresolved_execution(&private, execution).unwrap();
+    assert_eq!(
+        SshProvider::unresolved_execution(&private, execution).unwrap(),
+        unresolved
+    );
+    let [SshUnresolved::Command { mutation: 1 }, SshUnresolved::Publication { record }] =
+        unresolved.as_slice()
+    else {
+        panic!("unexpected unresolved records: {unresolved:?}");
+    };
+    assert_eq!(record["attempt"], 2);
+    assert_eq!(record["destination"], "existing");
+    assert_eq!(record["replace"], true);
+    assert!(record["staging"].is_string());
+    let mut unchanged = held.to_vec();
+    unchanged.push(format!("ssh-{other}.host-key"));
+    unchanged.sort();
+    assert_eq!(private_state(&private), unchanged);
+
+    SshProvider::remove_execution(&private, execution).unwrap();
+    assert_eq!(private_state(&private), [format!("ssh-{other}.host-key")]);
+    assert_eq!(
+        SshProvider::unresolved_execution(&private, execution).unwrap(),
+        []
+    );
+    SshProvider::remove_execution(&private, execution).unwrap();
+    assert_eq!(
+        SshProvider::unresolved_execution(&private, Uuid::nil())
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+}
+
+fn private_state(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn ssh_sftp_checks_eof_slots_scan_and_atomic_replace() {
+    use cap::Operation::*;
+    let (key, credential) = key(68);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    std::fs::write(rig.root.join("existing"), b"old").unwrap();
+    std::fs::create_dir(rig.root.join("large")).unwrap();
+    for index in 0..1025 {
+        std::fs::File::create(rig.root.join("large").join(index.to_string())).unwrap();
+    }
+    rig.mode.send_replace(Mode::SftpNoReplace);
+    let routes = Routes::new(true, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    assert_eq!(
+        h.invoke::<cap::ByteRange>(
+            FilesRead,
+            None,
+            cap::Read {
+                path: "existing".into(),
+                offset: 4,
+                limit: 1,
+            }
+        )
+        .await,
+        Err(cap::Error::InvalidRequest)
+    );
+    let eof: cap::ByteRange = h
+        .invoke(
+            FilesRead,
+            None,
+            cap::Read {
+                path: "existing".into(),
+                offset: 3,
+                limit: 1,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(eof.eof && eof.data.as_slice().is_empty());
+    routes
+        .http_call(h.ad.channel, write_request(1))
+        .await
+        .code(ErrorCode::CapabilityUnsupported);
+    let open = cap::Download::Open(cap::DownloadOpen {
+        path: "existing".into(),
+    });
+    for mutation in [2, 3] {
+        let _: cap::DownloadReady = h
+            .invoke(FilesDownload, Some(mutation), &open)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        h.invoke::<cap::DownloadReady>(FilesDownload, Some(4), &open)
+            .await,
+        Err(cap::Error::LimitExceeded)
+    );
+    assert_eq!(
+        h.invoke::<cap::Page<cap::FileInfo>>(
+            FilesList,
+            None,
+            cap::List {
+                path: "large".into(),
+                cursor: None,
+                limit: 1,
+            }
+        )
+        .await,
+        Err(cap::Error::LimitExceeded)
+    );
+    assert_eq!(std::fs::read(rig.root.join("existing")).unwrap(), b"old");
+    routes.server.stop().await;
+}
+
 #[tokio::test]
 async fn ssh_changed_host_key_is_refused_before_authentication_and_unknown_exec_is_held() {
     let (key, credential) = key(36);
@@ -602,9 +1191,26 @@ async fn ssh_changed_host_key_is_refused_before_authentication_and_unknown_exec_
         .code(ErrorCode::CapabilityChannelLost);
     assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 1);
     assert_eq!(rig.counts.auth.load(Ordering::SeqCst), 1);
-    let pins: Vec<_> = std::fs::read_dir(routes._private.path()).unwrap().collect();
-    assert_eq!(pins.len(), 1);
-    assert_eq!(pins[0].as_ref().unwrap().metadata().unwrap().len(), 32);
+    let execution = id(2702);
+    assert_eq!(
+        private_state(routes._private.path()),
+        [
+            format!("ssh-{execution}.exec-0.pending"),
+            format!("ssh-{execution}.host-key"),
+            format!("ssh-{execution}.lock"),
+        ]
+    );
+    assert_eq!(
+        std::fs::metadata(
+            routes
+                ._private
+                .path()
+                .join(format!("ssh-{}.host-key", id(2702)))
+        )
+        .unwrap()
+        .len(),
+        32
+    );
 
     // Reopen under the same execution with the same server key first.
     // The restarted channel cannot blindly execute another command.
@@ -632,52 +1238,85 @@ async fn ssh_changed_host_key_is_refused_before_authentication_and_unknown_exec_
         node: routes.lease.node,
     };
     routes.server.stop().await;
-    let auth_before = rig.counts.auth.load(Ordering::SeqCst);
-    *rig.host.lock().unwrap() = private(39, "");
-    let credential = SshCredential::Injected(Arc::new(
-        SshKey::from_openssh(&key.to_openssh(LineEnding::LF).unwrap()).unwrap(),
-    ));
-    let provider = SshProvider::new(
-        &pin,
-        SshBinding {
-            target: target_scope,
-            execution: id(2702),
-            account: "fixture".into(),
-            host_key: None,
-            confined_files: true,
-        },
-        rig.endpoint.clone(),
-        credential,
-    )
-    .unwrap();
-    let server = start(
-        fixture.s.clone(),
-        fixture.node,
-        Arc::new(Host {
-            target: target_scope,
-            ssh: provider,
-        }),
-        ChangeSignal::default(),
-    )
-    .await;
-    let new = target(&server, &base, &token).await;
-    let call = CapabilityCall {
-        channel: new.channel,
-        request: run_request(1),
-    };
-    server
-        .send(
-            Method::PUT,
-            &format!("{base}/capabilities/commands.run"),
-            &token,
-            Some(json!(call)),
-            None,
+    for changed in [false, true] {
+        let auth_before = rig.counts.auth.load(Ordering::SeqCst);
+        if changed {
+            *rig.host.lock().unwrap() = private(39, "");
+        }
+        let provider = SshProvider::new(
+            &pin,
+            SshBinding {
+                target: target_scope,
+                execution: id(2702),
+                account: "fixture".into(),
+                host_key: None,
+                confined_files: true,
+            },
+            rig.endpoint.clone(),
+            SshCredential::Injected(Arc::new(
+                SshKey::from_openssh(&key.to_openssh(LineEnding::LF).unwrap()).unwrap(),
+            )),
+            SshTransports::default(),
         )
-        .await
-        .code(ErrorCode::CapabilitySshHostKeyChanged);
-    assert_eq!(rig.counts.auth.load(Ordering::SeqCst), auth_before);
-    assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 1);
-    server.stop().await;
+        .unwrap();
+        let server = start(
+            fixture.s.clone(),
+            fixture.node,
+            Arc::new(Host {
+                target: target_scope,
+                ssh: provider,
+            }),
+            ChangeSignal::default(),
+        )
+        .await;
+        let new = target(&server, &base, &token).await;
+        let call = CapabilityCall {
+            channel: new.channel,
+            request: run_request(1),
+        };
+        server
+            .send(
+                Method::PUT,
+                &format!("{base}/capabilities/commands.run"),
+                &token,
+                Some(json!(call)),
+                None,
+            )
+            .await
+            .code(ErrorCode::CapabilityUnavailable);
+        // The held run opened no transport. A file call dials its own,
+        // which verifies the server key against the disk pin.
+        let stat = CapabilityCall {
+            channel: new.channel,
+            request: cap::Request::new(
+                cap::Operation::FilesStat,
+                None,
+                cap::Path {
+                    path: "absent".into(),
+                },
+            )
+            .unwrap(),
+        };
+        server
+            .send(
+                Method::PUT,
+                &format!("{base}/capabilities/files.stat"),
+                &token,
+                Some(json!(stat)),
+                None,
+            )
+            .await
+            .code(if changed {
+                ErrorCode::CapabilitySshHostKeyChanged
+            } else {
+                ErrorCode::CapabilityNotFound
+            });
+        if changed {
+            assert_eq!(rig.counts.auth.load(Ordering::SeqCst), auth_before);
+        }
+        assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 1);
+        server.stop().await;
+    }
 }
 
 #[tokio::test]
@@ -691,10 +1330,11 @@ async fn ssh_credential_and_attested_key_refusals_do_not_create_a_tofu_pin() {
         .http_call(ad.channel, run_request(1))
         .await
         .code(ErrorCode::CapabilityPermissionDenied);
-    assert!(std::fs::read_dir(routes._private.path())
-        .unwrap()
-        .next()
-        .is_none());
+    transports_closed(&rig, 1).await;
+    assert_eq!(
+        private_state(routes._private.path()),
+        [format!("ssh-{}.lock", id(2702))]
+    );
     assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 0);
     routes.server.stop().await;
 
@@ -707,11 +1347,12 @@ async fn ssh_credential_and_attested_key_refusals_do_not_create_a_tofu_pin() {
         .http_call(ad.channel, run_request(1))
         .await
         .code(ErrorCode::CapabilitySshHostKeyChanged);
-    assert!(std::fs::read_dir(routes._private.path())
-        .unwrap()
-        .next()
-        .is_none());
+    assert_eq!(
+        private_state(routes._private.path()),
+        [format!("ssh-{}.lock", id(2702))]
+    );
     assert_eq!(rig.counts.auth.load(Ordering::SeqCst), 1);
+    transports_closed(&rig, 2).await;
     routes.server.stop().await;
 }
 
@@ -721,41 +1362,16 @@ async fn ssh_output_flood_is_bounded_and_lease_end_closes_the_transport() {
     let rig = FixtureSsh::new(key.public_key().clone(), false).await;
     let mut routes = Routes::new(false, &rig, credential, None).await;
     let mut h = routes.client().await;
-    let id: cap::CommandId = h
-        .invoke(
-            cap::Operation::CommandsRun,
-            Some(1),
-            process("/bin/yes", &[]),
-        )
-        .await
-        .unwrap();
-    let status = inspect_until_complete(&mut h, id.command).await;
-    assert_eq!(status.state, cap::ProcessState::Failed);
-    assert_eq!(status.failure, Some(cap::Error::LimitExceeded));
-    let mut offset = 0;
-    for _ in 0..=4 {
-        let output: cap::CommandStatus = h
-            .invoke(
-                cap::Operation::CommandsInspect,
-                None,
-                cap::Inspect {
-                    command: id.command,
-                    stdout: offset,
-                    stderr: 0,
-                },
-            )
-            .await
-            .unwrap();
-        offset += output.stdout.data.as_slice().len() as u64;
-        if output.stdout.eof {
-            break;
-        }
-    }
-    assert_eq!(offset, 128 * 1024);
+    timeout(
+        WAIT,
+        conformance::process_backpressure(&mut h, process("/bin/yes", &[])),
+    )
+    .await
+    .expect("SSH command backpressure and cancel");
     let terminal: cap::TerminalId = h
         .invoke(
             cap::Operation::TerminalOpen,
-            Some(2),
+            Some(6),
             cap::TerminalOpen {
                 process: process("/bin/sh", &[]),
                 rows: 24,
@@ -791,18 +1407,14 @@ async fn ssh_output_flood_is_bounded_and_lease_end_closes_the_transport() {
         ws_frame(&mut socket).await["problem"]["code"],
         "capability_lease_ended"
     );
-    timeout(WAIT, async {
-        while rig.counts.closed.load(Ordering::SeqCst) != 1 {
-            rig.counts.entered.notified().await;
-        }
-    })
-    .await
-    .unwrap();
+    // The two backpressure commands closed their transports when cancelled;
+    // lease end closes the terminal's.
+    transports_closed(&rig, 3).await;
     routes
         .http_call(channel, run_request(4))
         .await
         .code(ErrorCode::NotFound);
-    assert_eq!(rig.counts.connected.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.counts.connected.load(Ordering::SeqCst), 3);
     routes.server.stop().await;
 }
 
@@ -978,7 +1590,10 @@ async fn ssh_auth_channel_open_and_subsystem_phases_have_deadlines() {
         };
         let start = tokio::time::Instant::now();
         let reply = routes.http_call(ad.channel, request).await;
-        let sftp_failed = matches!(mode, Mode::SftpVersionStall | Mode::SftpOversized);
+        let sftp_failed = matches!(
+            mode,
+            Mode::ChannelStall | Mode::SftpVersionStall | Mode::SftpOversized
+        );
         reply.code(if sftp_failed {
             ErrorCode::CapabilityChannelLost
         } else {
@@ -995,9 +1610,49 @@ async fn ssh_auth_channel_open_and_subsystem_phases_have_deadlines() {
     futures_util::future::join_all(tests).await;
 }
 
+struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Capture warnings as JSON lines on this test's thread. `#[tokio::test]`
+/// runs every spawned task on that thread.
+fn capture_warnings() -> (
+    Arc<std::sync::Mutex<Vec<u8>>>,
+    tracing::subscriber::DefaultGuard,
+) {
+    let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = output.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .json()
+        .with_writer(move || Capture(writer.clone()))
+        .finish();
+    (output, tracing::subscriber::set_default(subscriber))
+}
+
+fn warnings(output: &std::sync::Mutex<Vec<u8>>) -> Vec<serde_json::Value> {
+    output
+        .lock()
+        .unwrap()
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect()
+}
+
 #[tokio::test]
 async fn ssh_rekey_closes_the_unverified_transport() {
     let (key, credential) = key(52);
+    let (logs, _subscriber) = capture_warnings();
     let rig = FixtureSsh::new(key.public_key().clone(), false).await;
     rig.mode.send_replace(Mode::Rekey);
     let routes = Routes::new(false, &rig, credential, None).await;
@@ -1019,9 +1674,332 @@ async fn ssh_rekey_closes_the_unverified_transport() {
     .await
     .expect("server-initiated rekey must close the transport");
     assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 1);
+    let retired: Vec<_> = warnings(&logs)
+        .into_iter()
+        .filter(|line| line["fields"]["condition"] == "ssh_transport_retired_at_rekey")
+        .collect();
+    assert_eq!(retired.len(), 1, "the operator must see the retirement");
+    assert_eq!(retired[0]["level"], "WARN");
+    assert_eq!(
+        retired[0]["fields"]["lease_id"],
+        routes.lease.id.to_string()
+    );
+    assert_eq!(
+        retired[0]["fields"]["execution_id"],
+        super::id(2702).to_string()
+    );
+    // The rekey retires only that job's transport. The command had no exit
+    // report, so it is unknown and new commands stay held on the same
+    // capability channel instead of running again.
+    rig.mode.send_replace(Mode::Ready);
+    let status = inspect_until_complete(&mut h, id.command).await;
+    assert_eq!(status.state, cap::ProcessState::Unknown);
+    routes
+        .http_call(h.ad.channel, run_request(2))
+        .await
+        .code(ErrorCode::CapabilityUnavailable);
+    assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.counts.connected.load(Ordering::SeqCst), 1);
     routes.server.stop().await;
 }
 
+#[tokio::test]
+async fn ssh_refuses_every_channel_the_server_opens_toward_the_node() {
+    let (key, credential) = key(53);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    rig.mode.send_replace(Mode::OpenTowardNode);
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    let id: cap::CommandId = h
+        .invoke(
+            cap::Operation::CommandsRun,
+            Some(1),
+            process("/bin/sleep", &["100"]),
+        )
+        .await
+        .unwrap();
+    timeout(WAIT, async {
+        while rig.counts.reverse.lock().unwrap().len() < 7 {
+            rig.counts.entered.notified().await;
+        }
+    })
+    .await
+    .expect("the fixture must try every server-opened channel type");
+    let outcomes = rig.counts.reverse.lock().unwrap().clone();
+    let kinds: Vec<_> = outcomes.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            "session",
+            "agent",
+            "x11",
+            "direct-tcpip",
+            "forwarded-tcpip",
+            "direct-streamlocal",
+            "forwarded-streamlocal"
+        ]
+    );
+    for (kind, outcome) in &outcomes {
+        assert_eq!(
+            outcome, "refused AdministrativelyProhibited",
+            "{kind} channel from the guest"
+        );
+    }
+    // Refusing the guest's channels leaves the node's own transport usable.
+    rig.mode.send_replace(Mode::Ready);
+    h.invoke::<cap::Empty>(
+        cap::Operation::CommandsCancel,
+        Some(2),
+        cap::CommandId {
+            command: id.command,
+        },
+    )
+    .await
+    .unwrap();
+    let status = inspect_until_complete(&mut h, id.command).await;
+    assert_eq!(status.state, cap::ProcessState::Cancelled);
+    // The cancel travelled over the job's transport after the refusals; once
+    // acknowledged, that transport closes.
+    transports_closed(&rig, 1).await;
+    routes.server.stop().await;
+}
+
+/// Wait until the fixture has seen `count` transports end, then check none
+/// is still open.
+async fn transports_closed(rig: &FixtureSsh, count: usize) {
+    transports_settled(rig, count, 0).await;
+}
+
+/// Wait until the fixture has seen `closed` transports end, then check that
+/// exactly `open` remain.
+async fn transports_settled(rig: &FixtureSsh, closed: usize, open: usize) {
+    timeout(WAIT, async {
+        while rig.counts.closed.load(Ordering::SeqCst) < closed {
+            rig.counts.entered.notified().await;
+        }
+    })
+    .await
+    .expect("every ended job transport must close");
+    assert_eq!(rig.counts.closed.load(Ordering::SeqCst), closed);
+    assert_eq!(rig.counts.connected.load(Ordering::SeqCst), closed + open);
+}
+
+#[tokio::test]
+async fn ssh_stalled_reader_blocks_only_its_own_job() {
+    use cap::Operation::*;
+    let (key, credential) = key(75);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    // Nobody reads this command, so its output buffer fills and its reader
+    // stops while the server keeps sending.
+    let stalled: cap::CommandId = h
+        .invoke(CommandsRun, Some(1), process("/bin/cat", &["/dev/urandom"]))
+        .await
+        .unwrap();
+    timeout(WAIT, async {
+        while rig.counts.flooded.load(Ordering::SeqCst) < 256 * 1024 {
+            rig.counts.entered.notified().await;
+        }
+    })
+    .await
+    .expect("the flood must outrun the unread output buffer");
+    // A second command on the same target streams 1 MiB and exits. On a
+    // shared transport its output would interleave with the flood, and the
+    // unread channel's full queue would stop the transport after about
+    // 288 KiB of the flood: 128 KiB buffered, one 32 KiB message waiting for
+    // room and four queued.
+    let streamed: cap::CommandId = h
+        .invoke(CommandsRun, Some(2), process("/bin/cat", &["/dev/random"]))
+        .await
+        .expect("a stalled reader must not block another job's transport");
+    let mut output = Vec::new();
+    let status = timeout(WAIT, async {
+        loop {
+            let status: cap::CommandStatus = h
+                .invoke(
+                    CommandsInspect,
+                    None,
+                    cap::Inspect {
+                        command: streamed.command,
+                        stdout: output.len() as u64,
+                        stderr: 0,
+                    },
+                )
+                .await
+                .unwrap();
+            output.extend_from_slice(status.stdout.data.as_slice());
+            if status.state != cap::ProcessState::Running && status.stdout.eof {
+                return status;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the second job must deliver its full output");
+    assert_eq!(status.state, cap::ProcessState::Exited);
+    assert_eq!(status.code, Some(0));
+    assert_eq!(output.len(), super::ssh_fixture::STREAMED);
+    assert!(output.iter().all(|byte| *byte == b'B'));
+    let still: cap::CommandStatus = h
+        .invoke(
+            CommandsInspect,
+            None,
+            cap::Inspect {
+                command: stalled.command,
+                stdout: 0,
+                stderr: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(still.state, cap::ProcessState::Running);
+    h.invoke::<cap::Empty>(
+        CommandsCancel,
+        Some(3),
+        cap::CommandId {
+            command: stalled.command,
+        },
+    )
+    .await
+    .unwrap();
+    transports_closed(&rig, 2).await;
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_transport_bound_refuses_instead_of_queueing() {
+    use cap::Operation::*;
+    let (key, credential) = key(76);
+    let (logs, _subscriber) = capture_warnings();
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    let routes = Routes::bounded(
+        false,
+        rig.endpoint.clone(),
+        "fixture",
+        |_| credential,
+        None,
+        SshTransports::new(std::num::NonZeroU16::MIN),
+    )
+    .await;
+    let mut h = routes.client().await;
+    let first: cap::CommandId = h
+        .invoke(CommandsRun, Some(1), process("/bin/sleep", &["100"]))
+        .await
+        .unwrap();
+    routes
+        .http_call(h.ad.channel, run_request(2))
+        .await
+        .code(ErrorCode::CapabilityLimitExceeded);
+    assert_eq!(rig.counts.connected.load(Ordering::SeqCst), 1);
+    let refused: Vec<_> = warnings(&logs)
+        .into_iter()
+        .filter(|line| line["fields"]["condition"] == "ssh_transport_limit_reached")
+        .collect();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0]["fields"]["bound"], "node");
+    assert_eq!(
+        refused[0]["fields"]["lease_id"],
+        routes.lease.id.to_string()
+    );
+    assert_eq!(
+        refused[0]["fields"]["execution_id"],
+        super::id(2702).to_string()
+    );
+    // Closing the first transport returns its place.
+    h.invoke::<cap::Empty>(
+        CommandsCancel,
+        Some(3),
+        cap::CommandId {
+            command: first.command,
+        },
+    )
+    .await
+    .unwrap();
+    transports_closed(&rig, 1).await;
+    let _: cap::CommandId = h
+        .invoke(CommandsRun, Some(4), process("/bin/sleep", &["100"]))
+        .await
+        .unwrap();
+    assert_eq!(rig.counts.connected.load(Ordering::SeqCst), 2);
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_failed_handshake_affects_only_its_own_job() {
+    use cap::Operation::*;
+    let (key, credential) = key(77);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    let running: cap::CommandId = h
+        .invoke(CommandsRun, Some(1), process("/bin/sleep", &["100"]))
+        .await
+        .unwrap();
+    // The next connection presents another host key. Each transport checks
+    // the pin, so that job alone is refused before authentication.
+    let original = rig.host.lock().unwrap().clone();
+    *rig.host.lock().unwrap() = private(39, "");
+    let auth = rig.counts.auth.load(Ordering::SeqCst);
+    routes
+        .http_call(h.ad.channel, run_request(2))
+        .await
+        .code(ErrorCode::CapabilitySshHostKeyChanged);
+    assert_eq!(rig.counts.auth.load(Ordering::SeqCst), auth);
+    assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 1);
+    transports_settled(&rig, 1, 1).await;
+    // The running job and the capability channel are unaffected.
+    h.invoke::<cap::Empty>(
+        CommandsCancel,
+        Some(3),
+        cap::CommandId {
+            command: running.command,
+        },
+    )
+    .await
+    .unwrap();
+    let status = inspect_until_complete(&mut h, running.command).await;
+    assert_eq!(status.state, cap::ProcessState::Cancelled);
+    *rig.host.lock().unwrap() = original;
+    let _: cap::CommandId = h
+        .invoke(CommandsRun, Some(4), process("/bin/sleep", &["100"]))
+        .await
+        .unwrap();
+    assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 2);
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_file_session_reopens_after_its_transport_retires() {
+    let (key, credential) = key(78);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    std::fs::write(rig.root.join("kept"), b"kept").unwrap();
+    rig.mode.send_replace(Mode::Rekey);
+    let routes = Routes::new(true, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    assert_eq!(kept_bytes(&mut h).await, 4);
+    // The server's rekey retires the file session's transport.
+    transports_closed(&rig, 1).await;
+    rig.mode.send_replace(Mode::Ready);
+    // The next file call opens a new transport on the same capability channel.
+    assert_eq!(kept_bytes(&mut h).await, 4);
+    assert_eq!(rig.counts.connected.load(Ordering::SeqCst), 2);
+    routes.server.stop().await;
+}
+
+async fn kept_bytes(h: &mut Harness<'_>) -> u64 {
+    let info: cap::FileInfo = h
+        .invoke(
+            cap::Operation::FilesStat,
+            None,
+            cap::Path {
+                path: "kept".into(),
+            },
+        )
+        .await
+        .unwrap();
+    info.bytes
+}
 struct Mixed {
     target: LeaseTarget,
     ssh: [Arc<SshProvider>; 2],
@@ -1164,6 +2142,7 @@ async fn ssh_and_rfb_share_lifecycle_binding_and_restart_fences_old_channels() {
             },
             rig.endpoint.clone(),
             credential,
+            SshTransports::default(),
         )
         .unwrap()
     };
@@ -1322,27 +2301,30 @@ async fn ssh_openssh_unprivileged_smoke() {
         Some(expected),
     )
     .await;
-    let fixture = async {
-        let socket = timeout(WAIT, listener.accept())
-            .await
-            .unwrap()
-            .unwrap()
-            .0
-            .into_std()
-            .unwrap();
-        socket.set_nonblocking(false).unwrap();
-        let reader = OwnedFd::from(socket.try_clone().unwrap());
-        let writer = OwnedFd::from(socket);
-        tokio::process::Command::new(daemon)
-            .args(["-i", "-e", "-f"])
-            .arg(&config)
-            .stdin(Stdio::from(reader))
-            .stdout(Stdio::from(writer))
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap()
-    };
+    // Each job dials its own transport, so serve every connection with its
+    // own inetd-mode daemon and keep them to check that each one ends.
+    let daemons = Arc::new(Mutex::new(Vec::new()));
+    let accepting = tokio::spawn({
+        let daemons = daemons.clone();
+        async move {
+            loop {
+                let socket = listener.accept().await.unwrap().0.into_std().unwrap();
+                socket.set_nonblocking(false).unwrap();
+                let reader = OwnedFd::from(socket.try_clone().unwrap());
+                let writer = OwnedFd::from(socket);
+                let child = tokio::process::Command::new(daemon)
+                    .args(["-i", "-e", "-f"])
+                    .arg(&config)
+                    .stdin(Stdio::from(reader))
+                    .stdout(Stdio::from(writer))
+                    .stderr(Stdio::inherit())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+                daemons.lock().unwrap().push(child);
+            }
+        }
+    });
     let request = async {
         let mut h = routes.client().await;
         let command: cap::CommandId = h
@@ -1356,12 +2338,28 @@ async fn ssh_openssh_unprivileged_smoke() {
         let status = inspect_until_complete(&mut h, command.command).await;
         assert_eq!(status.code, Some(0));
         assert_eq!(status.stdout.data.as_slice(), b"real sshd\n");
+        let _: cap::CommandStatus = h
+            .invoke(
+                cap::Operation::CommandsInspect,
+                None,
+                cap::Inspect {
+                    command: command.command,
+                    stdout: status.stdout.data.as_slice().len() as u64,
+                    stderr: status.stderr.data.as_slice().len() as u64,
+                },
+            )
+            .await
+            .unwrap();
+        shared_processes(&mut h).await;
     };
-    let ((), mut child) = timeout(WAIT, async { tokio::join!(request, fixture) })
-        .await
-        .unwrap();
+    timeout(WAIT * 2, request).await.unwrap();
     routes.server.stop().await;
-    timeout(WAIT, child.wait()).await.unwrap().unwrap();
+    accepting.abort();
+    let daemons = std::mem::take(&mut *daemons.lock().unwrap());
+    assert!(daemons.len() > 1, "each job has its own transport");
+    for mut child in daemons {
+        timeout(WAIT, child.wait()).await.unwrap().unwrap();
+    }
     eprintln!("OpenSSH smoke: ran unprivileged on a private 127.0.0.1 attachment");
 }
 
@@ -1430,6 +2428,7 @@ async fn mcp_ssh_discovers_and_enforces_reduced_operations() {
         "fixture",
         |_| credential,
         Some(host),
+        SshTransports::default(),
         false,
     )
     .await;
@@ -1479,7 +2478,7 @@ async fn mcp_ssh_discovers_and_enforces_reduced_operations() {
             json!({
                 "requestId":id(2700),"leaseId":routes.lease.id,"channel":channel,
                 "operationId":id(2713),"mutation":3,
-                "program":"fixture","args":[],"env":{},"cwd":".","stdin":"","timeout_ms":1000
+                "program":"/bin/echo","args":[],"env":{},"cwd":"","stdin":"","timeout_ms":1000
             }),
         )
         .await;
@@ -1496,6 +2495,7 @@ async fn mcp_ssh_discovers_and_enforces_reduced_operations() {
         "fixture",
         |_| key(38).1,
         None,
+        SshTransports::default(),
         false,
     )
     .await;
@@ -1538,5 +2538,17 @@ async fn mcp_ssh_discovers_and_enforces_reduced_operations() {
     assert_eq!(result["code"], 17);
     assert_eq!(result["stdout"]["data"], "literal ; $(still literal)\n");
     peer.finish(&[&f.key]).await;
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_passes_the_shared_file_checks() {
+    let (key, credential) = key(56);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    let routes = Routes::new(true, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    timeout(WAIT, conformance::files(&mut h)).await.unwrap();
+    assert!(!rig.root.join("contract-directory").exists());
+    assert_eq!(std::fs::read_dir(&rig.root).unwrap().count(), 0);
     routes.server.stop().await;
 }

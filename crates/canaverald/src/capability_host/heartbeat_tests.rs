@@ -8,9 +8,9 @@ use tokio::io::DuplexStream;
 use tokio::sync::Notify;
 use tokio::time::advance;
 
-struct Fixture {
-    caller: CapabilityCaller,
-    logical: AtomicU64,
+pub(super) struct Fixture {
+    pub(super) caller: CapabilityCaller,
+    pub(super) logical: AtomicU64,
     incarnation: AtomicU64,
     expired: std::sync::atomic::AtomicBool,
     gate: AtomicU64,
@@ -19,7 +19,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         let kind = CredentialKind::LeaseKey;
         Arc::new(Self {
             caller: CapabilityCaller {
@@ -110,17 +110,46 @@ type Worker = (
 );
 
 async fn worker(store: Arc<Fixture>) -> Worker {
+    let started = start_session(
+        store,
+        Advertisement {
+            version: contract::VERSION,
+            operations: vec![contract::Operation::FilesStat],
+            limits: contract::Limits::default(),
+        },
+    )
+    .await;
+    (
+        started.calls,
+        started.peer,
+        started.task,
+        started.clock,
+        started.progress,
+    )
+}
+
+/// A guest session driven by `run`, with the agent's end of the wire.
+pub(super) struct Started {
+    pub(super) calls: mpsc::Sender<Pending>,
+    pub(super) peer: DuplexStream,
+    pub(super) task: tokio::task::JoinHandle<ErrorCode>,
+    pub(super) clock: Arc<ClockProgress>,
+    pub(super) progress: Arc<Notify>,
+    pub(super) network: network::Outbound,
+}
+
+pub(super) async fn start_session(store: Arc<Fixture>, advertisement: Advertisement) -> Started {
     let (a, mut peer) = tokio::io::duplex(8192);
     let (send, receive) = mpsc::channel(8);
     let (status, mut state) = watch::channel(SessionState::Connecting);
     let clock = Arc::new(ClockProgress::default());
     let _ = clock.sample(&*store).await;
     let progress = Arc::new(Notify::new());
+    let (network, opens, lane) = network::channels();
     let task = tokio::spawn({
         let clock = clock.clone();
         let progress = progress.clone();
         async move {
-            let (_network, opens, lane) = network::channels();
             run(
                 &LeaseAuthority {
                     store: &*store,
@@ -151,11 +180,7 @@ async fn worker(store: Arc<Fixture>) -> Worker {
         &Message::Ready {
             version: wire::VERSION,
             binding,
-            advertisement: Advertisement {
-                version: contract::VERSION,
-                operations: vec![contract::Operation::FilesStat],
-                limits: contract::Limits::default(),
-            },
+            advertisement,
         },
         wire::IO_TIMEOUT,
     )
@@ -165,7 +190,14 @@ async fn worker(store: Arc<Fixture>) -> Worker {
         .wait_for(|s| matches!(s, SessionState::Open(_)))
         .await
         .unwrap();
-    (send, peer, task, clock, progress)
+    Started {
+        calls: send,
+        peer,
+        task,
+        clock,
+        progress,
+        network,
+    }
 }
 
 async fn pong(peer: &mut DuplexStream) {
@@ -492,4 +524,39 @@ async fn host_call_queued_before_revocation_never_reaches_the_provider() {
     assert_eq!(host.calls.load(Ordering::SeqCst), 1);
     drop(send);
     assert_eq!(worker.await.unwrap(), ErrorCode::CapabilityChannelLost);
+}
+
+#[tokio::test(start_paused = true)]
+async fn abandoned_host_call_requires_channel_retirement() {
+    let store = Fixture::new();
+    let host = Arc::<QueuedHost>::default();
+    let target = store.caller.target;
+    let mut bindings = ProviderBindings::default();
+    bindings.bind(
+        contract::Operation::FilesStat,
+        Some(CapabilityProvider::Host(host.clone())),
+    );
+    let active = bindings.negotiate(target, None, false).unwrap();
+    let request = Request::new(
+        contract::Operation::FilesStat,
+        None,
+        contract::Path {
+            path: "file".into(),
+        },
+    )
+    .unwrap();
+    let start = Instant::now();
+    assert_eq!(
+        invoke_host_with_receipt(
+            &active,
+            &mut Receipts::default(),
+            target,
+            Uuid::from_u128(6),
+            request
+        )
+        .await,
+        Err(ErrorCode::CapabilityChannelLost)
+    );
+    assert_eq!(start.elapsed(), Deadlines::default().request);
+    assert_eq!(host.calls.load(Ordering::SeqCst), 1);
 }

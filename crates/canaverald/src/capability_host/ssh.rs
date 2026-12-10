@@ -7,28 +7,26 @@ use canaveral_capability::{
     TerminalRead, Written,
 };
 use canaveral_domain::{ErrorCode, LeaseTarget};
-use std::{
-    collections::BTreeMap,
-    io,
-    path::Path,
-    sync::{atomic::AtomicUsize, Arc},
-    time::Duration,
-};
+use std::{collections::BTreeMap, io, path::Path, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 mod files;
+mod pending;
 mod process;
 mod transport;
 
-use transport::{Connection, Pin};
+use transport::{Dialer, Pin};
 pub use transport::{
     SshCredential, SshEndpoint, SshHostKey, SshKey, SshProjectSecret, SshSecretResolver, SshSocket,
+    SshTransports,
 };
 
 const MAX_SSH_TRANSFER_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SSH_TRANSFERS: u32 = 2;
-const MAX_SSH_JOBS: u32 = 2;
+const MAX_SSH_JOBS: usize = 2;
+/// Two commands, two terminals and one file session, each on its own transport.
+const MAX_SSH_TARGET_TRANSPORTS: usize = 2 * MAX_SSH_JOBS + 1;
 
 const PROCESS_OPERATIONS: &[Operation] = &[
     Operation::CommandsRun,
@@ -62,9 +60,20 @@ pub struct SshBinding {
     pub confined_files: bool,
 }
 
+/// An SSH effect whose outcome the node could not establish for an execution.
+#[derive(Debug, Eq, PartialEq)]
+pub enum SshUnresolved {
+    /// An exec request was sent for this command mutation without an exit
+    /// report or explicit rejection.
+    Command { mutation: u64 },
+    /// A rename publishing an upload or write had no confirmed reply. The
+    /// record names the attempt, destination, staging name, manifest and
+    /// whether it replaced an existing file.
+    Publication { record: serde_json::Value },
+}
+
 struct Session {
     channel: Uuid,
-    connection: Connection,
     commands: BTreeMap<u64, process::Job>,
     terminals: BTreeMap<u64, process::Job>,
     files: files::Files,
@@ -72,12 +81,34 @@ struct Session {
 
 pub struct SshProvider {
     binding: SshBinding,
-    endpoint: Arc<dyn SshEndpoint>,
-    credential: SshCredential,
-    pin: Pin,
-    uncertainty: Arc<AtomicUsize>,
+    dialer: Dialer,
+    pending_exec: Arc<pending::Pending<MAX_SSH_JOBS>>,
+    pending_publish: Arc<pending::Pending<1>>,
     limits: Limits,
     session: Mutex<Option<Session>>,
+    /// A shared lock on the execution's state for as long as this provider
+    /// exists, so removal cannot run while it is bound.
+    _bound: std::fs::File,
+}
+
+fn lock_name(execution: Uuid) -> String {
+    format!("ssh-{execution}.lock")
+}
+
+fn execution_lock(
+    directory: &std::fs::File,
+    execution: Uuid,
+    operation: rustix::fs::FlockOperation,
+) -> io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags};
+    let fd = rustix::fs::openat(
+        directory,
+        lock_name(execution).as_str(),
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    rustix::fs::flock(&fd, operation)?;
+    Ok(std::fs::File::from(fd))
 }
 
 impl SshProvider {
@@ -86,6 +117,7 @@ impl SshProvider {
         binding: SshBinding,
         endpoint: Arc<dyn SshEndpoint>,
         credential: SshCredential,
+        transports: SshTransports,
     ) -> io::Result<Arc<Self>> {
         if binding.execution.is_nil()
             || binding.account.is_empty()
@@ -98,24 +130,103 @@ impl SshProvider {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
         let pin = Pin::new(private_directory, binding.execution, binding.host_key)?;
-        Ok(Arc::new(Self {
-            binding,
+        let pending_exec = pending::Pending::new(pin.directory(), binding.execution, "exec");
+        let pending_publish = pending::Pending::new(pin.directory(), binding.execution, "publish");
+        let bound = execution_lock(
+            &pin.directory(),
+            binding.execution,
+            rustix::fs::FlockOperation::NonBlockingLockShared,
+        )?;
+        let dialer = Dialer {
             endpoint,
             credential,
             pin,
-            uncertainty: Arc::default(),
+            target: binding.target,
+            execution: binding.execution,
+            account: binding.account.clone(),
+            per_target: Arc::new(tokio::sync::Semaphore::new(MAX_SSH_TARGET_TRANSPORTS)),
+            node: transports,
+        };
+        Ok(Arc::new(Self {
+            binding,
+            dialer,
+            pending_exec,
+            pending_publish,
             limits: Limits {
                 file_bytes: MAX_SSH_TRANSFER_BYTES,
                 transfer_bytes: MAX_SSH_TRANSFER_BYTES,
                 directory_scan_entries: 1024,
                 concurrent_transfers: MAX_SSH_TRANSFERS,
-                concurrent_commands: MAX_SSH_JOBS,
-                concurrent_terminals: MAX_SSH_JOBS,
+                concurrent_commands: MAX_SSH_JOBS as u32,
+                concurrent_terminals: MAX_SSH_JOBS as u32,
                 env_entries: 4,
                 ..Limits::default()
             },
             session: Mutex::new(None),
+            _bound: bound,
         }))
+    }
+
+    /// Read the records no evidence resolved for an execution, changing
+    /// nothing. The execution supervisor calls it at execution end, after
+    /// fencing, and surfaces each record as a named condition before it
+    /// calls [`Self::remove_execution`].
+    pub fn unresolved_execution(
+        private_directory: &Path,
+        execution: Uuid,
+    ) -> io::Result<Vec<SshUnresolved>> {
+        if execution.is_nil() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let pin = Pin::new(private_directory, execution, None)?;
+        let directory = pin.directory();
+        let mut unresolved = Vec::new();
+        for record in pending::read_all(&directory, execution, "exec", MAX_SSH_JOBS)? {
+            let mutation = <[u8; 8]>::try_from(record.as_slice())
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+            unresolved.push(SshUnresolved::Command {
+                mutation: u64::from_be_bytes(mutation),
+            });
+        }
+        for record in pending::read_all(&directory, execution, "publish", 1)? {
+            unresolved.push(SshUnresolved::Publication {
+                record: serde_json::from_slice(&record)
+                    .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?,
+            });
+        }
+        Ok(unresolved)
+    }
+
+    /// Remove an ended execution's host-key pin, pending records and lock.
+    ///
+    /// Call it only after the outcomes from [`Self::unresolved_execution`]
+    /// are recorded durably. It refuses with `WouldBlock` while a provider is
+    /// still bound to the execution. Removal lifts the execution's command and
+    /// file holds, so the execution ID must never be bound again. Leaving it
+    /// uncalled is safe: the records stay and keep holding that execution.
+    pub fn remove_execution(private_directory: &Path, execution: Uuid) -> io::Result<()> {
+        if execution.is_nil() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let pin = Pin::new(private_directory, execution, None)?;
+        let directory = pin.directory();
+        let _exclusive = execution_lock(
+            &directory,
+            execution,
+            rustix::fs::FlockOperation::NonBlockingLockExclusive,
+        )?;
+        pending::remove_all(&directory, execution, "exec", MAX_SSH_JOBS)?;
+        pending::remove_all(&directory, execution, "publish", 1)?;
+        pin.retire()?;
+        match rustix::fs::unlinkat(
+            &*directory,
+            lock_name(execution).as_str(),
+            rustix::fs::AtFlags::empty(),
+        ) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+        directory.sync_all()
     }
 
     fn operations(&self) -> impl Iterator<Item = Operation> + '_ {
@@ -137,11 +248,12 @@ impl SshProvider {
         use Operation::*;
         let reply = match request.operation {
             CommandsRun => {
+                self.pending_exec.check()?;
                 if session.commands.len() >= self.limits.concurrent_commands as usize {
                     let finished = session
                         .commands
                         .iter()
-                        .find(|(_, job)| job.finished())
+                        .find(|(_, job)| job.drained())
                         .map(|(&id, _)| id);
                     session
                         .commands
@@ -150,11 +262,11 @@ impl SshProvider {
                 let id = mutation(&request)?;
                 let spec = request.args().map_err(contract_error)?;
                 let job = process::Job::open(
-                    &session.connection,
+                    &self.dialer,
                     spec,
                     None,
                     &self.limits,
-                    Some(self.uncertainty.clone()),
+                    Some((&self.pending_exec, id)),
                 )
                 .await?;
                 session.commands.insert(id, job);
@@ -189,7 +301,7 @@ impl SshProvider {
                 let args: canaveral_capability::TerminalOpen =
                     request.args().map_err(contract_error)?;
                 let job = process::Job::open(
-                    &session.connection,
+                    &self.dialer,
                     args.process,
                     Some((args.rows, args.cols)),
                     &self.limits,
@@ -205,8 +317,7 @@ impl SshProvider {
                     .terminals
                     .get_mut(&args.session)
                     .ok_or(ErrorCode::CapabilityNotFound)?;
-                let reconnect = (request.operation == TerminalReconnect)
-                    .then(|| Duration::from_millis(self.limits.reconnect_ms.into()));
+                let reconnect = Duration::from_millis(self.limits.reconnect_ms.into());
                 Reply::from_result(Ok(job.attach(
                     args.cursor,
                     self.limits.chunk_bytes,
@@ -247,7 +358,7 @@ impl SshProvider {
             _ => {
                 session
                     .files
-                    .invoke(&session.connection, request, &self.limits)
+                    .invoke(&self.dialer, request, &self.limits, &self.pending_publish)
                     .await?
             }
         };
@@ -286,27 +397,13 @@ impl HostCapabilityProvider for SshProvider {
                 return Err(ErrorCode::CapabilityUnsupported);
             }
             let mut slot = self.session.lock().await;
-            if slot.is_none() {
-                let key = self.credential.key(target).await?;
-                let connection = Connection::connect(
-                    &*self.endpoint,
-                    target,
-                    self.binding.execution,
-                    &self.pin,
-                    &self.binding.account,
-                    key,
-                )
-                .await?;
-                *slot = Some(Session {
-                    channel,
-                    connection,
-                    commands: BTreeMap::new(),
-                    terminals: BTreeMap::new(),
-                    files: files::Files::default(),
-                });
-            }
-            let session = slot.as_mut().ok_or(ErrorCode::Internal)?;
-            if session.channel != channel || session.connection.handle.is_closed() {
+            let session = slot.get_or_insert_with(|| Session {
+                channel,
+                commands: BTreeMap::new(),
+                terminals: BTreeMap::new(),
+                files: files::Files::default(),
+            });
+            if session.channel != channel {
                 return Err(ErrorCode::CapabilityChannelLost);
             }
             self.dispatch(session, request).await

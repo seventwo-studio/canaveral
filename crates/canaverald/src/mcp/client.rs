@@ -77,6 +77,7 @@ type Socket = WebSocketStream<reqwest::Upgraded>;
 
 struct Claim {
     operation_id: Uuid,
+    generation: u64,
     key: Option<header::HeaderValue>,
 }
 
@@ -182,15 +183,28 @@ impl Client {
         if leases.len() >= MAX_LEASE_KEYS && !leases.contains_key(&(request, lease)) {
             return Err(Problem::local("lease_key_limit"));
         }
-        let claim = leases.entry((request, lease)).or_insert_with(|| Claim {
-            operation_id: Uuid::new_v4(),
-            key: None,
-        });
+        let claim = match leases.entry((request, lease)) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let resource = self
+                    .project(&format!("/{request}"), None, None, &[])
+                    .await?;
+                let generation = resource["generation"]
+                    .as_u64()
+                    .ok_or_else(|| Problem::transport(None))?;
+                entry.insert(Claim {
+                    operation_id: Uuid::new_v4(),
+                    generation,
+                    key: None,
+                })
+            }
+        };
         if claim.key.is_none() {
             let id = claim.operation_id;
             let issued = reply(
                 self.request(Method::PUT, &format!("{path}/key"), &self.key)
-                    .header("Operation-Id", id.to_string()),
+                    .header("Operation-Id", id.to_string())
+                    .json(&json!({"generation": claim.generation})),
                 Some(id),
             )
             .await;
