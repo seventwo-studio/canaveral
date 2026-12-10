@@ -1370,6 +1370,126 @@ coverage:
       - job: core/foundation
         tests:
           - http::openapi_conformance
+  - capabilities:
+      - api:removeNode
+      - api:getNodeDefaults
+      - api:setNodeDefaults
+      - api:rotateNodeIdentity
+      - api:listJoinTokens
+      - api:createJoinToken
+      - api:revokeJoinToken
+    checks:
+      - job: core/foundation
+        tests:
+          - http::openapi_conformance
+          - http::tenant_matrix
+  - capabilities:
+      - command:ReplaceNodeEnrolmentKey
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::activated_join_recovery_requires_the_original_token_and_current_enrolled_key
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - query:LocalCluster
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::cluster_authority_matrix_and_indistinguishable_node_errors
+          - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
+  - capabilities:
+      - cli:join
+      - cli:node
+      - cli:node list
+      - cli:node show
+      - cli:node update
+      - cli:node remove
+      - cli:node identity
+      - cli:node-defaults
+      - cli:node-defaults show
+      - cli:node-defaults update
+      - cli:join-token
+      - cli:join-token list
+      - cli:join-token create
+      - cli:join-token revoke
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::joined_daemon_reports_over_mtls_and_survives_restart
+  - capabilities:
+      - config-limit:node_certificate_seconds
+      - config-limit:node_renew_before_seconds
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::enrolment_configuration_rejects_bad_intervals
+  - capabilities:
+      - feature:enrolment-isolated-listener
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::enrolment_bind_failure_keeps_control_plane_ready
+          - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
+  - capabilities:
+      - feature:enrolment-join-admission
+      - feature:enrolment-member-admission
+      - feature:enrolment-reanchor-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::tests::enrolment_admission_limits_prefixes_and_total
+          - canaverald-bin::node_enrolment::control::tests::member_budgets_are_independent_of_join_prefixes_and_other_nodes
+          - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
+  - capabilities:
+      - feature:enrolment-handshake-prefix-admission
+      - feature:enrolment-global-handshake-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::tests::handshake_prefix_slots_are_bounded_and_released
+          - canaverald-bin::node_enrolment::control::tests::listener_handshake_pool_holds_32_permits
+          - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
+  - capabilities:
+      - feature:enrolment-pinned-tls
+      - feature:enrolment-client-cert-revocation
+      - feature:enrolment-bound-request-proof
+      - feature:enrolment-frame-limits
+      - feature:enrolment-cached-handshake-admission
+      - feature:enrolment-certificate-reanchoring
+      - feature:enrolment-clock-skew
+      - feature:enrolment-local-ca-custody
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
+  - capabilities:
+      - feature:enrolment-durable-join
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::recovery_tests::enrolment_survives_sigkill_at_every_durable_boundary
+          - durable::joined_daemon_reports_over_mtls_and_survives_restart
+  - capabilities:
+      - feature:enrolment-member-trust-fails-closed
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::member::tests::member_refuses_a_removed_control_trust_proposal
+          - canaverald-bin::node_enrolment::member::tests::member_accepts_the_committed_view_that_matches_its_pins
+          - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
+  - capabilities:
+      - feature:enrolment-expired-token-recovery
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::bound_join_replays_recover_after_token_expiry_only_with_the_bound_key
+          - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_a_lost_activation_reply_after_token_expiry
+  - capabilities:
+      - feature:enrolment-private-state-path
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::private_file::tests::node_state_directory_rejects_unsafe_ancestors_and_leaf
 
 unhosted:
   - capability: vm-native-kvm-boot
@@ -1384,26 +1504,3 @@ unhosted:
     reason: Requires an authorized physical Mac, an entitled helper, and pinned Linux boot inputs
   - capability: vm-apple-native-fencing-sleep-and-failover
     reason: Requires physical host sleep, Virtualization XPC lifetime measurements, and guest and disk progress evidence from the Apple trial
-
-uncovered:
-  - capability: api:removeNode
-    package: Node enrolment
-    reason: Contract route has no daemon handler yet.
-  - capability: api:getNodeDefaults
-    package: Node enrolment
-    reason: Contract route has no daemon handler yet.
-  - capability: api:setNodeDefaults
-    package: Node enrolment
-    reason: Contract route has no daemon handler yet.
-  - capability: api:rotateNodeIdentity
-    package: Node enrolment
-    reason: Contract route has no daemon handler yet.
-  - capability: api:listJoinTokens
-    package: Node enrolment
-    reason: Contract route has no daemon handler yet.
-  - capability: api:createJoinToken
-    package: Node enrolment
-    reason: Contract route has no daemon handler yet.
-  - capability: api:revokeJoinToken
-    package: Node enrolment
-    reason: Contract route has no daemon handler yet.
