@@ -260,10 +260,6 @@ are not themselves delayed and that exclusion is confirmed promptly; a slow
 storage engine or other unreachable nodes lengthen it. An operator can change
 the figures per installation within bounds that keep the guarantee below.
 
-A maintenance lease is committed in the cluster state and acknowledged by
-the nodes before the control node goes down. For an offer covering multiple
-hosts, every named host must acknowledge preparation before activation.
-
 | Moment | Default | What happens |
 | --- | --- | --- |
 | Heartbeat | every 5 s | A node reports to the control role. Each renewal extends the node's lease. |

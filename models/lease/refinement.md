@@ -270,7 +270,7 @@ confirmation for an inherited intent. A confirmation already appended
 by the origin can itself be inherited. The apply comparison and
 `LeaderCommandReceipt` identify the entries' originating term. They
 carry no separate term for the commitment that advanced the prefix.
-The interface proves the origin observed its intent before confirmation.
+By this design the origin has observed its intent before it confirms.
 It does not on its own supply (c)'s direct-commit provenance for signing
 the confirmation. Keep that signing path disabled until the store
 supplies the provenance required above.
@@ -350,9 +350,15 @@ own elapsed clocks and bounds.
    above that uses the committed clock.
 
 The bounded fixed-roster model checks never ahead, monotonicity and
-at most one application per expected clock value. Its interval check
+at most one application per expected clock value with two or three
+voters, horizons of 2–6 s and at most three terms. Its interval check
 bounds committed-clock advance after an arbitrary issuance by physical
-elapsed time since issuance plus two caps. Commit notification and reply
+elapsed time since issuance plus two caps, exhaustively only with a
+two-second cap. At the five-second cap a single-term witness without
+failures shows the full ten seconds of slack is reachable; that the
+ten seconds suffice in general is the serialization argument in the
+[README](README.md#committed-logical-clock), which also assumes the
+measured clock bounds in step 1. Commit notification and reply
 may be delayed or lost. Real-clock time, Raft election and log safety,
 and exact matching prefix evidence are inputs. It does not check a
 liveness or finite lag bound. Leaderless periods, an
@@ -378,16 +384,23 @@ and rounding.
 
 ### Restricted authority
 
-**Cleared to build.** Record an inert loss for a host-only incarnation
-in a fixed roster and epoch. Refuse a target that holds a control vote
-or is acquiring one, including a learner being promoted. Commit and
-apply the record using the timing rules below. Recheck target eligibility
-at apply. A refusal advances the applied index without a loss record.
-Treat the committed record as a decision
+**Not cleared.** The [acceptance table](README.md#acceptance-table)
+keeps package (d) open: the timed drain, the prefix checks and the
+single-pin application check are separate abstractions, and no check
+composes them with the exact Raft boundary or with several independent
+pins on one replica. This section is the contract that a cleared build
+would follow.
+
+**Intended scope once cleared.** Record an inert loss for a host-only
+incarnation in a fixed roster and epoch. Refuse a target that holds a
+control vote or is acquiring one, including a learner being promoted.
+Commit and apply the record using the timing rules below. Recheck
+target eligibility at apply. A refusal advances the applied index
+without a loss record. Treat the committed record as a decision
 record with its own status. A record supplies no observation of a
 physical stop. Unprotected workloads may continue to run.
 
-**Gated.** The record has no consumer. It changes no mesh or storage
+**Gated beyond that scope.** The record has no consumer. It changes no mesh or storage
 permissions, leaves ordinary renewal policy in force, and supplies no
 start, reattachment or readmission
 authority. Package (g) owns later enforcement of committed mesh and
@@ -398,14 +411,18 @@ voter or a node acquiring a vote and packages (e)–(h) remain gated.
 
 ### Admission, timing and application
 
-The timed check relies on four obligations. A host cannot extend
-expired execution. Its original local send stamp anchors the
-deadline. Only the leader signs and only after its own local
-application resets its cut-off. Each leader waits from installation.
-The exact applied predecessor and current-term barrier are defence
-in depth for the timed abstraction and required interface checks
-for the real store. The prefix checks do not prove their composition
-with the timed model.
+`LossDrain` assumes exact commit and apply and, within that
+assumption, depends on four obligations; removing each one makes
+`Guarantee` fail. A host cannot extend expired execution. Its original
+local send stamp anchors the deadline (`host-stamp`). Only the leader
+signs and only after its own local application resets its cut-off
+(`follower-sign`, `ignore-grant-cutoff`). Each leader waits from
+installation (`skip-install-wait`). In that model the exact applied
+predecessor and the current-term barrier are not needed
+(`late-predecessor`, `propose-before-apply` and `no-barrier` pass);
+they remain required interface checks for the real store, which the
+model does not represent. The prefix checks are separate abstractions,
+and no check composes them with the timed model.
 
 1. Authenticate the installation, epoch, target node and incarnation.
    Bind the operation to the exact applied placement/authority and
@@ -499,50 +516,77 @@ with the timed model.
 
 ## Maintenance installation
 
-`MaintenanceInstall` separates an inert committed offer from active
-authority. Each named supervisor durably prepares the prospective
-deadline and acknowledges the same authenticated offer. The controller
-commits activation only after collecting every named acknowledgment.
-Each supervisor installs an activation only while its ordinary
-execution is still live. The proposed deadline uses the original
-request time. A second confirmation from each supervisor establishes
-that it installed the activation before the planned shutdown. A crash
-before the offer commits or before all acknowledgments leaves every
-ordinary deadline intact. A missing installation confirmation blocks
-the planned shutdown. Check each confirmation against the exact
-installation while the host still has a conservative usable interval
-covering the planned outage. Charge time since the confirmation's
-local freshness sample, delivery delay, and clock uncertainty.
-A cached confirmation whose usable interval has expired cannot
-authorize shutdown. The controller retains the conservative hold
-through the maintenance deadline and stop tail if a confirmation is lost.
+The acknowledgement boundary in this section is the models'
+interpretation of [phase 1 proof item 10](../../docs/architecture.md#what-phase-1-must-prove),
+which awaits the owner's confirmation; see
+[the README](README.md#maintenance-acknowledgement-the-models-reading-of-item-10).
+Item 10 requires that a crash before the maintenance lease is
+committed, or before a host has acknowledged it, leaves every lease as
+it was. The models read that, for an offer covering several hosts, as
+every named host acknowledging preparation before activation.
 
-The all-host acknowledgment rule follows
-[Leases and timing](../../docs/architecture.md#leases-and-timing) and
-[phase 1 proof item 10](../../docs/architecture.md#what-phase-1-must-prove).
-An acknowledgment for an overwritten offer cannot count for its
-successor even when the target roster is the same. An incoming leader
-restores its own applied activation cut-off or charges a fresh full
-maintenance wait on its local clock. An inherited activation
-can apply only with exact committed-prefix evidence for the original
-offer and the matching acknowledgment set.
+Under that reading the contract is as follows. A committed offer is
+inert; activation is separate authority. Each named supervisor durably
+prepares the prospective deadline and acknowledges the same
+authenticated offer. The controller commits activation only after
+collecting every named acknowledgement. Each supervisor installs an
+activation only while its ordinary execution is still live. The
+proposed deadline uses the original request time. A second
+confirmation from each supervisor reports that it installed the
+activation before the planned shutdown. A missing installation
+confirmation blocks the planned shutdown. Check each confirmation
+against the exact installation while the host still has a conservative
+usable interval covering the planned outage. Charge time since the
+confirmation's local freshness sample, delivery delay, and clock
+uncertainty. A cached confirmation whose usable interval has expired
+cannot authorize shutdown. The controller retains the conservative
+hold through the maintenance deadline and stop tail if a confirmation
+is lost. An acknowledgement for an overwritten offer cannot count for
+its successor even when the target roster is the same. An incoming
+leader restores its own applied activation cut-off or charges a fresh
+full maintenance wait on its local clock. An inherited activation can
+apply only with exact committed-prefix evidence for the original offer
+and the matching acknowledgement set.
 
-`MaintenanceInstall` checks the crash windows on unit clocks.
-`MaintenanceRaftTiming` checks exact-offer acknowledgment, inherited
-activation, and the stop bound for independently drifting hosts and
-the controller. It consumes verified Raft commit/apply inputs.
-The mixed check below covers ordinary renewals and promises during
-active maintenance. Actual wire production of the activation and
-acknowledgments, repeated activation across real Raft terms, and the
-native outage remain open for (e).
+What the models check of this, within their bounds:
+
+- `MaintenanceInstall` (one controller, two hosts, one offer, unit
+  clocks, nine ticks) checks `LeaseUnchanged`: both ordinary deadlines
+  are unchanged until both preparation acknowledgements are held. That
+  covers a crash before the offer commits and a crash after one of the
+  two acknowledgements. `commit-arms` and `partial-ack` fail it. After
+  both acknowledgements the model permits activation, one host
+  installing while the other has not, and a crash before either
+  installation confirmation; there only `Guarantee` (no loss before
+  every deadline plus the tail) and `SafePlannedShutdown` constrain the
+  state.
+- `MaintenanceRaftTiming` (two hosts, rates 1–2, two offers, one
+  activation) checks `ExactInstallation`: once a host has armed, every
+  host has prepared the current offer. It constrains only states after
+  arming. Preparations of a replaced offer are kept in a stale pool;
+  `replay-ack` lets one count for the successor and fails
+  `ExactInstallation`. No delivered acknowledgement message is replayed
+  in the model. `forget-inherited-hold` and `unscaled-maintenance` fail
+  `Guarantee`. Commit and apply of offer and activation are atomic
+  inputs.
+- Both models check `SafePlannedShutdown`; `missing-shutdown-ack` and
+  `expired-shutdown-ack` fail it.
+
+Actual wire production of the activation and acknowledgements,
+acknowledgement replay on the wire, repeated activation across real
+Raft terms, the owner's choice of boundary and the native outage
+remain open for (e). The mixed check below includes ordinary renewals
+and promises during active maintenance.
 
 The combined loss gate must retain the maintenance hold alongside
 the latest ordinary cut-off and each voter reservation. A short
 renewal must leave a longer maintenance hold in force. Resolving a
 promise-sensitive loss slot cannot retire or activate unrelated
 maintenance authority. Keep these records separate even when their
-physical deadlines happen to coincide. `MixedAuthority` checks the
-three in the same execution at the fixed-roster exact-prefix interface.
+physical deadlines happen to coincide. `MixedAuthority` checks
+`Guarantee` with the three in the same execution for two voters at
+fixed rate extremes, taking activation and loss commitment at the
+exact prefix as single actions.
 A fresh loss and a maintenance activation serialize at the applied
 prefix. An unresolved loss blocks new activation. A subsequently
 applied committed conflict releases the loss slot, so a new activation

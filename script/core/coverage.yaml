@@ -1801,7 +1801,7 @@ coverage:
           - lease-model::witnesses/FreshContactSafety/none/NoContactExpires/NoContactExpires
           - lease-model::witnesses/FreshContactSafety/none/NoHealedRetry/NoHealedRetry
   - capabilities:
-      - feature:lease-declare-loss
+      - feature:lease-model-proof-prefix-application-and-turnover
     checks:
       - job: core/lease-proofs
         tests:
@@ -2636,12 +2636,12 @@ unhosted:
 
 uncovered:
   # These packages remain gated in the lease acceptance table.
-  - capability: feature:lease-enable-loss-declaration
-    reason: Inert host-only records are cleared to build. Enforcement and voter targets need exact store interfaces, readmission or an operator restoration path, and protected Raft transport or durable vote removal.
+  - capability: feature:lease-declare-loss
+    reason: Not cleared. LossDrain assumes exact commit and apply, PrefixMatch checks one receipt against a supplied identity and AdjacentApply tracks one pin; no check supplies the exact Raft boundary or several independent pins at once. Enforcement and voter targets also need readmission or an operator restoration path, and protected Raft transport or durable vote removal.
   - capability: feature:lease-promises
-    reason: Fixed two-voter mixed safety and bounded probe/retry progress are checked. The authenticated follower-solicited proof and durable retry interface still need actual transport integration.
+    reason: Fixed two-voter mixed safety at fixed rate extremes and probe/retry progress from stabilization pass in the models. The authenticated follower-solicited proof, durable retry interface and three-voter and joint composition still need actual transport integration.
   - capability: feature:lease-maintenance-authority
-    reason: Mixed authority and inherited activation are checked at the fixed-roster exact-prefix boundary. Repeated activation across actual Raft terms and native installation still need integration.
+    reason: Mixed authority and inherited activation pass with commit and apply as atomic inputs for a fixed roster. The all-host preparation boundary is an interpretation of phase 1 item 10 awaiting the owner. Acknowledgement transport, repeated activation across actual Raft terms and native installation still need integration.
   - capability: feature:lease-control-membership
     reason: Seal production and new-only final activation are absent from the concrete wire proof.
   - capability: feature:lease-failover-execution
