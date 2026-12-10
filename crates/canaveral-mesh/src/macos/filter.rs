@@ -39,6 +39,9 @@ pub(super) const PFCTL: &str = "/sbin/pfctl";
 pub const BLOCK_ANCHOR: &str = "com.apple/001.canaveral";
 const BLOCK_LOCK: &str = "block.lock";
 const BLOCK_NAME: &str = "001.canaveral";
+/// What a pass anchor's name starts with, before the node ID. A prefix
+/// match proves nothing: only the exact names in `PacketFilter::earlier` are
+/// exempt from the sibling check.
 const PASS_NAME: &str = "000.canaveral.";
 const APPLE: &str = "com.apple";
 /// How the stock main ruleset prints its `com.apple` anchor point.
@@ -755,36 +758,34 @@ pub(super) fn check_main(run: &Run) -> Result<(), FilterRefusal> {
     Err(FilterRefusal::NotReached)
 }
 
-/// `pfctl -a com.apple -s Anchors`: the anchors other than Canaveral's pass
-/// anchors that sort before the block anchor, by name under `com.apple`.
-pub(super) fn earlier_siblings(run: &Run) -> Result<Vec<String>, FilterRefusal> {
+/// A node's pass anchor name under `com.apple`.
+pub(super) fn pass_leaf(node: NodeId) -> String {
+    format!("{PASS_NAME}{}", node.simple())
+}
+
+/// `pfctl -a com.apple -s Anchors`: nothing sorts before the block anchor
+/// but the anchors named exactly in `allowed`, which in production is this
+/// adapter's own pass anchor alone.
+///
+/// Any other listed anchor refuses, whatever its filter rules read back as,
+/// a name that merely starts like a pass anchor (`000.canaveral.vendor`)
+/// included: verification reads back only the adapter's own pass anchor, so
+/// another one could hold any rule.
+/// An empty filter-rule listing does not show that an anchor passes
+/// nothing: it may hold a translation rule with a pass action, which the
+/// filter-rule listing does not show, and an anchor flushed after it passed
+/// a flow leaves that flow's state, which pf matches before it evaluates the
+/// block anchor's `quick` rules. pf keeps a flushed anchor and still lists
+/// it, so flushing one does not clear this refusal.
+pub(super) fn check_siblings(run: &Run, allowed: &[String]) -> Result<(), FilterRefusal> {
     quiet("-s Anchors", run, &[])?;
-    let mut earlier = Vec::new();
     for line in run.stdout.lines() {
         let name = line
             .strip_prefix("  com.apple/")
             .filter(|name| !name.is_empty() && !name.contains(['/', ' ', '\t']))
             .ok_or_else(|| unrecognised("-s Anchors", line))?;
-        if name < BLOCK_NAME && !name.starts_with(PASS_NAME) {
-            earlier.push(name.to_owned());
-        }
-    }
-    Ok(earlier)
-}
-
-/// Nothing but Canaveral's pass anchors sorts before the block anchor with a
-/// rule in it. pf keeps an anchor after its rules are flushed and still
-/// lists it, so an anchor that reads back present and empty passes nothing
-/// and is allowed; any rule in it, a nested `anchor` call included, or any
-/// other read-back refuses. `read` runs `pfctl -a <anchor> -s rules`.
-pub(super) fn check_siblings(
-    anchors: &Run,
-    mut read: impl FnMut(&str) -> Result<Run, FilterRefusal>,
-) -> Result<(), FilterRefusal> {
-    for name in earlier_siblings(anchors)? {
-        let found = anchor_rules(&read(&format!("{APPLE}/{name}"))?)?;
-        if found != Anchor::Rules(Vec::new()) {
-            return Err(FilterRefusal::EarlierAnchor(name));
+        if name < BLOCK_NAME && !allowed.iter().any(|allowed| allowed == name) {
+            return Err(FilterRefusal::EarlierAnchor(name.to_owned()));
         }
     }
     Ok(())
@@ -918,6 +919,11 @@ pub(super) struct PacketFilter {
     provisioning: Arc<dyn Provisioning>,
     prefixes: Vec<OverlayPrefix>,
     pass_anchor: String,
+    /// The anchors under `com.apple` that may sort before the block anchor,
+    /// by exact name: this adapter's own pass anchor and, in production,
+    /// nothing else. Only the hosted fixture adds to it
+    /// (`with_fixture_peers`), and that method exists only in its build.
+    earlier: Vec<String>,
     /// Admission and status share this lock. It never spans kernel or
     /// filesystem calls, other locks, or worker waits.
     enforcement: Mutex<EnforcementState>,
@@ -960,10 +966,24 @@ impl PacketFilter {
             pfctl,
             provisioning,
             prefixes,
-            pass_anchor: format!("{APPLE}/{PASS_NAME}{}", node.simple()),
+            pass_anchor: format!("{APPLE}/{}", pass_leaf(node)),
+            earlier: vec![pass_leaf(node)],
             enforcement: Mutex::new(EnforcementState::default()),
             state: Mutex::new(State::default()),
         }
+    }
+
+    /// The hosted fixture runs several nodes on one runner, and pf keeps
+    /// listing a pass anchor after it is flushed, so each fixture adapter
+    /// also tolerates the other fixture nodes' pass anchors, by exact name.
+    /// This exists only in the fixture build (`test` with
+    /// `macos-wire-tests`); a production adapter exempts its own anchor
+    /// alone.
+    #[cfg(all(test, feature = "macos-wire-tests"))]
+    pub fn with_fixture_peers(mut self, peers: &[NodeId]) -> Self {
+        self.earlier
+            .extend(peers.iter().map(|peer| pass_leaf(*peer)));
+        self
     }
 
     #[cfg(test)]
@@ -1145,7 +1165,7 @@ impl PacketFilter {
         check_main(&self.run(&["-s", "rules"], None)?)?;
         check_siblings(
             &self.run(&["-a", APPLE, "-s", "Anchors"], None)?,
-            |anchor| self.run(&["-a", anchor, "-s", "rules"], None),
+            &self.earlier,
         )?;
         // The block anchor must be present and exact: absent or empty is
         // unprovisioned.
@@ -1868,57 +1888,34 @@ pub(super) mod tests {
             Ok(())
         );
 
-        assert_eq!(earlier_siblings(&run(recorded::SIBLINGS, "")), Ok(vec![]));
+        let own = ["000.canaveral.1".to_owned()];
+        assert_eq!(check_siblings(&run(recorded::SIBLINGS, ""), &own), Ok(()));
         assert_eq!(
-            earlier_siblings(&run(
-                "  com.apple/000.canaveral.1\n  com.apple/001.canaveral\n",
-                ""
-            )),
-            Ok(vec![])
+            check_siblings(
+                &run(
+                    "  com.apple/000.canaveral.1\n  com.apple/001.canaveral\n",
+                    ""
+                ),
+                &own
+            ),
+            Ok(())
         );
         for (earlier, name) in [
             ("  com.apple/000.aaa\n", "000.aaa"),
             ("  com.apple/000.canaveral\n", "000.canaveral"),
             ("  com.apple/001.canavera\n", "001.canavera"),
+            // Only the exact name is exempt: another node's pass anchor, or
+            // one that merely starts with the pass name, refuses.
+            ("  com.apple/000.canaveral.2\n", "000.canaveral.2"),
+            ("  com.apple/000.canaveral.1.x\n", "000.canaveral.1.x"),
+            ("  com.apple/000.canaveral.vendor\n", "000.canaveral.vendor"),
         ] {
+            // Listed is enough: the check reads nothing in the anchor, so a
+            // flushed one, empty in the filter-rule listing, refuses too.
             assert_eq!(
-                earlier_siblings(&run(earlier, "")),
-                Ok(vec![name.to_owned()])
+                check_siblings(&run(earlier, ""), &own),
+                Err(FilterRefusal::EarlierAnchor(name.into()))
             );
-            // Present and empty, as pf leaves a flushed anchor: allowed.
-            let mut asked = Vec::new();
-            assert_eq!(
-                check_siblings(&run(earlier, ""), |anchor| {
-                    asked.push(anchor.to_owned());
-                    Ok(run("", recorded::ALTQ))
-                }),
-                Ok(())
-            );
-            assert_eq!(asked, [format!("com.apple/{name}")]);
-            // A rule, a nested anchor call or an absent read-back refuses
-            // as an earlier anchor; an unreadable one as pfctl unavailable.
-            assert!(matches!(
-                check_siblings(&run(earlier, ""), |_| Ok(run(
-                    "",
-                    "pfctl: something else\n"
-                ))),
-                Err(FilterRefusal::Unavailable(_))
-            ));
-            for read in [
-                run(
-                    "block drop quick inet from any to 192.0.2.99\n",
-                    recorded::ALTQ,
-                ),
-                run("anchor \"nested\" all\n", recorded::ALTQ),
-                run("", recorded::ANCHOR_ABSENT),
-            ] {
-                assert_eq!(
-                    check_siblings(&run(earlier, ""), |_| Ok(read.clone())),
-                    Err(FilterRefusal::EarlierAnchor(name.into())),
-                    "{read:?}"
-                );
-            }
-            assert!(check_siblings(&run(earlier, ""), |_| Err(FilterRefusal::Disabled)).is_err());
         }
         for bad in [
             "com.apple/200.AirDrop\n",
@@ -1926,7 +1923,7 @@ pub(super) mod tests {
             "  com.apple/a/b\n",
             "  com.apple/\n",
         ] {
-            assert!(earlier_siblings(&run(bad, "")).is_err(), "{bad:?}");
+            assert!(check_siblings(&run(bad, ""), &own).is_err(), "{bad:?}");
         }
 
         assert_eq!(
@@ -2214,27 +2211,80 @@ pub(super) mod tests {
         filter.release().unwrap();
     }
 
-    /// pf keeps a flushed anchor and lists it: an empty earlier anchor
-    /// verifies, and the same anchor with a rule in it refuses.
+    /// pf keeps a flushed anchor and lists it. A listed earlier anchor
+    /// refuses whether it holds a rule or reads back empty, as one does once
+    /// its rules are flushed: an empty filter-rule listing shows neither the
+    /// state an earlier pass left nor a translation rule's pass. The check
+    /// never reads the foreign anchor, and a grant is refused while it is
+    /// listed. Only once pf no longer lists it does a grant verify.
     #[test]
-    fn an_emptied_earlier_anchor_verifies_and_a_filled_one_refuses() {
+    fn a_listed_earlier_anchor_refuses_even_when_emptied() {
         let model = Model::provisioned(&[prefix()]);
         let filter = filter(&model);
         filter.start(true).unwrap();
         filter.prepare(&local()).unwrap();
+        filter.verify().unwrap();
         let early = "com.apple/000.early";
-        model.pf().anchors.insert(early.into(), Vec::new());
+        let refused = Err(FilterRefusal::EarlierAnchor("000.early".into()));
+        for rules in [
+            vec!["pass quick all".to_owned()],
+            vec!["block drop quick inet from any to 192.0.2.99".to_owned()],
+            // Flushed: pf still lists it.
+            Vec::new(),
+        ] {
+            model.pf().anchors.insert(early.into(), rules);
+            model.pf().log.clear();
+            assert_eq!(filter.verify(), refused);
+            assert!(
+                !model.pf().log.iter().any(|run| run.contains("000.early")),
+                "the foreign anchor's rules are never read: {:?}",
+                model.pf().log
+            );
+            assert_eq!(filter.grant("utun7", None), refused);
+        }
+        model.pf().anchors.remove(early);
+        filter.grant("utun7", None).unwrap();
         filter.verify().unwrap();
-        model
-            .pf()
-            .anchors
-            .insert(early.into(), vec!["pass quick all".into()]);
-        assert_eq!(
-            filter.verify(),
-            Err(FilterRefusal::EarlierAnchor("000.early".into()))
-        );
-        model.pf().anchors.insert(early.into(), Vec::new());
+    }
+
+    /// The pass name is a prefix, not proof of ownership. A foreign anchor
+    /// named like a pass anchor sorts before the block anchor, and
+    /// verification reads back only this node's exact pass anchor, so such a
+    /// sibling could hold any rule while verify and grant passed. Only the
+    /// adapter's own anchor name is exempt; every other earlier sibling
+    /// refuses, another node's pass anchor included.
+    #[test]
+    fn a_sibling_named_like_a_pass_anchor_refuses() {
+        let model = Model::provisioned(&[prefix()]);
+        let filter = filter(&model);
+        filter.start(true).unwrap();
+        filter.prepare(&local()).unwrap();
         filter.verify().unwrap();
+        for name in [
+            "000.canaveral.vendor",
+            "000.canaveral.",
+            "000.canaveral.00000000000000000000000000000001x",
+            "000.canaveral.00000000000000000000000000000002",
+        ] {
+            let sibling = format!("{APPLE}/{name}");
+            let refused = Err(FilterRefusal::EarlierAnchor(name.into()));
+            for rules in [vec!["pass quick all".to_owned()], Vec::new()] {
+                model.pf().anchors.insert(sibling.clone(), rules);
+                assert_eq!(filter.verify(), refused, "{name}");
+                let epoch = filter.epoch();
+                assert_eq!(filter.grant("utun7", None), refused, "{name}");
+                assert!(
+                    filter.epoch() > epoch,
+                    "{name}: a refused grant moves the epoch"
+                );
+                // The caller withdraws what a refused grant loaded.
+                filter.withdraw().unwrap();
+            }
+            model.pf().anchors.remove(&sibling);
+            filter.grant("utun7", None).unwrap();
+            filter.verify().unwrap();
+            filter.withdraw().unwrap();
+        }
     }
 
     #[test]

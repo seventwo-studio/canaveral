@@ -14,6 +14,7 @@ export const rustRuns = [{
     'macos::native::qualification::macos_wire_fixture',
     'macos::native::qualification::macos_packet_filter_fixture',
     'macos::native::qualification::macos_production_route_fixture',
+    'macos::native::qualification::macos_foreign_anchor_fixture',
   ],
   platformJob: true,
 }];
