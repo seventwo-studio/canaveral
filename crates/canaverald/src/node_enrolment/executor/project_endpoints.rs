@@ -6,6 +6,10 @@ pub(super) const READ_PERIOD: Duration = Duration::from_millis(700);
 const READ_NS: u64 = READ_PERIOD.as_nanos() as u64;
 const WITHDRAW_NS: u64 = 3_000_000_000;
 const WINDOW_NS: u64 = 5_000_000_000;
+/// How long a read sent while the page was current holds that page for
+/// the host's own replicas before its failure is recorded: its bound, plus
+/// a read period for the worker to apply the timeout.
+const AWAIT_NS: u64 = READ_BOUND.as_nanos() as u64 + READ_NS;
 const REQUESTS: usize = 64;
 
 /// Every execution can initiate a read, but all executions share one
@@ -36,6 +40,7 @@ impl Projects {
             return false;
         }
         self.sent.push_back((now, project));
+        self.by_project.entry(project).or_default().begun(now);
         true
     }
 }
@@ -65,6 +70,10 @@ pub(super) struct Evidence {
     cut_off: bool,
     /// Why no current evidence answers, once the last page has lapsed.
     lapse: Lapse,
+    /// When each read control has not yet answered was sent. Until such a
+    /// read is answered or recorded as failed, control has not answered
+    /// since the page either.
+    pending: VecDeque<Instant>,
 }
 
 /// Why a host's own replica is not answered, as `host_executor_local_name_withdrawn`
@@ -81,9 +90,11 @@ pub(super) enum Lapse {
     ClockStalled,
     /// A read came back too slowly or older than one already seen.
     SlowRead,
-    /// The supervision loop no longer confirms the task, or the attachment
-    /// deadline passed.
+    /// The supervision loop no longer confirms the task.
     SupervisionLapsed,
+    /// The attachment's kernel deadline passed: the hold through a cut ends
+    /// here, with the host's network authority.
+    AttachmentDeadline,
 }
 
 impl Lapse {
@@ -94,6 +105,7 @@ impl Lapse {
             Self::ClockStalled => "clock_stalled",
             Self::SlowRead => "slow_read",
             Self::SupervisionLapsed => "supervision_lapsed",
+            Self::AttachmentDeadline => "attachment_deadline",
         }
     }
 }
@@ -108,7 +120,17 @@ fn in_transit(error: &Failure) -> bool {
 }
 
 impl Evidence {
+    /// A read was sent at `sent`.
+    pub(super) fn begun(&mut self, sent: Instant) {
+        self.pending
+            .retain(|pending| sent.0.saturating_sub(pending.0) < AWAIT_NS);
+        if self.pending.len() < REQUESTS {
+            self.pending.push_back(sent);
+        }
+    }
+
     pub(super) fn set(&mut self, page: ProjectEndpointSnapshot, sent: Instant, received: Instant) {
+        self.pending.retain(|pending| *pending > sent);
         if self.sent.is_some_and(|previous| sent <= previous) {
             return;
         }
@@ -165,6 +187,7 @@ impl Evidence {
     }
 
     pub(super) fn failed(&mut self, sent: Instant, error: &Failure) {
+        self.pending.retain(|pending| *pending != sent);
         if self.sent.is_some_and(|previous| sent <= previous) {
             return;
         }
@@ -209,11 +232,21 @@ impl Evidence {
         })
     }
 
-    /// The last committed page while every read since it failed in transit.
-    /// Its rows serve only the host's own replicas, bounded by their
-    /// supervision and attachment deadlines instead of their lifetimes.
-    pub(super) fn cut_off(&self) -> Option<&ProjectEndpointSnapshot> {
-        self.page.as_ref().filter(|_| self.cut_off)
+    /// The last committed page while every read since it failed in transit,
+    /// or while a read sent before it lapsed is still unanswered within its
+    /// bound: until that read's failure is recorded, control has not
+    /// answered either. Its rows serve only the host's own replicas, bounded
+    /// by their supervision and attachment deadlines instead of their
+    /// lifetimes.
+    pub(super) fn cut_off(&self, now: Instant) -> Option<&ProjectEndpointSnapshot> {
+        let awaiting = self.until.is_some_and(|until| {
+            self.pending.iter().any(|sent| {
+                *sent < until
+                    && self.sent.is_none_or(|answered| *sent > answered)
+                    && now.0 < sent.0.saturating_add(AWAIT_NS)
+            })
+        });
+        self.page.as_ref().filter(|_| self.cut_off || awaiting)
     }
 }
 
@@ -256,7 +289,7 @@ pub(super) fn resolve<H>(
     let (page, rows, current): (_, Vec<_>, _) = match evidence.snapshot(now) {
         Some(page) => (page, evidence.live(now, service, replica).collect(), true),
         None => {
-            let page = evidence.cut_off()?;
+            let page = evidence.cut_off(now)?;
             (page, rows(page, service, replica).collect(), false)
         }
     };
@@ -271,6 +304,15 @@ pub(super) fn resolve<H>(
         }
     }
     Some((local, remote))
+}
+
+/// The lapse to log once the attachment's kernel deadline has passed. The
+/// resolver already stops there, because the local bound never runs past
+/// it; this only names the end.
+pub(super) fn past_deadline(deadline: Option<Instant>, now: Instant) -> Option<Lapse> {
+    deadline
+        .is_some_and(|deadline| now >= deadline)
+        .then_some(Lapse::AttachmentDeadline)
 }
 
 /// Whether the resolver answers this host's own replica `work`, or why not.
@@ -290,7 +332,7 @@ pub(super) fn local_name(
             .live(now, work.object.id, Some(work.replica))
             .any(listed)
     } else {
-        let page = evidence.cut_off().ok_or(evidence.lapse)?;
+        let page = evidence.cut_off(now).ok_or(evidence.lapse)?;
         rows(page, work.object.id, Some(work.replica)).any(listed)
     };
     present.then_some(()).ok_or(Lapse::RowAbsent)
@@ -633,6 +675,155 @@ mod tests {
         assert_eq!(answer(&evidence, now, running), Some((vec![3], vec![])));
     }
 
+    /// A blackhole starts just after the last answer. The page's window
+    /// ends 3 s after the first sample of its version, before the read
+    /// already in flight reaches its 2 s bound. Until that read's failure is
+    /// recorded, control has not answered it either, so the own name holds
+    /// through the gap, and the recorded failure carries the hold on. A
+    /// read whose failure never arrives stops holding after its bound and
+    /// one read period.
+    #[test]
+    fn the_own_name_holds_until_the_first_read_into_a_blackhole_is_recorded() {
+        let silent = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = silent.local_addr().unwrap();
+        let scope = project(1);
+        let boot = Uuid::from_u128(9);
+        let mut projects = Projects::default();
+        for (sent, clock, revision) in [(0, 10, 1), (700, 11, 2), (1_400, 11, 2)] {
+            assert!(projects.begin(scope, boot, time(sent)));
+            projects.by_project.get_mut(&scope).unwrap().set(
+                shared(clock, revision, true),
+                time(sent),
+                time(sent + 1),
+            );
+        }
+        // The version did not change at 1.4 s, so the page lapses at 3.7 s.
+        assert!(projects.by_project[&scope].snapshot(time(3_699)).is_some());
+        assert!(projects.by_project[&scope].snapshot(time(3_700)).is_none());
+        let projects = Arc::new(std::sync::Mutex::new(projects));
+        let (reader, recorder) = (projects.clone(), projects.clone());
+        let (began, begun) = std::sync::mpsc::channel();
+        let (failures, failed) = std::sync::mpsc::channel();
+        let thread = threads::spawn_reads(
+            Arc::new(threads::io_runtime().unwrap()),
+            READ_BOUND,
+            READ_PERIOD,
+            move || {
+                // Sent at 2.1 s, while the page is still current.
+                let sent = time(2_100);
+                assert!(reader.lock().unwrap().begin(scope, boot, sent));
+                began.send(()).unwrap();
+                Ok((sent, async move {
+                    let mut stream = tokio::net::TcpStream::connect(address)
+                        .await
+                        .map_err(|_| Failure::Api(ErrorCode::NotFound))?;
+                    let mut byte = [0];
+                    tokio::io::AsyncReadExt::read(&mut stream, &mut byte)
+                        .await
+                        .map_err(|_| Failure::Api(ErrorCode::NotFound))?;
+                    Ok::<ProjectEndpointSnapshot, Failure>(shared(12, 3, false))
+                }))
+            },
+            move |result| {
+                let (sent, outcome) = result.expect("read built");
+                let error = outcome.expect_err("control never answers");
+                let mut projects = recorder.lock().unwrap();
+                projects
+                    .by_project
+                    .get_mut(&scope)
+                    .unwrap()
+                    .failed(sent, &error);
+                failures.send(error).unwrap();
+                false
+            },
+        )
+        .unwrap();
+        begun.recv_timeout(Duration::from_secs(30)).unwrap();
+        let running = |now: Instant| Some(Instant(now.0 + SUPERVISION_MS * 1_000_000));
+        {
+            // The read is in flight and its failure not yet recorded: the
+            // recorder takes this lock before it records anything.
+            let projects = projects.lock().unwrap();
+            let evidence = &projects.by_project[&scope];
+            assert!(failed.try_recv().is_err());
+            for now in [time(3_700), time(4_100), time(4_799)] {
+                assert!(evidence.snapshot(now).is_none());
+                assert_eq!(
+                    local_name(Some(evidence), now, work(), running(now)),
+                    Ok(()),
+                    "{now:?}"
+                );
+                assert_eq!(answer(evidence, now, running(now)), Some((vec![3], vec![])));
+            }
+            // A failure that never arrives stops holding the name.
+            assert_eq!(
+                local_name(Some(evidence), time(4_800), work(), running(time(4_800))),
+                Err(Lapse::ReadFailed)
+            );
+        }
+        let error = failed.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(matches!(error, Failure::Network), "{error:?}");
+        assert_eq!(thread.join().unwrap(), Some(()));
+        drop(silent);
+        // The recorded failure keeps the cut-off page for the own name.
+        let projects = projects.lock().unwrap();
+        let evidence = &projects.by_project[&scope];
+        assert!(evidence.pending.is_empty());
+        for now in [time(4_100), time(4_800), time(10_000)] {
+            assert_eq!(
+                local_name(Some(evidence), now, work(), running(now)),
+                Ok(()),
+                "{now:?}"
+            );
+        }
+    }
+
+    /// A read sent after the page lapsed holds nothing, and an answer that
+    /// keeps the version unchanged ends the hold at once: a stalled clock
+    /// still withdraws the name.
+    #[test]
+    fn only_a_read_sent_while_the_page_was_current_holds_it() {
+        let scope = project(1);
+        let boot = Uuid::from_u128(9);
+        let mut projects = Projects::default();
+        for (sent, clock, revision) in [(0, 10, 1), (700, 11, 2), (1_400, 11, 2)] {
+            assert!(projects.begin(scope, boot, time(sent)));
+            projects.by_project.get_mut(&scope).unwrap().set(
+                shared(clock, revision, true),
+                time(sent),
+                time(sent + 1),
+            );
+        }
+        let running = |now: Instant| Some(Instant(now.0 + SUPERVISION_MS * 1_000_000));
+        assert!(projects.begin(scope, boot, time(3_800)));
+        let evidence = &projects.by_project[&scope];
+        assert_eq!(
+            local_name(Some(evidence), time(3_900), work(), running(time(3_900))),
+            Err(Lapse::ReadFailed)
+        );
+        let mut projects = Projects::default();
+        for (sent, clock, revision) in [(0, 10, 1), (700, 11, 2), (1_400, 11, 2)] {
+            assert!(projects.begin(scope, boot, time(sent)));
+            projects.by_project.get_mut(&scope).unwrap().set(
+                shared(clock, revision, true),
+                time(sent),
+                time(sent + 1),
+            );
+        }
+        assert!(projects.begin(scope, boot, time(2_100)));
+        let evidence = projects.by_project.get_mut(&scope).unwrap();
+        assert_eq!(
+            local_name(Some(evidence), time(3_900), work(), running(time(3_900))),
+            Ok(())
+        );
+        // Control answers with the same version: the hold ends.
+        evidence.set(shared(11, 2, true), time(2_100), time(3_950));
+        assert_eq!(
+            local_name(Some(evidence), time(4_000), work(), running(time(4_000))),
+            Err(Lapse::ReadFailed)
+        );
+    }
+
     #[test]
     fn a_withdrawal_committed_during_the_cut_governs_on_the_first_read() {
         let mut evidence = cut_off_at_one_second();
@@ -672,14 +863,27 @@ mod tests {
                     local_name(Some(&evidence), now, work(), local_until),
                     Ok(())
                 );
+                assert_eq!(past_deadline(Some(attachment), now), None);
             } else {
                 assert!(answered.is_empty(), "{second}");
                 assert_eq!(
                     local_name(Some(&evidence), now, work(), local_until),
                     Err(Lapse::SupervisionLapsed)
                 );
+                // The end of the hold is named by its deadline cause.
+                assert_eq!(
+                    past_deadline(Some(attachment), now),
+                    Some(Lapse::AttachmentDeadline)
+                );
+                assert_eq!(Lapse::AttachmentDeadline.cause(), "attachment_deadline");
             }
         }
+        assert_eq!(past_deadline(Some(attachment), time(39_999)), None);
+        assert_eq!(
+            past_deadline(Some(attachment), attachment),
+            Some(Lapse::AttachmentDeadline)
+        );
+        assert_eq!(past_deadline(None, time(90_000)), None);
     }
 
     #[test]
@@ -692,6 +896,7 @@ mod tests {
                 Lapse::ClockStalled,
                 Lapse::SlowRead,
                 Lapse::SupervisionLapsed,
+                Lapse::AttachmentDeadline,
             ]
             .map(Lapse::cause),
             [
@@ -700,6 +905,7 @@ mod tests {
                 "clock_stalled",
                 "slow_read",
                 "supervision_lapsed",
+                "attachment_deadline",
             ]
         );
         let evidence = cut_off_at_one_second();

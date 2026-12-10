@@ -8,7 +8,7 @@ use canaveral_store::SqliteStore;
 use canaverald::ChangeSignal;
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -17,6 +17,172 @@ use std::{
 use uuid::Uuid;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(2);
+/// A replica's next execution waits out the restart back-off that control
+/// records for an exit it counts. Logged once when this controller first
+/// finds the slot held, and once with the held time when it no longer is.
+/// Containment after a host executor restart reports `absent`, not an
+/// exit, so it should never appear here.
+pub(crate) const RESTART_BACKOFF_HELD: &str = "control_restart_backoff_held";
+pub(crate) const RESTART_BACKOFF_RELEASED: &str = "control_restart_backoff_released";
+/// The replica's restart policy declined another execution at this
+/// generation (`never`, or a successful exit under `on_failure`). This is
+/// not a timed wait: only a new generation or deletion ends it. Logged once
+/// when this controller first finds the slot held, and once with the held
+/// time when a new generation ends it.
+pub(crate) const RESTART_POLICY_HELD: &str = "control_restart_policy_held";
+pub(crate) const RESTART_POLICY_RELEASED: &str = "control_restart_policy_released";
+/// Control reserved a host for a replica, then offered it a permit: the
+/// start of the replacement path the host milestones continue. An offer
+/// with `purpose=cleanup` hands the old permit back for its ordered
+/// cleanup; `purpose=start` offers the new permit. A start offer says
+/// whether this controller reserved the host for it (`reservation=new`) or
+/// the slot kept the host's existing reservation (`reservation=kept`), as
+/// after a restart back-off or a containment report.
+pub(crate) const REPLACEMENT_RESERVED: &str = "control_replacement_reserved";
+pub(crate) const REPLACEMENT_OFFERED: &str = "control_replacement_offered";
+/// Bounds the reservations remembered for the offer milestone. Forgetting
+/// one only labels a later offer `reservation=kept`.
+const RESERVED_REMEMBERED: usize = 4096;
+/// The most visits one slot gets in a pass: two cleanup offers, which a
+/// committed exit can need to retire and then release the old permit, then
+/// the start offer.
+const SLOT_VISITS: usize = 3;
+
+/// What one visit to a slot did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Visit {
+    /// Handed the old permit back for cleanup; the slot can move on now.
+    CleanedUp,
+    /// Anything else.
+    Done,
+}
+
+/// Why a slot's next execution is held.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hold {
+    /// A timed restart back-off.
+    Backoff,
+    /// The restart policy declined another execution at this generation.
+    Policy,
+}
+
+impl Hold {
+    fn of(blocked: bool, timed: bool) -> Option<Self> {
+        blocked.then_some(if timed { Self::Backoff } else { Self::Policy })
+    }
+}
+
+/// Slots this controller found held, with the kind of hold and when it
+/// first did.
+#[derive(Default)]
+struct BackoffHolds(BTreeMap<(Object, u16), (Hold, std::time::Instant)>);
+
+#[derive(Debug, PartialEq)]
+enum BackoffChange {
+    Held(Hold),
+    Released(Hold, Duration),
+}
+
+impl BackoffHolds {
+    /// The change to log for this slot, once per change. A hold of another
+    /// kind starts a new hold.
+    fn note(
+        &mut self,
+        slot: (Object, u16),
+        hold: Option<Hold>,
+        now: std::time::Instant,
+    ) -> Option<BackoffChange> {
+        let Some(hold) = hold else {
+            return self.0.remove(&slot).map(|(kind, since)| {
+                BackoffChange::Released(kind, now.saturating_duration_since(since))
+            });
+        };
+        if self.0.get(&slot).is_some_and(|(kind, _)| *kind == hold) {
+            return None;
+        }
+        self.0.insert(slot, (hold, now));
+        Some(BackoffChange::Held(hold))
+    }
+}
+
+/// The condition each hold change is logged under.
+fn hold_condition(change: &BackoffChange) -> &'static str {
+    match change {
+        BackoffChange::Held(Hold::Backoff) => RESTART_BACKOFF_HELD,
+        BackoffChange::Held(Hold::Policy) => RESTART_POLICY_HELD,
+        BackoffChange::Released(Hold::Backoff, _) => RESTART_BACKOFF_RELEASED,
+        BackoffChange::Released(Hold::Policy, _) => RESTART_POLICY_RELEASED,
+    }
+}
+
+fn log_hold(change: BackoffChange, object: Object, replica: u16, generation: Version) {
+    let condition = hold_condition(&change);
+    match change {
+        BackoffChange::Held(Hold::Backoff) => tracing::info!(
+            condition,
+            service = %object.id,
+            replica,
+            generation,
+            "replica's next execution held by the restart back-off"
+        ),
+        BackoffChange::Held(Hold::Policy) => tracing::info!(
+            condition,
+            service = %object.id,
+            replica,
+            generation,
+            "replica not restarted: its restart policy declines another execution at this generation"
+        ),
+        BackoffChange::Released(hold, held) => tracing::info!(
+            condition,
+            service = %object.id,
+            replica,
+            generation,
+            held_ms = u64::try_from(held.as_millis()).unwrap_or(u64::MAX),
+            "{}",
+            if hold == Hold::Backoff {
+                "restart back-off over; the replica may be offered again"
+            } else {
+                "restart policy hold over; the slot has a new generation"
+            }
+        ),
+    }
+}
+
+/// Why control offered a permit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Offer {
+    /// The old permit, for its ordered cleanup.
+    Cleanup,
+    /// The new permit, on a reservation this controller made (`true`) or
+    /// one the slot kept.
+    Start { reserved_here: bool },
+}
+
+impl Offer {
+    /// The `purpose` and `reservation` fields of the offer milestone.
+    fn fields(self) -> (&'static str, Option<&'static str>) {
+        match self {
+            Self::Cleanup => ("cleanup", None),
+            Self::Start { reserved_here } => {
+                ("start", Some(if reserved_here { "new" } else { "kept" }))
+            }
+        }
+    }
+}
+
+fn log_offer(object: Object, replica: u16, node: NodeActor, generation: Version, offer: Offer) {
+    let (purpose, reservation) = offer.fields();
+    tracing::info!(
+        condition = REPLACEMENT_OFFERED,
+        service = %object.id,
+        replica,
+        node = %node.node_id,
+        generation,
+        purpose,
+        reservation,
+        "offered a replica permit to its reserved host"
+    );
+}
 
 pub(crate) fn boot_time() -> Result<PlacementTime, Failure> {
     let (boot, elapsed) = canaveral_supervisor::BootClock::open()
@@ -219,6 +385,10 @@ pub(crate) struct PlacementReconciler {
     controller: NodeActor,
     after: Option<Uuid>,
     current: Option<(Object, u16, u16, Option<u16>)>,
+    backoff: BackoffHolds,
+    /// Slots and generations this controller reserved a host for and has
+    /// not yet offered a permit, for the offer milestone only.
+    reserved: BTreeSet<(Object, u16, Version)>,
 }
 
 impl PlacementReconciler {
@@ -227,6 +397,8 @@ impl PlacementReconciler {
             controller,
             after: None,
             current: None,
+            backoff: BackoffHolds::default(),
+            reserved: BTreeSet::new(),
         }
     }
 
@@ -289,6 +461,33 @@ impl PlacementReconciler {
         let Some((object, replica)) = self.next_slot() else {
             return Ok(true);
         };
+        // A cleanup offer retires the old permit, so the same slot is
+        // visited again at once: its start offer does not wait for the next
+        // scan. Each visit makes at most one offer, and a slot gets at most
+        // SLOT_VISITS visits in a pass.
+        for _ in 0..SLOT_VISITS {
+            if self
+                .visit(store, replicated, imports, signal, object, replica)
+                .await?
+                != Visit::CleanedUp
+            {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
+    /// One look at a slot: read its committed state and submit at most one
+    /// placement action.
+    async fn visit(
+        &mut self,
+        store: &SqliteStore,
+        replicated: bool,
+        imports: Option<&ImportCatalogue>,
+        signal: Option<&ChangeSignal>,
+        object: Object,
+        replica: u16,
+    ) -> Result<Visit, Failure> {
         let View::PermanentExecution(view) = self
             .read(store, QueryKind::PermanentExecution { object, replica })
             .await?
@@ -299,10 +498,10 @@ impl PlacementReconciler {
         let deleting = resource.state == PermanentState::Deleting;
         let scaling_down = view.retiring_replica == Some(replica);
         if !scaling_down && replica >= resource.spec.replica_count() {
-            return Ok(true);
+            return Ok(Visit::Done);
         }
         if resource.state != PermanentState::Desired && !deleting {
-            return Ok(true);
+            return Ok(Visit::Done);
         }
         let ready_to_clean = |permit| {
             view.runs.iter().any(|run| {
@@ -326,6 +525,20 @@ impl PlacementReconciler {
                             && run.hold.is_none()))
             })
         };
+        if !deleting && !scaling_down {
+            let change = self.backoff.note(
+                (object, replica),
+                Hold::of(view.restart_blocked, view.restart_reserved),
+                std::time::Instant::now(),
+            );
+            if let Some(change) = change {
+                log_hold(change, object, replica, resource.generation);
+            }
+        } else {
+            self.backoff.0.remove(&(object, replica));
+            self.reserved
+                .retain(|(held, slot, _)| (*held, *slot) != (object, replica));
+        }
         if deleting || scaling_down {
             // Renewal is withdrawn. A possibly running permit waits for
             // the host's ordered report before reconciliation can release it.
@@ -336,17 +549,17 @@ impl PlacementReconciler {
                     generation: permit.generation,
                     node: permit.node,
                 },
-                Some(_) => return Ok(true),
+                Some(_) => return Ok(Visit::Done),
                 None if scaling_down
                     || view.reservation.is_some()
                     || replica + 1 == resource.spec.replica_count() =>
                 {
                     RemotePlacement::Release { object, replica }
                 }
-                None => return Ok(true),
+                None => return Ok(Visit::Done),
             };
             return match submit(store, replicated, self.controller, action, signal).await {
-                Ok(_) | Err(Failure::Api(ErrorCode::PermanentBusy)) => Ok(true),
+                Ok(_) | Err(Failure::Api(ErrorCode::PermanentBusy)) => Ok(Visit::Done),
                 Err(error) => Err(error),
             };
         }
@@ -365,12 +578,25 @@ impl PlacementReconciler {
                     signal,
                 )
                 .await?;
+                log_offer(
+                    object,
+                    replica,
+                    permit.node,
+                    permit.generation,
+                    Offer::Cleanup,
+                );
+                return Ok(Visit::CleanedUp);
             }
-            return Ok(true);
+            return Ok(Visit::Done);
         }
+        // An older generation's reservation, or one the restart policy
+        // leaves unused at this generation, goes back to the host's budget
+        // once the old permit is cleaned up. A timed back-off keeps its
+        // reservation for the restart.
         if view
             .reservation
             .is_some_and(|held| held.generation < resource.generation)
+            || (view.reservation.is_some() && view.restart_blocked && !view.restart_reserved)
         {
             submit(
                 store,
@@ -380,10 +606,10 @@ impl PlacementReconciler {
                 signal,
             )
             .await?;
-            return Ok(true);
+            return Ok(Visit::Done);
         }
         if view.restart_blocked {
-            return Ok(true);
+            return Ok(Visit::Done);
         }
         let View::ServicePlacement {
             images_pinned,
@@ -407,7 +633,7 @@ impl PlacementReconciler {
             // Resolve once per service generation. Other replicas will read
             // the same committed pin on their own passes.
             if replica != 0 {
-                return Ok(true);
+                return Ok(Visit::Done);
             }
             let images = if let (true, Some(imports), PermanentConfig::Service(spec)) =
                 (registry_allowed, imports, &resource.spec.workload)
@@ -451,10 +677,42 @@ impl PlacementReconciler {
                 ledger_revision: expected_revision,
             }
         } else {
-            return Ok(true);
+            return Ok(Visit::Done);
+        };
+        let milestone = match &action {
+            RemotePlacement::Offer { node, .. } => Some((REPLACEMENT_OFFERED, *node)),
+            RemotePlacement::Reserve { node, .. } => Some((REPLACEMENT_RESERVED, *node)),
+            _ => None,
         };
         submit(store, replicated, self.controller, action, signal).await?;
-        Ok(true)
+        match milestone {
+            Some((REPLACEMENT_OFFERED, node)) => {
+                let reserved_here = self.reserved.remove(&(object, replica, generation));
+                log_offer(
+                    object,
+                    replica,
+                    node,
+                    generation,
+                    Offer::Start { reserved_here },
+                );
+            }
+            Some((_, node)) => {
+                if self.reserved.len() >= RESERVED_REMEMBERED {
+                    self.reserved.clear();
+                }
+                self.reserved.insert((object, replica, generation));
+                tracing::info!(
+                    condition = REPLACEMENT_RESERVED,
+                    service = %object.id,
+                    replica,
+                    node = %node.node_id,
+                    generation,
+                    "reserved a host for a replica"
+                );
+            }
+            None => {}
+        }
+        Ok(Visit::Done)
     }
 }
 
@@ -486,6 +744,124 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slot held by the restart back-off is logged once when the hold is
+    /// first seen and once, with the held time, when it ends; other slots
+    /// and repeated scans log nothing.
+    #[test]
+    fn a_restart_backoff_hold_is_logged_once_when_held_and_once_when_released() {
+        let object = |id| Object {
+            collection: Collection::Permanent {
+                project: ProjectScope {
+                    organisation_id: Uuid::from_u128(2),
+                    project_id: Uuid::from_u128(3),
+                },
+                resource_kind: PermanentKind::Service,
+            },
+            id: Uuid::from_u128(id),
+        };
+        let start = std::time::Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let backoff = Hold::of(true, true);
+        let mut holds = BackoffHolds::default();
+        assert_eq!(holds.note((object(4), 0), None, at(0)), None);
+        assert_eq!(
+            holds.note((object(4), 0), backoff, at(1)),
+            Some(BackoffChange::Held(Hold::Backoff))
+        );
+        assert_eq!(holds.note((object(4), 0), backoff, at(3)), None);
+        assert_eq!(
+            holds.note((object(4), 1), backoff, at(3)),
+            Some(BackoffChange::Held(Hold::Backoff))
+        );
+        assert_eq!(
+            holds.note((object(4), 0), None, at(13)),
+            Some(BackoffChange::Released(
+                Hold::Backoff,
+                Duration::from_secs(12)
+            ))
+        );
+        assert_eq!(holds.note((object(4), 0), None, at(15)), None);
+        assert_eq!(holds.note((object(5), 1), None, at(15)), None);
+        assert_eq!(
+            holds.note((object(4), 1), None, at(16)),
+            Some(BackoffChange::Released(
+                Hold::Backoff,
+                Duration::from_secs(13)
+            ))
+        );
+        assert!(holds.0.is_empty());
+    }
+
+    /// A slot whose restart policy declines another execution (blocked with
+    /// no retry time) is a policy hold, named apart from the timed back-off
+    /// so it is not read as a wait. It is logged once and ends, with its
+    /// own name, only when the slot is no longer blocked.
+    #[test]
+    fn a_policy_hold_is_named_apart_from_the_restart_backoff() {
+        assert_eq!(Hold::of(false, false), None);
+        assert_eq!(Hold::of(false, true), None);
+        assert_eq!(Hold::of(true, true), Some(Hold::Backoff));
+        assert_eq!(Hold::of(true, false), Some(Hold::Policy));
+        let object = Object {
+            collection: Collection::Permanent {
+                project: ProjectScope {
+                    organisation_id: Uuid::from_u128(2),
+                    project_id: Uuid::from_u128(3),
+                },
+                resource_kind: PermanentKind::Service,
+            },
+            id: Uuid::from_u128(4),
+        };
+        let start = std::time::Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let policy = Hold::of(true, false);
+        let mut holds = BackoffHolds::default();
+        let held = holds.note((object, 0), policy, at(0)).unwrap();
+        assert_eq!(held, BackoffChange::Held(Hold::Policy));
+        assert_eq!(hold_condition(&held), "control_restart_policy_held");
+        assert_eq!(holds.note((object, 0), policy, at(60)), None);
+        let released = holds.note((object, 0), None, at(90)).unwrap();
+        assert_eq!(
+            released,
+            BackoffChange::Released(Hold::Policy, Duration::from_secs(90))
+        );
+        assert_eq!(hold_condition(&released), "control_restart_policy_released");
+        // A hold that changes kind starts again under the new name.
+        holds.note((object, 1), Hold::of(true, true), at(0));
+        let changed = holds.note((object, 1), policy, at(5)).unwrap();
+        assert_eq!(hold_condition(&changed), "control_restart_policy_held");
+        assert_eq!(
+            hold_condition(&BackoffChange::Held(Hold::Backoff)),
+            "control_restart_backoff_held"
+        );
+        assert_eq!(
+            hold_condition(&BackoffChange::Released(Hold::Backoff, Duration::ZERO)),
+            "control_restart_backoff_released"
+        );
+    }
+
+    /// The offer milestone says whether it hands back the old permit for
+    /// cleanup or offers the new one, and for a start whether this
+    /// controller reserved the host or the slot kept its reservation.
+    #[test]
+    fn an_offer_names_its_purpose_and_reservation() {
+        assert_eq!(Offer::Cleanup.fields(), ("cleanup", None));
+        assert_eq!(
+            Offer::Start {
+                reserved_here: true
+            }
+            .fields(),
+            ("start", Some("new"))
+        );
+        assert_eq!(
+            Offer::Start {
+                reserved_here: false
+            }
+            .fields(),
+            ("start", Some("kept"))
+        );
+    }
 
     #[test]
     fn visits_highest_retiring_slot_before_desired_replicas() {

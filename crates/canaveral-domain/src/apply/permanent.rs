@@ -629,6 +629,24 @@ pub(super) fn restart_blocked(
     }
 }
 
+/// Whether the restart policy declined another execution of this slot at
+/// this generation. Unlike a timed back-off, nothing at this generation
+/// reuses the slot's reservation.
+pub(super) fn restart_suppressed(
+    reader: &impl Reader,
+    object: Object,
+    replica: u16,
+    generation: Version,
+) -> StorageResult<bool> {
+    match reader.get(&RecordKey::PermanentRestart(object, replica))? {
+        None => Ok(false),
+        Some(Record::PermanentRestart(restart)) => {
+            Ok(restart.generation == generation && restart.retry_at.is_none())
+        }
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
 fn restart_reserved(
     reader: &impl Reader,
     object: Object,

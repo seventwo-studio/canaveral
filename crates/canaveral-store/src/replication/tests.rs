@@ -4883,11 +4883,14 @@ async fn project_endpoint_read_checks_applied_single_voter_and_refuses_a_learner
         .unwrap()
         .applied
         .index;
-    assert!(matches!(
-        local.mesh_project_slices(applied + 1, node).await,
-        Err(StoreError::Unavailable)
-    ));
-    assert_eq!(local.mesh_project_slices(applied, node).await.unwrap(), []);
+    assert_eq!(
+        local.mesh_project_slices(applied + 1, node).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        local.mesh_project_slices(applied, node).await.unwrap(),
+        Some(Vec::new())
+    );
     assert_eq!(
         local
             .host_project_networks(node, Some(consumer))
