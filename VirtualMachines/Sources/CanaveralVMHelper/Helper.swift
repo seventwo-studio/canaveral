@@ -60,6 +60,12 @@ struct Rendezvous: Codable, Sendable {
 struct StopProof: Codable, Equatable {
     let generation: String
     let helper_pid: Int32
+
+    /// Each generation's proof has its own file name, so a helper of one
+    /// generation can never replace another generation's proof.
+    static func fileName(for generation: UUID) -> String {
+        "framework-stopped-\(generation.uuidString.lowercased()).json"
+    }
 }
 
 /// Compare a supervisor token with the verifier configured for the run. The
@@ -138,6 +144,8 @@ enum ControlState: Equatable {
         Task { @MainActor in await self?.tick() }
     })
     var terminal: Bool { control == .stopped }
+    /// The generation this helper was launched for. Its stop proof names it.
+    var launchGeneration: UUID { rendezvous.generation }
 
     init(rendezvous: Rendezvous,
          directory: URL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true),
@@ -311,7 +319,7 @@ enum ControlState: Equatable {
     }
 
     func writeStoppedProof() {
-        let path = directory.appendingPathComponent("framework-stopped.json")
+        let path = directory.appendingPathComponent(StopProof.fileName(for: rendezvous.generation))
         let stage = directory.appendingPathComponent(".stopped-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: stage) }
         let proof = StopProof(generation: rendezvous.generation.uuidString.lowercased(), helper_pid: getpid())
@@ -473,17 +481,29 @@ enum ControlState: Equatable {
 }
 
 @main struct Helper {
+    /// The only way `main` obtains its service. Arguments: the launching
+    /// parent's PID and the launch generation. The service is built only from
+    /// a rendezvous for that generation in the private instance directory;
+    /// anything else returns nil and the helper exits without proof.
+    @MainActor static func launch(arguments: [String], directory: URL,
+                                  exitAfterSelfStop: @escaping @MainActor () -> Void = {})
+        -> (parent: Int32, service: Service)? {
+        guard arguments.count == 3, let parent = Int32(arguments[1]), parent > 1,
+              let generation = UUID(uuidString: arguments[2]),
+              Rendezvous.privateDirectory(directory.path),
+              let rendezvous = try? Rendezvous.read(
+                  path: directory.appendingPathComponent("attach.json").path, launchedFor: generation)
+        else { return nil }
+        return (parent, Service(rendezvous: rendezvous, directory: directory, exitAfterSelfStop: exitAfterSelfStop))
+    }
+
     @MainActor static func main() async {
-        // Arguments: the launching parent's PID and the launch generation.
-        // A rendezvous for any other generation ends the helper without proof.
-        guard CommandLine.arguments.count == 3, let parent = Int32(CommandLine.arguments[1]), parent > 1,
-              let generation = UUID(uuidString: CommandLine.arguments[2]),
-              Rendezvous.privateDirectory(FileManager.default.currentDirectoryPath),
-              let rendezvous = try? Rendezvous.read(path: "attach.json", launchedFor: generation)
+        let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        guard let (parent, service) = launch(arguments: CommandLine.arguments, directory: directory,
+                                             exitAfterSelfStop: { exit(0) })
         else { exit(2) }
         umask(0o077)
         signal(SIGPIPE, SIG_IGN)
-        let service = Service(rendezvous: rendezvous, exitAfterSelfStop: { exit(0) })
         guard service.watchParent(parent), getppid() == parent else { exit(2) }
         let power = PowerObserver(service: service)
         guard power.install() else { exit(2) }

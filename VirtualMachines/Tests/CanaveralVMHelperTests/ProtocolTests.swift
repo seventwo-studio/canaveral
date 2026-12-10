@@ -340,30 +340,52 @@ final class ProtocolTests: XCTestCase {
 
     /// A helper launched for one generation that wakes after a later launch
     /// replaced `attach.json` refuses that rendezvous, so it can never publish
-    /// stop proof naming the later generation. Its own proof names its
-    /// launch generation and its own process.
+    /// stop proof naming the later generation. The check runs through
+    /// `Helper.launch`, the only way `main` obtains its service. The helper's
+    /// own proof names its launch generation and its own process, under a
+    /// file name for that generation, so it cannot replace another
+    /// generation's proof.
     @MainActor func testHelperIsBoundToItsLaunchGeneration() async throws {
         let fifos = try FIFOFixture()
         defer { fifos.remove() }
         let record = fifos.root.appendingPathComponent("attach.json")
         let (launched, later) = (UUID(), UUID())
-        for generation in [launched, later] {
-            try JSONEncoder().encode(Rendezvous(generation: generation, ticket: UUID(), boot: UUID(),
-                                                fifos: fifos.identities)).write(to: record)
-            XCTAssertEqual(chmod(record.path, 0o600), 0)
-        }
-        XCTAssertThrowsError(try Rendezvous.read(path: record.path, launchedFor: launched))
-        XCTAssertEqual(try Rendezvous.read(path: record.path, launchedFor: later).generation, later)
+        let parent = String(getpid())
+        func arguments(_ generation: UUID) -> [String] { ["helper", parent, generation.uuidString] }
+        try JSONEncoder().encode(Rendezvous(generation: launched, ticket: UUID(), boot: UUID(),
+                                            fifos: fifos.identities)).write(to: record)
+        XCTAssertEqual(chmod(record.path, 0o600), 0)
+        let started = try XCTUnwrap(Helper.launch(arguments: arguments(launched), directory: fifos.root))
+        XCTAssertEqual(started.parent, getpid())
+        XCTAssertEqual(started.service.launchGeneration, launched)
 
-        let service = Service(rendezvous: Rendezvous(generation: launched, ticket: UUID(), boot: UUID(),
-                                                     fifos: []), directory: fifos.root)
+        try JSONEncoder().encode(Rendezvous(generation: later, ticket: UUID(), boot: UUID(),
+                                            fifos: fifos.identities)).write(to: record)
+        XCTAssertEqual(chmod(record.path, 0o600), 0)
+        XCTAssertNil(Helper.launch(arguments: arguments(launched), directory: fifos.root))
+        XCTAssertNotNil(Helper.launch(arguments: arguments(later), directory: fifos.root))
+        XCTAssertNil(Helper.launch(arguments: ["helper", parent], directory: fifos.root))
+        XCTAssertNil(Helper.launch(arguments: ["helper", "1", later.uuidString], directory: fifos.root))
+        XCTAssertNil(Helper.launch(arguments: ["helper", parent, "not-a-generation"], directory: fifos.root))
+        XCTAssertEqual(chmod(fifos.root.path, 0o750), 0)
+        XCTAssertNil(Helper.launch(arguments: arguments(later), directory: fifos.root))
+        XCTAssertEqual(chmod(fifos.root.path, 0o700), 0)
+
+        // A later generation's proof is already published.
+        let laterProof = fifos.root.appendingPathComponent(StopProof.fileName(for: later))
+        let published = try JSONEncoder().encode(StopProof(generation: later.uuidString.lowercased(), helper_pid: 7))
+        try published.write(to: laterProof)
+        let service = started.service
         service.fence = FenceWatch(notice: {}, hardExit: {}, automatic: false)
         // Input ends before configuration: the helper holds no guest and exits with proof.
         await service.stdioEnded()
         XCTAssertTrue(service.terminal)
         let proof = try JSONDecoder().decode(StopProof.self, from: Data(contentsOf:
-            fifos.root.appendingPathComponent("framework-stopped.json")))
+            fifos.root.appendingPathComponent("framework-stopped-\(launched.uuidString.lowercased()).json")))
         XCTAssertEqual(proof, StopProof(generation: launched.uuidString.lowercased(), helper_pid: getpid()))
+        XCTAssertEqual(try Data(contentsOf: laterProof), published)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fifos.root.appendingPathComponent(
+            "framework-stopped.json").path))
     }
 
     /// Drives the helper's FIFO request loop: every accepted attach issues a
@@ -740,7 +762,7 @@ final class ProtocolTests: XCTestCase {
                 XCTAssertEqual(ticket != previousTicket, step.rotated ?? false, context)
                 previousTicket = ticket
                 XCTAssertEqual(counters.count("hardExit"), step.hardExits ?? 0, context)
-                let proof = fixture.root.appendingPathComponent("framework-stopped.json")
+                let proof = fixture.root.appendingPathComponent(StopProof.fileName(for: generation))
                 XCTAssertEqual(FileManager.default.fileExists(atPath: proof.path), step.phase == "stopped", context)
             }
         }

@@ -80,6 +80,30 @@ pub trait Backend: Send + Sync + 'static {
     fn stopped_proof(&self, _run: &RunRef, _directory: &Path) -> Result<bool> {
         Ok(false)
     }
+    /// True when stop evidence in a format this build no longer accepts
+    /// names the run. It is never stop proof; `upgrade_preflight` reports it.
+    fn legacy_stop_proof(&self, _run: &RunRef, _directory: &Path) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+/// A run the upgrade preflight reports, with the reason.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeFinding {
+    pub run: RunRef,
+    pub state: UpgradeState,
+}
+
+/// Why the upgrade preflight reports a run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UpgradeState {
+    /// The run's only stop evidence is a proof written by an earlier helper
+    /// build, which this build does not accept because a stale helper could
+    /// have written it. On the same host boot the run stays uncertain, and
+    /// stop, exit acknowledgement and destroy cannot settle it. After a host
+    /// reboot the earlier-boot rule establishes the stop. See the Apple
+    /// helper README section on upgrading.
+    LegacyStopProofOnly,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -680,6 +704,31 @@ impl<B: Backend> AppleDriver<B> {
         save(&directory.join("run.json"), &run)?;
         Ok(result)
     }
+    /// Run once after upgrading the driver, and again after any helper
+    /// launched by an earlier build exits. Reports every owned instance whose
+    /// current run has no stop evidence this build accepts and whose only
+    /// stop evidence is an earlier helper build's proof. A stop already
+    /// confirmed in the run record, a never-launched record and an earlier
+    /// boot each still count, so such runs are not reported. Changes nothing.
+    pub fn upgrade_preflight(&self) -> Result<Vec<UpgradeFinding>> {
+        let mut findings = Vec::new();
+        for prepared in self.list()? {
+            let (_lock, directory, _owner) = self.lock_owned(&prepared.instance)?;
+            let Some(run) = load::<Run>(&directory.join("run.json"))? else {
+                continue;
+            };
+            if !self.has_stop_proof(&directory, &run)?
+                && self.backend.legacy_stop_proof(&run.reference, &directory)?
+            {
+                findings.push(UpgradeFinding {
+                    run: run.reference,
+                    state: UpgradeState::LegacyStopProofOnly,
+                });
+            }
+        }
+        Ok(findings)
+    }
+
     fn mutate(&self, reference: &RunRef, command: Request) -> Result<()> {
         let (_lock, directory, run) = self.lock_matching(reference)?;
         let cache = self.instance_sessions(reference.instance.id)?;

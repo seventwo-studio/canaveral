@@ -227,8 +227,13 @@ that also guards reaping it, so it cannot reach a reused PID.
 A child that is still running after that, and a child whose channel is
 dropped before it exits, passes to one background reaper shared by the
 process. Its single thread registers each child once, keeps the child's
-handle until it is reaped and ends when no children remain. A helper that
-refuses to die stays registered, and its instance cannot launch again.
+handle until it is reaped and ends when no children remain. Both cleanup
+paths hand over the same owned child handle, and the reaper identifies a
+child by that handle, never by PID: a child reaped by a relaunch check can
+leave its entry behind until the next poll while its PID already names a
+new child. A helper that refuses to die, or whose exit cannot be confirmed
+because waiting for it fails, stays registered, and its instance cannot
+launch again.
 
 Configuration is the only request that creates a guest, and a refused or
 failed configuration creates none. Every exit after the launch intent is
@@ -245,21 +250,37 @@ Each helper is bound to the generation it was launched for. The generation
 comes from the helper's own arguments, which no later launch can change. The
 helper accepts only a rendezvous for that generation and otherwise exits
 without proof, so a helper that wakes after a later launch replaced
-`attach.json` cannot adopt it. Stop proof in `framework-stopped.json` names
-the helper's launch generation and its PID. The driver accepts it only for
-that generation and only when the PID is the helper recorded for it in
-`helper-process.json`. Proof from an older helper build, a bare generation,
-is not accepted.
+`attach.json` cannot adopt it. Stop proof names the helper's launch
+generation and its PID, in a file named for that generation,
+`framework-stopped-<generation>.json`. A helper of one generation therefore
+never replaces another generation's proof, whatever admission allowed. The
+driver reads only the current generation's file and accepts it only when
+the PID is the helper recorded for that generation in
+`helper-process.json`. A launch removes proof files for other generations.
 
 Every launch rewrites the instance's shared names: `attach.json`, both
 FIFOs and `helper-process.json`. A new generation therefore launches only
 once the instance's previous helper is gone. The earlier run's stop proof
 stands, but `start` waits up to a second and then refuses with
 `InstanceStillHasALiveProcess` while this process holds an unreaped helper
-for the instance or the recorded helper identity is still live. A recorded
-helper from an earlier host boot, or whose PID now names another user's
-process, is gone. An unreadable identity record refuses with
-`CannotVerifyProcessIdentity`.
+for the instance or the recorded helper identity is still live.
+
+Another daemon process holds no child handle for that helper, so the
+decision rests on the kernel's process information, and it fails closed.
+The recorded helper is gone only when its rendezvous is from an earlier
+host boot, or the kernel reports no process at its PID (`ESRCH`, which
+Darwin also returns for a zombie), or a zombie, or a different process at
+the PID. A different process is identified by its kernel unique ID
+(`p_uniqueid` from `PROC_PIDUNIQIDENTIFIERINFO`), which is never reused
+within a boot and which the kernel reports for any user's process. An
+identity record from an earlier driver build has only the start time,
+which `PROC_PIDTBSDINFO` reports only for this user's processes. `EPERM`
+proves nothing about whether the helper still runs: it only says the
+kernel would not describe the process. Any failed query, including
+`EPERM`, and an unreadable identity record refuse with
+`CannotVerifyProcessIdentity`. Attaching to a recorded helper and checking
+whether an attached helper exited follow the same rule and report
+uncertainty instead of exit.
 
 Helper exit alone cannot
 establish stopped vCPUs or a released disk writer because the framework's
@@ -292,6 +313,42 @@ and base digest. Guest writes change the overlay contents. The same UID
 or root could swap a pathname to a different file for the framework's URL
 open and swap it back before the next check. That race is inside the
 trusted UID boundary.
+
+### Upgrading from an earlier helper build
+
+Earlier helper builds wrote stop proof as a bare generation to the shared
+name `framework-stopped.json`. A helper of another generation could have
+written that file, so this build never accepts it as stop proof. A run can
+be stranded by it on the boot of the upgrade: the earlier helper stopped
+on its own, for example at lease expiry, wrote only that proof and exited
+before `run.json` recorded a confirmed stop. On that boot observation
+reports uncertainty, and `force_stop`, `acknowledge_exit` and `destroy`
+cannot settle the run, because helper exit is not containment.
+
+`AppleDriver::upgrade_preflight` finds these runs. Call it after upgrading
+and again after any helper launched by an earlier build has exited. It
+changes nothing and returns an `UpgradeFinding` with the state
+`UpgradeState::LegacyStopProofOnly` for every owned instance whose current
+run has no stop evidence this build accepts and whose generation the
+legacy proof names. A stop already confirmed in `run.json`, a never-launched
+record and an earlier-boot rendezvous still count, so those runs are not
+reported.
+
+To recover a reported run, reboot the host. After the reboot the
+earlier-boot rule applies: observation reports the run stopped, and stop,
+exit acknowledgement, a new launch and `destroy` proceed. Until then keep
+these readable and unchanged in the instance directory:
+
+- `owner.json`, the owner record for the instance handle;
+- `run.json`, naming the run's generation;
+- `attach.json`, a regular file owned by the service user with no group or
+  other permissions, in the owner-only instance directory, holding that
+  generation and the boot session it was launched in.
+
+The driver must also be able to read the current boot session
+(`kern.bootsessionuuid`). Without a readable matching `attach.json` the run
+stays uncertain after the reboot too. `helper-process.json` and the legacy
+proof are not needed for recovery; a later launch removes the legacy proof.
 
 ## Supervised instance ownership
 

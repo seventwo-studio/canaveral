@@ -3474,7 +3474,29 @@ coverage:
       - feature:vm-apple-shared-helper-reaper
     checks:
       - job: core/apple-helper
-        tests: [apple_native::native_failed_cleanups_share_one_reaper]
+        tests:
+          - apple_native::native_failed_cleanups_share_one_reaper
+          - canaveral_vm::apple::native::tests::reaper_keeps_a_child_that_reuses_a_registered_pid
+  - capabilities:
+      - feature:vm-apple-helper-liveness-fails-closed
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_unverifiable_previous_helper_refuses_relaunch
+          - canaveral_vm::apple::native::tests::unique_process_id_is_readable_for_another_users_process
+          - canaveral_vm::apple::native::tests::exited_helpers_are_gone
+  - capabilities:
+      - feature:vm-apple-per-generation-stop-proof
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_stale_helper_cannot_replace_a_later_generations_proof
+          - CanaveralVMHelperTests::ProtocolTests.testHelperIsBoundToItsLaunchGeneration
+  - capabilities:
+      - feature:vm-apple-legacy-stop-proof-upgrade-preflight
+    checks:
+      - job: core/apple-helper
+        tests: [apple_native::native_legacy_stop_proof_is_reported_until_a_reboot]
 
 unhosted:
   - capability: vm-native-kvm-boot
