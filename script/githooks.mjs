@@ -18,6 +18,7 @@ export const MAX_STAGED_BYTES = 5 * 1024 * 1024;
 
 /** Why a commit message would fail the PR message policy, or undefined when it passes. */
 export function commitMessageProblem(message) {
+  if (!message.isWellFormed() || Buffer.byteLength(message, 'utf8') > 65536) return 'the message must be well-formed text within 64 KiB.';
   if (RULES.every(rule => rule.test(message))) return undefined;
   const [subject = '', second] = message.split(/\r?\n/u);
   if (/^Merge /u.test(subject)) return 'merge commits need a conventional message too: git merge -m "chore: merge main into <branch>" (or edit the message when you conclude the merge).';
@@ -63,10 +64,15 @@ function merging(root) {
 /** Returns the problems with the staged change; an empty list means the commit may proceed. */
 export async function preCommitProblems(root, { warn = console.error } = {}) {
   const problems = [];
-  const whitespace = spawnSync('git', ['diff', '--cached', '--check'], { cwd: root, encoding: 'utf8' });
-  if (whitespace.status !== 0) problems.push(`whitespace errors or conflict markers:\n${whitespace.stdout.trim()}`);
-  // A merge stages everything the other side changed, which was checked where it was written.
-  if (merging(root)) return problems;
+  const check = spawnSync('git', ['diff', '--cached', '--check'], { cwd: root, encoding: 'utf8' });
+  // A merge stages everything the other side changed, which was checked where it was
+  // written, so a merge is checked only for conflict markers left by its resolution.
+  const merge = merging(root);
+  if (check.status !== 0) {
+    const entries = check.stdout.split(/\n(?=\S[^\n]*:\d+: )/u).filter(entry => !merge || entry.includes('conflict marker'));
+    if (entries.length) problems.push(`${merge ? 'conflict markers' : 'whitespace errors or conflict markers'}:\n${entries.join('\n').trim()}`);
+  }
+  if (merge) return problems;
 
   const files = stagedFiles(root);
   if (!files.length) return problems;

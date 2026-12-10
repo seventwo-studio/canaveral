@@ -77,6 +77,28 @@ test('the installed hooks reject what the PR checks would reject', t => {
   assert.match(result.stderr, /merge commits need a conventional message/);
   git('merge', '--abort');
   assert.equal(git('merge', '--no-ff', '-m', 'chore: merge main into feat/x', 'main').status, 0);
+
+  // A conflicted merge is checked for leftover markers only, not for the other side's whitespace.
+  writeFileSync(join(dir, 'shared.md'), 'base\n');
+  git('add', 'shared.md');
+  assert.equal(git('commit', '-q', '-m', 'docs: add shared').status, 0);
+  git('switch', '-q', 'main');
+  writeFileSync(join(dir, 'shared.md'), 'from main \n');
+  git('add', 'shared.md');
+  assert.equal(git('commit', '-q', '--no-verify', '-m', 'docs: change shared on main').status, 0);
+  git('switch', '-q', 'feat/x');
+  writeFileSync(join(dir, 'shared.md'), 'from branch\n');
+  git('add', 'shared.md');
+  assert.equal(git('commit', '-q', '-m', 'docs: change shared on the branch').status, 0);
+  assert.notEqual(git('merge', '-m', 'chore: merge main into feat/x', 'main').status, 0);
+  git('add', 'shared.md');
+  result = git('commit', '-q', '--no-edit');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /pre-commit: conflict markers/);
+  writeFileSync(join(dir, 'shared.md'), 'from main \nfrom branch\n');
+  git('add', 'shared.md');
+  result = git('commit', '-q', '--no-edit');
+  assert.equal(result.status, 0, result.stderr);
 });
 
 test('unformatted Rust is rejected when rustfmt is installed', { skip: spawnSync('rustfmt', ['--version']).status !== 0 && 'rustfmt is not installed' }, t => {
