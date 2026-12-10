@@ -147,6 +147,9 @@ commands. The job inventories its own tests on each runner in its matrix.
 Register a command's checkout-relative `cwd` if it runs below the root.
 Custom Rust harnesses list their executed cases with `--list --format terse`
 and a `: test` suffix on each name.
+On macOS, the Apple helper job inventories the built XCTest package with
+`swift test list --skip-build` and uses the same filter as its test step.
+Swift coverage IDs use `Target::Suite.testMethod`.
 For a privileged libtest harness, gate its entry points behind a dedicated
 Cargo feature and explicitly launch them in the hosted script. Register the
 script as the job command, the feature build as `inventoryCommand`, and the
