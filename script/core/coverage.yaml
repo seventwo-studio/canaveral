@@ -668,6 +668,7 @@ coverage:
           - coverage-checker::lease inventory rejects a configuration that drops a pinned property
           - coverage-checker::removing a mapped lease mutation fails coverage
           - coverage-checker::a hosted lease check without a capability mapping fails coverage
+          - coverage-checker::a selected lease job checks only its own suite mappings
           - coverage-checker::an uncovered capability requires a reason and cannot also be covered
           - coverage-checker::undeclared skipped test fails
           - coverage-checker::expired quarantine fails

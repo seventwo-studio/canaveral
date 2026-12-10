@@ -209,7 +209,9 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
   for (const capability of known) {
     if (!seen.has(capability) && !uncovered.has(capability)) issues.push(`Missing capability ${capability}`);
   }
-  for (const test of leaseJobs.flatMap(job => [...(inventories[job]?.tests ?? [])])) {
+  // A selected job checks only its own suite; sibling suites are checked in their own runs.
+  const leaseScope = selectedJob ? leaseJobs.filter(job => job === selectedJob) : leaseJobs;
+  for (const test of leaseScope.flatMap(job => [...(inventories[job]?.tests ?? [])])) {
     if (!mappedLeaseTests.has(test)) issues.push(`Missing coverage mapping for ${test}`);
   }
   if (issues.length) throw new Error([...new Set(issues)].join('\n'));

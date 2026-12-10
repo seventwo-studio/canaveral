@@ -182,6 +182,21 @@ test('a hosted lease check without a capability mapping fails coverage', () => {
   assert.throws(() => checkRegistry(data), /Missing coverage mapping .*NoUnrelatedCarry/);
 });
 
+test('a selected lease job checks only its own suite mappings', () => {
+  const data = leaseFixture();
+  const selectedJob = 'core/lease-proofs';
+  // The --job run keeps only the selected job's checks, as main() does.
+  data.sources = {};
+  data.map.coverage = data.map.coverage.flatMap(group => {
+    const checks = group.checks.filter(check => check.job === selectedJob);
+    return checks.length ? [{ ...group, checks }] : [];
+  });
+  assert.doesNotThrow(() => checkRegistry({ ...data, selectedJob }));
+  data.map.coverage.at(-1).checks[0].tests = [];
+  assert.throws(() => checkRegistry({ ...data, selectedJob }), /Missing coverage mapping .*proofs\/PinInduction/);
+  assert.doesNotThrow(() => checkRegistry({ ...data, selectedJob: 'core/foundation', map: fixture().map }));
+});
+
 test('an uncovered capability requires a reason and cannot also be covered', () => {
   const data = fixture();
   data.map.uncovered = [{ capability: 'feature:hardware-trial', reason: 'Requires a native host' }];
