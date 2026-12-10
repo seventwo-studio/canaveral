@@ -177,8 +177,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
         self.session.can_reserve_stream()
     }
 
+    /// Includes a closed stream whose unread bytes this end still holds.
     pub fn has_stream(&self, id: u64) -> bool {
         self.session.has_stream(id)
+    }
+
+    /// Whether `id` is admitted on the wire and may still be aborted.
+    pub fn stream_admitted(&self, id: u64) -> bool {
+        self.session.stream_admitted(id)
     }
 
     pub fn pending_capacity(&self) -> usize {

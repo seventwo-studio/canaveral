@@ -1,6 +1,7 @@
 use canaveral_agent_protocol::*;
 use canaveral_capability::{
-    Advertisement, Bytes, Error, Limits, Manifest, Operation, Reply, Request, TransferId,
+    Advertisement, Bytes, ContractVersion, Error, Limits, Manifest, Operation, Reply, Request,
+    TransferId,
 };
 use serde_json::json;
 use std::time::Duration;
@@ -361,47 +362,105 @@ async fn network_has_independent_directions_and_half_closes() {
     assert!(!driver.has_stream(1));
 }
 
+/// A network stream closed in both directions on the wire while the node
+/// still holds unread bytes is kept only for that accounting. It is no
+/// longer admitted, so it cannot be aborted; consuming the bytes retires it.
+#[tokio::test]
+async fn closed_stream_with_unread_bytes_is_not_admitted() {
+    let (mut driver, mut peer) = connect(Deadlines::default()).await;
+    open_tunnel(&mut driver, &mut peer, 1).await;
+    send(&mut peer, &Message::StreamReady { id: 1 }, IO_TIMEOUT)
+        .await
+        .unwrap();
+    driver.next().await.unwrap();
+    driver
+        .send(Message::StreamCredit { id: 1, bytes: 4 })
+        .await
+        .unwrap();
+    assert!(driver.stream_admitted(1));
+    let data = Message::StreamData {
+        id: 1,
+        offset: 0,
+        data: Bytes::new(b"abcd".to_vec()).unwrap(),
+    };
+    send(&mut peer, &data, IO_TIMEOUT).await.unwrap();
+    assert_eq!(driver.next().await.unwrap(), data);
+    let end = Message::StreamEnd { id: 1 };
+    send(&mut peer, &end, IO_TIMEOUT).await.unwrap();
+    assert_eq!(driver.next().await.unwrap(), end);
+    driver.send(Message::StreamEnd { id: 1 }).await.unwrap();
+    let drained = Message::StreamWriteDrained { id: 1 };
+    send(&mut peer, &drained, IO_TIMEOUT).await.unwrap();
+    assert_eq!(driver.next().await.unwrap(), drained);
+
+    assert!(driver.has_stream(1));
+    assert!(!driver.stream_admitted(1));
+    // The session refuses the abort locally, before any byte is written.
+    assert_eq!(
+        driver
+            .send(Message::StreamAbort {
+                id: 1,
+                error: Error::Cancelled,
+            })
+            .await,
+        Err(Fault::Unexpected)
+    );
+    driver.consumed(1, Side::Agent, 4).unwrap();
+    assert!(!driver.has_stream(1));
+}
+
 #[test]
-fn handshake_negotiates_contract_separately_and_preserves_strict_v1() {
-    let mut node = Session::new(Side::Node, binding()).unwrap();
-    let hello = Message::Hello {
+fn handshake_offers_and_accepts_only_implemented_contract_versions() {
+    let newer = Message::Hello {
         versions: vec![VERSION],
         contract_versions: vec![2, 1],
         binding: binding(),
     };
-    node.outgoing(&hello).unwrap();
-    node.incoming(&Message::Ready {
+    // A node cannot offer a contract version it does not implement.
+    let mut node = Session::new(Side::Node, binding()).unwrap();
+    assert_eq!(node.outgoing(&newer), Err(Fault::Version));
+    assert!(!node.active());
+
+    // An agent may hear a newer node's offer, but selects only a version it
+    // implements, and the selected version decides validation.
+    let mut agent = Session::new(Side::Agent, binding()).unwrap();
+    agent.incoming(&newer).unwrap();
+    let ready = |version| Message::Ready {
         version: VERSION,
         binding: binding(),
-        advertisement: offer(2),
-    })
-    .unwrap();
-    assert_eq!(node.contract_version(), Some(2));
-    assert_eq!(node.outgoing(&request(1)), Err(Fault::Version));
+        advertisement: offer(version),
+    };
+    assert_eq!(agent.outgoing(&ready(2)), Err(Fault::Version));
+    agent.outgoing(&ready(1)).unwrap();
+    assert_eq!(agent.contract_version(), Some(ContractVersion::V1));
 
-    let mut node = Session::new(Side::Node, binding()).unwrap();
-    node.outgoing(&hello).unwrap();
-    assert_eq!(
-        node.incoming(&Message::Ready {
-            version: VERSION,
-            binding: binding(),
-            advertisement: offer(3)
-        }),
-        Err(Fault::Version)
-    );
+    let current = Message::Hello {
+        versions: vec![VERSION],
+        contract_versions: vec![1],
+        binding: binding(),
+    };
+    for unoffered in [2, 3, 0] {
+        let mut node = Session::new(Side::Node, binding()).unwrap();
+        node.outgoing(&current).unwrap();
+        assert_eq!(node.incoming(&ready(unoffered)), Err(Fault::Version));
+    }
     assert!(serde_json::from_value::<Message>(
         json!({"type":"ping","nonce":1,"v2_only_field":true})
     )
     .is_err());
 
     let mut node = Session::new(Side::Node, binding()).unwrap();
-    node.outgoing(&hello).unwrap();
-    node.incoming(&Message::Ready {
-        version: VERSION,
-        binding: binding(),
-        advertisement: offer(1),
-    })
-    .unwrap();
+    node.outgoing(&current).unwrap();
+    node.incoming(&ready(1)).unwrap();
+    assert_eq!(node.contract_version(), Some(ContractVersion::V1));
+    let Message::Request { mut request, .. } = request(1) else {
+        unreachable!()
+    };
+    request.version = 2;
+    assert_eq!(
+        node.outgoing(&Message::Request { id: 1, request }),
+        Err(Fault::Version)
+    );
     node.outgoing(&transfer(1, Side::Agent, None)).unwrap();
     assert_eq!(
         node.incoming(&Message::StreamAbort {
@@ -436,6 +495,16 @@ async fn driver_refuses_an_agent_selecting_frame_v1() {
         predecessor,
     );
     assert!(matches!(driver, Err(Fault::Version)));
+}
+
+#[tokio::test]
+async fn driver_refuses_to_offer_unimplemented_contract_versions() {
+    let (node, _agent) = tokio::io::duplex(1024);
+    let (read, write) = tokio::io::split(node);
+    assert!(matches!(
+        NodeDriver::connect(read, write, binding(), vec![2, 1], Deadlines::default()).await,
+        Err(Fault::Version)
+    ));
 }
 
 #[tokio::test(start_paused = true)]

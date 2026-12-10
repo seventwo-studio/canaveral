@@ -1,9 +1,11 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { run } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
+import { proofJobs, stepConditions, failureUpload } from './ci-gate.mjs';
+import { activeEvent, commandScopeIssues, concurrencyGroup, condition, config, coreJobsInput, coreResultsOutput, draftFeedback, gateEnv, gateName, planEvent } from './ci-plan.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const read = path => readFileSync(resolve(root, path), 'utf8');
@@ -11,16 +13,16 @@ const readYaml = path => parse(read(path));
 
 const caller = 'core';
 const foundation = 'core/foundation';
+const leaseModes = ['proofs', 'projection', 'mutations', 'witnesses'];
+const leaseJobs = leaseModes.map(mode => `core/lease-${mode}`);
 const domain = 'crates/canaveral-domain/src';
 const daemon = 'crates/canaverald/src';
-const store = 'crates/canaveral-store/src';
-const replication = `${store}/replication`;
 const packages = await Promise.all(readdirSync(new URL('.', import.meta.url))
   .filter(name => name.endsWith('.coverage.mjs'))
   .sort()
   .map(name => import(new URL(name, import.meta.url))));
-const capability = 'crates/canaveral-capability';
-const protocol = 'crates/canaveral-agent-protocol';
+const store = 'crates/canaveral-store/src';
+const replication = `${store}/replication`;
 const rustRuns = [
   {
     job: foundation,
@@ -40,29 +42,25 @@ const rustRuns = [
     env: { CANAVERAL_DASHBOARD_DIST: resolve(root, 'crates/canaverald/tests/fixtures/dashboard') },
   },
   ...packages.flatMap(pkg => pkg.rustRuns ?? []),
-  {
-    job: 'core/capability-agent',
-    command: 'cargo test -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --locked',
-    targets: ['contracts', 'protocol', 'node_driver', 'agent_conformance', 'canaveral_agent'],
-  },
-  {
-    job: 'core/capability-windows',
-    command: 'cargo test -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --locked',
-    targets: ['contracts', 'protocol', 'node_driver', 'canaveral_agent'],
-  },
 ];
 const nodeRuns = [
   {
     job: 'validate',
-    command: 'node --test script/core/check-coverage.test.mjs',
-    files: ['script/core/check-coverage.test.mjs'],
+    command: 'node --test script/core/check-coverage.test.mjs script/core/workflow-startup.test.mjs',
+    files: ['script/core/check-coverage.test.mjs', 'script/core/workflow-startup.test.mjs'],
     target: 'coverage-checker',
+  },
+  {
+    job: 'validate',
+    command: 'node --test script/core/ci-plan.test.mjs script/core/ci-gate.test.mjs script/core/ci-history.test.mjs script/core/ci-integration.test.mjs',
+    files: ['script/core/ci-plan.test.mjs', 'script/core/ci-gate.test.mjs', 'script/core/ci-history.test.mjs', 'script/core/ci-integration.test.mjs'],
+    target: 'ci-scoping',
   },
   ...packages.flatMap(pkg => pkg.nodeRuns ?? []),
 ];
 const swiftRuns = packages.flatMap(pkg => pkg.swiftRuns ?? []);
 
-function rustMembers(path, declaration, memberPattern) {
+export function rustMembers(path, declaration, memberPattern) {
   // These declarations use rustfmt's top-level layout. Match only member
   // lines, leaving multiline fields, attributes and method bodies alone.
   const source = read(path);
@@ -127,45 +125,11 @@ function deriveCapabilities(contract, cli) {
   add('watch-refusal', rustMembers(`${domain}/wire.rs`, 'pub enum WatchRefusal', variant));
   add('cli', cli);
   add('limit', rustMembers(`${daemon}/limits.rs`, 'pub struct Limits', /^    pub (\w+):/gm));
-  add('limit', ['api/capabilities.rs', 'capability_host.rs'].flatMap(file =>
-    [...read(`${daemon}/${file}`).matchAll(/^const (MAX_LEASE_CLAIM_ATTEMPTS|MAX_CAPABILITY_\w+_PER_\w+):/gm)]
-      .map(match => match[1]),
-  ));
-  add('limit',
-    [...read(`${daemon}/capability_host/lifecycle.rs`).matchAll(/^const (MAX_LIFECYCLE_\w+|LIFECYCLE_EFFECT_TIMEOUT):/gm)]
-      .map(match => match[1]),
-  );
   add('config-limit', configLimits());
-  const snakeCase = name => name.replace(/([a-z])([A-Z])/g, '$1_$2').toLowerCase();
-  add('capability-operation',
-    [...read(`${capability}/src/lib.rs`).matchAll(/=> "([a-z]+\.[a-z_]+)":/g)].map(match => match[1]),
-  );
-  add('capability-error', rustMembers(`${capability}/src/lib.rs`, 'pub enum Error', variant).map(snakeCase));
-  add('agent-message', rustMembers(`${protocol}/src/lib.rs`, 'pub enum Message', variant).map(snakeCase));
-  add('capability-limit', rustMembers(`${capability}/src/bounds.rs`, 'pub struct Limits', /^    pub (\w+):/gm));
-  add('capability-limit', rustMembers(`${capability}/src/bounds.rs`, 'pub struct NetworkLimits', /^    pub (\w+):/gm)
-    .map(limit => `network.${limit}`));
-  add('node-deadline', rustMembers(`${protocol}/src/driver.rs`, 'pub struct Deadlines', /^    pub (\w+):/gm));
-  add('stream-conformance', rustMembers(`${capability}/src/conformance/streams.rs`, 'pub enum Case', variant).map(snakeCase));
-  add('agent-protocol-limit', ['codec.rs', 'session.rs'].flatMap(file =>
-    [...read(`${protocol}/src/${file}`).matchAll(/^pub const ([A-Z_]+):/gm)].map(match => match[1]),
-  ));
-  add('agent-protocol-limit',
-    [...read('crates/canaveral-agent/src/server.rs').matchAll(/^const (FRAME_QUEUE_\w+|MAX_INPUT_BEFORE_DISPATCH):/gm)]
-      .map(match => match[1]),
-  );
   const traits = [
     [`${domain}/store.rs`, 'Store'],
     [`${domain}/apply.rs`, 'Reader'],
     [`${domain}/apply.rs`, 'Transaction'],
-    [`${daemon}/capability_host.rs`, 'TargetConnector'],
-    [`${daemon}/capability_host.rs`, 'CapabilityHop'],
-    [`${daemon}/capability_host/providers.rs`, 'HostCapabilityProvider'],
-    [`${daemon}/capability_host/lifecycle.rs`, 'LifecycleDriver'],
-    [`${daemon}/capability_host/lifecycle.rs`, 'LifecycleAuthority'],
-    [`${daemon}/capability_host/rfb.rs`, 'RfbEndpoint'],
-    [`${daemon}/capability_host/ssh/transport.rs`, 'SshEndpoint'],
-    [`${daemon}/capability_host/ssh/transport.rs`, 'SshSecretResolver'],
     // Register the public driver and adapter traits as their packages land.
   ];
   const replicationSurface = replicationCapabilities();
@@ -191,14 +155,189 @@ function workflowCommands(job) {
     })));
 }
 
-export function checkRegistry({ map, sources, inventories, validate, core, selectedJob }) {
+const workflowFile = uses => /^\.\/\.github\/workflows\/([\w.-]+\.ya?ml)$/.exec(uses ?? '')?.[1];
+const expression = value => typeof value === 'string' ? value.trim().replace(/^\$\{\{\s*([\s\S]*?)\s*\}\}$/, '$1') : String(value);
+// Change detection checks out and plans every active pull request event, keeps
+// draft checkpoints, and only reports on other events.
+const detectStepConditions = [planEvent, draftFeedback + " && github.event.action != 'ready_for_review'", "github.event_name != 'pull_request'"];
+const gateStepConditions = ['always() && !cancelled() && ' + draftFeedback, 'cancelled()'];
+const proofStep = 'echo \'completed=true\' >> "$GITHUB_OUTPUT"';
+
+// Every step of a required job either runs or carries a sanctioned condition,
+// and none may fail without failing its job.
+function stepIssues(label, job, allowed = stepConditions) {
   const issues = [];
+  for (const [index, step] of (job?.steps ?? []).entries()) {
+    const name = `${label} step ${step.id ?? step.name ?? index + 1}`;
+    if (Object.hasOwn(step, 'continue-on-error')) issues.push(`${name} is allowed to fail`);
+    if (step.if === undefined) continue;
+    const test = expression(step.if);
+    if (test === failureUpload && /^actions\/upload-artifact@/.test(step.uses ?? '')) continue;
+    if (!allowed.includes(test)) issues.push(`Unsanctioned step condition in ${name}`);
+  }
+  return issues;
+}
+
+// Events that run a base-branch workflow with repository secrets and a write
+// token on a pull request's content. None may start a workflow here: CI for
+// pull requests runs on pull_request, where the plan reads only changed paths
+// on same-repository drafts and nothing else is scoped.
+const untrustedTriggers = ['pull_request_target', 'workflow_run'];
+
+export function repositoryWorkflows() {
+  const directory = resolve(root, '.github/workflows');
+  return Object.fromEntries(readdirSync(directory).filter(name => /\.ya?ml$/.test(name))
+    .map(name => [name, readYaml('.github/workflows/' + name)]));
+}
+
+export function triggerIssues(workflows) {
+  const issues = [];
+  for (const [file, workflow] of Object.entries(workflows)) {
+    const events = typeof workflow?.on === 'string' ? [workflow.on]
+      : Array.isArray(workflow?.on) ? workflow.on : Object.keys(workflow?.on ?? {});
+    for (const event of events.filter(event => untrustedTriggers.includes(event))) {
+      issues.push(`Workflow ${file} must not run on ${event}`);
+    }
+  }
+  return issues;
+}
+
+export function calledWorkflows(validate) {
+  const files = Object.values(validate?.jobs ?? {}).map(job => workflowFile(job.uses)).filter(file => file && file !== 'core.yaml');
+  return Object.fromEntries([...new Set(files)].map(file => [file, readYaml('.github/workflows/' + file)]));
+}
+
+// Jobs that run on every active event and therefore need no row in the area
+// map: change detection, the reusable core caller (each nested job has its own
+// row), the coverage and workflow checks, and the operator-requested TLS check.
+const fixedJobs = new Set(['detect', 'core', 'validate', 'workflow-lint', 'remote-tls-acceptance']);
+
+export function repositoryFiles() {
+  return {
+    tracked: execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean),
+    scripts: JSON.parse(read('package.json')).scripts ?? {},
+    dockerfile: read('Dockerfile'),
+    read,
+  };
+}
+
+// The commands each job runs, with the jobs of the workflow it calls and the
+// Dockerfile it builds. A step with a working directory starts with `cd` into
+// it, so the scope check resolves the scripts and npm packages it runs from
+// there.
+export function jobCommands(validate, core, called, dockerfile = '') {
+  const runs = job => (job.steps ?? []).flatMap(step => {
+    if (typeof step.run !== 'string') return [];
+    const directory = step['working-directory'] ?? job.defaults?.run?.['working-directory'];
+    const text = directory ? `cd ${directory}\n` + step.run : step.run;
+    return /\bdocker (?:buildx )?build \./.test(text) ? [text, dockerfile] : [text];
+  });
+  const commands = {};
+  for (const [id, job] of Object.entries(validate.jobs)) {
+    const file = workflowFile(job.uses);
+    const inner = file && file !== 'core.yaml' ? Object.values(called[file]?.jobs ?? {}) : [];
+    commands[id] = [...runs(job), ...inner.flatMap(runs)];
+  }
+  for (const [id, job] of Object.entries(core.jobs)) commands['core/' + id] = runs(job);
+  return commands;
+}
+
+export function checkScopes(validate, core, scopes = config, called = calledWorkflows(validate), workflows = repositoryWorkflows(), files = repositoryFiles()) {
+  const issues = triggerIssues(workflows);
+  // Jobs that run on every event, or only on operator request, need no area.
+  const always = ['detect', 'core', 'ci-required', 'validate', 'workflow-lint', 'remote-tls-acceptance',
+    ...Object.entries(core.jobs).filter(([, job]) => job.if === undefined).map(([id]) => 'core/' + id)];
+  issues.push(...commandScopeIssues(jobCommands(validate, core, called, files.dockerfile), { scopes, always, ...files }));
+  const top = validate.jobs;
+  const gate = top['ci-required'];
+  const needs = new Set([gate?.needs ?? []].flat());
+  const jobs = { ...top, ...Object.fromEntries(Object.entries(core.jobs).map(([id, job]) => [`core/${id}`, job])) };
+  const indirect = new Set(['core', 'remote-tls-acceptance']);
+  const optionalJobs = scopes.optionalJobs ?? {};
+  const scopedJobs = { ...optionalJobs, ...scopes.jobs };
+  for (const [id, areas] of Object.entries(scopedJobs)) {
+    if (!jobs[id] && Object.hasOwn(scopes.jobs, id)) issues.push(`Unknown area-scoped job ${id}`);
+    if (!Array.isArray(areas) || !areas.length || areas.some(area => !Object.hasOwn(scopes.paths, area))) {
+      issues.push(`Job ${id} must have a nonempty list of known areas`);
+    }
+  }
+  for (const [id, job] of Object.entries(jobs)) {
+    if (id === 'ci-required') continue;
+    // A job the area map does not know would run on every draft push, and the
+    // full gate would not know to require it. Fail here so it is registered.
+    if (!fixedJobs.has(id) && !Object.hasOwn(scopedJobs, id)) {
+      issues.push(`Job ${id} has no inputs in script/core/ci-areas.json`);
+    }
+    if (Object.hasOwn(job, 'continue-on-error')) issues.push(`Job ${id} is allowed to fail`);
+    const nested = id.startsWith('core/');
+    if (!nested && !needs.has(id)) issues.push(`Job ${id} is missing from ci-required accounting`);
+    const scoped = Object.hasOwn(scopedJobs, id) || indirect.has(id);
+    // A job without an area may skip only on an event that changes no input.
+    const allowed = scoped || ['validate', 'workflow-lint'].includes(id) ? [condition(id)]
+      : nested || id === 'detect' ? [undefined] : [undefined, activeEvent];
+    if (!allowed.includes(job.if)) {
+      issues.push(`Unsanctioned condition for job ${id}`);
+    }
+    if (scoped && !nested && (job.needs !== 'detect' || !top.detect)) {
+      issues.push(`Job ${id} must depend on change detection`);
+    }
+    issues.push(...stepIssues(`Job ${id}`, job, id === 'detect' ? detectStepConditions : stepConditions));
+  }
+  for (const [id, job] of Object.entries(top)) {
+    const file = workflowFile(job.uses);
+    if (!job.uses || file === 'core.yaml') continue;
+    const callee = called[file];
+    const inner = Object.entries(callee?.jobs ?? {});
+    for (const [innerId, innerJob] of inner) {
+      const label = `${id}/${innerId}`;
+      if (innerJob.if !== undefined) issues.push(`Unsanctioned condition for job ${label}`);
+      if (Object.hasOwn(innerJob, 'continue-on-error')) issues.push(`Job ${label} is allowed to fail`);
+      if (innerJob.uses) issues.push(`Job ${label} cannot call another workflow`);
+      issues.push(...stepIssues(`Job ${label}`, innerJob));
+    }
+    const [innerId, innerJob] = inner[0] ?? [];
+    const last = innerJob?.steps?.at(-1);
+    if (!proofJobs.includes(id) || inner.length !== 1
+        || callee.on?.workflow_call?.outputs?.completed?.value !== '${{ jobs.' + innerId + '.outputs.completed }}'
+        || innerJob.outputs?.completed !== '${{ steps.proof.outputs.completed }}'
+        || last?.id !== 'proof' || last.run?.trim() !== proofStep || last.if !== undefined) {
+      issues.push(`Job ${id} must return the completion proof of its called workflow`);
+    }
+  }
+  for (const id of proofJobs) {
+    if (top[id] && !top[id].uses) issues.push(`Proof job ${id} must call a reusable workflow`);
+  }
+  if (validate.concurrency?.group !== concurrencyGroup
+      || validate.concurrency?.['cancel-in-progress'] !== "${{ github.event_name == 'pull_request' }}") {
+    issues.push('Validation must cancel only superseded runs with the same input');
+  }
+  if (top.core?.with?.jobs !== coreJobsInput
+      || core.on?.workflow_call?.outputs?.results?.value !== coreResultsOutput) {
+    issues.push('The core reusable workflow must receive the plan and return all job results');
+  }
+  if (gate?.if !== '${{ always() }}' || gate.name !== gateName || Object.hasOwn(gate, 'continue-on-error')
+      || gate.permissions?.['pull-requests'] !== 'read'
+      || !gate.steps?.some(step => step.run === 'node script/core/ci-gate.mjs'
+        && Object.entries(gateEnv).every(([key, value]) => step.env?.[key] === value)
+        && !step.if && !Object.hasOwn(step, 'continue-on-error'))
+      || !gate.steps?.some(step => step.if === 'cancelled()' && step.run === 'exit 1')
+      || stepIssues('Job ci-required', gate, gateStepConditions).length) {
+    issues.push('ci-required must run the shared gate and reject cancellation');
+  }
+  return issues;
+}
+
+export function checkRegistry({ map, sources, inventories, validate, core, selectedJob, scopes = config }) {
+  const issues = checkScopes(validate, core, scopes);
   const workflows = { ...validate.jobs };
   for (const [id, job] of Object.entries(core.jobs)) workflows[`${caller}/${id}`] = job;
   const needs = new Set([validate.jobs['ci-required']?.needs ?? []].flat());
-  const mandatory = job => workflows[job] && !workflows[job].if && !workflows[job]['continue-on-error'];
-  if (!Object.hasOwn(validate.on ?? {}, 'pull_request')
-      || validate.on.pull_request != null
+  const mandatory = id => workflows[id] && !workflows[id]['continue-on-error']
+    && (workflows[id].if === undefined || workflows[id].if === condition(id));
+  const pullRequest = validate.on?.pull_request;
+  const events = ['opened', 'synchronize', 'reopened', 'labeled', 'ready_for_review', 'converted_to_draft', 'edited'];
+  if (!Array.isArray(pullRequest?.types) || !events.every(type => pullRequest.types.includes(type))
+      || Object.keys(pullRequest).some(key => key !== 'types')
       || validate.jobs[caller]?.uses !== './.github/workflows/core.yaml'
       || !Object.hasOwn(core.on ?? {}, 'workflow_call')) {
     issues.push('The unfiltered pull_request workflow must call core.yaml');
@@ -224,6 +363,7 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
   if (selectedJob && !inventories[selectedJob]?.tests.size) issues.push(`No test inventory for ${selectedJob}`);
   const known = new Set(Object.values(sources).flat());
   const seen = new Set();
+  const mappedLeaseTests = new Set();
   for (const group of map.coverage) {
     if (!group.capabilities?.length || !group.checks?.length) {
       issues.push('Coverage groups require at least one capability and check');
@@ -245,6 +385,7 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
         if (!suite || (!deferred && !suite.tests.has(test))) {
           issues.push(`Unknown or ignored test ${test} in hosted job ${job}`);
         }
+        if (leaseJobs.includes(job)) mappedLeaseTests.add(test);
       }
     }
   }
@@ -254,12 +395,18 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
     }
   }
   const uncovered = new Set();
-  for (const { capability, package: owner, reason } of selectedJob ? [] : map.uncovered ?? []) {
-    if (!capability?.startsWith('api:') || !known.has(capability)) {
-      issues.push(`Unknown or non-API uncovered capability ${capability}`);
-    }
-    if (typeof owner !== 'string' || !owner.trim() || typeof reason !== 'string' || !reason.trim()) {
-      issues.push(`Uncovered capability ${capability} needs a package and reason`);
+  for (const { capability, package: owner, reason } of map.uncovered ?? []) {
+    if (capability?.startsWith('feature:')) {
+      if (typeof reason !== 'string' || !reason.trim()) {
+        issues.push('Uncovered entries require a feature capability and a reason');
+      }
+    } else {
+      if (!capability?.startsWith('api:') || (!selectedJob && !known.has(capability))) {
+        issues.push(`Unknown or non-API uncovered capability ${capability}`);
+      }
+      if (typeof owner !== 'string' || !owner.trim() || typeof reason !== 'string' || !reason.trim()) {
+        issues.push(`Uncovered capability ${capability} needs a package and reason`);
+      }
     }
     if (seen.has(capability) || uncovered.has(capability)) {
       issues.push(`Duplicate capability ${capability}`);
@@ -269,7 +416,37 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
   for (const capability of known) {
     if (!seen.has(capability) && !uncovered.has(capability)) issues.push(`Missing capability ${capability}`);
   }
+  // A selected job checks only its own suite; sibling suites are checked in their own runs.
+  const leaseScope = selectedJob ? leaseJobs.filter(job => job === selectedJob) : leaseJobs;
+  for (const test of leaseScope.flatMap(job => [...(inventories[job]?.tests ?? [])])) {
+    if (!mappedLeaseTests.has(test)) issues.push(`Missing coverage mapping for ${test}`);
+  }
   if (issues.length) throw new Error([...new Set(issues)].join('\n'));
+}
+
+export function parseLeaseInventory(output) {
+  const names = output.trim().split('\n');
+  const modes = new Set();
+  for (const name of names) {
+    const match = /^lease-model::(proofs|projection|mutations|witnesses)\/\w+\/[\w-]+\/\w+(?:\/\w+)?$/.exec(name);
+    if (!match) throw new Error(`Invalid lease inventory entry ${name}`);
+    modes.add(match[1]);
+  }
+  if (new Set(names).size !== names.length || modes.size !== leaseModes.length) {
+    throw new Error('Duplicate or incomplete lease inventory');
+  }
+  return new Set(names);
+}
+
+export function leaseInventories(output) {
+  const tests = output === undefined ? new Set() : parseLeaseInventory(output);
+  return Object.fromEntries(leaseModes.map(mode => [
+    `core/lease-${mode}`,
+    {
+      commands: [`models/lease/check.sh ${mode}`],
+      tests: new Set([...tests].filter(name => name.startsWith(`lease-model::${mode}/`))),
+    },
+  ]));
 }
 
 function invoke(executable, args, env = {}, cwd = '.') {
@@ -283,16 +460,37 @@ function invoke(executable, args, env = {}, cwd = '.') {
   });
 }
 
-function rustTests(binary, args = []) {
-  return invoke(binary, ['--list', '--format', 'terse', ...args])
+function rustTests(binary, args, invokeTest) {
+  return invokeTest(binary, ['--list', '--format', 'terse', ...args])
     .split(/\r?\n/)
     .filter(line => line.endsWith(': test'))
     .map(line => line.slice(0, -': test'.length));
 }
 
-function rustInventory({ targets, command, suffix = '', env, cwd, customTargets = [] }, cli) {
-  const output = invoke('cargo', [
-    ...command.split(' ').slice(1), '--no-run', '--message-format=json',
+export function selectRustTests(all, ignored, explicitIgnored) {
+  const skipped = new Set(ignored);
+  if (explicitIgnored) {
+    for (const name of explicitIgnored) {
+      if (!all.includes(name) || !skipped.has(name)) throw new Error(`Missing explicit ignored test ${name}`);
+    }
+    return { names: explicitIgnored, skipped: [] };
+  }
+  return { names: all.filter(name => !skipped.has(name)), skipped: ignored };
+}
+
+export function assertFixtureRequiresSetup(executable, variable, execute = spawnSync) {
+  const env = { ...process.env };
+  delete env[variable];
+  const result = execute(executable, [], { env, encoding: 'utf8', timeout: 5000 });
+  if (result.status !== 2 || !result.stderr?.includes(`requires ${variable}`)) {
+    throw new Error(`Fixture ${executable} must refuse to run without ${variable}`);
+  }
+}
+
+export function rustInventory({ targets, command, inventoryCommand = command, suffix = '', env, cwd, customTargets = [],
+  explicitIgnored, requiredSetup = {} }, cli, { invokeTest = invoke, execute = spawnSync } = {}) {
+  const output = invokeTest('cargo', [
+    ...inventoryCommand.split(' ').slice(1), '--no-run', '--message-format=json',
   ], env, cwd);
   const names = new Set();
   const skipped = new Set();
@@ -303,13 +501,13 @@ function rustInventory({ targets, command, suffix = '', env, cwd, customTargets 
     const target = artifact.target.kind.includes('bin') ? `${artifact.target.name}-bin` : artifact.target.name;
     if (!targets.includes(target)) continue;
     found.add(target);
-    const ignored = new Set(customTargets.includes(target) ? [] : rustTests(artifact.executable, ['--ignored']));
-    for (const name of rustTests(artifact.executable)) {
-      const inventory = ignored.has(name) ? skipped : names;
-      inventory.add(`${target}${suffix}::${name}`);
-    }
+    for (const variable of requiredSetup[target] ?? []) assertFixtureRequiresSetup(artifact.executable, variable, execute);
+    const listed = selectRustTests(rustTests(artifact.executable, [], invokeTest),
+      customTargets.includes(target) ? [] : rustTests(artifact.executable, ['--ignored'], invokeTest), explicitIgnored);
+    for (const name of listed.names) names.add(`${target}${suffix}::${name}`);
+    for (const name of listed.skipped) skipped.add(`${target}${suffix}::${name}`);
     if (target === 'canaverald-bin') {
-      const inventory = invoke(artifact.executable, ['--exact', 'cli::tests::subcommand_inventory', '--nocapture']);
+      const inventory = invokeTest(artifact.executable, ['--exact', 'cli::tests::subcommand_inventory', '--nocapture']);
       const line = inventory.split('\n').find(line => line.startsWith('CORE_CLI_SUBCOMMANDS='));
       if (!line) throw new Error('Canaverald did not report its CLI command tree');
       for (const name of JSON.parse(line.slice('CORE_CLI_SUBCOMMANDS='.length))) cli.add(name);
@@ -404,10 +602,11 @@ async function main() {
       for (const name of result.skipped) skipped.add(name);
     }
   }
+  Object.assign(inventories, leaseInventories(!selectedJob || leaseJobs.includes(selectedJob)
+    ? invoke('models/lease/check.sh', ['inventory'])
+    : undefined));
   const quarantine = readYaml('script/core/quarantine.yaml');
-  const relevant = ({ job }) => selectedJob
-    ? job === selectedJob || (!job && selectedJob === foundation)
-    : !job;
+  const relevant = ({ job }) => selectedJob ? job === selectedJob : !job;
   checkSkippedTests({
     quarantine: quarantine.quarantine.filter(relevant),
     extended: quarantine.extended.filter(relevant),
@@ -436,7 +635,7 @@ async function main() {
   const total = map.coverage.reduce((count, group) => count + group.capabilities.length, 0);
   console.log(`Core coverage verified for ${total} capabilities. Derived inventory: ${counts.join(', ')}`);
   for (const { capability, package: owner, reason } of map.uncovered ?? []) {
-    console.log(`Core capability not covered: ${capability} | ${owner} | ${reason}`);
+    console.log(`Core capability not covered: ${capability} | ${owner ? `${owner} | ` : ''}${reason}`);
   }
 }
 

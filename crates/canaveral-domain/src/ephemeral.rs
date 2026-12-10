@@ -264,6 +264,10 @@ pub struct EphemeralLease {
     pub max_deadline: Timestamp,
     pub notice_deadline: Option<Timestamp>,
     pub notice_from: Option<EphemeralState>,
+    /// The hold whose notice the lease is under. Holds are never reused, so
+    /// a command finishing a notice names this hold and cannot end a later
+    /// notice on the same lease.
+    pub notice_hold: Option<Uuid>,
     pub ended_as: Option<EphemeralState>,
     pub fenced: bool,
 }
@@ -272,6 +276,12 @@ pub struct EphemeralLease {
 #[serde(rename_all = "camelCase")]
 pub struct EphemeralRequest {
     pub id: Uuid,
+    /// Identifies this request among every request the project has
+    /// submitted under any client ID. A project's generations increase from
+    /// 1 and are never reused, even after the record is forgotten or the
+    /// project is deleted, so a command naming a generation can never act on
+    /// a later request that reuses the client's request ID.
+    pub generation: u64,
     pub project: ProjectScope,
     pub spec: EphemeralSpec,
     pub created_at: Timestamp,
@@ -288,6 +298,7 @@ pub struct EphemeralRequest {
 pub struct EphemeralAdmission {
     pub project: ProjectScope,
     pub request_id: Uuid,
+    pub generation: u64,
     pub node: NodeActor,
     pub expected_revision: Version,
 }
@@ -302,6 +313,7 @@ pub enum EphemeralPreemption {
     HigherPriority {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
     },
     Failover {
         node: NodeActor,
@@ -316,9 +328,25 @@ pub enum EphemeralPreemption {
 pub struct EphemeralNotice {
     pub project: ProjectScope,
     pub request_id: Uuid,
+    pub generation: u64,
     pub lease_id: Uuid,
     pub node: NodeActor,
+    /// The hold that issued the notice. Finishing the notice must name it.
+    pub hold_id: Uuid,
     pub deadline: Timestamp,
+}
+
+/// A preemption hold on one node, as control sees it. The hold ID is never
+/// reused, so cancelling a failover hold or finishing one of its notices by
+/// this ID can never act on a later hold on the same node or for the same
+/// trigger.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EphemeralHoldGrant {
+    pub node_id: Uuid,
+    pub hold_id: Uuid,
+    pub expires_at: Timestamp,
+    pub notices: Vec<EphemeralNotice>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

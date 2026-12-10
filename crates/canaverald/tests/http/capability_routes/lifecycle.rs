@@ -1155,13 +1155,17 @@ async fn lifecycle_refuses_an_ending_lease_during_preemption_notice() {
         time(),
     )
     .await;
-    let Applied::EphemeralNotices(notices) = proposal(
+    let generation = super::generation_body(&f.fixture, id(1880)).await["generation"]
+        .as_u64()
+        .unwrap();
+    let Applied::EphemeralHold(Some(EphemeralHoldGrant { notices, .. })) = proposal(
         &f.fixture.s,
         Actor::Node(f.lease.node),
         Mutation::NoticeEphemeralPreemption {
             trigger: EphemeralPreemption::HigherPriority {
                 project: f.fixture.project,
                 request_id: id(1880),
+                generation,
             },
         },
         None,

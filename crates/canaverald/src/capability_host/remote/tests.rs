@@ -2146,7 +2146,7 @@ async fn real_agent_relay(upload: bool) {
         .unwrap()
         .parent()
         .unwrap()
-        .join("canaveral-agent");
+        .join("canaveral-agent-unverified-test");
     let mut child = tokio::process::Command::new(binary)
         .arg(root.path())
         .arg(rustix::process::getuid().as_raw().to_string())

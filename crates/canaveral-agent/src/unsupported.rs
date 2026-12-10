@@ -1,6 +1,6 @@
-use crate::ServedTarget;
+use crate::{ServedTarget, StartError};
 use canaveral_agent_protocol::Binding;
-use canaveral_capability::{Advertisement, Error, Limits, Reply, Request, Result, Target, VERSION};
+use canaveral_capability::{Advertisement, Error, Limits, Reply, Request, Target, VERSION};
 use std::path::Path;
 use uuid::Uuid;
 
@@ -11,9 +11,15 @@ pub struct Agent {
 }
 
 impl Agent {
-    pub fn new(_root: &Path, _uid: u32, _gid: u32, target: Uuid, generation: u64) -> Result<Self> {
+    pub fn new(
+        _root: &Path,
+        _uid: u32,
+        _gid: u32,
+        target: Uuid,
+        generation: u64,
+    ) -> std::result::Result<Self, StartError> {
         if target.is_nil() || generation == 0 {
-            return Err(Error::InvalidRequest);
+            return Err(StartError::Arguments);
         }
         Ok(Self {
             target,

@@ -118,6 +118,11 @@ impl MemoryNetwork {
     }
 
     #[cfg(test)]
+    pub(super) fn clear_faults(&self, from: Uuid, to: Uuid) {
+        self.0.network.lock().unwrap().rules.remove(&(from, to));
+    }
+
+    #[cfg(test)]
     pub(super) fn observed(&self) -> FaultCounts {
         self.0.network.lock().unwrap().observed
     }

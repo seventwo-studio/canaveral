@@ -45,6 +45,7 @@
   "CommandStatus": {
     "state": "failed",
     "code": null,
+    "signal": null,
     "failure": "permission_denied",
     "stdout": {
       "offset": 0,

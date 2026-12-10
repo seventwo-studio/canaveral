@@ -1,0 +1,12 @@
+# The only Lima network configuration the lab accepts. The harness writes this
+# file to _config/networks.yaml before Lima first runs and refuses a home whose
+# copy differs by a single byte. Checked against Lima v2.3.0 (commit 6f3afd0f,
+# pkg/networks): a network whose mode is user-v2 runs gvisor-tap-vsock as the
+# user, without sudo or socket_vmnet, on the subnet set by gateway and netmask.
+# Any other mode under this name would start a privileged helper, and Lima
+# reads paths and group only for those helpers, so neither appears here.
+networks:
+  user-v2:
+    mode: user-v2
+    gateway: 192.168.104.1
+    netmask: 255.255.255.0

@@ -317,7 +317,7 @@ fn stream_roles_and_reply_shapes_cover_all_nine_capabilities() {
             role,
             Some(StreamRole::Tunnel | StreamRole::ForwardControl | StreamRole::DisplayControl)
         ) {
-            let validate = call.success_validator();
+            let validate = call.success_validator(ContractVersion::V1);
             assert!(validate(&json!({})));
             assert!(!validate(&json!({"stream":u64::MAX})));
         }

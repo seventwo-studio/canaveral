@@ -1,6 +1,6 @@
-use crate::server::emit;
+use crate::server::Frames;
 use canaveral_agent_protocol::{
-    Fault, Message, Session, Side, StreamBinding, StreamEvent, CONTROL_EVENT_CREDIT, MAX_STREAMS,
+    Fault, Message, Session, Side, StreamBinding, StreamEvent, CONTROL_EVENT_CREDIT,
 };
 use canaveral_capability::{Bytes, Error, NetworkLimits, CHUNK_BYTES};
 use std::collections::{BTreeMap, VecDeque};
@@ -9,16 +9,17 @@ use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpSocket, TcpStream};
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
 
 type Result<T> = canaveral_agent_protocol::Result<T>;
 
+/// The Network relay of one channel. Its aborts go through the channel's
+/// own abort deadlines, so the watchdog closes the channel when the node
+/// does not acknowledge one in time.
 pub(crate) struct Network {
     limits: NetworkLimits,
     streams: BTreeMap<u64, Entry>,
-    aborts: BTreeMap<u64, Instant>,
 }
 
 struct Entry {
@@ -81,7 +82,7 @@ impl Socket {
         id: u64,
         limits: NetworkLimits,
         session: &mut Session,
-        writer: &mpsc::Sender<Message>,
+        out: &mut impl Frames,
     ) -> Result<()> {
         // One nonblocking read and write per stream per turn.
         if !self.queue.is_empty() {
@@ -93,12 +94,8 @@ impl Socket {
                     let written = written as u32;
                     session.consumed(id, Side::Node, written)?;
                     if !self.peer_ended {
-                        emit(
-                            session,
-                            writer,
-                            Message::StreamCredit { id, bytes: written },
-                        )
-                        .await?;
+                        out.emit(session, Message::StreamCredit { id, bytes: written })
+                            .await?;
                     }
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {}
@@ -107,7 +104,8 @@ impl Socket {
         }
         if self.peer_ended && self.queue.is_empty() && !self.shutdown {
             self.tcp.shutdown().await.map_err(|_| Fault::Io)?;
-            emit(session, writer, Message::StreamWriteDrained { id }).await?;
+            out.emit(session, Message::StreamWriteDrained { id })
+                .await?;
             self.shutdown = true;
         }
 
@@ -116,14 +114,13 @@ impl Socket {
             let mut chunk = [0; CHUNK_BYTES];
             match self.tcp.try_read(&mut chunk[..credit]) {
                 Ok(0) => {
-                    emit(session, writer, Message::StreamEnd { id }).await?;
+                    out.emit(session, Message::StreamEnd { id }).await?;
                     self.read_eof = true;
                 }
                 Ok(read) => {
                     self.idle = Instant::now();
-                    emit(
+                    out.emit(
                         session,
-                        writer,
                         Message::StreamData {
                             id,
                             offset: self.offset,
@@ -170,7 +167,6 @@ impl Network {
         Self {
             limits,
             streams: BTreeMap::new(),
-            aborts: BTreeMap::new(),
         }
     }
 
@@ -178,10 +174,10 @@ impl Network {
         &mut self,
         message: Message,
         session: &mut Session,
-        writer: &mpsc::Sender<Message>,
+        out: &mut impl Frames,
     ) -> Result<()> {
         match message {
-            Message::StreamOpen { id, binding } => self.open(id, binding, session, writer).await?,
+            Message::StreamOpen { id, binding } => self.open(id, binding, session, out).await?,
             Message::StreamData { id, data, .. } => {
                 if let Some(Entry {
                     endpoint: Endpoint::Socket(socket),
@@ -217,9 +213,6 @@ impl Network {
                     listener.ticket = None;
                 }
             }
-            Message::StreamAborted { id } => {
-                self.aborts.remove(&id);
-            }
             _ => {}
         }
         Ok(())
@@ -230,7 +223,7 @@ impl Network {
         id: u64,
         binding: StreamBinding,
         session: &mut Session,
-        writer: &mpsc::Sender<Message>,
+        out: &mut impl Frames,
     ) -> Result<()> {
         let limits = self.limits;
         let endpoint = if self.streams.len() >= limits.streams as usize {
@@ -298,7 +291,7 @@ impl Network {
         match endpoint {
             Ok((parent, endpoint)) => {
                 if !matches!(endpoint, Endpoint::Connecting(_)) {
-                    self.ready(id, &endpoint, session, writer).await?;
+                    self.ready(id, &endpoint, session, out).await?;
                 }
                 self.streams.insert(
                     id,
@@ -309,7 +302,7 @@ impl Network {
                     },
                 );
             }
-            Err(error) => self.send_abort(id, error, session, writer).await?,
+            Err(error) => out.abort(session, id, error).await?,
         }
         Ok(())
     }
@@ -319,13 +312,12 @@ impl Network {
         id: u64,
         endpoint: &Endpoint,
         session: &mut Session,
-        writer: &mpsc::Sender<Message>,
+        out: &mut impl Frames,
     ) -> Result<()> {
-        emit(session, writer, Message::StreamReady { id }).await?;
+        out.emit(session, Message::StreamReady { id }).await?;
         if matches!(endpoint, Endpoint::Socket(_)) {
-            emit(
+            out.emit(
                 session,
-                writer,
                 Message::StreamCredit {
                     id,
                     bytes: self.limits.window_bytes,
@@ -336,29 +328,13 @@ impl Network {
         Ok(())
     }
 
-    async fn send_abort(
-        &mut self,
-        id: u64,
-        error: Error,
-        session: &mut Session,
-        writer: &mpsc::Sender<Message>,
-    ) -> Result<()> {
-        if self.aborts.len() >= MAX_STREAMS {
-            return Err(Fault::Limit);
-        }
-        emit(session, writer, Message::StreamAbort { id, error }).await?;
-        self.aborts
-            .insert(id, Instant::now() + Duration::from_secs(10));
-        Ok(())
-    }
-
     pub(crate) async fn close(
         &mut self,
         id: u64,
         remote: bool,
         error: Error,
         session: &mut Session,
-        writer: &mpsc::Sender<Message>,
+        out: &mut impl Frames,
     ) -> Result<()> {
         let children: Vec<_> = self
             .streams
@@ -373,7 +349,7 @@ impl Network {
                 };
                 drop(entry);
                 if !remote || stream != id {
-                    self.send_abort(stream, error, session, writer).await?;
+                    out.abort(session, stream, error).await?;
                 }
                 if queued != 0 {
                     session.consumed(stream, Side::Node, queued)?;
@@ -386,12 +362,9 @@ impl Network {
     pub(crate) async fn tick(
         &mut self,
         session: &mut Session,
-        writer: &mpsc::Sender<Message>,
+        out: &mut impl Frames,
     ) -> Result<()> {
         let now = Instant::now();
-        if self.aborts.values().any(|&until| now >= until) {
-            return Err(Fault::Deadline);
-        }
         let ids: Vec<_> = self.streams.keys().copied().collect();
         for id in ids {
             let Some(mut entry) = self.streams.remove(&id) else {
@@ -404,7 +377,7 @@ impl Network {
                         match (&mut connect.0).await {
                             Ok(Ok(socket)) => {
                                 entry.endpoint = Endpoint::Socket(Socket::new(socket));
-                                self.ready(id, &entry.endpoint, session, writer).await?;
+                                self.ready(id, &entry.endpoint, session, out).await?;
                             }
                             Ok(Err(Fault::Deadline)) => failure = Some(Error::DeadlineExceeded),
                             _ => failure = Some(Error::Io),
@@ -415,7 +388,7 @@ impl Network {
                         if now.duration_since(socket.idle) >= duration(self.limits.idle_ms) {
                             failure = Some(Error::DeadlineExceeded);
                         } else {
-                            match socket.pump(id, self.limits, session, writer).await {
+                            match socket.pump(id, self.limits, session, out).await {
                                 Ok(()) if socket.read_eof && socket.shutdown => continue,
                                 Ok(()) => {}
                                 Err(Fault::Io) => failure = Some(Error::Io),
@@ -442,9 +415,8 @@ impl Network {
                                         socket: Some(socket),
                                         expires: now + duration(self.limits.accept_ms),
                                     });
-                                    emit(
+                                    out.emit(
                                         session,
-                                        writer,
                                         Message::StreamEvent {
                                             id,
                                             event,
@@ -462,9 +434,26 @@ impl Network {
             }
             self.streams.insert(id, entry);
             if let Some(error) = failure {
-                self.close(id, false, error, session, writer).await?;
+                self.close(id, false, error, session, out).await?;
             }
         }
+        Ok(())
+    }
+}
+
+/// A test sink that records frames in order.
+#[cfg(test)]
+impl Frames for tokio::sync::mpsc::Sender<Message> {
+    async fn emit(&mut self, session: &mut Session, message: Message) -> Result<()> {
+        session.outgoing(&message)?;
+        self.send(message).await.map_err(|_| Fault::Disconnected)
+    }
+
+    async fn abort(&mut self, session: &mut Session, id: u64, error: Error) -> Result<()> {
+        self.emit(session, Message::StreamAbort { id, error }).await
+    }
+
+    fn acknowledged(&mut self, _id: u64) -> Result<()> {
         Ok(())
     }
 }
@@ -599,7 +588,7 @@ mod tcp_tests {
                 },
             );
             let mut session = session_with_tunnel();
-            let (output, mut frames) = mpsc::channel(8);
+            let (mut output, mut frames) = tokio::sync::mpsc::channel(8);
 
             let data = Message::StreamData {
                 id: 1,
@@ -609,7 +598,7 @@ mod tcp_tests {
             for message in [data, Message::StreamEnd { id: 1 }] {
                 session.incoming(&message).unwrap();
                 network
-                    .message(message, &mut session, &output)
+                    .message(message, &mut session, &mut output)
                     .await
                     .unwrap();
             }
@@ -633,7 +622,7 @@ mod tcp_tests {
             assert!(blocked, "the loopback TCP send buffer did not fill");
             // No reactor poll occurs between WouldBlock and the pump. The
             // socket remains read-ready for EOF, with its write readiness reset.
-            network.tick(&mut session, &output).await.unwrap();
+            network.tick(&mut session, &mut output).await.unwrap();
             assert_eq!(frames.recv().await, Some(Message::StreamEnd { id: 1 }));
             assert!(frames.try_recv().is_err());
 
@@ -649,7 +638,7 @@ mod tcp_tests {
                     panic!("expected TCP socket awaiting a write");
                 };
                 socket.tcp.writable().await.unwrap();
-                network.tick(&mut session, &output).await.unwrap();
+                network.tick(&mut session, &mut output).await.unwrap();
             }
             assert_eq!(
                 frames.recv().await,
