@@ -1853,6 +1853,7 @@ coverage:
       - job: core/macos-mesh-wire
         tests:
           - canaveral_mesh::macos::filter::tests::a_sentinel_kills_a_pfctl_run_past_its_bound_and_retries
+          - canaveral_mesh::macos::filter::tests::sentinel_retries_an_unrecognised_empty_readback
   - capabilities:
       - feature:macos-mesh-watcher-heartbeat-gates-admission
       - feature:macos-mesh-watcher-end-and-stall-reported
@@ -1861,6 +1862,28 @@ coverage:
         tests:
           - canaveral_mesh::macos::native::tests::a_watcher_that_ends_closes_admission_and_is_reported
           - canaveral_mesh::macos::native::tests::a_stalled_watcher_closes_admission_and_revokes_when_it_resumes
+  - capabilities:
+      - feature:macos-mesh-enforcement-epoch-expires-before-heartbeat-renewal-or-grant-commit
+      - feature:macos-mesh-filter-status-independent-of-pfctl
+      - feature:macos-mesh-pass-withdrawal-failure-persisted-until-confirmed
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::native::tests::a_pause_before_heartbeat_publication_cannot_revive_an_old_grant
+          - canaveral_mesh::macos::native::tests::a_grant_cannot_commit_after_its_watch_epoch_expires
+          - canaveral_mesh::macos::native::tests::status_remains_available_during_a_stuck_pfctl
+          - canaveral_mesh::macos::native::tests::failed_withdrawal_after_sentinel_loss_is_reported_and_retried_first
+  - capabilities:
+      - feature:macos-mesh-provisioning-fifo-refused-without-blocking
+      - feature:macos-mesh-block-repairs-serialize-with-installer
+      - feature:macos-mesh-pfctl-mutations-retain-their-cleanup-fences
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::filter::tests::provisioning_rejects_a_fifo_without_waiting_for_a_writer
+          - canaveral_mesh::macos::filter::tests::installer_completing_before_the_repair_lock_keeps_its_anchor
+          - canaveral_mesh::macos::filter::tests::a_block_writer_retains_the_installer_lock_until_it_exits
+          - canaveral_mesh::macos::filter::tests::a_pass_writer_postpones_sentinel_cleanup_until_it_exits
   - capabilities:
       - feature:macos-mesh-owner-record-removed-on-clean-teardown
     checks:

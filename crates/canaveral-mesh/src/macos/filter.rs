@@ -26,10 +26,10 @@ use crate::NodeId;
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fmt;
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
-use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 pub(super) const PFCTL: &str = "/sbin/pfctl";
 /// The provisioned block anchor.
 pub const BLOCK_ANCHOR: &str = "com.apple/001.canaveral";
+const BLOCK_LOCK: &str = "block.lock";
 const BLOCK_NAME: &str = "001.canaveral";
 const PASS_NAME: &str = "000.canaveral.";
 const APPLE: &str = "com.apple";
@@ -147,8 +148,7 @@ impl From<FilterRefusal> for io::Error {
 pub struct PacketFilterStatus {
     pub block_anchor: &'static str,
     pub pass_anchor: String,
-    /// The pass rules for the owned utun are loaded. They are only while a
-    /// grant is open, and for at most one watch period after it lapses.
+    /// The pass anchor may still contain rules for the owned utun.
     pub utun_pass: bool,
     /// This adapter holds a pf enable reference.
     pub reference: bool,
@@ -164,17 +164,19 @@ pub struct PacketFilterStatus {
     /// plaintext may leave on another interface. The gate stays closed;
     /// this clears at the next verification that passes.
     pub degraded: Option<FilterRefusal>,
+    /// A withdrawal failed. Cleared only by a confirmed withdrawal or clear.
+    pub withdrawal_failed: Option<FilterRefusal>,
     /// The pass anchor's sentinel ended while the adapter ran: nothing
     /// would empty the anchor if the adapter died. Admission stays closed
-    /// and the utun passes are withdrawn until the adapter is uninstalled
+    /// and withdrawal is retried until the adapter is uninstalled
     /// and configured again, which starts a new sentinel.
     pub sentinel_lost: bool,
-    /// The packet filter watcher thread ended: drift is no longer detected
+    /// The watcher panicked: drift is no longer detected
     /// or repaired. Admission stays closed for the rest of the adapter's
     /// life.
     pub watcher_lost: bool,
     /// The watcher has not finished a pass within its deadline: admission
-    /// is closed until it does, and every grant decided before is revoked.
+    /// is closed until a full check passes under a new epoch.
     pub watcher_stalled: bool,
 }
 
@@ -182,7 +184,11 @@ impl PacketFilterStatus {
     /// Kernel isolation is not what the adapter verified: a refusal it
     /// cannot repair, or a supervising component that ended or stalled.
     pub fn isolation_degraded(&self) -> bool {
-        self.degraded.is_some() || self.sentinel_lost || self.watcher_lost || self.watcher_stalled
+        self.degraded.is_some()
+            || self.withdrawal_failed.is_some()
+            || self.sentinel_lost
+            || self.watcher_lost
+            || self.watcher_stalled
     }
 }
 
@@ -197,6 +203,8 @@ pub(super) struct Run {
 /// How the adapter reaches pfctl. Tests substitute a model of pf.
 pub(super) trait Pfctl: Send + Sync {
     fn run(&self, arguments: &[&str], input: Option<&str>) -> io::Result<Run>;
+    /// Keep a lock or sentinel pipe alive until the mutation itself exits.
+    fn run_holding(&self, arguments: &[&str], input: Option<&str>, held: &File) -> io::Result<Run>;
 
     /// Start the sentinel for `anchor`, holding `held` (the owned utun and
     /// the anchor lock) for as long as it runs.
@@ -210,6 +218,8 @@ pub(super) trait Pfctl: Send + Sync {
 pub(super) trait Provisioning: Send + Sync {
     /// The provisioned block rules, one per line, as they are now.
     fn rules(&self) -> io::Result<Vec<String>>;
+    /// Exclusive host-wide lock shared with the installer. Never wait for it.
+    fn lock_updates(&self) -> io::Result<File>;
 }
 
 /// The provisioned rules file: a regular file owned by the service's user
@@ -218,15 +228,33 @@ pub(super) trait Provisioning: Send + Sync {
 /// one per line.
 pub(super) struct ProvisionedFile {
     pub path: std::path::PathBuf,
+    pub locks: std::path::PathBuf,
     pub owner: libc::uid_t,
 }
 
+/// Boot provisioning, installer updates and adapter repair use the same
+/// persistent file. Replacing it would split the lock across two inodes.
+pub(super) fn lock_block_updates(locks: &system::RuntimeDirectory) -> io::Result<File> {
+    let lock = locks.lock_file(BLOCK_LOCK)?;
+    if !lock.metadata()?.is_file() {
+        return Err(io::Error::other(
+            "the block anchor lock must be a regular file",
+        ));
+    }
+    lock.try_lock().map_err(io::Error::from)?;
+    Ok(lock)
+}
+
 impl Provisioning for ProvisionedFile {
+    fn lock_updates(&self) -> io::Result<File> {
+        lock_block_updates(&system::RuntimeDirectory::open(&self.locks, self.owner)?)
+    }
+
     fn rules(&self) -> io::Result<Vec<String>> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&self.path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.uid() != self.owner || metadata.mode() & 0o022 != 0 {
@@ -266,6 +294,8 @@ pub(super) trait Sentinel: Send {
     /// The sentinel has ended on its own (it was killed, or it could not
     /// start its program). Once true, it stays true.
     fn ended(&mut self) -> bool;
+    /// A pass-writing child keeps the cleanup pipe from reaching EOF early.
+    fn cleanup_fence(&self) -> io::Result<Option<File>>;
 }
 
 pub(super) struct SystemPfctl;
@@ -273,6 +303,10 @@ pub(super) struct SystemPfctl;
 impl Pfctl for SystemPfctl {
     fn run(&self, arguments: &[&str], input: Option<&str>) -> io::Result<Run> {
         bounded(PFCTL, arguments, input, PFCTL_LIMIT)
+    }
+
+    fn run_holding(&self, arguments: &[&str], input: Option<&str>, held: &File) -> io::Result<Run> {
+        bounded_holding(PFCTL, arguments, input, PFCTL_LIMIT, &[held.as_raw_fd()])
     }
 
     fn sentinel(self: Arc<Self>, anchor: &str, held: &[RawFd]) -> io::Result<Box<dyn Sentinel>> {
@@ -287,9 +321,9 @@ impl Pfctl for SystemPfctl {
 
 /// The sentinel's program, run by `/bin/sh` with the anchor as `$1`,
 /// pfctl's path as `$2` and the bound on one pfctl run, in whole seconds,
-/// as `$3`. It ignores hang-up, interrupt and termination, so only a
-/// deliberate SIGKILL ends it before the anchor is empty. An anchor that is
-/// absent or empty with a zero exit is done; anything else retries.
+/// as `$3`, with the accepted read-back diagnostics in `$4` and `$5`. It
+/// ignores hang-up, interrupt and termination. A zero exit with an empty
+/// anchor or the recognized absent-anchor diagnostic ends cleanup.
 ///
 /// Each pfctl run is bounded like the adapter's own: a timer kills it once
 /// it has run for `$3` seconds, and the attempt counts as failed. pfctl,
@@ -299,7 +333,7 @@ impl Pfctl for SystemPfctl {
 /// a pfctl that never returns, even to SIGKILL, keeps them held, and a new
 /// open of the anchor is refused meanwhile.
 const SENTINEL: &str = r#"trap '' HUP INT TERM PIPE
-anchor=$1 pfctl=$2 limit=$3
+anchor=$1 pfctl=$2 limit=$3 altq=$4 absent=$5
 bounded() {
   "$@" 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &
   run=$!
@@ -315,7 +349,12 @@ IFS= read -r verdict
 [ "$verdict" = release ] && exit 0
 while :; do
   bounded "$pfctl" -a "$anchor" -F rules >/dev/null 2>&1
-  rules=$(bounded "$pfctl" -a "$anchor" -s rules 2>/dev/null) && [ -z "$rules" ] && exit 0
+  if rules=$(bounded "$pfctl" -a "$anchor" -s rules 2>&1); then
+    case "$rules" in
+      ''|"$altq"|"$absent"|"$altq
+$absent") exit 0 ;;
+    esac
+  fi
   sleep 1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-
 done
 "#;
@@ -339,6 +378,8 @@ impl SystemSentinel {
             c(anchor)?,
             c(pfctl)?,
             c(&limit.as_secs().max(1).to_string())?,
+            c(&ALTQ.join("\n"))?,
+            c(NO_ANCHOR)?,
         ];
         let environment = [c("PATH=/usr/bin:/bin:/usr/sbin:/sbin")?, c("LC_ALL=C")?];
         let child = system::spawn_holding(c"/bin/sh", &arguments, &environment, held)?;
@@ -382,16 +423,26 @@ impl Sentinel for SystemSentinel {
         }
     }
 
+    fn cleanup_fence(&self) -> io::Result<Option<File>> {
+        let stdin = self
+            .0
+            .as_ref()
+            .and_then(|child| child.stdin.as_ref())
+            .ok_or_else(|| io::Error::other("the pass anchor sentinel has no cleanup pipe"))?;
+        stdin.try_clone().map(Some)
+    }
+
     fn ended(&mut self) -> bool {
         let Some(child) = self.0.as_mut() else {
             return true;
         };
-        // Reaped here (or no longer ours): dropping it kills nothing.
-        if matches!(child.try_wait(), Ok(None)) {
-            return false;
+        // Leave disposal to the caller, which closes admission as soon as
+        // it observes the exit. A transient interrupted poll is retried.
+        match child.try_wait() {
+            Ok(None) => false,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => false,
+            _ => true,
         }
-        self.0 = None;
-        true
     }
 }
 
@@ -415,6 +466,16 @@ pub(super) fn bounded(
     input: Option<&str>,
     limit: Duration,
 ) -> io::Result<Run> {
+    bounded_holding(program, arguments, input, limit, &[])
+}
+
+fn bounded_holding(
+    program: &str,
+    arguments: &[&str],
+    input: Option<&str>,
+    limit: Duration,
+    held: &[RawFd],
+) -> io::Result<Run> {
     let deadline = Instant::now() + limit;
     let c = |text: &str| {
         CString::new(text).map_err(|_| io::Error::other("a pfctl argument contains NUL"))
@@ -425,7 +486,18 @@ pub(super) fn bounded(
         .map(|argument| c(argument))
         .collect::<io::Result<Vec<_>>>()?;
     let environment = [c("PATH=/usr/bin:/bin:/usr/sbin:/sbin")?, c("LC_ALL=C")?];
-    let mut child = system::spawn(&path, &arguments, &environment, input.is_some())?;
+    let mut child = if held.is_empty() {
+        system::spawn(&path, &arguments, &environment, input.is_some())?
+    } else {
+        system::spawn_retaining(
+            &path,
+            &arguments,
+            &environment,
+            input.is_some(),
+            held,
+            false,
+        )?
+    };
     let stdout = child.stdout.take().map(collect);
     let stderr = child.stderr.take().map(collect);
     // The rules are a few hundred bytes: they fit the pipe buffer, so this
@@ -786,13 +858,26 @@ pub(super) struct PacketFilter {
     provisioning: Arc<dyn Provisioning>,
     prefixes: Vec<OverlayPrefix>,
     pass_anchor: String,
-    /// Moves on every change that can leave a granted pass rule out of
-    /// place: a withdrawal, a failed verification, a restart. Admission
-    /// holds only while it stays at the value its grant was verified at.
-    epoch: AtomicU64,
-    /// Held through each whole operation, so a verification never sees a
-    /// load half done.
+    /// Admission and status share this lock. It never spans kernel or
+    /// filesystem calls, other locks, or worker waits.
+    enforcement: Mutex<EnforcementState>,
+    /// Serializes rule operations, which may block.
     state: Mutex<State>,
+}
+
+#[derive(Default)]
+pub(super) struct EnforcementState {
+    pub epoch: u64,
+    pub watch_started: Option<u64>,
+    pub watcher_lost: bool,
+    pub sentinel_lost: bool,
+    utun: bool,
+    reference: bool,
+    checks: u64,
+    last: Option<Result<(), FilterRefusal>>,
+    restored: u64,
+    degraded: Option<FilterRefusal>,
+    pub withdrawal_failed: Option<FilterRefusal>,
 }
 
 #[derive(Default)]
@@ -802,10 +887,6 @@ struct State {
     pass: Vec<String>,
     utun: bool,
     token: Option<u64>,
-    checks: u64,
-    last: Option<Result<(), FilterRefusal>>,
-    restored: u64,
-    degraded: Option<FilterRefusal>,
 }
 
 impl PacketFilter {
@@ -820,33 +901,56 @@ impl PacketFilter {
             provisioning,
             prefixes,
             pass_anchor: format!("{APPLE}/{PASS_NAME}{}", node.simple()),
-            epoch: AtomicU64::new(0),
+            enforcement: Mutex::new(EnforcementState::default()),
             state: Mutex::new(State::default()),
         }
     }
 
+    #[cfg(test)]
     pub fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::SeqCst)
+        self.enforcement().epoch
+    }
+
+    pub fn enforcement(&self) -> std::sync::MutexGuard<'_, EnforcementState> {
+        self.enforcement
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn refuse(&self, refusal: &FilterRefusal) {
+        let mut enforcement = self.enforcement();
+        enforcement.epoch += 1;
+        enforcement.degraded = Some(refusal.clone());
+    }
+
+    fn set_token(&self, state: &mut State, token: Option<u64>) {
+        state.token = token;
+        self.enforcement().reference = token.is_some();
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[cfg(test)]
     pub fn status(&self) -> PacketFilterStatus {
-        let state = self.state();
+        self.status_at(&self.enforcement(), false)
+    }
+
+    pub fn status_at(&self, state: &EnforcementState, stalled: bool) -> PacketFilterStatus {
         PacketFilterStatus {
             block_anchor: BLOCK_ANCHOR,
             pass_anchor: self.pass_anchor.clone(),
             utun_pass: state.utun,
-            reference: state.token.is_some(),
+            reference: state.reference,
             checks: state.checks,
             last: state.last.clone(),
             restored: state.restored,
             degraded: state.degraded.clone(),
-            sentinel_lost: false,
-            watcher_lost: false,
-            watcher_stalled: false,
+            withdrawal_failed: state.withdrawal_failed.clone(),
+            sentinel_lost: state.sentinel_lost,
+            watcher_lost: state.watcher_lost,
+            watcher_stalled: stalled,
         }
     }
 
@@ -875,16 +979,40 @@ impl PacketFilter {
         })
     }
 
+    fn run_holding(
+        &self,
+        arguments: &[&str],
+        input: Option<&str>,
+        held: &File,
+    ) -> Result<Run, FilterRefusal> {
+        self.pfctl
+            .run_holding(arguments, input, held)
+            .map_err(|error| {
+                FilterRefusal::Unavailable(format!("pfctl {}: {error}", arguments.join(" ")))
+            })
+    }
+
     /// `pfctl -a <anchor> -s rules` for exactly the one anchor named.
     fn anchor(&self, anchor: &str) -> Result<Anchor, FilterRefusal> {
         anchor_rules(&self.run(&["-a", anchor, "-s", "rules"], None)?)
     }
 
     /// Make the pass anchor hold exactly `rules`, then expect them.
-    fn load(&self, state: &mut State, rules: Vec<String>, utun: bool) -> Result<(), FilterRefusal> {
+    fn load(
+        &self,
+        state: &mut State,
+        rules: Vec<String>,
+        utun: bool,
+        held: Option<&File>,
+    ) -> Result<(), FilterRefusal> {
         // Whatever happens next, a grant verified before it is out of date.
-        if state.utun && !utun {
-            self.epoch.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut enforcement = self.enforcement();
+            if state.utun && !utun {
+                enforcement.epoch += 1;
+            }
+            // A load can take effect even if its caller never gets a reply.
+            enforcement.utun |= utun;
         }
         state.pass = rules;
         let anchor = self.pass_anchor.as_str();
@@ -899,12 +1027,37 @@ impl PacketFilter {
                 quiet("-F rules", &run, &[CLEARED])
             })
         } else {
-            self.run(&["-a", anchor, "-f", "-"], Some(&text(&state.pass)))
-                .and_then(|run| parse_load(&run))
+            let args = ["-a", anchor, "-f", "-"];
+            let rules = text(&state.pass);
+            match held {
+                Some(held) => self.run_holding(&args, Some(&rules), held),
+                None => self.run(&args, Some(&rules)),
+            }
+            .and_then(|run| parse_load(&run))
         };
-        // After a failure the anchor may still hold utun passes: keep
-        // treating it so, so the watcher withdraws again.
-        state.utun = utun || (loaded.is_err() && state.utun);
+        let loaded = loaded.and_then(|()| {
+            if !utun {
+                let found = self.anchor(anchor)?.rules();
+                if found != state.pass {
+                    return Err(FilterRefusal::PassDrift(found));
+                }
+            }
+            Ok(())
+        });
+        // After a failure the anchor may still hold utun passes.
+        let was_utun = state.utun;
+        state.utun = utun || (loaded.is_err() && was_utun);
+        let mut enforcement = self.enforcement();
+        enforcement.utun = state.utun;
+        if let Err(refusal) = &loaded {
+            enforcement.epoch += 1;
+            if utun || !was_utun {
+                enforcement.degraded = Some(refusal.clone());
+            }
+        }
+        if !utun && (was_utun || enforcement.withdrawal_failed.is_some()) {
+            enforcement.withdrawal_failed = loaded.as_ref().err().cloned();
+        }
         loaded
     }
 
@@ -945,23 +1098,24 @@ impl PacketFilter {
         if pass != state.pass {
             return Err(FilterRefusal::PassDrift(pass));
         }
-        Ok(())
+        self.provisioned()
     }
 
     fn verify_locked(&self, state: &mut State) -> Result<(), FilterRefusal> {
         let result = self.check(state);
-        if result.is_err() {
-            self.epoch.fetch_add(1, Ordering::SeqCst);
-        } else {
-            state.degraded = None;
-        }
+        let mut enforcement = self.enforcement();
         if result == Err(FilterRefusal::Disabled) {
             // Disabling pf invalidates every reference. The kernel may hand
             // our old token value to someone else, so it is never released.
             state.token = None;
+            enforcement.reference = false;
         }
-        state.checks += 1;
-        state.last = Some(result.clone());
+        enforcement.checks += 1;
+        enforcement.last = Some(result.clone());
+        enforcement.degraded = result.as_ref().err().cloned();
+        if result.is_err() {
+            enforcement.epoch += 1;
+        }
         result
     }
 
@@ -980,17 +1134,17 @@ impl PacketFilter {
     /// non-empty anchor is refused, never flushed.
     pub fn start(&self, owned: bool) -> Result<(), FilterRefusal> {
         let mut state = self.state();
-        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.enforcement().epoch += 1;
         state.local.clear();
         if !owned {
             let found = self.anchor(&self.pass_anchor)?.rules();
             if !found.is_empty() {
                 let refusal = FilterRefusal::Unowned(found);
-                state.last = Some(Err(refusal.clone()));
+                self.enforcement().last = Some(Err(refusal.clone()));
                 return Err(refusal);
             }
         }
-        self.load(&mut state, Vec::new(), false)?;
+        self.load(&mut state, Vec::new(), false, None)?;
         self.verify_locked(&mut state)
     }
 
@@ -1006,14 +1160,15 @@ impl PacketFilter {
     pub fn restore(&self) -> Result<(), FilterRefusal> {
         let mut state = self.state();
         let result = self.restore_locked(&mut state);
-        state.checks += 1;
-        state.last = Some(result.clone().map(drop));
+        let mut enforcement = self.enforcement();
+        enforcement.checks += 1;
+        enforcement.last = Some(result.clone().map(drop));
         match &result {
             Ok(repaired) => {
-                state.restored += u64::from(*repaired);
-                state.degraded = None;
+                enforcement.restored += u64::from(*repaired);
+                enforcement.degraded = None;
             }
-            Err(refusal) => state.degraded = Some(refusal.clone()),
+            Err(refusal) => enforcement.degraded = Some(refusal.clone()),
         }
         result.map(drop)
     }
@@ -1027,29 +1182,28 @@ impl PacketFilter {
                 Ok(()) => return Ok(repaired),
                 Err(refusal) => refusal,
             };
-            self.epoch.fetch_add(1, Ordering::SeqCst);
+            self.refuse(&refusal);
             match refusal {
                 FilterRefusal::Disabled => {
                     // Disabling invalidated every reference, ours included.
-                    state.token = None;
-                    state.token = Some(parse_token(&self.run(&["-E"], None)?)?);
+                    self.set_token(state, None);
+                    self.enable_provisioned(state)?;
                 }
                 FilterRefusal::NotProvisioned | FilterRefusal::BlockDrift(_) => {
-                    // The block anchor is host-wide: it is loaded only from
-                    // the provisioning source, and only while that still
-                    // holds this adapter's rules, read again right before
-                    // the load. A reprovisioning that lands during the load
-                    // is caught by the read after it: the adapter then
-                    // reports itself superseded and never loads again, so
-                    // the installer's own read-back and reload prevail.
+                    let updates = self.lock_updates()?;
                     self.provisioned()?;
                     let rules = text(&block_rules(&self.prefixes));
-                    parse_load(&self.run(&["-a", BLOCK_ANCHOR, "-f", "-"], Some(&rules))?)?;
+                    parse_load(&self.run_holding(
+                        &["-a", BLOCK_ANCHOR, "-f", "-"],
+                        Some(&rules),
+                        &updates,
+                    )?)?;
+                    // Detect changes by a writer that did not take the lock.
                     self.provisioned()?;
                 }
                 FilterRefusal::PassDrift(_) => {
                     let rules = pass_rules(&self.prefixes, &state.local, None);
-                    self.load(state, rules, false)?;
+                    self.load(state, rules, false, None)?;
                 }
                 other => return Err(other),
             }
@@ -1058,33 +1212,47 @@ impl PacketFilter {
         self.check(state).map(|()| repaired)
     }
 
+    fn lock_updates(&self) -> Result<File, FilterRefusal> {
+        self.provisioning
+            .lock_updates()
+            .map_err(|error| FilterRefusal::Unavailable(format!("block anchor lock: {error}")))
+    }
+
+    fn enable_provisioned(&self, state: &mut State) -> Result<(), FilterRefusal> {
+        let updates = self.lock_updates()?;
+        self.provisioned()?;
+        let token = parse_token(&self.run_holding(&["-E"], None, &updates)?)?;
+        self.set_token(state, Some(token));
+        Ok(())
+    }
+
     /// At configure, before the utun exists: take this adapter's enable
     /// reference, load the lo0 passes for `local` and verify.
     pub fn prepare(&self, local: &BTreeSet<IpAddr>) -> Result<(), FilterRefusal> {
         let mut state = self.state();
         if state.token.is_none() {
-            state.token = Some(parse_token(&self.run(&["-E"], None)?)?);
+            if let Err(refusal) = self.enable_provisioned(&mut state) {
+                self.refuse(&refusal);
+                return Err(refusal);
+            }
         }
         state.local = local.clone();
         let rules = pass_rules(&self.prefixes, local, None);
-        self.load(&mut state, rules, false)?;
+        self.load(&mut state, rules, false, None)?;
         self.verify_locked(&mut state)
     }
 
-    /// As part of an admission: load the utun passes and verify. Returns
-    /// the epoch the admission must hold at. On failure the utun passes
-    /// are withdrawn again.
-    pub fn grant(&self, utun: &str) -> Result<u64, FilterRefusal> {
+    /// As part of an admission: load the utun passes and verify. The caller
+    /// must still hold the enforcement epoch it had before this operation.
+    pub fn grant(&self, utun: &str, held: Option<&File>) -> Result<(), FilterRefusal> {
         let mut state = self.state();
-        let rules = pass_rules(&self.prefixes, &state.local, Some(utun));
-        let result = self
-            .load(&mut state, rules, true)
-            .and_then(|()| self.verify_locked(&mut state));
-        if let Err(refusal) = result {
-            let _ = self.withdraw_locked(&mut state);
+        if let Err(refusal) = self.provisioned() {
+            self.refuse(&refusal);
             return Err(refusal);
         }
-        Ok(self.epoch())
+        let rules = pass_rules(&self.prefixes, &state.local, Some(utun));
+        self.load(&mut state, rules, true, held)?;
+        self.verify_locked(&mut state)
     }
 
     fn withdraw_locked(&self, state: &mut State) -> Result<(), FilterRefusal> {
@@ -1092,7 +1260,7 @@ impl PacketFilter {
             return Ok(());
         }
         let rules = pass_rules(&self.prefixes, &state.local, None);
-        self.load(state, rules, false)
+        self.load(state, rules, false, None)
     }
 
     /// After a close: back to the lo0 passes. Nothing if no utun pass is
@@ -1117,17 +1285,18 @@ impl PacketFilter {
             return Ok(());
         }
         state.local.clear();
-        self.epoch.fetch_add(1, Ordering::SeqCst);
-        self.load(&mut state, Vec::new(), false)
+        self.enforcement().epoch += 1;
+        self.load(&mut state, Vec::new(), false, None)
     }
 
     /// Release this adapter's enable reference. pf stays enabled while
     /// anyone else holds one.
     pub fn release(&self) -> Result<(), FilterRefusal> {
         let mut state = self.state();
-        let Some(token) = state.token.take() else {
+        let Some(token) = state.token else {
             return Ok(());
         };
+        self.set_token(&mut state, None);
         parse_release(&self.run(&["-X", &token.to_string()], None)?)
     }
 
@@ -1203,16 +1372,24 @@ pub(super) mod tests {
         pub log: Vec<String>,
         /// Every run from now on fails like a pfctl that hangs past its bound.
         pub hang: bool,
+        pub refuse_withdrawal: bool,
         /// What the provisioning source holds now.
         pub provisioned: Vec<String>,
-        /// A reprovisioning that lands while the block anchor is being
-        /// loaded: the source then holds these rules.
-        pub reprovision_during_load: Option<Vec<String>>,
         /// The sentinel has ended on its own.
         pub sentinel_ended: bool,
     }
 
-    pub(in crate::macos) struct Model(pub Mutex<ModelPf>);
+    #[derive(Default)]
+    pub(in crate::macos) struct Pauses {
+        pub before_lock: Option<Box<dyn FnOnce() + Send>>,
+        pub before_command: Option<Box<dyn FnOnce() + Send>>,
+    }
+
+    pub(in crate::macos) struct Model {
+        state: Mutex<ModelPf>,
+        locks: Option<tempfile::TempDir>,
+        pub pauses: Mutex<Pauses>,
+    }
 
     impl Model {
         /// A Mac as provisioning leaves it for `prefixes`.
@@ -1228,11 +1405,21 @@ pub(super) mod tests {
             pf.anchors
                 .insert(BLOCK_ANCHOR.into(), block_rules(prefixes));
             pf.provisioned = block_rules(prefixes);
-            Arc::new(Self(Mutex::new(pf)))
+            Arc::new(Self {
+                state: Mutex::new(pf),
+                locks: None,
+                pauses: Mutex::new(Pauses::default()),
+            })
+        }
+
+        fn with_repair_lock(prefixes: &[OverlayPrefix]) -> Arc<Self> {
+            let mut model = Self::provisioned(prefixes);
+            Arc::get_mut(&mut model).unwrap().locks = Some(tempfile::tempdir().unwrap());
+            model
         }
 
         pub fn pf(&self) -> std::sync::MutexGuard<'_, ModelPf> {
-            self.0.lock().unwrap()
+            self.state.lock().unwrap()
         }
     }
 
@@ -1252,6 +1439,9 @@ pub(super) mod tests {
     }
 
     impl Sentinel for ModelSentinel {
+        fn cleanup_fence(&self) -> io::Result<Option<File>> {
+            Ok(None)
+        }
         fn release(self: Box<Self>) -> io::Result<()> {
             self.model
                 .pf()
@@ -1271,13 +1461,63 @@ pub(super) mod tests {
         }
     }
 
+    // A concurrent test's fork can hold a fleeting copy of a close-on-exec
+    // descriptor. Wait only for that close when no modeled writer holds it.
+    fn lock_after_child_exit(locks: &system::RuntimeDirectory) -> io::Result<File> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match lock_block_updates(locks) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::yield_now();
+                }
+                result => return result,
+            }
+        }
+    }
+
     impl Provisioning for Model {
+        fn lock_updates(&self) -> io::Result<File> {
+            let pause = self.pauses.lock().unwrap().before_lock.take();
+            if let Some(pause) = pause {
+                pause();
+            }
+            match &self.locks {
+                Some(locks) => lock_after_child_exit(&system::RuntimeDirectory::create(
+                    &locks.path().join("locks"),
+                    system::service_user(),
+                )?),
+                // Most tests exercise filter decisions, without taking a real lock.
+                None => File::open("/dev/null"),
+            }
+        }
         fn rules(&self) -> io::Result<Vec<String>> {
             Ok(self.pf().provisioned.clone())
         }
     }
 
     impl Pfctl for Model {
+        fn run_holding(
+            &self,
+            arguments: &[&str],
+            input: Option<&str>,
+            _held: &File,
+        ) -> io::Result<Run> {
+            if let Some(locks) = &self.locks {
+                if matches!(arguments, ["-E"] | ["-a", BLOCK_ANCHOR, "-f", "-"]) {
+                    let directory = system::RuntimeDirectory::open(
+                        &locks.path().join("locks"),
+                        system::service_user(),
+                    )
+                    .unwrap();
+                    assert!(
+                        matches!(lock_block_updates(&directory), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+                    );
+                }
+            }
+            self.run(arguments, input)
+        }
         fn sentinel(
             self: Arc<Self>,
             anchor: &str,
@@ -1291,6 +1531,10 @@ pub(super) mod tests {
         }
 
         fn run(&self, arguments: &[&str], input: Option<&str>) -> io::Result<Run> {
+            let pause = self.pauses.lock().unwrap().before_command.take();
+            if let Some(pause) = pause {
+                pause();
+            }
             let mut pf = self.pf();
             pf.log.push(arguments.join(" "));
             if pf.hang {
@@ -1342,12 +1586,11 @@ pub(super) mod tests {
                         .lines()
                         .map(str::to_owned)
                         .collect();
-                    // The worst order: the installer wrote its file and
-                    // loaded the anchor just before this load lands.
-                    if *anchor == BLOCK_ANCHOR {
-                        if let Some(new) = pf.reprovision_during_load.take() {
-                            pf.provisioned = new;
-                        }
+                    if pf.refuse_withdrawal
+                        && *anchor != BLOCK_ANCHOR
+                        && !input.unwrap_or_default().contains("pass out")
+                    {
+                        return Ok(Run::default());
                     }
                     pf.anchors.insert((*anchor).into(), rules);
                     Ok(Run {
@@ -1725,7 +1968,8 @@ pub(super) mod tests {
         assert_eq!(model.pf().tokens.len(), 2);
 
         model.pf().log.clear();
-        let epoch = filter.grant("utun7").unwrap();
+        filter.grant("utun7", None).unwrap();
+        let epoch = filter.epoch();
         assert_eq!(
             model.pf().anchors[PASS],
             pass_rules(&[prefix()], &local(), Some("utun7"))
@@ -1744,7 +1988,8 @@ pub(super) mod tests {
         );
         assert!(filter.status().utun_pass);
         // A renewal keeps the epoch.
-        assert_eq!(filter.grant("utun7").unwrap(), epoch);
+        filter.grant("utun7", None).unwrap();
+        assert_eq!(filter.epoch(), epoch);
         assert_eq!(filter.verify(), Ok(()));
 
         // Close: back to the lo0 passes, and the epoch moves.
@@ -1761,14 +2006,14 @@ pub(super) mod tests {
         filter.withdraw_if(|| true).unwrap();
         assert!(model.pf().log.is_empty());
         // Only while closed.
-        filter.grant("utun7").unwrap();
+        filter.grant("utun7", None).unwrap();
         filter.withdraw_if(|| false).unwrap();
         assert!(filter.status().utun_pass);
         filter.withdraw_if(|| true).unwrap();
         assert!(!filter.status().utun_pass);
 
         // Uninstall empties the anchor; the reference goes last and only ours.
-        filter.grant("utun7").unwrap();
+        filter.grant("utun7", None).unwrap();
         filter.clear().unwrap();
         assert!(!model.pf().anchors.contains_key(PASS));
         filter.release().unwrap();
@@ -1820,7 +2065,8 @@ pub(super) mod tests {
             let filter = filter(&model);
             filter.start(true).unwrap();
             filter.prepare(&local()).unwrap();
-            let epoch = filter.grant("utun7").unwrap();
+            filter.grant("utun7", None).unwrap();
+            let epoch = filter.epoch();
             drift(&mut model.pf());
             let refusal = filter.verify().unwrap_err();
             assert!(expected(&refusal), "{refusal:?}");
@@ -1831,7 +2077,7 @@ pub(super) mod tests {
                 assert!(!filter.status().reference);
             }
             model.pf().hang = false;
-            let regrant = filter.grant("utun7");
+            let regrant = filter.grant("utun7", None);
             match refusal {
                 // The pass anchor is the adapter's own: a grant reloads it.
                 // A pfctl that hung once may answer the next time.
@@ -1842,6 +2088,7 @@ pub(super) mod tests {
                 // and the refused grant leaves no utun pass behind.
                 _ => {
                     assert!(regrant.is_err(), "{refusal:?}");
+                    filter.withdraw().unwrap();
                     assert!(!filter.status().utun_pass);
                     assert_eq!(
                         model.pf().anchors[PASS],
@@ -1881,7 +2128,7 @@ pub(super) mod tests {
         let filter = filter(&model);
         filter.start(true).unwrap();
         filter.prepare(&local()).unwrap();
-        filter.grant("utun7").unwrap();
+        filter.grant("utun7", None).unwrap();
         // `pfctl -d` and a flush of the block anchor, together.
         {
             let mut pf = model.pf();
@@ -1926,6 +2173,7 @@ pub(super) mod tests {
             directory.join("count"),
         );
         let (hung, fds) = (directory.join("hung"), directory.join("fds"));
+        let bad_readback = directory.join("bad-readback");
         std::fs::write(&state, "pass all\n").unwrap();
         std::fs::write(
             &path,
@@ -1935,10 +2183,12 @@ pub(super) mod tests {
                  [ $n -le {hangs} ] && {{ echo $$ >> '{hung}'; exec /bin/sleep 60; }}\n\
                  [ $n -le {limit} ] && exit 1; : > '{state}' ;;\n\
                  -s) for fd in 3 4 5 6 7 8 9; do {{ : >&$fd; }} 2>/dev/null && echo $fd; done >> '{fds}'\n\
+                 if [ -f '{bad_readback}' ]; then rm '{bad_readback}'; echo unknown >&2; fi\n\
                  cat '{state}' ;;\nesac\n",
                 limit = hangs + failures,
                 hung = hung.display(),
                 fds = fds.display(),
+                bad_readback = bad_readback.display(),
                 log = log.display(),
                 state = state.display(),
                 count = count.display(),
@@ -2013,6 +2263,93 @@ pub(super) mod tests {
                 .count(),
             3,
             "{log}"
+        );
+    }
+
+    #[test]
+    fn a_pass_writer_postpones_sentinel_cleanup_until_it_exits() {
+        let directory = tempfile::tempdir().unwrap();
+        let pfctl = fake_pfctl(directory.path(), 0);
+        let lock_path = directory.path().join("anchor.lock");
+        let lock = File::create(&lock_path).unwrap();
+        lock.try_lock().unwrap();
+        let (mut read, write) = held_pipe();
+        let sentinel = Box::new(
+            SystemSentinel::start(
+                &pfctl,
+                PASS,
+                &[write.as_raw_fd(), lock.as_raw_fd()],
+                PFCTL_LIMIT,
+            )
+            .unwrap(),
+        );
+        let cleanup = sentinel.cleanup_fence().unwrap().unwrap();
+        // A stand-in writer waits for the caller to close its copy and
+        // then sends the release word through the inherited descriptor.
+        // If the descriptor is missing, EOF would cause a flush instead.
+        let mut child = system::spawn_retaining(
+            c"/bin/sh",
+            &[
+                c"-c".into(),
+                c"IFS= read -r word; printf '%s\\n' \"$word\" >&3".into(),
+            ],
+            &[],
+            true,
+            &[cleanup.as_raw_fd()],
+            false,
+        )
+        .unwrap();
+        drop((cleanup, write, lock));
+        sentinel.abandon();
+        assert!(File::open(&lock_path).unwrap().try_lock().is_err());
+        child.stdin.take().unwrap().write_all(b"release\n").unwrap();
+        read.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert!(let_go(&mut read));
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("rules")).unwrap(),
+            "pass all\n"
+        );
+    }
+
+    #[test]
+    fn a_block_writer_retains_the_installer_lock_until_it_exits() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = system::RuntimeDirectory::create(
+            &directory.path().join("locks"),
+            system::service_user(),
+        )
+        .unwrap();
+        let lock = lock_block_updates(&directory).unwrap();
+        let child =
+            system::spawn_retaining(c"/bin/cat", &[], &[], true, &[lock.as_raw_fd()], false)
+                .unwrap();
+        drop(lock);
+        assert!(
+            matches!(lock_block_updates(&directory), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(child);
+        lock_after_child_exit(&directory).unwrap();
+    }
+
+    #[test]
+    fn sentinel_retries_an_unrecognised_empty_readback() {
+        let directory = tempfile::tempdir().unwrap();
+        let pfctl = fake_pfctl(directory.path(), 0);
+        std::fs::write(directory.path().join("bad-readback"), "").unwrap();
+        let (mut read, write) = held_pipe();
+        let sentinel = Box::new(
+            SystemSentinel::start(&pfctl, PASS, &[write.as_raw_fd()], PFCTL_LIMIT).unwrap(),
+        );
+        drop(write);
+        sentinel.abandon();
+        read.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert!(let_go(&mut read));
+        let log = std::fs::read_to_string(directory.path().join("log")).unwrap();
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.ends_with("-s rules"))
+                .count(),
+            2
         );
     }
 
@@ -2178,7 +2515,7 @@ pub(super) mod tests {
         let old = filter(&model);
         old.start(true).unwrap();
         old.prepare(&local()).unwrap();
-        old.grant("utun7").unwrap();
+        old.grant("utun7", None).unwrap();
         let epoch = old.epoch();
         {
             let mut pf = model.pf();
@@ -2230,24 +2567,35 @@ pub(super) mod tests {
         model.pf().anchors.remove(BLOCK_ANCHOR);
         assert!(matches!(old.restore(), Err(FilterRefusal::Superseded(_))));
         assert!(!model.pf().anchors.contains_key(BLOCK_ANCHOR));
+    }
 
-        // A reprovisioning that lands during the repair's own load: the read
-        // after it reports the adapter superseded, and it never loads again,
-        // so the installer's read-back and reload prevail.
-        let model = Model::provisioned(&[prefix()]);
+    #[test]
+    fn installer_completing_before_the_repair_lock_keeps_its_anchor() {
+        let model = Model::with_repair_lock(&[prefix()]);
         let old = filter(&model);
         old.start(true).unwrap();
         model.pf().anchors.remove(BLOCK_ANCHOR);
-        model.pf().reprovision_during_load = Some(reprovisioned.clone());
-        assert!(matches!(old.restore(), Err(FilterRefusal::Superseded(_))));
-        model
-            .pf()
-            .anchors
-            .insert(BLOCK_ANCHOR.into(), reprovisioned.clone());
+        let reprovisioned = block_rules(&[prefix(), prefix6()]);
+        let installer = Arc::clone(&model);
+        let rules = reprovisioned.clone();
+        model.pauses.lock().unwrap().before_lock = Some(Box::new(move || {
+            // Complete the install under the common lock after the old
+            // adapter's initial drift check and before its attempted load.
+            let lock = installer.lock_updates().unwrap();
+            installer.pf().provisioned = rules.clone();
+            installer
+                .run_holding(&["-a", BLOCK_ANCHOR, "-f", "-"], Some(&text(&rules)), &lock)
+                .unwrap();
+            let read_back = installer
+                .run(&["-a", BLOCK_ANCHOR, "-s", "rules"], None)
+                .unwrap();
+            assert_eq!(anchor_rules(&read_back), Ok(Anchor::Rules(rules)));
+        }));
         model.pf().log.clear();
-        assert!(old.restore().is_err());
-        assert_eq!(model.pf().anchors[BLOCK_ANCHOR], reprovisioned);
-        assert!(!model.pf().log.iter().any(|run| run.contains(" -f ")));
+        assert!(matches!(old.restore(), Err(FilterRefusal::Superseded(_))));
+        let pf = model.pf();
+        assert_eq!(pf.anchors[BLOCK_ANCHOR], reprovisioned);
+        assert_eq!(pf.log.iter().filter(|run| run.contains(" -f ")).count(), 1);
     }
 
     #[test]
@@ -2261,6 +2609,7 @@ pub(super) mod tests {
         let owner = system::service_user();
         let file = ProvisionedFile {
             path: path.clone(),
+            locks: directory.path().into(),
             owner,
         };
         assert_eq!(file.rules().unwrap(), rules);
@@ -2271,24 +2620,58 @@ pub(super) mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let foreign = ProvisionedFile {
             path: path.clone(),
+            locks: directory.path().into(),
             owner: owner + 1,
         };
         assert!(foreign.rules().is_err());
         let link = directory.path().join("link.rules");
         std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert!(ProvisionedFile { path: link, owner }.rules().is_err());
+        assert!(ProvisionedFile {
+            path: link,
+            locks: directory.path().into(),
+            owner
+        }
+        .rules()
+        .is_err());
         assert!(ProvisionedFile {
             path: directory.path().into(),
+            locks: directory.path().into(),
             owner
         }
         .rules()
         .is_err());
         assert!(ProvisionedFile {
             path: directory.path().join("missing"),
+            locks: directory.path().into(),
             owner
         }
         .rules()
         .is_err());
+    }
+
+    #[test]
+    fn provisioning_rejects_a_fifo_without_waiting_for_a_writer() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("block.rules");
+        assert!(std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let file = ProvisionedFile {
+            path,
+            locks: directory.path().into(),
+            owner: system::service_user(),
+        };
+        let (done, result) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || {
+            done.send(file.rules().unwrap_err().kind()).unwrap();
+        });
+        assert_eq!(
+            result.recv_timeout(Duration::from_secs(5)).unwrap(),
+            io::ErrorKind::PermissionDenied
+        );
+        reader.join().unwrap();
     }
 
     #[test]

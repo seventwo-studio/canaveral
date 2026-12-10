@@ -483,7 +483,7 @@ take the name while a pass names it, and no new opener can take the anchor
 (`an_abandoned_sentinel_empties_the_anchor_before_it_lets_go`,
 `the_sentinel_is_released_only_after_the_pass_anchor_is_clear`). Each of
 its pfctl runs is bounded like the adapter's own: a timer kills a run after
-2 s, the attempt counts as failed and is retried. pfctl, the timer and
+2 s, and returned failures are retried. pfctl, the timer and
 `sleep` get none of the held descriptors, so no child outlives the sentinel
 holding the utun or the lock
 (`a_sentinel_kills_a_pfctl_run_past_its_bound_and_retries`). A pfctl that
@@ -491,18 +491,15 @@ does not end even on SIGKILL keeps the sentinel waiting, and with it the
 name and the lock: that is fail-closed, and a restart is refused with
 `WouldBlock` until it ends.
 
-The sentinel is itself supervised. The watcher asks on every pass, and a
-grant before it admits, whether the sentinel process has ended
-(`waitpid`); the adapter is its parent, so this is exact
-(`a_sentinel_that_was_killed_reads_as_ended`). If it has, the adapter fails
-closed as for a driver failure: admission closes, every grant, relay send
-and new driver is refused until uninstall and configure (which starts a new
-sentinel), the watcher withdraws the utun passes in the same pass, and
-`PacketFilterStatus::sentinel_lost` reports it
-(`the_sentinel_ending_first_closes_admission_and_withdraws_the_utun_passes`).
-If drop then cannot clear the anchor, it starts a fresh sentinel holding the
-utun and the anchor lock and abandons it in the old one's place
-(`drop_abandons_a_fresh_sentinel_when_the_first_ended_and_the_clear_fails`).
+The watcher polls the sentinel and a grant checks it before loading passes
+and again before admitting. When either observes its exit, it advances the
+enforcement epoch and reports `sentinel_lost`. Admission stays closed until
+uninstall and configure start a new sentinel. The watcher attempts to withdraw
+utun passes before doing any further verification or repair. It retries
+returned failures and reports them as `withdrawal_failed` until it confirms
+withdrawal or clears the anchor. An unreaped pfctl can stall the attempt.
+At drop, if clearing fails, the adapter tries to start and abandon a
+replacement sentinel when the original has exited.
 
 **Ordering.** Open takes the owner lock and the anchor lock, empties this
 node's pass anchor on the evidence above and requires the provisioned state.
@@ -510,14 +507,17 @@ Configure takes a pf enable reference (`pfctl -E`), loads the `lo0` rules and
 reads everything back before it creates the utun, so the block is in force
 before the utun exists, and starts the sentinel before anything else is done
 with the utun. A grant loads the utun rules and reads them back before it
-checks routes, and admits only if no withdrawal, failed check or restart
-happened in between (the filter epoch;
-`a_grant_admits_only_at_the_filter_epoch_it_was_verified_at`). Every send
+checks routes, and admits only if no withdrawal, failed check, restart
+or supervision lapse changed the enforcement epoch
+(`a_grant_admits_only_at_the_filter_epoch_it_was_verified_at`). Every send
 syscall, overlay or relay, checks the epoch immediately before it: a refused
 verification moves the epoch before the grant is revoked, so a relay send in
 that gap is refused too
 (`a_relay_send_refuses_between_a_failed_verification_and_the_revoke`).
-Closing the gate withdraws the utun rules right after admission closes.
+Closing the gate invalidates admission before attempting to withdraw the
+utun rules. A child loading utun passes holds the sentinel's input pipe open
+until it exits. If the adapter dies mid-load, the sentinel waits for that
+child before it starts cleanup.
 Uninstall empties the pass anchor before the utun goes; if that fails, the
 utun and the sentinel are kept, so the name cannot reach another owner while a
 pass names it. It then releases the sentinel and its enable reference
@@ -525,7 +525,7 @@ pass names it. It then releases the sentinel and its enable reference
 sentinel, which keeps the utun until it has emptied the anchor. The deadline
 is still enforced in userspace at release: a utun pass that outlives a lapsed
 deadline lets packets reach only the adapter, which drops them, and the
-watcher withdraws it on its next pass.
+watcher attempts withdrawal on its next pass.
 
 **Read-back and drift.** Configure, every grant and every read-back check, in
 five pfctl runs: pf is enabled; the main ruleset reaches `anchor
@@ -534,110 +534,81 @@ five pfctl runs: pf is enabled; the main ruleset reaches `anchor
 under `com.apple` other than Canaveral's pass anchors sorts before the block
 anchor; the block anchor holds exactly the provisioned rules; and the pass
 anchor holds exactly what the adapter loaded. Before any of that, each check
-reads the provisioning file and refuses as `Superseded` unless it still holds
-exactly the rules the adapter was configured with. A watcher thread repeats
-the check every second while a utun is configured or a grant is open, and at
-once when the gate is revoked. Any refusal closes the gate. Drift that pfctl
-reports normally is therefore seen within one second of the previous pass,
-plus the check itself, normally a few tens of milliseconds. Each pfctl run
-is bounded at 2 s and the run that hits its bound is itself a refusal, but
-nothing bounds how long a pfctl that keeps failing leaves the drift in
-place: that is reported as degraded. The hosted fixture prints the measured
-delay for each drift.
+reads the provisioning file through a nonblocking, no-follow open and
+validates the opened descriptor before reading. It checks the file again
+after reading back the anchors. A missing, untrusted or different file
+refuses as `Superseded`. The watcher polls about once per second after a
+completed pass, with an early wake on revocation. A pfctl that reaches 2 s
+is sent SIGKILL. A stuck reap can block that worker indefinitely, so neither
+polling nor kernel repair has a fixed completion time.
 
-**Watcher heartbeat.** Admission also requires the watcher to be alive. It
-stamps a heartbeat, on the continuous clock that counts sleep, each time it
-finishes a pass and once when it starts. A grant admits, a relay or overlay
-send is released and a new grant is accepted only while the heartbeat is
-younger than 5 s (`WATCH_DEADLINE`), four seconds more than the longest
-healthy gap. A watcher that hangs (in pfctl, in a kill that cannot reap, or
-on a lock), runs slower or is suspended with the machine therefore closes
-admission by itself, and `PacketFilterStatus::watcher_stalled` reports it.
-When the watcher finishes a pass that left the heartbeat stale, it revokes
-every grant before it stamps again, so nothing decided before the stall
-continues
-(`a_stalled_watcher_closes_admission_and_revokes_when_it_resumes`). If the
-watcher thread panics, the adapter fails closed, withdraws the utun passes
-and reports `watcher_lost`, which is sticky: a later configure clears a
-failure but not a lost watcher, whose heartbeat never moves again
-(`a_watcher_that_ends_closes_admission_and_is_reported`). Admission after a
-drift is therefore bounded even when the watcher is not: it closes at the
-refused check, and in any case within twice `WATCH_DEADLINE` of the drift.
-The kernel window is not bounded this way: closing admission stops only the
-adapter's own sends.
+**Watcher heartbeat.** A passing check credits the time it started, using
+the continuous clock that counts sleep. The watcher publishes that proof
+and tests the previous heartbeat's age together under the same short lock.
+Each admission check and grant commit also checks expiry under that lock.
+Once the heartbeat reaches 5 s, the next reader or publisher advances the
+enforcement epoch. A check that straddled expiry cannot publish a fresh
+heartbeat for an old grant. A subsequent full, timely check in the new
+epoch restores supervision, and a grant needs its own full verification
+before committing. A datagram already past its release check can still
+leave. The deadline covers the adapter's admission, while pf continues to
+apply whatever rules the kernel has at the time.
 
-**Repair.** On a refusal the watcher first revokes, in process and without
-pfctl, every grant decided before the refusal (a grant decided after it
-passed a full check of its own and stays;
-`a_failed_verification_revokes_only_grants_decided_before_it`). Then, before
-anything else, it loads the deny rules again where it can: pf disabled is
-enabled under a new reference of the adapter's own, a missing or drifted block
-anchor is loaded with the provisioned rules, and its own pass anchor goes back
-to the `lo0` passes. Each repair is checked again in full
-(`the_watcher_reloads_the_deny_rules_first_and_reports_what_it_cannot`). A
-drift only someone else can repair (the hook detached, an earlier rule or
-anchor, pfctl failing or hanging) is reported as degraded isolation: the gate
-stays closed, `PacketFilterStatus::degraded` names the refusal, and it clears
-at the next check that passes. A repair never reopens the gate; the next grant
-does, after its own check.
+**Repair.** A refusal advances the epoch before any repair runs. A grant
+issued under an older epoch cannot send or renew in place. The watcher
+tries to restore pf's enable reference, the block anchor, or its own
+`lo0` passes where applicable, then reads them back. A successful repair
+does not reinstate a grant. A failed check is visible while repair runs,
+and a refusal that persists keeps admission closed for that epoch.
 
-The block anchor is host-wide, so the adapter repairs it only from the
-current provisioning, never from its own configuration. The check reads the
-provisioning file first; the repair reads it again immediately before it
-loads the block anchor and once more after. An adapter whose file no longer
-holds its configuration (changed, missing, not a regular file, owned by
-someone else or writable by group or others) is superseded: it refuses as
-`Superseded`, reports it as degraded and rewrites nothing, neither the block
-anchor nor pf's enable state, so a reprovisioning keeps its deny rules
-(`a_superseded_adapter_rewrites_nothing_and_reports_it`; fixture
-`block-superseded-kept`). A reprovisioning that lands between the read before
-a repair's load and the load itself can have that one load overwrite its
-anchor; the read after the load then reports the adapter superseded and it
-never loads again, so the installer's own read-back and reload (below)
-prevail. Open refuses the same way when the file does not hold the adapter's
-prefixes.
+Block repair and enable take the host-wide installer lock without waiting
+and re-read the provisioning file under that lock before writing. A
+superseded adapter leaves the block anchor and pf enable state alone. It
+can still withdraw passes from its own anchor. If a writer bypasses the
+lock, a competing load can overwrite that writer's anchor even if a later
+check reports supersession. Open also requires the file to hold the
+adapter's configured prefixes.
 
 ### Supervision
 
 Every component that isolation depends on, and what happens to admission
 and to the kernel rules when it ends, hangs or is wrong.
 
-| Component | Ends | Hangs | Wrong |
-| --- | --- | --- | --- |
-| Adapter process | The sentinel empties the pass anchor before the utun name or the anchor lock goes; the block anchor and the guard route stay | Nothing is sent; the adapter still holds the utun, so no pass reaches another owner | Not covered: the adapter is the trusted component |
-| Packet driver thread | Error or panic fails the adapter closed (`packet_driver_panic_closes_admission_and_relay_release`) | Holds the devices lock: no grant completes, and it sends nothing while stalled; one datagram per checked send in flight can leave late (release guarantee) | Not covered |
-| Watcher thread | Panic fails the adapter closed, withdraws the utun passes, reports `watcher_lost` | The heartbeat lapses after 5 s: admission closes, `watcher_stalled` is reported, grants are revoked on resume. Drift meanwhile is neither seen nor repaired | Not covered |
-| Adapter pfctl run | Nonzero exit or unrecognised output is a refusal | Killed at 2 s, a refusal. A kill that cannot reap stalls the caller: the watcher's heartbeat covers it | Strict parsing refuses anything unrecognised |
-| Sentinel process | Seen at the watcher's next pass or the next grant: fail closed, utun passes withdrawn, `sentinel_lost`; drop abandons a fresh one if its clear fails | Its pfctl runs are killed at 2 s and retried; one that never ends keeps the name and the lock held (fail-closed) and a restart is refused | Not covered |
-| Provisioning file | Missing: `Superseded`, closed and reported, nothing rewritten | Not applicable | Changed or untrusted: as missing |
-| Owner record | Missing at open with rules in the anchor: `Unowned`, open refused | Not applicable | Foreign or older: as missing. A matching record cannot attest to later edits by root |
+| Component | Ends | Hangs | Wrong | Proof |
+| --- | --- | --- | --- | --- |
+| Adapter process | A live sentinel waits for any utun pass writer to exit, then clears and checks the anchor before releasing its descriptors | The adapter still owns the utun. In-flight releases and pf operations may finish | Trusted component | `a_pass_writer_postpones_sentinel_cleanup_until_it_exits`; fixtures `killed-pass-cleared`, `killed-name-reuse-dropped` |
+| Packet driver thread | Error or panic closes admission and relay release | A stalled batch can delay a grant. One datagram per checked send in flight may leave | Trusted component | `packet_driver_panic_closes_admission_and_relay_release` |
+| Watcher thread | Panic permanently closes admission for this adapter and reports `watcher_lost`. The worker stays alive to retry withdrawal | A 5 s old heartbeat refuses admission, including grant commits. Status remains available without the worker | Trusted component | `a_watcher_that_ends_closes_admission_and_is_reported`, `a_pause_before_heartbeat_publication_cannot_revive_an_old_grant`, `a_grant_cannot_commit_after_its_watch_epoch_expires` |
+| Adapter pfctl run | A nonzero exit is a refusal | SIGKILL is sent at 2 s. A stuck reap can stall the operation indefinitely. Status and heartbeat expiry do not wait for it | Strict parsing refuses unrecognized output | `every_drift_refuses_and_moves_the_epoch`, `pfctl_runs_are_bounded_and_get_a_fixed_environment`, `status_remains_available_during_a_stuck_pfctl` |
+| Sentinel process | Once observed by a watch pass or grant, its exit closes admission until reconfigure. Withdrawal is attempted and retried, with returned failures reported | Cleanup keeps the name and owner lock if a pfctl child never exits. A new open is refused | Trusted component | `the_sentinel_ending_first_closes_admission_and_withdraws_the_utun_passes`, `failed_withdrawal_after_sentinel_loss_is_reported_and_retried_first`, `a_sentinel_kills_a_pfctl_run_past_its_bound_and_retries` |
+| Provisioning file | Missing is `Superseded`. The adapter leaves the block anchor and enable state alone | FIFO opens do not wait for a writer. Filesystem I/O can still stall the worker | A changed or untrusted file refuses. Repair re-reads under the installer lock | `provisioning_rejects_a_fifo_without_waiting_for_a_writer`, `the_provisioned_rules_file_is_trusted_only_as_the_service_wrote_it`, `installer_completing_before_the_repair_lock_keeps_its_anchor` |
+| Owner record | Missing at open with rules in the anchor refuses as `Unowned` | A stalled open admits nothing | Foreign or older records are treated as missing. A matching record cannot attest to later edits by root | `startup_refuses_rather_than_flushes_rules_without_ownership_evidence` |
 
 ### Failure states
 
-Every state the pf anchors, the utun, the routes and userspace admission can
-be in after a failure, and what traffic can pass. "Fail-closed" means no
-overlay packet leaves unencrypted and the adapter releases nothing.
-"Uncertain" means the adapter cannot exclude plaintext egress and says so.
-The guard route on `lo0` persists in every row. "The next check" is the
-watcher's next pass, which starts within one second of the previous one;
-admission closes at the latest when the watcher's heartbeat turns 5 s old.
-No row bounds the kernel window beyond what it states.
+The guard route on `lo0` persists in these cases. Each row describes the
+named failure with otherwise verified surroundings. "Closed" in the admission
+column means the adapter refuses release checks, subject to the in-flight
+datagram limit. Kernel rules and traffic outside the adapter can remain
+uncertain after admission closes. The next watch pass normally starts one
+second after the previous one finishes. A stalled worker can delay detection
+and cleanup indefinitely.
 
 | Failure | pf anchors | utun and routes | Admission | What can pass | Verdict | Proof |
 | --- | --- | --- | --- | --- | --- | --- |
-| Block anchor flushed or drifted | Missing or wrong until the watcher reloads it from the provisioning file | Kept | Closed at the next check, and within 10 s of the drift whatever the watcher does | Plaintext to or from a prefix on another interface until the reload: the next check, then the repair and its own check, each pfctl run bounded at 2 s. Unbounded while pfctl keeps failing | Uncertain for that window, then fail-closed; counted in `restored`, or reported as `degraded` while the repair fails | `the_watcher_reloads_the_deny_rules_first_and_reports_what_it_cannot`; fixture `block-restored`, `flushed-block-restored` |
+| Block anchor flushed or drifted | Missing or wrong until the watcher reloads it from the provisioning file | Kept | Closed when detected or the heartbeat expires | Plaintext to or from a prefix on another interface until the block anchor is restored. The window can be unbounded | Uncertain for that window, then fail-closed; counted in `restored`, or reported as `degraded` while the repair fails | `the_watcher_reloads_the_deny_rules_first_and_reports_what_it_cannot`; fixture `block-restored`, `flushed-block-restored` |
 | pf disabled (`pfctl -d` or every reference released) | Loaded but not enforced until the adapter enables pf | Kept | As above | As above, until pf is enabled | As above | Same unit test; fixture `pf-reenabled` |
 | Pass anchor drifted | Reloaded with the `lo0` passes | Kept | Closed at the next check | A widened pass admits plaintext into or out of a prefix, wherever it allows, until the next check sees it | Uncertain until the check, then fail-closed | Same unit test; fixture `extra-pass-rule` |
 | Hook detached, earlier rule or anchor, pfctl failing or hung | Not repairable by the adapter | Kept | Closed until a check passes | Plaintext on another interface, wherever the remaining rules allow it, until someone repairs it | Uncertain, unbounded, reported as `degraded` | Same unit test; fixture `earlier-anchor`, `anchor-detached` |
-| Reprovisioned while running: the provisioning file changed, is missing or is untrusted | Left as the reprovisioning loaded them: the adapter rewrites nothing | Kept | Closed until the file holds the adapter's configuration again; open refuses meanwhile | What the new provisioning allows | Fail-closed for this adapter, reported as `degraded` (`Superseded`) | `a_superseded_adapter_rewrites_nothing_and_reports_it`, `the_provisioned_rules_file_is_trusted_only_as_the_service_wrote_it`; fixture `block-superseded-kept` |
+| Reprovisioned while running: the provisioning file changed, is missing or is untrusted | The block anchor and enable state are left to provisioning. The adapter may withdraw its own passes | Kept | Closed for the old epoch. A new grant requires matching provisioning and a fresh check | What the new provisioning allows | Fail-closed for this adapter, reported as `degraded` (`Superseded`) | `a_superseded_adapter_rewrites_nothing_and_reports_it`, `the_provisioned_rules_file_is_trusted_only_as_the_service_wrote_it`; fixture `block-superseded-kept` |
 | Clear fails at uninstall | Pass anchor may still name the utun | Utun, routes and sentinel kept; error returned | Closed | Nothing: the name is still owned | Fail-closed | `uninstall_keeps_the_utun_while_the_pass_anchor_cannot_be_withdrawn` |
 | Clear fails at drop | As above | The sentinel keeps the utun and the anchor lock and retries the flush; if it had ended, a fresh one is abandoned in its place | Gone with the adapter | Nothing, provided a sentinel runs and the block anchor and hook are intact. If no sentinel can be started, the name is released while a pass names it | Fail-closed with a live sentinel; otherwise uncertain until the next open | `the_sentinel_is_released_only_after_the_pass_anchor_is_clear`, `an_abandoned_sentinel_empties_the_anchor_before_it_lets_go`, `drop_abandons_a_fresh_sentinel_when_the_first_ended_and_the_clear_fails` |
-| SIGKILL or crash of the adapter | Flushed by the sentinel before the name goes | Utun held by the sentinel until then; host routes go with it | Gone | Nothing passes a later owner of the name, provided the sentinel is alive and the block anchor and hook are intact | Fail-closed with a live sentinel and intact surrounding rules | Sentinel unit tests; fixture `killed-pass-cleared`, `killed-name-reuse-dropped`, `killed-node-dropped` |
-| Sentinel ends first, adapter alive | Utun passes withdrawn by the watcher in the pass that sees it | Kept by the adapter | Refused from the next check or grant until uninstall and configure; `sentinel_lost` | Nothing while the adapter lives, since it holds the utun. Should the adapter also die before the next check or grant, the name goes while a utun pass names it | Fail-closed once seen, reported; uncertain in that window | `the_sentinel_ending_first_closes_admission_and_withdraws_the_utun_passes`, `a_sentinel_that_was_killed_reads_as_ended` |
+| SIGKILL or crash of the adapter | Flushed by a live sentinel after any pending utun pass writer exits | Utun held by the sentinel until then; host routes go with it | Gone | Nothing passes a later owner of the name, provided the sentinel is alive and the block anchor and hook are intact | Fail-closed with a live sentinel and intact surrounding rules | Sentinel unit tests; fixture `killed-pass-cleared`, `killed-name-reuse-dropped`, `killed-node-dropped` |
+| Sentinel ends first, adapter alive | Withdrawal attempted before verification and retried on returned failure | Kept by the adapter | Refused from the next check or grant until uninstall and configure; `sentinel_lost` | The adapter holds the utun. If it dies before confirmed cleanup, the name may be reused while a stale pass names it | Admission closes once seen. The stale-pass risk lasts until confirmed cleanup | `the_sentinel_ending_first_closes_admission_and_withdraws_the_utun_passes`, `a_sentinel_that_was_killed_reads_as_ended` |
 | SIGKILL of the adapter and its sentinel | Stale passes name a released utun | Gone | Gone | Packets from the node's addresses into a prefix on a new owner of that name, until the next open | Uncertain | Native only: not covered, needs a deliberate sentinel kill on a native host |
-| Sentinel cleanup stuck: pf refuses the flush, or a pfctl run does not end even on SIGKILL | Passes stay | Utun and anchor lock held by the sentinel, which retries every second | Gone; a restart is refused with `WouldBlock` until the flush succeeds | Nothing: the name is held | Fail-closed, unbounded; reported by the refused open | `a_sentinel_kills_a_pfctl_run_past_its_bound_and_retries`, `an_abandoned_sentinel_empties_the_anchor_before_it_lets_go`; a pfctl that survives SIGKILL is native only |
-| Watcher thread ends (panic) | Utun passes withdrawn; nothing checks or repairs pf afterwards | Kept | Closed for the rest of the adapter's life; `watcher_lost` | What any later drift allows, until the adapter restarts | Fail-closed for the adapter, reported; uncertain after any later drift | `a_watcher_that_ends_closes_admission_and_is_reported` |
-| Watcher hangs or stalls (pfctl, a kill that cannot reap, suspend) | Not checked or repaired meanwhile; utun passes withdrawn once it resumes | Kept | Closed once the heartbeat is 5 s old; `watcher_stalled`; grants revoked when it resumes | What any drift during the stall allows | Fail-closed for the adapter, reported; uncertain if pf drifts meanwhile | `a_stalled_watcher_closes_admission_and_revokes_when_it_resumes` |
+| Sentinel cleanup stuck: pf refuses the flush, or a pfctl run does not end even on SIGKILL | Passes stay | Utun and anchor lock held by the sentinel, which retries returned failures after one second | Gone; a restart is refused with `WouldBlock` until the flush succeeds | Nothing: the name is held | Fail-closed, unbounded; reported by the refused open | `a_sentinel_kills_a_pfctl_run_past_its_bound_and_retries`, `an_abandoned_sentinel_empties_the_anchor_before_it_lets_go`; a pfctl that survives SIGKILL is native only |
+| Watcher thread panics | The worker retries withdrawal and stops verification and repair | Kept | Closed for the rest of the adapter's life; `watcher_lost` | What any later drift allows, until the adapter restarts | Fail-closed for the adapter, reported; uncertain after any later drift | `a_watcher_that_ends_closes_admission_and_is_reported` |
+| Watcher hangs or stalls (pfctl, a kill that cannot reap, suspend) | Not checked or repaired meanwhile. The resumed watcher attempts withdrawal before a recovery check | Kept | Closed once the heartbeat is 5 s old. `watcher_stalled` persists until a timely verification in the new epoch | What any drift during the stall allows | Fail-closed for the adapter, reported; uncertain if pf drifts meanwhile | `a_stalled_watcher_closes_admission_and_revokes_when_it_resumes` |
 | Restart, same runtime directory | Flushed at open on the owner record | New utun | Closed until a grant. The open is refused with `WouldBlock` while the old sentinel still holds the anchor lock | Nothing | Fail-closed | `open_requires_the_provisioned_packet_filter_and_clears_a_stale_pass`, `a_second_opener_with_another_runtime_directory_cannot_flush_live_rules`; fixture `restart-fenced` |
 | Restart with another runtime directory while the first owner or its sentinel lives | Untouched | Untouched | The new open is refused | What the live owner admits | Fail-closed | `a_second_opener_with_another_runtime_directory_cannot_flush_live_rules` |
 | Open finds rules without matching owner record | Untouched | None opened | The open is refused (`Unowned`) | What those rules' owner admits | Fail-closed for this adapter | `startup_refuses_rather_than_flushes_rules_without_ownership_evidence` |
@@ -646,10 +617,10 @@ No row bounds the kernel window beyond what it states.
 **Running pfctl.** The adapter starts `/sbin/pfctl` by absolute path with
 `posix_spawn`, an explicit argument vector, no shell, the environment
 `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and `LC_ALL=C`, the working directory
-`/`, and rules on standard input. `POSIX_SPAWN_CLOEXEC_DEFAULT` gives the child
-its three pipes and no other descriptor, including one another thread has
-just opened and not yet marked close-on-exec (Darwin has no
-`SOCK_CLOEXEC`). Output is capped at 64 KiB and must be UTF-8. It is parsed
+`/`, and rules on standard input. `POSIX_SPAWN_CLOEXEC_DEFAULT` lets the child inherit its three pipes plus
+one explicitly retained descriptor for a block update or utun pass load.
+That descriptor is the installer lock or the sentinel cleanup pipe,
+respectively. It stays open until the child exits even if the adapter dies. Output is capped at 64 KiB and must be UTF-8. It is parsed
 strictly: any line the parser does not recognise refuses. The expected
 output is pinned by recordings from the hosted runner (macOS 15); the fixtures
 print every pfctl run as `PFCTL_RECORD` lines with the macOS version, so a
@@ -682,42 +653,41 @@ reference, which leaves pf enabled.
 - write the block rules for the configured prefixes (`block_rules`, as above),
   exactly, one per line, to a root-owned file with mode 0644 at the path the
   daemon passes as `MacosConfig::provisioning`, replacing it atomically;
-- run a root launchd daemon at boot (`RunAtLoad`) that runs `/sbin/pfctl -E`
-  and then `/sbin/pfctl -a com.apple/001.canaveral -f <that file>`, next to
-  the route guard provisioning;
-- when it reprovisions a running host, write the file first, then load the
-  anchor from it, then read the anchor back and load it again until it
-  matches the file: a superseded adapter stops writing at its next check,
-  but one load of its own may already be in flight;
+- take an exclusive BSD `flock(2)` on
+  `/var/run/canaveral-mesh/block.lock` before publishing provisioning or
+  changing the block anchor. Use a regular root-owned lock file (0600) in
+  the root-owned 0700 directory. Keep the same inode while anyone might
+  hold it. Hold the lock through atomic file replacement, rule load and
+  read-back. If a writer uses a child process, that child must retain the
+  lock until it exits;
+- run a root launchd daemon at boot (`RunAtLoad`) that takes the same lock,
+  runs `/sbin/pfctl -E` and loads
+  `/sbin/pfctl -a com.apple/001.canaveral -f <that file>`, next to the route
+  guard provisioning. Reprovisioning uses the same lock and order;
 - leave `/etc/pf.conf` alone: the stock `anchor "com.apple/*"` reaches the
   anchor.
 
-The adapter verifies all of this at open and refuses with a typed reason:
+Open verifies the rules and provisioning file and returns a typed refusal:
 `Superseded` (the file does not hold the adapter's prefixes, is missing or is
 untrusted), `Disabled`, `NotReached` (no hook), `EarlierRule`,
 `EarlierAnchor`, `NotProvisioned` (no block anchor), `BlockDrift` or
 `Unavailable` (pfctl failed or printed something unrecognised).
 
-**Operator status.** `MacosAdapter::packet_filter` reports the block and pass
-anchor names, whether a utun pass is loaded, whether the adapter holds an
-enable reference, the number of checks and the last outcome with its refusal,
-how many drifts it repaired, the refusal while isolation is degraded, and
-whether the sentinel ended (`sentinel_lost`), the watcher ended
-(`watcher_lost`) or its heartbeat is stale (`watcher_stalled`).
-`PacketFilterStatus::isolation_degraded` is true when any of these holds.
+**Operator status.** `MacosAdapter::packet_filter` reads a snapshot without
+waiting for pfctl, provisioning I/O or the devices lock. It reports whether
+utun passes may remain and the adapter's recorded enable reference, along
+with the last completed check, repair count, degraded reason,
+`withdrawal_failed`, `sentinel_lost`, `watcher_lost` and `watcher_stalled`.
+The snapshot records completed observations and known supervision failures.
 
 **Not guaranteed:**
 
-- The window at boot before the provisioning daemon has run. The gate stays
-  closed meanwhile.
-- The window between a drift and its repair: the next check, which starts
-  within one second of the previous one, then the repair and its check,
-  while a utun is configured or a grant is open, and until the next
-  configure otherwise. A pfctl that keeps failing, a drift only someone else
-  can repair and a superseded configuration leave it open with no bound; the
-  adapter reports each and keeps the gate closed.
-- A drift in the pass anchor itself passes what it allows until the next
-  check sees it.
+- Kernel isolation before boot provisioning finishes, or between drift
+  and repair. Pass drift may admit what the altered rules permit.
+  Withdrawals and repairs may be delayed indefinitely by a stuck child,
+  filesystem I/O, an unavailable installer lock or an external writer.
+- Order between repair and an installer that bypasses or replaces the
+  lock. Detection of supersession cannot undo a stale load.
 - Third-party VPNs and network extensions. A content filter, transparent
   proxy or packet tunnel provider can see or divert packets outside pf's
   interface hooks; a VPN's own pf rules sorted before the block anchor are
@@ -734,20 +704,20 @@ whether the sentinel ended (`sentinel_lost`), the watcher ended
   flow until they expire, since pf checks states before rules.
 - A sentinel killed with SIGKILL before it has emptied the anchor, for
   example by a signal to its process group sent after it started, or by root
-  killing it directly, once the adapter is gone too. The utun name is then
+  killing it directly, once the adapter is gone too. The utun name can then be
   released with the pass still naming it: if another process takes that name
   before the next open, packets from the node's overlay addresses into the
   prefix pass on it. The block anchor itself stays (`killed-node-dropped`),
   and the next open of the same installation and node in the same boot
   empties the anchor. While the adapter lives it notices the sentinel's end
-  at its next check or grant and withdraws the utun passes; an adapter that
-  dies before then leaves the same stale pass.
+  at a subsequent check or grant and attempts withdrawal. If the adapter
+  dies before cleanup is confirmed, the same stale-pass risk applies.
 - A sentinel cleanup that never completes, because pf refuses the flush or a
   pfctl run survives SIGKILL, holds the utun and the anchor lock with no
-  bound. That is fail-closed, but the node cannot restart its mesh until it
-  completes; the refused open is the report.
-- Root can change pf at will. The watcher detects it within the delay above;
-  it does not prevent it. Other nodes' `000.canaveral.*` anchors are trusted
+  bound. A subsequent open reports the lock contention until the sentinel
+  releases the name.
+- Root can change pf at will. A successful poll checks the rules it reads at
+  the time of the poll. Other nodes' `000.canaveral.*` anchors are trusted
   (two nodes share a host only in the hosted fixture).
 
 ## macOS adapter
@@ -816,15 +786,13 @@ backoff, when it ends, and how many outputs it has dropped in total, so an
 operator can see a path that keeps failing.
 
 **Admission.** Set-gate holds the devices lock, so no batch runs while it
-decides. It checks the routes, then decides under the admission lock whether
-the grant renews a live one, assigns it, and decides again from a clock read
-taken after the assignment. A grant taken before a route change never renews. If the old grant has lapsed by then, including
-after a stall between the first decision and the assignment, the grant is a
-fresh admission: the adapter clears every WireGuard session, then discards
+decides. It stages a renewal under the admission lock, then checks the route
+generation, enforcement epoch and clock before making it visible. If the old
+lease has lapsed, fresh admission clears every WireGuard session and discards
 everything queued on the utun, the UDP socket and the relay sockets, in full
 passes until one pass reads nothing (at most 4,096 reads, or the grant fails).
-Input still queued after that arrived after the gate opened. Input that lands
-during the drain, before its queue's last empty read, is discarded with it.
+The adapter checks the epoch and deadline again before committing. Input
+that arrives before its queue's last empty read is discarded.
 While the gate is closed the driver keeps reading and discards utun, UDP and
 relay input as it arrives, so the backlog a fresh admission meets is what
 arrived since the driver's last pass.

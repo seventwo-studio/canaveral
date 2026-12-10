@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::mem::{offset_of, size_of};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::sync::atomic::{AtomicI32, Ordering};
 use uuid::Uuid;
@@ -399,7 +399,7 @@ pub(super) fn spawn(
     environment: &[CString],
     input: bool,
 ) -> io::Result<Spawned> {
-    spawn_with(program, arguments, environment, input, &[])
+    spawn_with(program, arguments, environment, input, &[], false)
 }
 
 /// As [`spawn`], with standard input always a pipe, standard output and
@@ -411,6 +411,19 @@ pub(super) fn spawn_holding(
     arguments: &[CString],
     environment: &[CString],
     held: &[std::os::fd::RawFd],
+) -> io::Result<Spawned> {
+    spawn_retaining(program, arguments, environment, true, held, true)
+}
+
+/// Start a child with explicit retained descriptors and optionally capture
+/// its output. The retained descriptors survive a crash of the caller.
+pub(super) fn spawn_retaining(
+    program: &CStr,
+    arguments: &[CString],
+    environment: &[CString],
+    input: bool,
+    held: &[RawFd],
+    quiet: bool,
 ) -> io::Result<Spawned> {
     // Close-on-exec copies above every target, dropped once the child has
     // its own.
@@ -424,7 +437,7 @@ pub(super) fn spawn_holding(
         })
         .collect::<io::Result<Vec<_>>>()?;
     let raw: Vec<_> = copies.iter().map(AsRawFd::as_raw_fd).collect();
-    spawn_with(program, arguments, environment, true, &raw)
+    spawn_with(program, arguments, environment, input, &raw, quiet)
 }
 
 /// Descriptors a holder is given are first copied to at least this number,
@@ -436,7 +449,8 @@ fn spawn_with(
     arguments: &[CString],
     environment: &[CString],
     input: bool,
-    held: &[std::os::fd::RawFd],
+    held: &[RawFd],
+    quiet: bool,
 ) -> io::Result<Spawned> {
     let holding = !held.is_empty();
     let stdin = if input { Some(spawn_pipe()?) } else { None };
@@ -475,11 +489,9 @@ fn spawn_with(
         if holding {
             flags |= libc::POSIX_SPAWN_SETPGROUP;
         }
-        // A holder writes nothing: its output streams are /dev/null, so it
-        // never blocks on, or is signalled by, a pipe this process stops
-        // reading when it dies.
+        // The sentinel outlives this process and does not report output.
         let output = |fd, child: &OwnedFd, actions: &mut libc::posix_spawn_file_actions_t| {
-            if holding {
+            if quiet {
                 libc::posix_spawn_file_actions_addopen(
                     actions,
                     fd,
@@ -602,6 +614,9 @@ impl Spawned {
     /// Close the child's input and let it run on: a thread reaps it when it
     /// exits, and nothing kills it.
     pub fn detach(mut self) {
+        if self.reaped {
+            return;
+        }
         drop(self.stdin.take());
         drop(self.stdout.take());
         drop(self.stderr.take());
