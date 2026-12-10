@@ -2,15 +2,15 @@
 set -euo pipefail
 
 budget() {
-  awk -v bytes="$1" -v free="$2" -v load="$3" -v guests="$4" '
+  awk -v bytes="$1" -v free="$2" -v average="$3" -v guests="$4" '
     BEGIN {
       if (bytes !~ /^[0-9]+$/ || bytes <= 0 || free !~ /^[0-9]+$/ ||
-          free > 100 || load !~ /^[0-9]+([.][0-9]+)?$/ || guests !~ /^[12]$/)
+          free > 100 || average !~ /^[0-9]+([.][0-9]+)?$/ || guests !~ /^[12]$/)
         exit 2
       projected = free - 100 * guests * 8589934592 / bytes
       printf "Free memory: %s%%. Projected after %s guest(s) at 8 GiB: %.2f%%. One-minute load: %s.\n",
-        free, guests, projected, load
-      exit !(projected >= 40 && load < 12)
+        free, guests, projected, average
+      exit !(projected >= 40 && average < 12)
     }'
 }
 

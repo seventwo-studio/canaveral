@@ -171,9 +171,9 @@ check_capacity() {
     total=$(sysctl -n hw.memsize)
     memory=$(memory_pressure -Q | awk '/System-wide memory free percentage:/ { sub(/%$/, "", $NF); print $NF }')
     load=$(sysctl -n vm.loadavg | awk '{ print $2 }')
-    awk -v total="$total" -v free="$memory" -v load="$load" -v remaining="$remaining" 'BEGIN {
+    awk -v total="$total" -v free="$memory" -v average="$load" -v remaining="$remaining" 'BEGIN {
       exit !(total ~ /^[0-9]+$/ && free ~ /^[0-9]+$/ && free <= 100 &&
-             load ~ /^[0-9]+([.][0-9]+)?$/ && load < 12 &&
+             average ~ /^[0-9]+([.][0-9]+)?$/ && average < 12 &&
              total * free / 100 >= (8 + 4 * remaining) * 1073741824)
     }' || die 'cluster needs load below 12 and 8 GiB free after its remaining guests'
     required_kib=$(((50 + 3 * 16) * 1024 * 1024 - allocated))
