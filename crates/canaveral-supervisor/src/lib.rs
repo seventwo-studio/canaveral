@@ -1,11 +1,13 @@
 //! Deterministic host-side self-stop for protected VMs.
 
 mod driver;
+mod inventory;
 mod record;
 mod state;
 mod timing;
 
 pub use driver::{Dispatch, DriverBinding, DriverWaitClock};
+pub use inventory::{Arm, Dispatched, Inventory};
 pub use record::{FileStore, FirstPlacement, Record, RecordError, Store};
 pub use state::{
     Admission, AppliedPlacement, ClockOrigin, Command, Completion, Condition, Config, Decision,

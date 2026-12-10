@@ -194,7 +194,7 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
     pub fn dispatch(&mut self, event: Event<'_>) -> Dispatch {
         if let Some(outcome) = self.offline {
             if event == Event::Tick {
-                self.escalate(self.machine.report().inventory.generation, outcome);
+                self.escalate(self.machine.report().inventory.generation(), outcome);
             }
             return self.result(Some(outcome));
         }
@@ -245,15 +245,24 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
             if matches!(command, Command::EmergencyStop(_)) {
                 return self.disable(outcome.unwrap_or(Outcome::ClockUncertain));
             }
-            let execution_due = match command {
-                Command::Arm { deadline, .. } => Some(
-                    self.report()
-                        .armed
-                        .map_or(deadline.due, |old| old.due.min(deadline.due)),
-                ),
-                Command::Resume(_) => {
-                    Some(self.report().armed.expect("resume requires an arm").due)
+            // The machine already made the inventory uncertain. Make that
+            // durable first, so no saved report predates this dispatch.
+            if Machine::report_precedes(command) {
+                if let Some(record) = self.machine.report_to_persist() {
+                    if self.store.save(&record).is_err() {
+                        decision = self.machine.dispatch_unrecorded();
+                        outcome = decision.outcome.or(outcome);
+                        continue;
+                    }
+                    self.machine.report_saved(record);
                 }
+            }
+            let armed = self.report().inventory.armed().map(|arm| arm.deadline.due);
+            let execution_due = match command {
+                Command::Arm { deadline, .. } => {
+                    Some(armed.map_or(deadline.due, |old| old.min(deadline.due)))
+                }
+                Command::Resume(_) => Some(armed.expect("resume requires an arm")),
                 _ => None,
             };
             let mut in_time = true;

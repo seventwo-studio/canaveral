@@ -1,3 +1,4 @@
+use crate::inventory::{Arm, Dispatched, Inventory};
 use crate::{Deadline, Instant, Record, Timing};
 use canaveral_vm::{DriverError, Observation, StopOutcome, VmState};
 use serde::{Deserialize, Serialize};
@@ -120,16 +121,9 @@ pub struct Report {
     pub origin: ClockOrigin,
     pub placement: Option<Placement>,
     pub authority: Option<Deadline>,
-    pub armed: Option<Deadline>,
-    pub armed_epoch: Option<u64>,
-    pub armed_generation: Option<Uuid>,
-    pub inventory: Observation,
-    pub observed_at: Option<Instant>,
-    pub paused_at: Option<Instant>,
-    pub stop_initiated_at: Option<Instant>,
-    /// Upper bound from pause, halt, or process containment evidence.
-    pub last_execution_by: Option<Instant>,
-    pub stop_completed: Option<Instant>,
+    /// The run, its state and every piece of evidence about it, keyed by
+    /// its generation. No evidence lives outside it.
+    pub inventory: Inventory,
     pub emergency_stop: Option<EmergencyStopResult>,
     pub condition: Option<Condition>,
 }
@@ -239,7 +233,7 @@ impl Machine {
         let prior_run = durable
             .and_then(|record| record.last_report)
             .filter(|report| {
-                report.origin.boot == origin.boot && report.inventory.state != VmState::Stopped
+                report.origin.boot == origin.boot && report.inventory.state() != VmState::Stopped
             });
         Self {
             target,
@@ -262,18 +256,7 @@ impl Machine {
                 origin,
                 placement: durable.map(|record| record.placement),
                 authority: None,
-                armed: prior_run.and_then(|report| report.armed),
-                armed_epoch: prior_run.and_then(|report| report.armed_epoch),
-                armed_generation: prior_run.and_then(|report| report.armed_generation),
-                inventory: Observation::new(
-                    VmState::Unknown,
-                    prior_run.and_then(|report| report.inventory.generation),
-                ),
-                observed_at: None,
-                paused_at: None,
-                stop_initiated_at: None,
-                last_execution_by: None,
-                stop_completed: None,
+                inventory: Inventory::recovered(prior_run.map(|report| report.inventory)),
                 emergency_stop: None,
                 condition: blocked.then_some(Condition::DurableStateUnavailable),
             },
@@ -330,9 +313,14 @@ impl Machine {
 
     pub(crate) fn report_to_persist(&self) -> Option<Record> {
         let mut record = self.durable?;
-        let same = record.last_report.is_some_and(|mut previous| {
-            previous.observed_at = self.report.observed_at;
-            previous == self.report
+        let same = record.last_report.is_some_and(|previous| {
+            previous
+                .inventory
+                .same_apart_from_sample(&self.report.inventory)
+                && Report {
+                    inventory: self.report.inventory,
+                    ..previous
+                } == self.report
         });
         if self.blocked || (same && record.outstanding == self.outstanding) {
             return None;
@@ -344,6 +332,23 @@ impl Machine {
 
     pub(crate) fn report_saved(&mut self, record: Record) {
         self.durable = Some(record);
+    }
+
+    /// Whether the binding must persist the report before executing the
+    /// pending command. Without it, a crash before the reply could leave a
+    /// durable report that understates what may be running or armed.
+    pub(crate) fn report_precedes(command: Command) -> bool {
+        matches!(
+            command,
+            Command::StartPaused | Command::Arm { .. } | Command::Resume(_)
+        )
+    }
+
+    /// The pending command was not dispatched because its report could not be
+    /// persisted. The uncertain inventory stays until an observation.
+    pub(crate) fn dispatch_unrecorded(&mut self) -> Decision {
+        self.pending = None;
+        self.persistence_failed()
     }
 
     /// Register before transmitting. A newer request supersedes the earlier one.
@@ -398,7 +403,7 @@ impl Machine {
         }
         if self.expired(now)
             && !matches!(event, Event::Wake | Event::PrepareSleep)
-            && !(event == Event::Tick && self.report.inventory.state == VmState::Unknown)
+            && !(event == Event::Tick && self.report.inventory.state() == VmState::Unknown)
         {
             let mut decision = self.fence(None);
             decision.outcome = Some(Outcome::Expired);
@@ -434,10 +439,7 @@ impl Machine {
             }
             (Command::Persist, Completion::Failed) => self.persistence_failed(),
             (Command::StartPaused, Completion::Started(generation)) => {
-                self.inventory(VmState::Paused, Some(generation));
-                self.report.stop_initiated_at = None;
-                self.report.stop_completed = None;
-                self.report.last_execution_by = None;
+                self.report.inventory.started(generation, now);
                 self.arm_or_resume(generation, true)
             }
             (Command::StartPaused, Completion::Failed) => {
@@ -448,16 +450,13 @@ impl Machine {
             (
                 Command::Arm {
                     generation,
-                    epoch,
-                    deadline,
                     resume_after_arm,
+                    ..
                 },
                 Completion::Acknowledged,
             ) => {
                 let prior_expired = self.expired(now);
-                self.report.armed = Some(deadline);
-                self.report.armed_epoch = Some(epoch);
-                self.report.armed_generation = Some(generation);
+                self.report.inventory.arm_confirmed();
                 if prior_expired || self.expired(now) {
                     return self.fence(None);
                 }
@@ -466,10 +465,8 @@ impl Machine {
                 }
                 Decision::default()
             }
-            (Command::Pause(generation), Completion::Acknowledged) => {
-                self.inventory(VmState::Paused, Some(generation));
-                self.report.paused_at = Some(now);
-                self.report.last_execution_by = Some(now);
+            (Command::Pause(_), Completion::Acknowledged) => {
+                self.report.inventory.paused(now);
                 let pause_late = self.pause_requested.take().is_some_and(|requested| {
                     now.0 - requested.0 > self.timing.initiation_host_ns()
                 });
@@ -478,31 +475,25 @@ impl Machine {
                 }
                 Decision::default()
             }
-            (Command::Resume(generation), Completion::Acknowledged) => {
-                self.inventory(VmState::Running, Some(generation));
+            (Command::Resume(_), Completion::Acknowledged) => {
+                self.report.inventory.resumed(now);
                 self.report.condition = None;
-                self.report.last_execution_by = None;
                 if self.expired(now) {
                     return self.fence(None);
                 }
                 Decision::default()
             }
-            (Command::ForceStop(generation), Completion::Stopped(StopOutcome::Stopped)) => {
-                self.stop_confirmed(Some(generation));
+            (Command::ForceStop(_), Completion::Stopped(StopOutcome::Stopped)) => {
+                self.stop_confirmed();
                 Decision::default()
             }
-            (
-                Command::ForceStop(generation),
-                Completion::Stopped(StopOutcome::ExitedUnverified),
-            ) => {
-                self.inventory(VmState::Unknown, Some(generation));
-                self.report.last_execution_by = None;
+            (Command::ForceStop(_), Completion::Stopped(StopOutcome::ExitedUnverified)) => {
+                self.report.inventory.suspect(Some(now));
                 self.report.condition = Some(Condition::ExitWithoutHaltProof);
                 Decision::default()
             }
-            (Command::ForceStop(generation), Completion::Stopped(_) | Completion::Failed) => {
-                self.inventory(VmState::Unknown, Some(generation));
-                self.report.last_execution_by = None;
+            (Command::ForceStop(_), Completion::Stopped(_) | Completion::Failed) => {
+                self.report.inventory.suspect(Some(now));
                 self.report.condition = Some(Condition::StopUnconfirmed);
                 Decision::default()
             }
@@ -625,7 +616,7 @@ impl Machine {
                 outcome,
                 Outcome::AdmissionNotCurrent | Outcome::InvalidDeadline
             ) || changed
-                || self.report.inventory.state == VmState::Running
+                || self.report.inventory.state() == VmState::Running
             {
                 self.fence(None)
             } else {
@@ -637,7 +628,7 @@ impl Machine {
         let deadline = result.expect("checked");
         if changed
             && matches!(
-                self.report.inventory.state,
+                self.report.inventory.state(),
                 VmState::Running | VmState::Paused
             )
         {
@@ -650,21 +641,22 @@ impl Machine {
             decision.outcome = Some(Outcome::StartRefused);
             return decision;
         }
-        if self
-            .report
-            .armed
-            .is_some_and(|armed| deadline.due < armed.due)
+        let inventory = self.report.inventory;
+        if [inventory.armed(), inventory.arming()]
+            .into_iter()
+            .flatten()
+            .any(|arm| deadline.due < arm.deadline.due)
         {
             let mut decision = self.fence(None);
             decision.outcome = Some(Outcome::NonForwardDeadline);
             return decision;
         }
         self.eligible = Some(deadline);
-        let mut decision = if self.report.inventory.state == VmState::Running {
+        let mut decision = if self.report.inventory.state() == VmState::Running {
             self.arm_or_resume(
                 self.report
                     .inventory
-                    .generation
+                    .generation()
                     .expect("running has a generation"),
                 false,
             )
@@ -685,7 +677,7 @@ impl Machine {
         {
             return Self::outcome(Outcome::StartRefused);
         }
-        match self.report.inventory {
+        match self.report.inventory.observation() {
             Observation {
                 state: VmState::Stopped,
                 ..
@@ -705,9 +697,11 @@ impl Machine {
         if deadline.due <= self.now || self.expired(self.now) || self.sleeping || self.blocked {
             return self.fence(None);
         }
-        if self.report.armed.is_some_and(|old| old.due == deadline.due)
-            && self.report.armed_generation == Some(generation)
-            && self.report.armed_epoch == self.report.placement.map(|p| p.epoch)
+        if self.report.inventory.generation() == Some(generation)
+            && self.report.inventory.armed().is_some_and(|old| {
+                old.deadline.due == deadline.due
+                    && Some(old.epoch) == self.report.placement.map(|p| p.epoch)
+            })
         {
             return if resume_after_arm {
                 self.issue(Command::Resume(generation))
@@ -734,7 +728,7 @@ impl Machine {
         if self.expired(self.now) {
             return self.fence(Some(Condition::LatePause));
         }
-        match self.report.inventory {
+        match self.report.inventory.observation() {
             Observation {
                 state: VmState::Running,
                 generation: Some(generation),
@@ -764,48 +758,46 @@ impl Machine {
 
     fn observed(&mut self, observed: Observation) -> Decision {
         let prev = self.report.inventory;
-        self.report.inventory = observed;
-        self.report.observed_at = Some(self.now);
-        if observed.generation != prev.generation
-            || (observed.state == VmState::Running && observed != prev)
+        if observed.state == VmState::Stopped
+            && prev.state() != VmState::Stopped
+            && prev.generation().is_some()
+            && prev.generation() != observed.generation
         {
-            self.report.last_execution_by = None;
+            // A view of another generation cannot prove this run's absence.
+            return self.fence(Some(Condition::InventoryUnknown));
         }
+        let observed = match observed.state {
+            VmState::ExitedUnverified | VmState::Unknown | VmState::LaunchUnknown => {
+                Observation::new(observed.state, observed.generation.or(prev.generation()))
+            }
+            _ => observed,
+        };
+        // A different generation replaces every fact about the previous one.
+        self.report.inventory.observe(observed, self.now);
         match observed.state {
             VmState::Stopped => {
-                if prev.state != VmState::Stopped
-                    && prev.generation.is_some()
-                    && prev.generation != observed.generation
-                {
-                    self.report.inventory = prev;
-                    return self.fence(Some(Condition::InventoryUnknown));
-                }
-                if prev != observed {
+                if prev.observation() != observed {
                     self.invalidate();
                     if observed.generation.is_some() {
-                        self.stop_confirmed(observed.generation);
+                        self.stop_confirmed();
                     }
                 }
                 Decision::default()
             }
-            VmState::ExitedUnverified => {
-                self.report.inventory.generation = observed.generation.or(prev.generation);
-                self.fence(Some(Condition::ExitWithoutHaltProof))
-            }
+            VmState::ExitedUnverified => self.fence(Some(Condition::ExitWithoutHaltProof)),
             VmState::Paused | VmState::Running
                 if observed.generation.is_some()
-                    && prev == observed
-                    && self.report.armed.is_some()
+                    && prev.observation() == observed
+                    && prev.uncertain().is_none()
+                    && self.report.inventory.armed().is_some()
                     && !self.expired(self.now)
                     && !self.blocked =>
             {
                 Decision::default()
             }
-            VmState::Unknown | VmState::LaunchUnknown => {
-                self.report.inventory.generation = observed.generation.or(prev.generation);
+            VmState::Unknown | VmState::LaunchUnknown | VmState::NotOwned => {
                 self.fence(Some(Condition::InventoryUnknown))
             }
-            VmState::NotOwned => self.fence(Some(Condition::InventoryUnknown)),
             _ => self.fence(Some(Condition::UnexpectedExecution)),
         }
     }
@@ -823,10 +815,11 @@ impl Machine {
         self.pending = None;
         self.staged = None;
         self.invalidate();
-        self.report.inventory.state = VmState::Unknown;
+        let sampled = self.report.inventory.observed_at();
+        self.report.inventory.unsettled(sampled);
         self.report.condition = Some(Condition::StopUnconfirmed);
         Decision {
-            command: Some(Command::EmergencyStop(self.report.inventory.generation)),
+            command: Some(Command::EmergencyStop(self.report.inventory.generation())),
             outcome: Some(Outcome::DriverTimedOut),
         }
     }
@@ -838,28 +831,16 @@ impl Machine {
         clock_valid: bool,
     ) {
         self.report.emergency_stop = Some(result);
-        if generation != self.report.inventory.generation {
-            // Timestamps of another run say nothing about this one, and the
-            // escalation worker records proof without inventing new ones.
-            self.report.paused_at = None;
-            self.report.stop_initiated_at = None;
-            self.report.stop_completed = None;
-            self.report.last_execution_by = None;
-        }
-        self.report.inventory.generation = generation;
-        if result == EmergencyStopResult::Driver(StopOutcome::Stopped) {
-            self.report.inventory.state = VmState::Stopped;
-            if clock_valid {
-                self.report.condition = Some(Condition::DriverOperationFailed);
-            }
-            self.report.armed = None;
-            self.report.armed_epoch = None;
-            self.report.armed_generation = None;
-        } else {
-            self.report.inventory.state = VmState::Unknown;
-            if clock_valid {
-                self.report.condition = Some(Condition::StopUnconfirmed);
-            }
+        // Another generation replaces the whole inventory value, and the
+        // escalation worker records proof without inventing timestamps.
+        let halted = result == EmergencyStopResult::Driver(StopOutcome::Stopped);
+        self.report.inventory.escalated(generation, halted);
+        if clock_valid {
+            self.report.condition = Some(if halted {
+                Condition::DriverOperationFailed
+            } else {
+                Condition::StopUnconfirmed
+            });
         }
     }
 
@@ -867,14 +848,12 @@ impl Machine {
         self.blocked = true;
         self.pending = None;
         self.staged = None;
-        // A stop after clock failure cannot be timestamped on this origin.
-        self.report.observed_at = None;
         self.invalidate();
         self.report.condition = Some(Condition::ClockUncertain);
-        let generation = self.report.inventory.generation;
-        self.report.inventory.state = VmState::Unknown;
+        // A stop after clock failure cannot be timestamped on this origin.
+        self.report.inventory.clock_lost();
         Decision {
-            command: Some(Command::EmergencyStop(generation)),
+            command: Some(Command::EmergencyStop(self.report.inventory.generation())),
             outcome: Some(Outcome::ClockUncertain),
         }
     }
@@ -884,15 +863,16 @@ impl Machine {
         if let Some(condition) = condition {
             self.report.condition = Some(condition);
         }
-        if matches!(self.report.inventory.state, VmState::Stopped) {
+        // Stopped is only ever generation-matched halt proof. Any dispatch
+        // since that proof replaced it with an uncertain value.
+        if self.report.inventory.state() == VmState::Stopped {
             return Decision::default();
         }
-        let generation = self.report.inventory.generation;
-        self.inventory(VmState::Unknown, generation);
-        if let Some(generation) = generation {
-            self.report.stop_initiated_at.get_or_insert(self.now);
+        if let Some(generation) = self.report.inventory.generation() {
             self.issue(Command::ForceStop(generation))
         } else {
+            // No run can be named. Stay ineligible and observe on the next tick.
+            self.report.inventory.unsettled(Some(self.now));
             self.report
                 .condition
                 .get_or_insert(Condition::InventoryUnknown);
@@ -906,26 +886,16 @@ impl Machine {
         self.last_replay = None;
     }
 
-    fn inventory(&mut self, state: VmState, generation: Option<Uuid>) {
-        self.report.inventory = Observation::new(state, generation);
-        self.report.observed_at = Some(self.now);
-    }
-
-    fn stop_confirmed(&mut self, generation: Option<Uuid>) {
-        let deadline_missed = self
-            .report
-            .armed
-            .is_some_and(|deadline| self.now > deadline.complete_by);
-        let stop_late = self.report.stop_initiated_at.is_some_and(|initiated| {
+    fn stop_confirmed(&mut self) {
+        let inventory = self.report.inventory;
+        let deadline_missed = inventory
+            .armed()
+            .is_some_and(|arm| self.now > arm.deadline.complete_by);
+        let stop_late = inventory.stop_initiated_at().is_some_and(|initiated| {
             self.now.0.saturating_sub(initiated.0) > self.timing.completion_host_ns()
         });
         self.invalidate();
-        self.inventory(VmState::Stopped, generation);
-        self.report.last_execution_by.get_or_insert(self.now);
-        self.report.stop_completed = Some(self.now);
-        self.report.armed = None;
-        self.report.armed_epoch = None;
-        self.report.armed_generation = None;
+        self.report.inventory.halted(Some(self.now));
         if deadline_missed || stop_late {
             self.report.condition = Some(Condition::StopBoundUnproven);
         }
@@ -933,23 +903,35 @@ impl Machine {
 
     fn expired(&self, now: Instant) -> bool {
         self.report
-            .armed
-            .is_some_and(|deadline| deadline.due <= now)
+            .inventory
+            .armed()
+            .is_some_and(|arm| arm.deadline.due <= now)
     }
 
     fn can_accept_at(&self, now: Instant) -> bool {
         matches!(
-            self.report.inventory.state,
+            self.report.inventory.state(),
             VmState::Stopped | VmState::Paused | VmState::Running
         ) && !self.expired(now)
     }
 
+    /// Every command that can change what runs or what is armed makes the
+    /// inventory uncertain before the binding dispatches it.
     fn issue(&mut self, command: Command) -> Decision {
-        if let Command::Resume(_) = command {
-            // A dispatched resume can execute even when its reply is lost.
-            // From here the pause no longer bounds execution.
-            self.report.paused_at = None;
-            self.report.last_execution_by = None;
+        let now = self.now;
+        let inventory = &mut self.report.inventory;
+        match command {
+            Command::StartPaused => inventory.dispatch(Dispatched::Start, None, now),
+            Command::Resume(run) => inventory.dispatch(Dispatched::Resume, Some(run), now),
+            Command::Pause(run) => inventory.dispatch(Dispatched::Pause, Some(run), now),
+            Command::ForceStop(run) => inventory.dispatch(Dispatched::Stop, Some(run), now),
+            Command::Arm {
+                generation,
+                epoch,
+                deadline,
+                ..
+            } => inventory.arm_dispatched(generation, Arm { deadline, epoch }),
+            Command::Observe | Command::Persist | Command::EmergencyStop(_) => {}
         }
         self.pending = Some(command);
         Decision {

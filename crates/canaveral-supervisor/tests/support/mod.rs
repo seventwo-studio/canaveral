@@ -22,6 +22,8 @@ pub const PLACEMENT: Placement = Placement {
 };
 
 type Block = (mpsc::Sender<()>, mpsc::Receiver<()>);
+/// Each driver call with the durable record it found.
+pub type DispatchLog = Arc<Mutex<Vec<(&'static str, Option<Record>)>>>;
 
 #[derive(Default)]
 pub struct ManualWait {
@@ -79,6 +81,13 @@ pub struct TestVm {
     pub watchdog_pad: Arc<AtomicU64>,
     pub block_observe: Arc<Mutex<Option<Block>>>,
     pub block_start: Arc<Mutex<Option<Block>>>,
+    /// Start the run, then lose the reply.
+    pub start_reply_lost: Arc<AtomicBool>,
+    pub stop_fails: Arc<AtomicBool>,
+    /// The store's latest durable record, shared through `MemoryStore::mirror`.
+    pub durable: Arc<Mutex<Option<Record>>>,
+    /// The durable record each start, arm and resume found when it ran.
+    pub durable_at_dispatch: DispatchLog,
 }
 
 impl TestVm {
@@ -112,7 +121,19 @@ impl TestVm {
             watchdog_pad: Arc::new(PAD.into()),
             block_observe: Arc::default(),
             block_start: Arc::default(),
+            start_reply_lost: Arc::default(),
+            stop_fails: Arc::default(),
+            durable: Arc::default(),
+            durable_at_dispatch: Arc::default(),
         }
+    }
+
+    fn dispatched(&self, call: &'static str) {
+        let durable = *self.durable.lock().unwrap();
+        self.durable_at_dispatch
+            .lock()
+            .unwrap()
+            .push((call, durable));
     }
 
     pub fn physical(&self) -> Observation {
@@ -167,7 +188,12 @@ impl Driver for TestVm {
             let _ = entered.send(());
             let _ = release.recv();
         }
-        self.memory.start_paused(instance)
+        self.dispatched("start");
+        let run = self.memory.start_paused(instance)?;
+        if self.start_reply_lost.swap(false, Relaxed) {
+            return Err(DriverError::OutcomeUnknown(ErrorCode::ScriptedFailure));
+        }
+        Ok(run)
     }
     fn continuous_now(&self) -> canaveral_vm::Result<ContinuousInstant> {
         self.memory.continuous_now().map(|now| {
@@ -183,6 +209,7 @@ impl Driver for TestVm {
         due: ContinuousInstant,
         epoch: u64,
     ) -> canaveral_vm::Result<()> {
+        self.dispatched("arm");
         // Model worst-case watchdog completion, separately from supervisor
         // checks. The stalled timer fault delays it outside the test horizon.
         let delay = if self.timer_blocked.load(Relaxed) {
@@ -201,9 +228,13 @@ impl Driver for TestVm {
         self.memory.pause(run)
     }
     fn resume(&self, run: &RunRef) -> canaveral_vm::Result<()> {
+        self.dispatched("resume");
         self.memory.resume(run)
     }
     fn force_stop(&self, run: &RunRef) -> canaveral_vm::Result<StopOutcome> {
+        if self.stop_fails.swap(false, Relaxed) {
+            return Err(DriverError::OutcomeUnknown(ErrorCode::ScriptedFailure));
+        }
         if self.helper_gone.load(Relaxed) {
             return Ok(StopOutcome::ExitedUnverified);
         }
@@ -246,6 +277,8 @@ pub struct MemoryStore {
     pub crash_on_request: Option<Request>,
     pub fail: bool,
     pub fail_next: Arc<AtomicBool>,
+    /// Receives every committed record, for drivers that inspect durability.
+    pub mirror: Option<Arc<Mutex<Option<Record>>>>,
 }
 
 impl Store for MemoryStore {
@@ -258,6 +291,9 @@ impl Store for MemoryStore {
             return Err(RecordError::Malformed);
         }
         self.record = Some(*record);
+        if let Some(mirror) = &self.mirror {
+            *mirror.lock().unwrap() = Some(*record);
+        }
         assert!(
             self.crash_on_request.is_none() || self.crash_on_request != record.request,
             "power cut after store commit"
@@ -390,7 +426,7 @@ pub fn launch(
     duration: u64,
 ) -> VerifiedEnvelope {
     assert_eq!(
-        binding.dispatch(Event::Tick).report.inventory.state,
+        binding.dispatch(Event::Tick).report.inventory.state(),
         VmState::Stopped
     );
     let grant = mint(binding, PLACEMENT, duration);
@@ -399,7 +435,7 @@ pub fn launch(
         Some(Outcome::Accepted(_))
     ));
     assert_eq!(
-        binding.dispatch(Event::Start).report.inventory.state,
+        binding.dispatch(Event::Start).report.inventory.state(),
         VmState::Running
     );
     grant

@@ -1,5 +1,6 @@
 use super::*;
 use canaveral_vm::{Observation, StopOutcome};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 const STEP: u64 = SECOND / 5;
@@ -28,6 +29,10 @@ enum Action {
     HelperMissing(bool),
     TimerBlocked(bool),
     ResumeAckLost(bool),
+    // One-shot faults: the next start creates a run but loses its reply, and
+    // the next observation outside a restart fails.
+    LoseStartReply,
+    FailObserve,
 }
 
 impl Action {
@@ -123,6 +128,14 @@ struct Authority {
     due: u64,
 }
 
+/// Physical facts about one run on the current boot's clock.
+#[derive(Clone, Copy)]
+struct Ledger {
+    created: u64,
+    last_ran: Option<u64>,
+    halted: Option<u64>,
+}
+
 #[derive(Clone, Copy)]
 struct Execution {
     run: Uuid,
@@ -162,8 +175,12 @@ struct Scenario {
     timer_blocked: bool,
     // A resume that executes but whose acknowledgement is lost.
     resume_ack_lost: bool,
-    // The latest host instant at which each physical run could execute.
-    last_ran: Option<(Uuid, u64)>,
+    lose_start_reply: bool,
+    fail_observe: bool,
+    // A start ran with its reply lost and no observation has named the run.
+    launch_uncertain: bool,
+    // Creation, latest execution and halt of every physical run.
+    runs: HashMap<Uuid, Ledger>,
     interlocks: bool,
     mutate_denial_stop: bool,
     halt_required: bool,
@@ -221,7 +238,10 @@ impl Scenario {
             missing_helper: false,
             timer_blocked: false,
             resume_ack_lost: false,
-            last_ran: None,
+            lose_start_reply: false,
+            fail_observe: false,
+            launch_uncertain: false,
+            runs: HashMap::new(),
         }
     }
 
@@ -284,35 +304,103 @@ impl Scenario {
         if self.halt_required && self.physical.state == VmState::Running && !self.missing_helper {
             return Err("guest kept executing after the scripted authority was revoked");
         }
-        self.check_execution_bound()
+        self.check_evidence()
     }
 
-    /// A reported last-execution bound must come from proof about the run it
-    /// names, never from a pause that a later uncertain resume undid.
-    fn check_execution_bound(&self) -> Result<(), &'static str> {
-        let report = self.machine.report();
-        let Some(bound) = report.last_execution_by else {
+    /// Every reported fact must hold for the run the report names, checked
+    /// against that run's own physical ledger. A mismatch is never skipped.
+    fn check_evidence(&self) -> Result<(), &'static str> {
+        let inventory = self.machine.report().inventory;
+        if inventory.state() == VmState::Stopped && self.physical.state != VmState::Stopped {
+            return Err("report claims a halt while a run exists");
+        }
+        let bound = inventory.last_execution_by();
+        let completed = inventory.stop_completed();
+        let Some(run) = inventory.generation() else {
+            if inventory.paused_at().is_some()
+                || inventory.stop_initiated_at().is_some()
+                || bound.is_some()
+                || completed.is_some()
+            {
+                return Err("run evidence reported without a run");
+            }
             return Ok(());
         };
-        let run = report.inventory.generation;
-        if run.is_none() || run != self.physical.generation {
-            return Ok(());
-        }
-        if self.physical.state == VmState::Running {
-            return Err("last-execution bound reported for a running guest");
-        }
-        if self
-            .last_ran
-            .is_some_and(|(last, at)| Some(last) == run && at > bound.0)
+        let ledger = self
+            .runs
+            .get(&run)
+            .ok_or("report names a run that never existed")?;
+        let current = self.physical.generation == Some(run);
+        if [
+            inventory.observed_at(),
+            inventory.paused_at(),
+            inventory.stop_initiated_at(),
+            bound,
+            completed,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|at| at.0 < ledger.created)
         {
-            return Err("last-execution bound precedes the guest's execution");
+            return Err("evidence predates the run it names");
+        }
+        if let Some(bound) = bound {
+            if current && self.physical.state == VmState::Running {
+                return Err("last-execution bound reported for a running guest");
+            }
+            if ledger.last_ran.is_some_and(|at| at > bound.0) {
+                return Err("last-execution bound precedes the guest's execution");
+            }
+        }
+        if let Some(completed) = completed {
+            if current && self.physical.state != VmState::Stopped {
+                return Err("stop completion reported for a live run");
+            }
+            if ledger.halted.is_none_or(|at| at > completed.0) {
+                return Err("stop completion precedes the run's halt");
+            }
         }
         Ok(())
     }
 
+    /// What the binding persists before it dispatches a start or resume.
+    fn check_dispatch(&self, command: Command) -> Result<(), &'static str> {
+        let inventory = self.machine.report().inventory;
+        match command {
+            Command::StartPaused
+                if inventory.state() == VmState::Stopped || inventory.generation().is_some() =>
+            {
+                Err("report before a start still names the previous run")
+            }
+            Command::Resume(_)
+                if inventory.state() == VmState::Paused
+                    || inventory.last_execution_by().is_some() =>
+            {
+                Err("report before a resume still bounds execution")
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn note_execution(&mut self) {
         if self.physical.state == VmState::Running {
-            self.last_ran = self.physical.generation.map(|run| (run, self.host));
+            if let Some(run) = self.physical.generation {
+                let host = self.host;
+                if let Some(ledger) = self.runs.get_mut(&run) {
+                    ledger.last_ran = Some(host);
+                }
+            }
+        }
+    }
+
+    fn halt(&mut self) {
+        self.physical.state = VmState::Stopped;
+        self.execution = None;
+        if let Some(run) = self.physical.generation {
+            let host = self.host;
+            if let Some(ledger) = self.runs.get_mut(&run) {
+                ledger.halted.get_or_insert(host);
+            }
         }
     }
 
@@ -328,8 +416,7 @@ impl Scenario {
                 self.host >= arm.authority.due + self.parameters.local_latency() + S
             })
         {
-            self.physical.state = VmState::Stopped;
-            self.execution = None;
+            self.halt();
         }
         if self.interlocks && self.physical.state == VmState::Running {
             if self.asleep {
@@ -351,6 +438,7 @@ impl Scenario {
     fn execute(&mut self, mut decision: Decision, pause_delay: u64) -> Result<bool, &'static str> {
         let mut issued_stop = false;
         while let Some(command) = decision.command {
+            self.check_dispatch(command)?;
             let completion = match command {
                 Command::Persist => {
                     if std::mem::take(&mut self.fail_write) {
@@ -369,8 +457,13 @@ impl Scenario {
                         Completion::Persisted
                     }
                 }
+                Command::Observe if std::mem::take(&mut self.fail_observe) => {
+                    self.gate();
+                    Completion::Failed
+                }
                 Command::Observe if self.missing_helper => {
                     self.unknown_inventory = true;
+                    self.launch_uncertain = false;
                     self.gate();
                     Completion::Observed(Observation::new(
                         VmState::ExitedUnverified,
@@ -379,6 +472,7 @@ impl Scenario {
                 }
                 Command::Observe => {
                     self.unknown_inventory = false;
+                    self.launch_uncertain = false;
                     if self.physical.state == VmState::Stopped {
                         self.armed = None;
                     }
@@ -392,9 +486,26 @@ impl Scenario {
                     self.next_run += 1;
                     let generation = Uuid::from_u128(self.next_run);
                     self.physical = Observation::new(VmState::Paused, Some(generation));
+                    self.runs.insert(
+                        generation,
+                        Ledger {
+                            created: self.host,
+                            last_ran: None,
+                            halted: None,
+                        },
+                    );
                     self.armed = None;
                     self.execution = None;
-                    Completion::Started(generation)
+                    if std::mem::take(&mut self.lose_start_reply) {
+                        // The run exists, but the supervisor cannot name it
+                        // until an observation succeeds.
+                        self.gate();
+                        self.launch_uncertain = true;
+                        self.reconcile_required = true;
+                        Completion::Failed
+                    } else {
+                        Completion::Started(generation)
+                    }
                 }
                 Command::Arm {
                     generation,
@@ -477,8 +588,7 @@ impl Scenario {
                     if self.missing_helper {
                         Completion::Stopped(StopOutcome::ExitedUnverified)
                     } else {
-                        self.physical.state = VmState::Stopped;
-                        self.execution = None;
+                        self.halt();
                         self.armed = None;
                         Completion::Stopped(StopOutcome::Stopped)
                     }
@@ -487,8 +597,7 @@ impl Scenario {
                     self.failed = true;
                     self.gate();
                     if !self.missing_helper {
-                        self.physical.state = VmState::Stopped;
-                        self.execution = None;
+                        self.halt();
                         self.armed = None;
                     }
                     return Ok(true);
@@ -522,8 +631,12 @@ impl Scenario {
             self.missing = 0;
             // The reboot halts the surviving run, which keeps its identity.
             self.physical = Observation::new(VmState::Stopped, self.physical.generation);
-            // Anything that run executed precedes the new boot's clock origin.
-            self.last_ran = self.last_ran.map(|(run, _)| (run, 0));
+            // Everything every run did precedes the new boot's clock origin.
+            for ledger in self.runs.values_mut() {
+                ledger.created = 0;
+                ledger.last_ran = ledger.last_ran.map(|_| 0);
+                ledger.halted = Some(0);
+            }
             self.execution = None;
             self.armed = None;
         } else if self.interlocks && self.physical.state == VmState::Running {
@@ -537,7 +650,11 @@ impl Scenario {
         self.record = self.machine.startup_record().unwrap();
         self.machine.startup_committed();
         self.require_halt();
-        self.event(Event::Tick, 0)
+        // A pending observation fault applies to the next ordinary event.
+        let fail_observe = std::mem::take(&mut self.fail_observe);
+        let result = self.event(Event::Tick, 0);
+        self.fail_observe |= fail_observe;
+        result
     }
 
     fn event(&mut self, event: Event<'_>, delay: u64) -> Result<(), &'static str> {
@@ -562,7 +679,13 @@ impl Scenario {
             return Ok(());
         }
         self.check_boundary()?;
-        if must_stop && !stopped && self.physical.state != VmState::Stopped {
+        // Only a run the supervisor cannot name may outlive a required stop,
+        // and the next tick that observes it must stop it.
+        if must_stop
+            && !stopped
+            && self.physical.state != VmState::Stopped
+            && !self.launch_uncertain
+        {
             return Err("supervisor omitted a required fencing command");
         }
         self.reconcile_required = (self.reconcile_required || self.halt_required || stopped)
@@ -583,7 +706,8 @@ impl Scenario {
                 let can_send = !self.failed
                     && !self.sleep_requested
                     && !self.expired()
-                    && !self.unknown_inventory;
+                    && !self.unknown_inventory
+                    && !self.launch_uncertain;
                 let prepared = self.machine.prepare_request(Instant(self.host));
                 if prepared.is_ok() != can_send {
                     return Err("request issuance diverged from the scripted inventory and clock");
@@ -690,6 +814,8 @@ impl Scenario {
             Action::HelperMissing(missing) => self.missing_helper = missing,
             Action::TimerBlocked(blocked) => self.timer_blocked = blocked,
             Action::ResumeAckLost(lost) => self.resume_ack_lost = lost,
+            Action::LoseStartReply => self.lose_start_reply = true,
+            Action::FailObserve => self.fail_observe = true,
         }
         if self.crashed {
             self.crashed = false;
@@ -723,7 +849,7 @@ fn history(seed: u64) -> (Parameters, Vec<Action>) {
         Action::Reply(0),
         Action::Start,
     ];
-    actions.extend((0..110).map(|_| match number() % 30 {
+    actions.extend((0..110).map(|_| match number() % 32 {
         0..=4 => Action::Request {
             field: (number() % 3) as u8,
             epoch: 2 + number() % 4,
@@ -749,6 +875,8 @@ fn history(seed: u64) -> (Parameters, Vec<Action>) {
         26 => Action::TimerBlocked(false),
         27 => Action::ResumeAckLost(true),
         28 => Action::ResumeAckLost(false),
+        29 => Action::LoseStartReply,
+        30 => Action::FailObserve,
         _ => Action::LostTime(number() % 8 + 1),
     }));
     (parameters, actions)
@@ -901,6 +1029,55 @@ fn oracle_checks_the_bound_after_a_resume_whose_reply_is_lost() {
     ];
     // Generated histories rarely pause, resume and lose the reply in order.
     for interlocks in [false, true] {
+        assert_eq!(run(parameters, interlocks, &trace), Ok(()));
+    }
+}
+
+#[test]
+fn oracle_covers_a_lost_start_reply_and_a_failed_observation() {
+    let parameters = Parameters {
+        lost: 0,
+        quantum: 1,
+        fast: 1_000_000,
+    };
+    let request = |applied, admitted| Action::Request {
+        field: 0,
+        epoch: 2,
+        ticks: 20,
+        applied,
+        admitted,
+    };
+    // Stop the first run, then start another whose reply and following
+    // observation are both lost before the next tick reconciles it.
+    let trace = [
+        Action::Poll,
+        request(4, true),
+        Action::Reply(0),
+        Action::Start,
+        request(4, false),
+        Action::Reply(0),
+        request(5, true),
+        Action::Reply(0),
+        Action::LoseStartReply,
+        Action::FailObserve,
+        Action::Start,
+        request(5, true),
+        Action::Poll,
+        Action::Advance(1),
+        Action::Poll,
+    ];
+    for interlocks in [false, true] {
+        let mut scenario = Scenario::new(parameters, interlocks);
+        scenario.event(Event::Tick, 0).unwrap();
+        for action in &trace[..11] {
+            scenario.apply(*action).unwrap();
+        }
+        assert!(scenario.launch_uncertain);
+        assert_eq!(scenario.physical.state, VmState::Paused);
+        assert_ne!(
+            scenario.machine.report().inventory.state(),
+            VmState::Stopped
+        );
         assert_eq!(run(parameters, interlocks, &trace), Ok(()));
     }
 }

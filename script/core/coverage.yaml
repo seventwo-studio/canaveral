@@ -1958,6 +1958,27 @@ coverage:
     checks:
       - job: core/host-supervisor
         tests: [supervision::sequences::oracle_checks_the_bound_after_a_resume_whose_reply_is_lost]
+  - capabilities:
+      - feature:supervisor-uncertain-start-blocks-containment-skip
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::lost_start_reply_and_failed_observation_still_contain_the_new_run]
+  - capabilities:
+      - feature:supervisor-generation-scoped-evidence
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::failed_stop_of_an_unreported_run_carries_no_stop_time_from_the_previous_run]
+  - capabilities:
+      - feature:supervisor-durable-uncertainty-before-dispatch
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::reports_persisted_between_dispatch_and_reply_admit_the_dispatched_effect]
+  - capabilities:
+      - feature:supervisor-oracle-generation-matched-evidence
+      - feature:supervisor-oracle-lost-start-reply-and-failed-observation
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::sequences::oracle_covers_a_lost_start_reply_and_a_failed_observation]
 
 unhosted:
   - capability: vm-native-kvm-boot
