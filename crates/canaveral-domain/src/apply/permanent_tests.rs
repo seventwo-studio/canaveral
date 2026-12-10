@@ -758,6 +758,9 @@ impl Reader for Counted<'_> {
 
 #[test]
 fn permanent_project_list_and_watch_are_bounded_at_scale() {
+    // Checking the whole state after each of 10,000 creates is quadratic;
+    // the state is checked once after the last create instead.
+    skip_ephemeral_invariants();
     let (mut tx, _) = fixture();
     let mut last = None;
     for member in 5..55 {
@@ -793,6 +796,7 @@ fn permanent_project_list_and_watch_are_bounded_at_scale() {
         }
     }
     let (owner, project) = last.unwrap();
+    assert_invariants(&tx, &"the last create");
     let reader = Counted {
         rows: &tx,
         object_rows: Cell::new(0),
@@ -1006,6 +1010,84 @@ fn independent_permanent_writes_have_the_same_state_when_permuted() {
         (replies, usage)
     };
     assert_eq!(run_order([0, 1, 2]), run_order([2, 0, 1]));
+}
+
+#[test]
+fn permanent_invariant_check_detects_drifted_copies_and_orphans() {
+    let (base, _, owner, project) = fixture_with_project();
+    let object = object(project, PermanentKind::Vm, 30);
+    let mut tx = base.clone();
+    let created = resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(
+                object,
+                spec(PermanentKind::Vm, 25),
+                PermanentManager::Direct,
+            ),
+        ),
+    ));
+    assert_eq!(permanent::check_invariants(&tx), Ok(()));
+    let broken = |change: &dyn Fn(&mut MemoryTransaction)| {
+        let mut copy = tx.clone();
+        change(&mut copy);
+        permanent::check_invariants(&copy).unwrap_err()
+    };
+    // The quota total no longer matches the intent it charges.
+    broken(&|tx| {
+        tx.put(
+            RecordKey::PermanentUsage(EphemeralScope::Project { project }),
+            Record::Pruned,
+        )
+        .unwrap();
+    });
+    // The canonical record moved on without its live-list copy.
+    broken(&|tx| {
+        let mut changed = created.clone();
+        changed.version += 1;
+        tx.put(
+            RecordKey::Subject(Subject::Object(object)),
+            Record::Resource(Resource::Permanent(Box::new(changed))),
+        )
+        .unwrap();
+    });
+    // A permit for a slot the resource does not have.
+    broken(&|tx| {
+        tx.put(
+            RecordKey::PermanentPermit(object, 1),
+            Record::PermanentPermit(ReportPermit {
+                id: 1,
+                reservation_revision: None,
+                node: HOST,
+                generation: 1,
+            }),
+        )
+        .unwrap();
+        tx.put(
+            RecordKey::PermanentPermitSequence,
+            Record::ExecutionRevision(1),
+        )
+        .unwrap();
+    });
+    // An execution fence naming no current permit.
+    broken(&|tx| {
+        tx.put(
+            RecordKey::PermanentExecutionFence(9),
+            Record::ExecutionRevision(9),
+        )
+        .unwrap();
+    });
+    // An assignment without the revision it was placed at.
+    broken(&|tx| {
+        tx.put(
+            RecordKey::AssignmentNode(permanent_assignment(object, 0)),
+            Record::AssignmentNode(HOST.node_id),
+        )
+        .unwrap();
+    });
 }
 
 #[test]
@@ -2109,7 +2191,9 @@ fn same_host_replacement_rejects_stale_reports_and_foreign_stop_evidence() {
     else {
         panic!("route missing");
     };
-    // Inject persisted evidence independently of replacement's observation clearing.
+    // Inject persisted evidence independently of replacement's observation
+    // clearing. The invariant check refuses this state, which is the point.
+    skip_ephemeral_invariants();
     current.observed = stopped.observed;
     tx.put(
         RecordKey::Subject(Subject::Object(route)),

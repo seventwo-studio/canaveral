@@ -142,6 +142,11 @@ The store uses schema and state format 10, Raft format 7 and snapshot format
 `CNVSNP05`. Open refuses earlier stores before replay, and snapshot install
 refuses earlier images. Snapshots include intent, observations,
 report permits, quota totals, live-list indexes and final tombstones.
+Tests check the permanent state after every applied command, with the
+ephemeral queue's check: the live-list copy and quota totals match the
+intent, permits, observations and execution fences name live slots and
+issued permit IDs, retired and removed slots hold no assignment, and every
+assignment records the ledger revision it was placed at.
 
 Conditions are objects with a type, stable reason code, and optional message
 and choices. Reconcilers can supply detail as they learn more.

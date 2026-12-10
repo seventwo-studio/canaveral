@@ -371,7 +371,7 @@ impl MemoryStore {
             .map_err(|_| crate::StoreError::Unavailable)?;
         let mut tx = state.clone();
         crate::apply::advance_fixture_clock(&mut tx, at)?;
-        crate::apply::assert_ephemeral_invariants(&tx, &"a fixture clock step");
+        crate::apply::assert_invariants(&tx, &"a fixture clock step");
         *state = tx;
         Ok(())
     }
@@ -387,9 +387,10 @@ impl Store for MemoryStore {
         let mut candidate = tx.clone();
         let outcome = apply(&mut candidate, command)?;
         // Every test and fixture proposal is checked against the whole
-        // ephemeral state, as the domain tests check each applied command.
+        // ephemeral and permanent state, as the domain tests check each
+        // applied command.
         #[cfg(any(test, feature = "testing"))]
-        crate::apply::assert_ephemeral_invariants(&candidate, &outcome);
+        crate::apply::assert_invariants(&candidate, &outcome);
         *tx = candidate;
         Ok(outcome)
     }

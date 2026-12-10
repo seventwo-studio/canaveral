@@ -3722,6 +3722,13 @@ coverage:
           - canaveral_store::snapshot::permanent_snapshot_round_trips_observations_permits_and_tombstones
           - canaveral_store::tests::format_seven_refuses_the_ephemeral_queue_store_before_replay
   - capabilities:
+      - feature:permanent-state-invariants
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_invariant_check_detects_drifted_copies_and_orphans
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_lifecycle_matrix_uses_real_apply_and_observation_authority
+  - capabilities:
       - feature:permanent-list-watch-scale
     checks:
       - job: core/foundation

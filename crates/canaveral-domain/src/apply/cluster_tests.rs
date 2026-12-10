@@ -6,20 +6,19 @@ thread_local! {
     static CHECK_EPHEMERAL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
-/// Applies a command, then checks the whole ephemeral state against its
-/// invariants. Every command a test applies goes through here.
+/// Applies a command, then checks the whole ephemeral and permanent state
+/// against their invariants. Every command a test applies goes through here.
 fn apply(tx: &mut MemoryTransaction, command: Command) -> StorageResult<Outcome> {
     let outcome = super::apply(tx, command)?;
     if CHECK_EPHEMERAL.get() {
-        if let Err(problem) = ephemeral::check_invariants(tx) {
-            panic!("ephemeral invariant broken after {outcome:?}: {problem}");
-        }
+        super::assert_invariants(tx, &outcome);
     }
     Ok(outcome)
 }
 
 /// Turns the per-command invariant check off for the rest of this test, for
-/// timing tests that seed partial indexes directly.
+/// timing tests that seed partial indexes directly or apply too many commands
+/// to check the whole state after each.
 fn skip_ephemeral_invariants() {
     CHECK_EPHEMERAL.set(false);
 }
@@ -3447,6 +3446,11 @@ fn fill_ledger(tx: &mut MemoryTransaction, count: usize) {
         tx.put(
             RecordKey::AssignmentNode(workload_id),
             Record::AssignmentNode(HOST.node_id),
+        )
+        .unwrap();
+        tx.put(
+            RecordKey::AssignmentRevision(workload_id),
+            Record::ExecutionRevision(ledger.revision),
         )
         .unwrap();
     }
