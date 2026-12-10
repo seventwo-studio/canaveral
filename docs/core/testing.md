@@ -186,12 +186,18 @@ success, the completion proofs of reusable workflows and the coverage proof. Rem
 operator-requested dispatch check.
 
 Draft pull requests post a check named `ci-draft`. A passing draft check cannot
-satisfy `ci-required`. Adding `ci:full` widens draft validation. Removing the
-label does not schedule another check. Marking a PR ready triggers full CI.
+satisfy `ci-required`. Marking a PR ready triggers full CI without a push.
 The same check on an older base cannot authorize merging against a newer one.
 
-On a ready pull request, adding a label or editing the title or body changes
-no validation input. That run uses its own concurrency group, so it never
+Adding the `ci:full` label starts a full run in every state. On a draft it
+starts a run whose planner selects every job, and every later push to the
+draft runs every job while the label stays. That run still reports
+`ci-draft`. On a ready PR it starts a new full run for the current head and
+cancels the one in progress; that run reports `ci-required`. Removing the
+label does not schedule another check.
+
+On a ready pull request, adding any other label or editing the title or body
+changes no validation input. That run uses its own concurrency group, so it never
 cancels the full run for the same head. It skips every job and reports
 `ci-unchanged`, which cannot satisfy `ci-required`. Changing the base branch
 is an input change and runs the full set.
@@ -199,6 +205,11 @@ is an input change and runs the full set.
 A ready pull request's run tests GitHub's merge commit of the head into the
 base tip at the time of the event. After every job has finished, the gate
 re-reads the pull request and its base branch with `pull-requests: read`.
+Nightly and release validation call this workflow, so their calling jobs grant
+`contents: read`, `actions: read` and `pull-requests: read`: GitHub refuses
+to start a called workflow that requests a permission its caller did not
+grant. The tooling suite checks every caller of every local reusable workflow,
+at every depth, against the permissions the callee requests.
 It fails if the base branch has moved past the tested base, if the head has
 moved, if the PR now targets another branch, or if the API cannot be read
 after two retries. Re-running the job re-reads the base but keeps the old
@@ -222,7 +233,30 @@ base. The area map and Cargo graph select jobs affected by that comparison.
 The draft check lists the jobs that ran, the earlier successes it reused,
 and the jobs it skipped as unaffected by the PR. Unclassified changes
 select the full set, and so does a change to any workflow or anything else
-under `.github/`, to the planner, the gate or the area map.
+under `.github/`, to the planner, the gate, the area map or the coverage
+checker (`script/core/check-coverage.mjs`). A change to a package inventory
+(`*.coverage.mjs`) or to the checker's tests selects the jobs that run the
+inventory.
+
+A job is selected by its areas, so its areas must cover every file its
+commands read. The coverage check enforces this for commands that read a
+whole workspace or a glob of files, in workflow steps, in the jobs of a called
+workflow and in the `RUN` lines of the Dockerfile a job builds:
+
+- A Cargo command without a package list reads every workspace member. Its
+  job needs an area whose Cargo selector is the workspace minus at most the
+  packages the command excludes. `cargo fmt --all --check` runs in the
+  `validate` job, which runs on every event.
+- A Cargo command with `-p` needs an area that covers each named package.
+- `cargo deny` reads the whole dependency graph. Its job needs an area in
+  `workspaceGraph`, and any change to `Cargo.lock`, the root `Cargo.toml` or
+  a crate manifest selects those areas.
+- A `node --test` glob, including one in a root npm script, reads every file
+  it matches. Each match must be in an area of the job or be unclassified,
+  which selects the full set.
+
+Commands inside the shell and Node scripts a job calls are not parsed; those
+reads rely on the input scanner below and on the area map.
 
 Only drafts from a branch of this repository are scoped. A draft from a fork
 runs the full set, so the plan does not depend on the fork's files or on
@@ -242,7 +276,8 @@ checkout runs every job. Symlinks and submodules cannot supply input proof.
 
 The tooling suite scans every tracked Rust, JavaScript, TypeScript, shell
 and Swift source, every workflow, the Dockerfile, and every `package.json`.
-It skips `script/core/`, whose changes select the full set, and the generated
+It skips `script/core/`, whose files are either policy that selects the full
+set or registered in an area, and the generated
 dashboard bundle in `canaveral/web/`. In Rust it reads `include!`,
 `include_str!`, `include_bytes!`, `#[path]`, `cargo:rerun-if-changed` and
 `.join("../…")` literals. In every other file it reads string or bare-word
@@ -274,6 +309,40 @@ validation and register its draft area. A core job that has not landed yet can
 be registered in `optionalJobs`. Register each capability proof in the coverage
 map and run the core tooling tests before pushing.
 
+### What the required check establishes
+
+On a pull request, GitHub runs `validate.yaml`, the reusable workflows it
+calls, the planner, the gate (`script/core/ci-gate.mjs`) and the coverage
+checker from the pull request's own merge commit. A pull request that edits
+them therefore defines its own gate. It can drop a job, weaken a check or make
+the gate exit successfully, and it still posts a green `ci-required`. That was
+already true of the workflow file before draft scoping, and nothing a pull
+request changes can alter it.
+
+A green `ci-required` therefore establishes that the candidate passed the gate
+as the candidate defines it. When the pull request leaves `.github/` and the
+gate tooling in `script/core/` unchanged, that definition is the one on the
+base branch. It does not establish that a pull request which edits them
+passed the base branch's requirements, and the gate is not a trust boundary
+on its own.
+
+Inside the repository, these rules limit the exposure without making the gate
+trusted:
+
+- Ready pull requests, merge queue groups and pushes to `main` always run
+  every required job, whatever the change. On a draft, any change under
+  `.github/`, to the planner, the gate, the area map or the coverage checker
+  selects the full suite. The planner tests cover each of these paths. A
+  candidate can still rewrite these rules for its own run.
+- Such a change should receive review from a code owner who reads the
+  workflow and gate diff, not only the check result. `.github/CODEOWNERS`
+  lists these paths, but nothing enforces that review yet; see below.
+
+Protecting the gate needs a repository or organization ruleset that requires
+a workflow from the default branch (a protected source), so that a pull
+request cannot replace the workflow or the gate it runs. That is an owner
+action in repository settings. It is not configured here.
+
 ### Repository settings this depends on
 
 - Apply active protection to the default branch and other merge targets.
@@ -289,13 +358,14 @@ map and run the core tooling tests before pushing.
   and that setting is not enabled yet. Dismiss stale approvals when code
   changes and require approval of the most recent reviewable push from
   someone other than its author.
-- Use an organization or repository ruleset that requires a full validation
-  workflow from a protected source outside the candidate branch. The trusted
-  workflow and its gate must be controlled by the protected source and use the
-  candidate tree as test input. It must not import the candidate's planner,
-  gate implementation or policy to decide what must pass. Require the exact
-  `ci-required` check from GitHub Actions. A workflow in the candidate branch
-  cannot establish its own trust boundary.
+- To make the gate a trust boundary, use an organization or repository
+  ruleset that requires a full validation workflow from the default branch or
+  another protected source outside the candidate branch. That workflow and its
+  gate must come from the protected source and use the candidate tree only as
+  test input. It must not import the candidate's planner, gate implementation
+  or policy to decide what must pass. This is not configured. Until it is,
+  require the exact `ci-required` check from GitHub Actions and rely on
+  code-owner review for changes to the gate's own files.
 - Either require branches to be up to date before merging or require the merge
   queue with full validation on `merge_group`. An older green check must not
   satisfy a check for a new merge base. The gate re-reads the base only while
@@ -332,9 +402,15 @@ one ready event per PR as a separate projection.
 | Scoped drafts across the same revisions | 2,457 |
 | Full validation added if all 30 PRs are marked ready once | 690 |
 
-Draft scoping saves 809 jobs. The replay reused one successful job proof.
+Draft scoping saves 809 jobs, about 25%. The replay reused one successful job proof.
 Most of the saving comes from skipping jobs unaffected by the PR.
 A ready event adds 23 runner jobs and uses no draft proof.
+
+The replay was computed before three later selection changes and has not been
+re-run: formatting moved to the always-run `validate` job, every `Cargo.lock`
+change selects the `cargo deny` job, and a change to the coverage checker
+selects the full suite. The last two can only add jobs, so the scoped total
+for the same revisions is at least 2,457. The replay script is not checked in.
 
 ### Hosted checklist
 
@@ -351,8 +427,14 @@ A ready event adds 23 runner jobs and uses no draft proof.
   posts no `ci-required` check. The missing check stays expected and
   blocks merging. The startup annotation may only appear on the run page.
 - [ ] While a ready PR's full run is in progress, edit its title and add a
-  label. Confirm each starts a `ci-unchanged` run that skips every job, and
-  that the full run continues and still posts `ci-required`.
+  label other than `ci:full`. Confirm each starts a `ci-unchanged` run that
+  skips every job, and that the full run continues and still posts
+  `ci-required`.
+- [ ] Add `ci:full` to a ready PR and confirm it starts a full `ci-required`
+  run for the same head. Add it to a draft and confirm the draft run selects
+  every job.
+- [ ] Confirm the nightly soak and a release dispatch start their validation
+  call without a permissions error at startup.
 - [ ] Merge another PR into the base while a ready PR's full run is in
   progress. Confirm its gate fails with the moved-base message. Then confirm
   that updating the branch starts a run that passes.
