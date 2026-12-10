@@ -2021,15 +2021,19 @@ fn drift_closes(a: &MacosAdapter, label: &str, drift: impl FnOnce()) {
     );
 }
 
-/// After a drift the watcher repairs and checks again, moving the filter
-/// epoch while it does, and a grant decided across that is refused at its
-/// commit. The daemon renews once a check has passed; so does the fixture,
-/// within a bound.
+/// After a drift the watcher repairs and checks again, and in the same pass
+/// withdraws the utun passes of the grant the drift closed, moving the
+/// filter epoch each time; a grant decided across either is refused at its
+/// commit. The daemon renews once that has settled; so does the fixture,
+/// within a bound: a passing check, and no utun pass left loaded.
 fn grant_when_verified(a: &mut MacosAdapter, label: &str) {
     until(
-        &format!("{label}: a passing watcher check before the next grant"),
+        &format!("{label}: a passing watcher check and the closed grant withdrawn"),
         Duration::from_secs(5),
-        || a.packet_filter().last == Some(Ok(())) && a.shared.watched_epoch().is_some(),
+        || {
+            let status = a.packet_filter();
+            status.last == Some(Ok(())) && !status.utun_pass && a.shared.watched_epoch().is_some()
+        },
     );
     grant(a, 1, 60_000);
 }
