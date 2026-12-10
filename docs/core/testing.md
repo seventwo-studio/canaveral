@@ -64,6 +64,10 @@ permissions and no secrets. Register its test command and targets in the
 
 ## Coverage map
 
+The checker keeps one invariant: coverage is credited to a (test, runner) pair
+only from evidence that this test ran and passed on that runner in a step that
+fails the job when the test fails.
+
 A group assigns one or more capability IDs to one or more hosted proofs.
 Qualified test names have the form `target::test_name`. A Rust library
 target uses its crate name, and a binary target uses a `-bin` suffix.
@@ -92,9 +96,14 @@ When the server lands, replace the entry with checks that drive the route.
 The checker builds the Rust test targets using the job's package and feature
 arguments and reads their libtest inventories. It runs the registered
 JavaScript tests and collects their names from Node's test events, and
-reads Vitest results and the Playwright project inventory. A Playwright test
-target is named `browser-<project>` and the required browser job executes
-every listed project. The CI reporter rejects tests skipped during execution.
+runs the Vitest suites in the per-job check. A Playwright test target is
+named `browser-<project>`. The CI reporter rejects tests skipped during
+execution and records each test's identifier, expected status and actual
+status in `dashboard/foundation/acceptance-results.json` during the
+acceptance step. The browser job's check credits a test only when that run
+passed as a whole and the test was expected to pass and passed. A test marked
+as an expected failure, or listed without running, earns nothing. Run
+acceptance locally with `CI=true` to use that reporter.
 Commands such as generated-client drift and embedded smoke checks can also
 provide evidence through a check's `commands` when they run unconditionally
 in a mandatory job. A registered test command or proof command counts only
@@ -103,7 +112,10 @@ The step has no `if:` or `continue-on-error`, uses the default shell, `bash`
 or `sh`, and its command has no lists, pipes, conditionals, substitutions,
 subshells, redirections or comments. Single quotes may hold such characters
 as data. A command inside a multi-line script does not count, because a
-guard or `||` around it could hide its failure. Rust tests skipped by their registered command and
+guard or `||` around it could hide its failure. The checker resolves a step's
+shell and working directory from the step, then the job's `defaults.run`, then
+the workflow's `defaults.run`, so an inherited `bash -n {0}` or directory is
+seen. Rust tests skipped by their registered command and
 skipped or TODO JavaScript tests cannot supply coverage. A
 missing capability, missing test, missing or conditional job, or missing
 required dependency fails validation. An entry establishes that the named
@@ -187,9 +199,15 @@ after its tests. The central check verifies that the required job has both
 commands. The job inventories its own tests on each runner in its matrix.
 Register a command's checkout-relative `cwd` if it runs below the root.
 Register Vitest and Playwright suites as `webRuns` with a `format`, the
-`jobs` that run the command and `platformJob: true`. Each listed job then
-inventories its own results on every runner in its matrix, so a test skipped
-on one platform is never credited there from another. `foundation-web.coverage.mjs` also
+`jobs` that run the command, the `runners` of each job and
+`platformJob: true`. The checker expands each job's matrix after `include` and
+`exclude` and fails when the runners differ from the registration, so dropping
+a runner cannot keep its credit. Each listed job then inventories its own
+results on every runner in its matrix, so a test skipped on one platform is
+never credited there from another. The per-job check is the only source of
+credit for these suites. The central check verifies the job and its commands
+but credits nothing, and reports these capabilities separately, so a skipped
+or cancelled job earns no coverage. `foundation-web.coverage.mjs` also
 derives an `sdk-method` capability for every OpenAPI operation.
 Custom Rust harnesses list their executed cases with `--list --format terse`
 and a `: test` suffix on each name.

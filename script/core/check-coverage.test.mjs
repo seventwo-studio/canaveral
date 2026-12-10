@@ -4,8 +4,9 @@ import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFile
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, configLimits, leaseInventories, parseLeaseInventory, rustMembers, selectRustTests, simpleCommand, swiftTestNames, webInventory } from './check-coverage.mjs';
-import { sdkCapabilities, webRuns } from './foundation-web.coverage.mjs';
+import { parse } from 'yaml';
+import { checkRegistry, checkSkippedTests, configLimits, jobRunners, leaseInventories, parseLeaseInventory, rustMembers, selectRustTests, simpleCommand, swiftTestNames, webInventory } from './check-coverage.mjs';
+import { browserResults, sdkCapabilities, webRuns } from './foundation-web.coverage.mjs';
 
 test('Swift inventory selects the workflow filter within the registered target', () => {
   const inventory = [
@@ -227,14 +228,19 @@ test('web inventories qualify tests and separate skipped or expected failures', 
   assert.deepEqual([...vitest.names], ['sdk-unit::contract methods list']);
   assert.deepEqual([...vitest.skipped], ['sdk-unit::contract methods disabled']);
   assert.throws(() => webInventory({ success: false, testResults: [] }, 'vitest', 'sdk-unit'), /Vitest failed/);
-  const playwright = webInventory({ suites: [{ suites: [{ title: 'installation', specs: [
-    { title: 'acceptance', tests: [
-      { projectName: 'desktop-light', expectedStatus: 'passed' },
-      { projectName: 'mobile-dark', expectedStatus: 'skipped' },
-    ] },
-  ] }] }] }, 'playwright');
+  // Browser credit comes from the acceptance run's recorded results, never from a listing.
+  const run = tests => ({ version: 1, status: 'passed', tests });
+  const playwright = webInventory(run([
+    { project: 'desktop-light', title: 'installation acceptance', status: 'passed', expectedStatus: 'passed' },
+    { project: 'mobile-dark', title: 'installation acceptance', status: 'skipped', expectedStatus: 'skipped' },
+    // Marked as an expected failure at runtime on this runner: it ran, but it did not pass.
+    { project: 'mobile-light', title: 'installation acceptance', status: 'failed', expectedStatus: 'failed' },
+  ]), 'playwright');
   assert.deepEqual([...playwright.names], ['browser-desktop-light::installation acceptance']);
-  assert.deepEqual([...playwright.skipped], ['browser-mobile-dark::installation acceptance']);
+  assert.deepEqual([...playwright.skipped], ['browser-mobile-dark::installation acceptance', 'browser-mobile-light::installation acceptance']);
+  assert.throws(() => webInventory({ ...run([]), status: 'failed' }, 'playwright'), /did not record a passing result/);
+  assert.throws(() => webInventory({ suites: [] }, 'playwright'), /did not record a passing result/);
+  assert.equal(webRuns.find(entry => entry.format === 'playwright').results, browserResults);
 });
 
 test('static proof commands must run in a mandatory job', () => {
@@ -379,4 +385,84 @@ test('supervisor registration derives the Rust surface and requires mapped proof
   const data = fixture();
   data.sources = { ...data.sources, ...sources };
   assert.throws(() => checkRegistry(data), /Missing capability supervisor-command:Arm/);
+});
+
+// A job's matrix as GitHub expands it, with the registered runners of the web suites.
+function webFixture(matrix) {
+  const job = 'core/foundation-web-portable';
+  const command = 'npm --prefix sdk/typescript test';
+  const data = fixture();
+  data.core.jobs['foundation-web-portable'] = {
+    'runs-on': '${{ matrix.os }}', strategy: { matrix },
+    steps: [{ run: command }, { run: `node script/core/check-coverage.mjs --job ${job}` }],
+  };
+  data.inventories[job] = { commands: [command], tests: new Set(), deferred: true, runners: ['macos-15', 'windows-2025'] };
+  return data;
+}
+
+test('web suites must run on every registered runner of the effective matrix', () => {
+  assert.doesNotThrow(() => checkRegistry(webFixture({ os: ['macos-15', 'windows-2025'] })));
+  const excluded = webFixture({ os: ['macos-15', 'windows-2025'], exclude: [{ os: 'windows-2025' }] });
+  assert.throws(() => checkRegistry(excluded), /runs on macos-15, not the registered macos-15, windows-2025/);
+  assert.throws(() => checkRegistry(webFixture({ os: ['macos-15'] })), /not the registered/);
+  assert.doesNotThrow(() => checkRegistry(webFixture({ os: ['macos-15'], include: [{ os: 'windows-2025' }] })));
+  assert.throws(() => checkRegistry(webFixture({ os: '${{ fromJSON(inputs.runners) }}' })), /unresolved runners/);
+});
+
+test('matrix expansion follows exclude and include', () => {
+  const runners = matrix => jobRunners({ 'runs-on': '${{ matrix.os }}', strategy: { matrix } });
+  assert.deepEqual(jobRunners({ 'runs-on': 'ubuntu-24.04' }), ['ubuntu-24.04']);
+  assert.deepEqual(runners({ os: ['a', 'b'], node: [1, 2], exclude: [{ os: 'b', node: 2 }] }), ['a', 'a', 'b']);
+  assert.deepEqual(runners({ os: ['a', 'b'], exclude: [{ os: 'b' }] }), ['a']);
+  // An include that matches an original combination extends it; one that matches none adds one.
+  assert.deepEqual(runners({ os: ['a'], include: [{ os: 'a', extra: 1 }, { os: 'c' }] }), ['a', 'c']);
+  assert.deepEqual(runners({ include: [{ os: 'a' }, { os: 'b' }] }), ['a', 'b']);
+  assert.equal(jobRunners({ 'runs-on': '${{ matrix.missing }}', strategy: { matrix: { os: ['a'] } } }), undefined);
+});
+
+test('the hosted web jobs run on their registered runners', () => {
+  const core = parse(readFileSync(new URL('../../.github/workflows/core.yaml', import.meta.url), 'utf8'));
+  for (const { jobs, runners } of webRuns) {
+    for (const job of jobs) {
+      assert.deepEqual([...new Set(jobRunners(core.jobs[job.slice('core/'.length)]))].sort(), [...runners[job]].sort(), job);
+    }
+  }
+});
+
+test('a step inherits the shell and working directory of the job and the workflow', () => {
+  const command = 'cargo test --locked';
+  const masked = (workflow, job, step = {}) => {
+    const data = fixture();
+    data.core.defaults = workflow;
+    data.core.jobs.foundation = { defaults: job, steps: [{ run: command, ...step }] };
+    return data;
+  };
+  const noop = { run: { shell: 'bash -n {0}' } };
+  assert.throws(() => checkRegistry(masked(noop)), /A test command is absent or conditional/);
+  assert.throws(() => checkRegistry(masked(undefined, noop)), /A test command is absent or conditional/);
+  assert.doesNotThrow(() => checkRegistry(masked(noop, { run: { shell: 'bash' } })));
+  assert.doesNotThrow(() => checkRegistry(masked(noop, noop, { shell: 'bash' })));
+  assert.throws(() => checkRegistry(masked(undefined, undefined, { shell: 'bash -n {0}' })), /absent or conditional/);
+  // A workflow-level working directory moves the command away from the registered one.
+  assert.throws(() => checkRegistry(masked({ run: { 'working-directory': 'sdk' } })), /absent or conditional/);
+  assert.doesNotThrow(() => checkRegistry(masked({ run: { 'working-directory': 'sdk' } }, { run: { 'working-directory': '.' } })));
+  const validate = fixture();
+  validate.validate.defaults = noop;
+  validate.validate.jobs.lint = { steps: [{ run: command }] };
+  validate.inventories.lint = { commands: [command], tests: new Set(['lint::test']) };
+  validate.validate.jobs['ci-required'].needs.push('lint');
+  assert.throws(() => checkRegistry(validate), /absent or conditional in hosted job lint/);
+});
+
+test('only the per-job check credits a capability whose evidence is in a deferred suite', () => {
+  const job = 'core/foundation-web-portable';
+  const data = webFixture({ os: ['macos-15', 'windows-2025'] });
+  data.sources.sdk = ['sdk-method:list'];
+  data.map.coverage.push({ capabilities: ['sdk-method:list'], checks: [{ job, tests: ['sdk-unit::list'] }] });
+  // Centrally the suite is not inventoried: a skipped or absent job run earns nothing.
+  assert.deepEqual([...checkRegistry(data).pending], ['sdk-method:list']);
+  data.inventories[job].tests = new Set(['sdk-unit::list']);
+  assert.deepEqual([...checkRegistry({ ...data, selectedJob: job }).pending], []);
+  data.inventories[job].tests = new Set(['sdk-unit::other']);
+  assert.throws(() => checkRegistry({ ...data, selectedJob: job }), /Unknown or ignored test sdk-unit::list/);
 });

@@ -1,11 +1,25 @@
 const webJobs = ['core/foundation-web', 'core/foundation-web-portable'];
 
-// Each job inventories its own results on every runner in its matrix, so a
-// test skipped on one platform is never credited there from another.
+// The runners each job's matrix must expand to. A job inventories its own results on
+// every one of them, so a test skipped or excluded on one platform is never credited
+// there from another, and dropping a runner from a matrix fails the registry check.
+const runners = {
+  'core/foundation-web': ['ubuntu-24.04'],
+  'core/foundation-web-portable': ['macos-15', 'windows-2025'],
+  'core/foundation-browser': ['ubuntu-24.04', 'macos-15'],
+};
+
+// Browser coverage comes from the results the safe reporter records during the
+// acceptance step itself, never from listing the tests.
+export const browserResults = 'dashboard/foundation/acceptance-results.json';
+
 export const webRuns = [
-  { jobs: webJobs, command: 'npm --prefix sdk/typescript test', target: 'sdk-unit', format: 'vitest', platformJob: true },
-  { jobs: webJobs, command: 'npm --prefix dashboard/foundation test', target: 'dashboard-unit', format: 'vitest', platformJob: true },
-  { jobs: ['core/foundation-browser'], command: 'npm --prefix dashboard/foundation run test:browser', format: 'playwright', platformJob: true },
+  { jobs: webJobs, runners, command: 'npm --prefix sdk/typescript test', target: 'sdk-unit', format: 'vitest', platformJob: true },
+  { jobs: webJobs, runners, command: 'npm --prefix dashboard/foundation test', target: 'dashboard-unit', format: 'vitest', platformJob: true },
+  {
+    jobs: ['core/foundation-browser'], runners, command: 'npm --prefix dashboard/foundation run test:browser',
+    format: 'playwright', results: browserResults, platformJob: true,
+  },
 ];
 
 function operations(contract) {

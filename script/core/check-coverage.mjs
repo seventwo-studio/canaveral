@@ -5,6 +5,13 @@ import { run } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 
+// Coverage invariant: a (test, runner) pair earns credit only from evidence that the test
+// ran and passed on that runner, in a workflow step that fails its job when the test fails.
+// Each step's effective shell and working directory come from the step, else the job's
+// and then the workflow's `defaults.run`. Platform suites are credited only by the per-job
+// check on each runner of the job's effective matrix (after `include` and `exclude`),
+// never by the central run, so a skipped or reduced job earns nothing.
+
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const read = path => readFileSync(resolve(root, path), 'utf8');
 const readYaml = path => parse(read(path));
@@ -52,8 +59,8 @@ const nodeRuns = [
 const swiftRuns = packages.flatMap(pkg => pkg.swiftRuns ?? []);
 // A web run names every job that executes its command. A platform web run
 // is inventoried by each of those jobs on its own runners.
-const webRuns = packages.flatMap(pkg => (pkg.webRuns ?? []).flatMap(({ jobs, ...run }) =>
-  jobs.map(job => ({ ...run, job }))));
+const webRuns = packages.flatMap(pkg => (pkg.webRuns ?? []).flatMap(({ jobs, runners, ...run }) =>
+  jobs.map(job => ({ ...run, job, runners: runners?.[job] }))));
 
 export function rustMembers(path, declaration, memberPattern) {
   // These declarations use rustfmt's top-level layout. Match only member
@@ -131,16 +138,55 @@ export function simpleCommand(command) {
 
 // Commands that run unconditionally: each must be a whole step of its own,
 // so no guard, `||`, `&&` or conditional around it can hide its failure.
+// `job` carries its workflow's defaults, merged by `inheritDefaults`.
 function workflowCommands(job) {
-  if (!failingShells.has(job?.defaults?.run?.shell)) return [];
+  const defaults = job?.defaults?.run ?? {};
+  const setting = (step, key) => Object.hasOwn(step, key) ? step[key] : defaults[key];
   return (job?.steps ?? [])
     .filter(step => typeof step.run === 'string' && !Object.hasOwn(step, 'if')
-      && !step['continue-on-error'] && failingShells.has(step.shell))
-    .map(step => ({
-      command: step.run.trim(),
-      cwd: step['working-directory'] ?? job.defaults?.run?.['working-directory'] ?? '.',
-    }))
+      && !step['continue-on-error'] && failingShells.has(setting(step, 'shell')))
+    .map(step => ({ command: step.run.trim(), cwd: setting(step, 'working-directory') ?? '.' }))
     .filter(({ command }) => simpleCommand(command));
+}
+
+// A job's `defaults.run` overrides its workflow's key by key; a step's own keys override both.
+export function inheritDefaults(job, workflow) {
+  const run = { ...workflow?.defaults?.run, ...job?.defaults?.run };
+  return { ...job, defaults: { ...job?.defaults, run } };
+}
+
+// The runner labels a job runs on: `runs-on` as a literal label, or `${{ matrix.KEY }}` over
+// the matrix after `exclude` and `include`, following GitHub's expansion rules.
+export function jobRunners(job) {
+  const runsOn = job?.['runs-on'];
+  if (typeof runsOn !== 'string') return undefined;
+  const key = /^\$\{\{\s*matrix\.([\w-]+)\s*\}\}$/.exec(runsOn)?.[1];
+  if (!runsOn.includes('${{')) return [runsOn];
+  const matrix = job.strategy?.matrix;
+  if (!key || !matrix || typeof matrix !== 'object') return undefined;
+  const { include = [], exclude = [], ...axes } = matrix;
+  if (!Array.isArray(include) || !Array.isArray(exclude)
+      || Object.values(axes).some(values => !Array.isArray(values) || !values.length)) return undefined;
+  let combinations = Object.entries(axes).reduce((all, [axis, values]) =>
+    all.flatMap(combination => values.map(value => ({ ...combination, [axis]: value }))), [{}]);
+  if (!Object.keys(axes).length) combinations = [];
+  const matches = (combination, entry, keys) => keys.every(axis => !Object.hasOwn(entry, axis)
+    || JSON.stringify(entry[axis]) === JSON.stringify(combination[axis]));
+  combinations = combinations.filter(combination =>
+    !exclude.some(entry => matches(combination, entry, Object.keys(entry))));
+  const original = Object.keys(axes);
+  const added = [];
+  for (const entry of include) {
+    let extended = false;
+    combinations = combinations.map(combination => {
+      if (!matches(combination, entry, original)) return combination;
+      extended = true;
+      return { ...combination, ...entry };
+    });
+    if (!extended) added.push({ ...entry });
+  }
+  const labels = [...combinations, ...added].map(combination => combination[key]);
+  return labels.length && labels.every(label => typeof label === 'string') ? labels : undefined;
 }
 
 const runsIn = (job, command, cwd = '.') => workflowCommands(job)
@@ -148,8 +194,8 @@ const runsIn = (job, command, cwd = '.') => workflowCommands(job)
 
 export function checkRegistry({ map, sources, inventories, validate, core, selectedJob }) {
   const issues = [];
-  const workflows = { ...validate.jobs };
-  for (const [id, job] of Object.entries(core.jobs)) workflows[`${caller}/${id}`] = job;
+  const workflows = Object.fromEntries(Object.entries(validate.jobs).map(([id, job]) => [id, inheritDefaults(job, validate)]));
+  for (const [id, job] of Object.entries(core.jobs)) workflows[`${caller}/${id}`] = inheritDefaults(job, core);
   const needs = new Set([validate.jobs['ci-required']?.needs ?? []].flat());
   const mandatory = job => workflows[job] && !workflows[job].if && !workflows[job]['continue-on-error'];
   if (!Object.hasOwn(validate.on ?? {}, 'pull_request')
@@ -163,6 +209,13 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
     if (suite.deferred && (!selectedJob || job === selectedJob)) expected.push({ command: `node script/core/check-coverage.mjs --job ${job}`, cwd: '.' });
     if (!expected.every(({ command, cwd }) => runsIn(workflows[job], command, cwd))) {
       issues.push(`A test command is absent or conditional in hosted job ${job}`);
+    }
+    if (suite.runners) {
+      const effective = jobRunners(workflows[job]);
+      const registered = [...new Set(suite.runners)].sort();
+      if (!effective || JSON.stringify([...new Set(effective)].sort()) !== JSON.stringify(registered)) {
+        issues.push(`Hosted job ${job} runs on ${effective?.join(', ') ?? 'unresolved runners'}, not the registered ${registered.join(', ')}`);
+      }
     }
   }
   const checkJob = job => {
@@ -178,6 +231,8 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
   if (selectedJob && !inventories[selectedJob]?.tests.size) issues.push(`No test inventory for ${selectedJob}`);
   const known = new Set(Object.values(sources).flat());
   const seen = new Set();
+  // Capabilities whose only evidence is in deferred suites: their per-job checks credit them.
+  const pending = new Set();
   const mappedLeaseTests = new Set();
   for (const group of map.coverage) {
     if (!group.capabilities?.length || !group.checks?.length) {
@@ -191,6 +246,9 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
         issues.push(`Unknown derived capability ${capability}`);
       }
     }
+    const credited = group.checks.some(({ job, tests, commands }) => commands?.length
+      || (tests?.length && !(inventories[job]?.deferred && job !== selectedJob)));
+    if (!credited) for (const capability of group.capabilities) pending.add(capability);
     for (const { job, tests, commands } of group.checks) {
       checkJob(job);
       if (!tests?.length && !commands?.length) issues.push(`Hosted job ${job} has no tests for ${group.capabilities[0]}`);
@@ -242,6 +300,7 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
     if (!mappedLeaseTests.has(test)) issues.push(`Missing coverage mapping for ${test}`);
   }
   if (issues.length) throw new Error([...new Set(issues)].join('\n'));
+  return { pending };
 }
 
 export function parseLeaseInventory(output) {
@@ -368,26 +427,34 @@ export function webInventory(report, format, target) {
       }
     }
   } else {
-    function visit(suite, parents) {
-      for (const spec of suite.specs ?? []) {
-        for (const test of spec.tests) {
-          const title = [...parents, spec.title].join(' ');
-          (test.expectedStatus === 'passed' ? names : skipped).add(`browser-${test.projectName}::${title}`);
-        }
-      }
-      for (const nested of suite.suites ?? []) visit(nested, [...parents, nested.title]);
+    // Results the safe reporter recorded during the acceptance run on this runner. Only a
+    // test that was expected to pass and passed is credited; an expected failure is not.
+    if (report?.version !== 1 || report.status !== 'passed' || !Array.isArray(report.tests)) {
+      throw new Error('The browser acceptance run did not record a passing result');
     }
-    for (const suite of report.suites) visit(suite, []);
+    for (const { project, title, status, expectedStatus } of report.tests) {
+      const name = `browser-${project}::${title}`;
+      (status === 'passed' && expectedStatus === 'passed' ? names : skipped).add(name);
+    }
   }
   if (!names.size) throw new Error(`Empty ${format} inventory`);
   return { names, skipped };
 }
 
 const webReports = new Map();
-function webRunInventory({ command, target, format }) {
+function webRunInventory({ command, target, format, results }) {
+  if (format === 'playwright') {
+    // The registered acceptance step wrote these results; listing tests proves nothing ran.
+    let report;
+    try {
+      report = JSON.parse(read(results));
+    } catch {
+      throw new Error(`No browser acceptance results at ${results}`);
+    }
+    return webInventory(report, format, target);
+  }
   if (!webReports.has(command)) {
     const args = ['--silent', ...command.split(' ').slice(1), '--', '--reporter=json'];
-    if (format === 'playwright') args.push('--list');
     let report;
     try {
       // Windows runs npm through its command shim, which Node starts only via a shell.
@@ -448,6 +515,7 @@ async function main() {
       const { job, command, cwd = '.', platformJob = false } = spec;
       const suite = inventories[job] ??= { commands: [], tests: new Set(), deferred: platformJob };
       suite.commands.push({ command, cwd });
+      if (spec.runners) suite.runners = [...suite.runners ?? [], ...spec.runners];
       if (selectedJob ? job !== selectedJob : platformJob) {
         suite.deferred = true;
         continue;
@@ -474,7 +542,7 @@ async function main() {
       return checks.length ? [{ ...group, checks }] : [];
     });
   }
-  checkRegistry({
+  const { pending } = checkRegistry({
     map,
     sources,
     inventories,
@@ -484,11 +552,13 @@ async function main() {
   });
   const counts = Object.entries(sources).map(([name, ids]) => `${name}=${ids.length}`);
   if (selectedJob) {
-    console.log(`Verified test inventory for ${selectedJob}`);
+    console.log(`Verified test inventory for ${selectedJob} on ${process.env.RUNNER_OS ?? process.platform}`);
     return;
   }
   const total = map.coverage.reduce((count, group) => count + group.capabilities.length, 0);
-  console.log(`Core coverage verified for ${total} capabilities. Derived inventory: ${counts.join(', ')}`);
+  console.log(`Core coverage verified for ${total - pending.size} capabilities. Derived inventory: ${counts.join(', ')}`);
+  // A skipped platform job earns nothing: these are credited only by its own check.
+  console.log(`Credited only by per-job inventories on their runners: ${pending.size} capabilities`);
   for (const { capability, package: owner, reason } of map.uncovered ?? []) {
     console.log(`Core capability not covered: ${capability} | ${owner ? `${owner} | ` : ''}${reason}`);
   }
