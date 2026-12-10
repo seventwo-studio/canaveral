@@ -60,6 +60,7 @@
       "script/qualification.mjs"
     ],
     "runner": [],
+    "lease-guard": [],
     "satellite": [
       "fixtures/apple-satellite/"
     ],
@@ -136,6 +137,11 @@
     "runner": {
       "packages": [
         "canaveral-runner-client"
+      ]
+    },
+    "lease-guard": {
+      "packages": [
+        "canaveral-execution-core"
       ]
     },
     "satellite": {
@@ -228,7 +234,8 @@
       "dashboard",
       "deployment",
       "swift",
-      "tooling"
+      "tooling",
+      "lease-guard"
     ],
     "dashboard": [
       "dashboard",

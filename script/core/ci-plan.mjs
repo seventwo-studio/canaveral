@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { dirname, relative, resolve } from 'node:path';
+import { dirname, posix, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { mergeInputReaders, repositoryInputs, treeInputs, undeclaredInputs } from './ci-discovery.mjs';
@@ -328,62 +328,140 @@ export function planDraft(cwd, base, tree, validate, core, options = {}) {
 // checked here: Cargo commands without a package list, cargo-deny, Cargo
 // package lists and `node --test` globs, including root npm scripts and the
 // RUN lines of a Dockerfile that a job builds. Jobs that run on every event
-// need no area. Commands inside called shell or Node scripts are not parsed.
-export function commandScopeIssues(commands, { scopes = config, always = [], tracked = [], scripts = {} } = {}) {
+// need no area.
+//
+// A script a job runs can start Cargo itself, as
+// fixtures/migration/verify_lease_guard.mjs does for one crate's tests. With
+// `read`, the check follows every tracked script a job runs by path (`node
+// <file>`, `node --test <files or globs>`, `bash <file>`, `./<file>.sh`),
+// resolved against the step's working directory, and checks the Cargo
+// commands inside it: shell lines in a shell script (following the scripts
+// those run in turn), and in a JavaScript or TypeScript file each
+// `name('cargo', [...])` call whose arguments are string literals and each
+// string literal that starts with `cargo `. A followed script that calls a
+// function with Cargo as its program any other way is reported, because the
+// packages it reads cannot be checked. The coverage checker is not followed: the registry check proves that each
+// Cargo command its inventory runs is a step of the same job.
+const unfollowed = new Set(['script/core/check-coverage.mjs']);
+const scriptFile = /\.(?:mjs|cjs|js|ts|mts|sh)$/;
+const shellFile = /\.sh$/;
+
+export function commandScopeIssues(commands, { scopes = config, always = [], tracked = [], scripts = {}, read } = {}) {
   const issues = [];
+  const files = new Set(tracked);
   const selectors = id => (scopes.jobs?.[id] ?? scopes.optionalJobs?.[id] ?? []).map(area => [area, scopes.cargo?.[area]]);
   const covers = (selector, name) => selector && !selector.binsOnly && (selector.workspaceExcept
     ? !selector.workspaceExcept.includes(name)
     : selector.packages?.includes(name) || selector.prefixes?.some(prefix => name.startsWith(prefix)));
   const glob = pattern => new RegExp('^' + pattern.split('*').map(part => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[^/]*') + '$');
+  const join = (cwd, path) => cwd === undefined ? undefined : posix.normalize(posix.join(cwd, path.replace(/^\.\//, '')));
   for (const [id, runs] of Object.entries(commands)) {
     if (always.includes(id)) continue;
     const areas = selectors(id);
-    const segments = runs.flatMap(text => text.split(/\n|&&|\|\||;|\|/)).map(part => part.trim().replace(/^RUN\s+/, ''))
-      .map(part => {
-        const npm = /^npm run ([\w:-]+)(.*)$/.exec(part);
-        return npm && Object.hasOwn(scripts, npm[1]) ? scripts[npm[1]] + npm[2] : part;
-      });
-    for (const part of segments) {
-      const tokens = part.split(/\s+/).filter(Boolean);
-      const at = tokens.indexOf('cargo');
-      if (at >= 0 && tokens.slice(0, at).every(token => /^\w+=/.test(token))) {
-        const args = tokens.slice(at + 1).filter(token => !token.startsWith('+'));
-        const command = args.find(token => !token.startsWith('-'));
-        const values = flag => args.flatMap((token, index) => token === flag ? [args[index + 1]]
-          : token.startsWith(flag + '=') ? [token.slice(flag.length + 1)] : []);
-        const packages = [...values('-p'), ...values('--package')];
-        const excluded = values('--exclude');
-        if (command === 'deny') {
-          if (!areas.some(([area]) => scopes.workspaceGraph?.includes(area))) {
-            issues.push(`Job ${id} runs cargo deny over the workspace graph but has no area in workspaceGraph`);
-          }
-        } else if (args.includes('--workspace') || args.includes('--all') || !packages.length) {
-          // Without a package list, Cargo reads every workspace member.
-          const wide = areas.some(([, selector]) => selector?.workspaceExcept?.every(name => excluded.includes(name))
-            && (!selector.binsOnly || command !== 'fmt' && args.includes('--bins')));
-          if (!wide) issues.push(`Job ${id} runs workspace-wide \`cargo ${command}\` but no area covers every workspace member it reads`);
-        } else {
-          for (const name of packages) {
-            if (!areas.some(([, selector]) => covers(selector, name))) {
-              issues.push(`Job ${id} runs \`cargo ${command}\` on ${name} outside its areas`);
-            }
-          }
+    const followed = new Set();
+    const report = (message, via) => issues.push(via ? `${message} (through ${via})` : message);
+    function cargo(tokens, via) {
+      const args = tokens.filter(token => !token.startsWith('+'));
+      const command = args.find(token => !token.startsWith('-'));
+      const values = flag => args.flatMap((token, index) => token === flag ? [args[index + 1]]
+        : token.startsWith(flag + '=') ? [token.slice(flag.length + 1)] : []);
+      const packages = [...values('-p'), ...values('--package')];
+      const excluded = values('--exclude');
+      if (command === 'deny') {
+        if (!areas.some(([area]) => scopes.workspaceGraph?.includes(area))) {
+          report(`Job ${id} runs cargo deny over the workspace graph but has no area in workspaceGraph`, via);
         }
-        continue;
-      }
-      const test = tokens.indexOf('--test');
-      if (tokens[0] !== 'node' || test < 0) continue;
-      for (const pattern of tokens.slice(test + 1).filter(token => token.includes('*') && !token.startsWith('-'))) {
-        const match = glob(pattern.replace(/^\.\//, ''));
-        for (const file of tracked.filter(path => match.test(path))) {
-          const scope = classify([file], new Map());
-          if (!scope.full && !areas.some(([area]) => scope.areas[area])) {
-            issues.push(`Job ${id} runs ${file} through ${pattern} but no area of the job contains it`);
+      } else if (args.includes('--workspace') || args.includes('--all') || !packages.length) {
+        // Without a package list, Cargo reads every workspace member.
+        const wide = areas.some(([, selector]) => selector?.workspaceExcept?.every(name => excluded.includes(name))
+          && (!selector.binsOnly || command !== 'fmt' && args.includes('--bins')));
+        if (!wide) report(`Job ${id} runs workspace-wide \`cargo ${command}\` but no area covers every workspace member it reads`, via);
+      } else {
+        for (const name of packages) {
+          if (!areas.some(([, selector]) => covers(selector, name))) {
+            report(`Job ${id} runs \`cargo ${command}\` on ${name} outside its areas`, via);
           }
         }
       }
     }
+    function follow(path) {
+      if (!read || unfollowed.has(path) || followed.has(path) || !files.has(path)) return;
+      followed.add(path);
+      const text = read(path);
+      if (shellFile.test(path)) return shell(text.replace(/^\s*#.*$/gm, ''), path);
+      const literal = /^\s*(['"])((?:(?!\1)[^\\\n])*)\1\s*$/;
+      let readable = 0;
+      for (const [, , list] of text.matchAll(/[\w$.]\s*\(\s*(['"`])cargo\1\s*,\s*\[([^\]]*)\]/g)) {
+        const args = list.split(',').map(item => item.trim()).filter(Boolean).map(item => literal.exec(item)?.[2]);
+        if (args.some(arg => arg === undefined)) continue;
+        readable++;
+        cargo(args, path);
+      }
+      for (const [, , line] of text.matchAll(/(['"`])(cargo\s[^'"`$\n]*)\1/g)) shell(line, path);
+      if ((text.match(/[\w$.]\s*\(\s*(['"`])cargo\1/g) ?? []).length > readable || /`cargo\s[^`]*\$\{/.test(text)) {
+        report(`Job ${id} runs ${path}, which starts Cargo with arguments the scope check cannot read`);
+      }
+    }
+    // The scripts of the npm package in a directory: the root's from `scripts`,
+    // another package's from its tracked package.json when files can be read.
+    const packageScripts = directory => directory === '.' ? scripts
+      : read && files.has(directory + '/package.json') ? JSON.parse(read(directory + '/package.json')).scripts ?? {} : {};
+    const expanded = new Set();
+    function shell(text, via) {
+      let cwd = '.';
+      const segments = text.replace(/\$\(|`/g, '\n').split(/\n|&&|\|\||;|\|/).map(part => part.trim().replace(/^RUN\s+/, ''));
+      for (const part of segments) {
+        const tokens = part.split(/\s+/).filter(Boolean);
+        if (tokens[0] === 'cd') {
+          // A directory the check cannot read stops it from resolving relative scripts.
+          cwd = tokens.length === 2 && /^[\w./-]+$/.test(tokens[1]) ? join(cwd, tokens[1]) : undefined;
+          continue;
+        }
+        const start = tokens.findIndex(token => !/^\w+=/.test(token));
+        const program = tokens[start];
+        const operands = tokens.slice(start + 1).filter(token => !token.startsWith('-'));
+        if (program === 'cargo') {
+          cargo(tokens.slice(start + 1), via);
+          continue;
+        }
+        if (program === 'npm') {
+          // `npm run <name>` and `npm test` run a script of the package in the
+          // working directory, or of the one `--prefix` names wherever it stands.
+          const prefix = tokens.flatMap((token, index) => token === '--prefix' ? [tokens[index + 1]]
+            : token.startsWith('--prefix=') ? [token.slice(9)] : [])[0];
+          const run = tokens.indexOf('run', start);
+          const name = run > 0 ? tokens[run + 1] : operands.find(token => token !== prefix) === 'test' ? 'test' : undefined;
+          const directory = prefix === undefined ? cwd : join(cwd, prefix);
+          if (!name || directory === undefined) continue;
+          const body = packageScripts(directory)[name];
+          const key = directory + ':' + name;
+          if (typeof body !== 'string' || expanded.has(key)) continue;
+          expanded.add(key);
+          const rest = tokens.slice((run > 0 ? run + 2 : start + 2)).filter((token, index, list) => token !== '--prefix'
+            && list[index - 1] !== '--prefix' && !token.startsWith('--prefix=')).join(' ');
+          shell(`cd ${directory}\n${body} ${rest}`, via);
+          continue;
+        }
+        const test = program === 'node' && tokens.includes('--test');
+        const targets = test ? operands : ['node', 'bash', 'sh'].includes(program) ? operands.slice(0, 1)
+          : program?.includes('/') ? [program] : [];
+        for (const pattern of targets.filter(token => scriptFile.test(token) && !token.includes('$'))) {
+          const path = join(cwd, pattern);
+          if (path === undefined) continue;
+          const matches = pattern.includes('*') ? [...files].filter(file => glob(path).test(file)) : [path];
+          for (const file of matches) {
+            if (pattern.includes('*') && test) {
+              const scope = classify([file], new Map());
+              if (!scope.full && !areas.some(([area]) => scope.areas[area])) {
+                report(`Job ${id} runs ${file} through ${pattern} but no area of the job contains it`, via);
+              }
+            }
+            follow(file);
+          }
+        }
+      }
+    }
+    for (const text of runs) shell(text);
   }
   return issues;
 }

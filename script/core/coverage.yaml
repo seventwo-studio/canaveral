@@ -2351,6 +2351,8 @@ coverage:
           - ci-scoping::coverage checker changes run the full suite
           - ci-scoping::member manifests select the workspace graph jobs
           - ci-scoping::a job running a workspace-wide or globbed command must have an area that covers what it reads
+          - ci-scoping::the scope check follows the scripts a job runs into the Cargo commands they start
+          - ci-scoping::a draft edit to a crate that a validation script tests selects that job
           - ci-scoping::planner changes run the full suite
           - ci-scoping::planner helper changes run the full suite
           - ci-scoping::gate source changes run the full suite

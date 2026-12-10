@@ -336,6 +336,34 @@ test('a shared include changes the scope and proof for both consuming areas', t 
   assert.notEqual(removed.fingerprints.rust, current.fingerprints.rust);
 });
 
+test('a draft edit to a crate that a validation script tests selects that job', t => {
+  // legacy-validation runs fixtures/migration/verify_lease_guard.mjs, which runs
+  // `cargo test -p canaveral-execution-core`. An isolated edit to that crate
+  // once selected only the Rust job.
+  const { cwd, commit } = repo(t);
+  const files = {
+    '.github/workflows/validate.yaml': 'jobs: {}',
+    'crates/execution-core/src/lease_guard.rs': 'old',
+    'dashboard/src/feature.txt': 'old',
+  };
+  const base = commit(files);
+  const head = commit({ ...files, 'crates/execution-core/src/lease_guard.rs': 'new' }, base);
+  const graph = metadata(cwd);
+  graph.packages.find(pkg => pkg.name === 'canaveral-execution-core').manifest_path = join(cwd, 'crates/execution-core/Cargo.toml');
+  const draft = tree => planDraft(cwd, base, tree, workflows.validate, workflows.core, { newGraph: { directory: cwd, metadata: graph } });
+  const before = draft(base), plan = draft(head);
+  assert.equal(plan.full, false);
+  assert.equal(plan.validate['legacy-validation'], true);
+  assert.equal(plan.validate.rust, true);
+  assert.equal(plan.validate.dashboard, false);
+  assert.notEqual(plan.fingerprints['legacy-validation'], before.fingerprints['legacy-validation']);
+  // The scope check finds the edge through the script, so the area cannot be dropped silently.
+  const scopes = structuredClone(config);
+  scopes.jobs['legacy-validation'] = scopes.jobs['legacy-validation'].filter(area => area !== 'lease-guard');
+  assert.ok(checkScopes(workflows.validate, workflows.core, scopes).includes('Job legacy-validation runs `cargo test` on '
+    + 'canaveral-execution-core outside its areas (through fixtures/migration/verify_lease_guard.mjs)'));
+});
+
 test('ready and merge-group events select full validation regardless of a draft proof', () => {
   const before = 'a'.repeat(40), after = 'b'.repeat(40);
   const pr = { draft: false, base: { sha: before, ref: 'main' }, head: { sha: after } };
