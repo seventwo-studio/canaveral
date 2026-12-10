@@ -1,12 +1,22 @@
 name: Canaveral core
 on:
   workflow_call:
+    inputs:
+      jobs:
+        description: Job flags selected by change detection
+        type: string
+        default: ''
+    outputs:
+      results:
+        description: Results for all core jobs, including skipped jobs
+        value: ${{ toJSON(jobs) }}
 permissions:
   contents: read
 env:
   CARGO_BUILD_JOBS: '2'
 jobs:
   foundation:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['foundation'] == true
     name: Foundation (${{ matrix.os }})
     permissions:
       contents: read
@@ -51,6 +61,7 @@ jobs:
           echo "$RUNNER_TEMP/$release" >> "$GITHUB_PATH"
       - run: cargo deny --locked check advisories licenses
   linux-capabilities:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['linux-capabilities'] == true
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -60,6 +71,7 @@ jobs:
       - run: bash script/core/check-linux.sh
 
   vm-driver:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['vm-driver'] == true
     strategy:
       fail-fast: false
       matrix:
@@ -89,6 +101,7 @@ jobs:
       - run: node script/core/check-coverage.mjs --job core/vm-driver
 
   vm-linux:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['vm-linux'] == true
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
@@ -113,6 +126,7 @@ jobs:
       - run: node script/core/check-coverage.mjs --job core/vm-linux
 
   vm-firecracker:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['vm-firecracker'] == true
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -128,6 +142,7 @@ jobs:
       - run: node script/core/check-coverage.mjs --job core/vm-firecracker
 
   apple-helper:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['apple-helper'] == true
     runs-on: macos-26
     timeout-minutes: 20
     env:
@@ -153,6 +168,7 @@ jobs:
       - run: node script/core/check-coverage.mjs --job core/apple-helper
 
   host-supervisor:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['host-supervisor'] == true
     name: Host supervisor (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -184,6 +200,7 @@ jobs:
   # The reusable workflow's caller is required
   # by ci-required, so new mandatory jobs need no change to validate.yaml.
   lease-protocol-model:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['lease-protocol-model'] == true
     name: Lease protocol model (Linux)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -207,6 +224,7 @@ jobs:
       - run: models/lease/check.sh witnesses
 
   container:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['container'] == true
     name: Container runtime (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -228,6 +246,7 @@ jobs:
       - run: node script/core/check-coverage.mjs --job core/container
 
   container-native:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['container-native'] == true
     name: Containerd and runc (Ubuntu)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -249,6 +268,7 @@ jobs:
       - run: node script/core/check-coverage.mjs --job core/container-native
 
   host-executor-native:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['host-executor-native'] == true
     name: Enrolled Linux container executor (Ubuntu)
     runs-on: ubuntu-24.04
     timeout-minutes: 18
@@ -266,6 +286,7 @@ jobs:
       - run: node script/core/check-coverage.mjs --job core/host-executor-native
 
   mesh-control:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['mesh-control'] == true
     strategy:
       fail-fast: false
       matrix:
@@ -295,6 +316,7 @@ jobs:
       - run: node script/core/check-coverage.mjs --job core/mesh-control
 
   linux-mesh-wire:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['linux-mesh-wire'] == true
     name: Linux mesh wire
     runs-on: ubuntu-24.04
     permissions:
@@ -328,6 +350,7 @@ jobs:
       - run: node script/core/check-coverage.mjs --job core/linux-mesh-wire
 
   project-network:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['project-network'] == true
     name: Project network contract (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -351,6 +374,7 @@ jobs:
       - run: node script/core/check-coverage.mjs --job core/project-network
 
   project-network-native:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['project-network-native'] == true
     name: Project network packets (Ubuntu)
     runs-on: ubuntu-24.04
     timeout-minutes: 12
