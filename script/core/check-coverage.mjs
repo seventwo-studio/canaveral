@@ -51,7 +51,7 @@ const nodeRuns = [
 ];
 const swiftRuns = packages.flatMap(pkg => pkg.swiftRuns ?? []);
 
-function rustMembers(path, declaration, memberPattern) {
+export function rustMembers(path, declaration, memberPattern) {
   // These declarations use rustfmt's top-level layout. Match only member
   // lines, leaving multiline fields, attributes and method bodies alone.
   const source = read(path);
