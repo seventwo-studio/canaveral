@@ -251,6 +251,9 @@ struct Running {
     /// Signal steps that used a process or group number.
     #[cfg(test)]
     numeric_signals: u32,
+    /// Observe the start of the first signal round.
+    #[cfg(test)]
+    on_signal: Option<Box<dyn FnOnce() + Send + Sync + std::panic::UnwindSafe>>,
 }
 
 impl Running {
@@ -351,6 +354,8 @@ impl Running {
             refuse_group: false,
             #[cfg(test)]
             numeric_signals: 0,
+            #[cfg(test)]
+            on_signal: None,
         })
     }
 
@@ -430,6 +435,10 @@ impl Running {
     /// step runs even when an earlier one fails; the first failure is
     /// returned.
     fn signal_round(&mut self) -> Result<()> {
+        #[cfg(test)]
+        if let Some(on_signal) = self.on_signal.take() {
+            on_signal();
+        }
         let mut first = None;
         #[cfg(test)]
         if let Some(error) = self.stop_error.take() {
@@ -1368,6 +1377,7 @@ pub fn establish_child_reaping() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     fn fixture(program: &str, args: &[&str]) -> Process {
         Process {
@@ -1578,16 +1588,34 @@ mod tests {
     /// a cleanup that cannot finish is recorded.
     #[test]
     fn post_spawn_setup_failure_is_tracked_and_reported() {
+        fn wait_for_group(process: &Running) {
+            let stdout = process.child.stdout.as_ref().unwrap();
+            let mut poll_fd = libc::pollfd {
+                fd: stdout.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll_fd is an initialized entry and stdout owns the fd.
+            let ready = unsafe { libc::poll(&mut poll_fd, 1, 5_000) };
+            assert_eq!(ready, 1, "shell did not announce its group: {ready}");
+            nonblocking(stdout).unwrap();
+            let mut marker = [0];
+            assert_eq!(rustix::io::read(stdout, &mut marker).unwrap(), 1);
+            assert_eq!(&marker, b"R");
+        }
+
         let limits = Limits::default();
         for cleanup_fails in [false, true] {
             let mut processes = Processes::default();
             processes.setup = Some(if cleanup_fails {
                 |process: &mut Running| {
+                    wait_for_group(process);
                     process.step_errors = u8::MAX;
                     Err(Error::Io)
                 }
             } else {
                 |process: &mut Running| {
+                    wait_for_group(process);
                     // The initial signal round can already reap the leader.
                     // Hold collection until retirement has been checked.
                     process.hold = true;
@@ -1595,7 +1623,17 @@ mod tests {
                 }
             });
             assert_eq!(
-                processes.run(fixture("/bin/sleep", &["30"]), directory(), &limits, 1),
+                processes.run(
+                    // Report readiness after both children are in the group
+                    // and the shell has no more children to fork.
+                    fixture(
+                        "/bin/sh",
+                        &["-c", "/bin/sleep 30 & /bin/sleep 30 & printf R; wait"]
+                    ),
+                    directory(),
+                    &limits,
+                    1
+                ),
                 Err(Error::Io)
             );
             assert!(processes.commands.is_empty());
@@ -1693,15 +1731,45 @@ mod tests {
             .open_terminal(open, directory(), &Limits::default(), 1)
             .unwrap()
             .session;
-        let process = &mut processes.terminals.get_mut(&id).unwrap().process;
+        let terminal = processes.terminals.get_mut(&id).unwrap();
+        let raw_master = terminal.master.as_raw_fd();
+        let slave_name = pty::ptsname(&terminal.master, Vec::new()).unwrap();
+        let (observed, observation) = std::sync::mpsc::channel();
+        let process = &mut terminal.process;
+        process.on_signal = Some(Box::new(move || {
+            // SAFETY: fcntl accepts a possibly closed raw fd. A successful
+            // duplication gives this callback its own descriptor for the
+            // query, and comparing the slave name detects fd reuse.
+            let master_open = unsafe {
+                let duplicate = libc::fcntl(raw_master, libc::F_DUPFD_CLOEXEC, 0);
+                duplicate >= 0
+                    && pty::ptsname(OwnedFd::from_raw_fd(duplicate), Vec::new())
+                        .is_ok_and(|name| name == slave_name)
+            };
+            observed.send(master_open).unwrap();
+        }));
         let pid = process.leader().unwrap();
         // Keep the exit status available for this test to collect.
         process.hold = true;
 
         let unresolved = processes.shutdown();
-        let (_, status) = process::waitpid(Some(pid), process::WaitOptions::empty())
-            .unwrap()
-            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some((_, status)) =
+                process::waitpid(Some(pid), process::WaitOptions::NOHANG).unwrap()
+            {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "terminal leader did not exit after shutdown"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            observation.try_recv().unwrap(),
+            "PTY master closed before signalling"
+        );
         assert_eq!(status.terminating_signal(), Some(libc::SIGKILL));
         assert_eq!(
             unresolved,
