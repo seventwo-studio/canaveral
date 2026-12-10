@@ -114,13 +114,15 @@ ProposeLoss ==
     /\ s' = [s EXCEPT !.loss = "unresolved", !.inherited = FALSE]
 (* This transition represents the matching-prefix application contract.
    The immutable unresolved loss can win through a later-term barrier,
-   or a conflicting entry at its exact index can retire it. *)
+   or a conflicting entry at its exact index can retire it. The
+   rewait-inherited diagnostic delays only an inherited committed
+   result; conflict retirement stays immediate. *)
 ResolveLoss ==
     /\ s.online /\ s.barrier /\ s.cut = "both" /\ s.loss = "unresolved"
-    /\ (Mutation # "rewait-inherited" \/ ~s.inherited \/
-          (s.installAge >= Wait /\ s.cutoffAge >= Wait))
     /\ \E result \in {"none","committed"}:
-           s' = [s EXCEPT !.loss = result,
+        /\ (Mutation # "rewait-inherited" \/ result # "committed" \/ ~s.inherited \/
+              (s.installAge >= Wait /\ s.cutoffAge >= Wait))
+        /\ s' = [s EXCEPT !.loss = result,
                  !.inherited = result = "committed" /\ @,
                  !.earlyInherited = @ \/ (result = "committed" /\ s.inherited /\ s.installAge < Wait)]
 StartReplacement ==
