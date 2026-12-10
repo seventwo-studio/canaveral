@@ -83,7 +83,7 @@ fn config(local: u8, scope: Scope) -> InterfaceConfig {
     InterfaceConfig {
         scope,
         node: id(local),
-        private_key: [local; 32],
+        private_key: canaveral_mesh::PrivateKey::new([local; 32]),
         overlay_addresses: BTreeSet::from([overlay(local)]),
         listen: address(local),
     }
@@ -166,10 +166,12 @@ fn mesh_exposes_native_listener_endpoint_and_uninstall_lifecycle() {
     let (mut mesh, wire) = mesh(&clock, 1);
     let peer = peer(2, address(2));
     let stamp = mesh.apply(plan(1, [peer.clone()])).unwrap();
+    // The memory adapter moves packets itself: there is no userspace driver.
+    assert!(mesh.packet_driver().unwrap().is_none());
     let listener = address(10);
     mesh.bind_relay(listener).unwrap();
     let mut bytes = [0; MAX_DATAGRAM_BYTES + 1];
-    assert_eq!(mesh.receive_relay(listener, &mut bytes).unwrap(), None);
+    assert!(mesh.receive_relay(listener, &mut bytes).unwrap().is_none());
     assert_eq!(
         mesh.kernel_endpoints().unwrap()[&peer.identity.public_key],
         None
@@ -822,4 +824,15 @@ fn native_address_projection_rejects_wider_and_invalid_prefixes() {
         assert!(require_host_prefix(address, wide).is_err());
         assert!(require_host_prefix(address, exact + 1).is_err());
     }
+}
+
+#[test]
+fn private_key_is_redacted_and_only_lent_to_the_adapter() {
+    let key = canaveral_mesh::PrivateKey::new([0x5a; 32]);
+    assert_eq!(key.expose(), &[0x5a; 32]);
+    let shown = format!("{key:?}");
+    assert_eq!(shown, "PrivateKey(redacted)");
+    assert!(!shown.contains("90") && !shown.contains("5a"));
+    let config = config(1, scope());
+    assert_eq!(format!("{:?}", config.private_key), "PrivateKey(redacted)");
 }
