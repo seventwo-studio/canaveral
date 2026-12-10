@@ -4,8 +4,13 @@ import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFile
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, configLimits, leaseInventories, parseLeaseInventory, repositoryWorkflows, rustMembers, selectRustTests, swiftTestNames, triggerIssues } from './check-coverage.mjs';
+import { fileURLToPath } from 'node:url';
+import {
+  assertFixtureRequiresSetup, checkRegistry, checkSkippedTests, configLimits, leaseInventories, parseLeaseInventory,
+  repositoryWorkflows, rustInventory, rustMembers, selectRustTests, swiftTestNames, triggerIssues,
+} from './check-coverage.mjs';
 import { concurrencyGroup, condition, coreJobsInput, coreResultsOutput, gateEnv, gateName } from './ci-plan.mjs';
+import { rustRuns as vmRuns } from './vm.coverage.mjs';
 
 test('Swift inventory selects the workflow filter within the registered target', () => {
   const inventory = [
@@ -339,4 +344,73 @@ test('supervisor registration derives the Rust surface and requires mapped proof
   const data = fixture();
   data.sources = { ...data.sources, ...sources };
   assert.throws(() => checkRegistry(data), /Missing capability supervisor-command:Arm/);
+});
+
+test('native inventory rejects fixtures that silently skip missing setup', () => {
+  const setup = 'CNV_FC_STORE';
+  const message = `fixture requires ${setup}`;
+  assert.throws(() => assertFixtureRequiresSetup('fixture', setup, () => ({ status: 0, stderr: '' })),
+    /must refuse to run/);
+  assert.throws(() => assertFixtureRequiresSetup('fixture', setup, () => ({ status: 1, stderr: message })),
+    /must refuse to run/);
+  assert.throws(() => assertFixtureRequiresSetup('fixture', setup, () => ({ status: 2, stdout: message, stderr: '' })),
+    /must refuse to run/);
+});
+
+test('Firecracker inventory runs both setup refusals with the other variable set', () => {
+  const spec = vmRuns.find(run => run.job === 'core/vm-firecracker');
+  const variables = ['CNV_FC_STORE', 'CNV_FC_FIXTURE_NS'];
+  const previous = variables.map(variable => process.env[variable]);
+  for (const variable of variables) process.env[variable] = 'set';
+  const withheld = [];
+  try {
+    const result = rustInventory(spec, new Set(), {
+      invokeTest(file, args) {
+        if (file === 'cargo') return JSON.stringify({
+          reason: 'compiler-artifact', executable: 'fixture', profile: { test: true },
+          target: { name: 'firecracker_native', kind: ['test'] },
+        });
+        assert.equal(file, 'fixture');
+        assert.deepEqual(args, ['--list', '--format', 'terse']);
+        assert.deepEqual(withheld, variables);
+        return 'boot: test';
+      },
+      execute(file, args, { env }) {
+        assert.equal(file, 'fixture');
+        assert.deepEqual(args, []);
+        const missing = variables.filter(variable => !Object.hasOwn(env, variable));
+        assert.equal(missing.length, 1);
+        withheld.push(missing[0]);
+        return { status: 2, stderr: `fixture requires ${missing[0]}` };
+      },
+    });
+    assert.deepEqual([...result.names], ['firecracker_native::boot']);
+  } finally {
+    for (const [index, variable] of variables.entries()) {
+      if (previous[index] === undefined) delete process.env[variable];
+      else process.env[variable] = previous[index];
+    }
+  }
+});
+
+test('Firecracker setup records its commit and dirty state', {
+  skip: process.platform === 'win32' && 'the setup runs on Linux',
+}, () => {
+  const root = mkdtempSync(join(tmpdir(), 'firecracker-setup-'));
+  const script = fileURLToPath(new URL('./build-firecracker-fixture.sh', import.meta.url));
+  const head = 'a'.repeat(40);
+  try {
+    writeFileSync(join(root, 'sudo'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+    writeFileSync(join(root, 'git'), `#!/bin/sh\ncase "$2" in\n  rev-parse) echo ${head};;\n  status) [ "$FIXTURE_DIRTY" = false ] || echo ' M changed';;\n  *) exit 2;;\nesac\n`, { mode: 0o700 });
+    for (const dirty of ['false', 'true']) {
+      const { stdout, status, stderr } = spawnSync('/bin/bash', [script], {
+        env: { PATH: `${root}:/usr/bin:/bin`, FIXTURE_DIRTY: dirty }, encoding: 'utf8',
+      });
+      assert.equal(status, 1);
+      assert.match(stderr, /Required hosted \/dev\/kvm is absent/);
+      assert.equal(stdout.trim(), `Firecracker fixture source ${head} dirty=${dirty}`);
+    }
+  } finally {
+    rmSync(root, { recursive: true });
+  }
 });

@@ -1,0 +1,45 @@
+[package]
+name = "canaveral-agent"
+version = "0.1.0"
+edition.workspace = true
+license = "MIT"
+publish = false
+
+[features]
+# Test builds only: lets tests serve a temporary directory that is not the
+# root of its own mount, through `Agent::with_unverified_workspace` and the
+# `canaveral-agent-unverified-test` helper. The crate fails to compile with
+# it unless debug assertions are on. The shipped `canaveral-agent` binary
+# has no opt-out under any feature.
+unverified-workspace = []
+
+[[bin]]
+name = "canaveral-agent"
+path = "src/main.rs"
+
+# TEST ONLY, never installed or packaged: the executable on an unverified
+# workspace, for integration tests that run a process.
+[[bin]]
+name = "canaveral-agent-unverified-test"
+path = "tests/support/unverified_agent.rs"
+required-features = ["unverified-workspace"]
+test = false
+doc = false
+
+[dependencies]
+canaveral-capability = { path = "../canaveral-capability" }
+canaveral-agent-protocol = { path = "../canaveral-agent-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "time", "sync", "net"] }
+uuid = { workspace = true, features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+rustix = { version = "1", features = ["fs", "process", "pty", "termios", "net"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+canaveral-agent = { path = ".", features = ["unverified-workspace"] }
+tokio = { version = "1", features = ["process", "test-util"] }
+tempfile = "3"
