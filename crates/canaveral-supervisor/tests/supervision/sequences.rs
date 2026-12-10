@@ -203,7 +203,6 @@ struct Scenario {
     // The supervisor holds a run it could not prove halted.
     unresolved: bool,
     // A refused run awaiting the observation that reconciles it.
-    reconciling: Option<Uuid>,
     interlocks: bool,
     mutate_denial_stop: bool,
     halt_required: bool,
@@ -271,7 +270,6 @@ impl Scenario {
             refused: HashSet::new(),
             refused_here: HashSet::new(),
             unresolved: false,
-            reconciling: None,
         }
     }
 
@@ -345,10 +343,10 @@ impl Scenario {
         if inventory.state() == VmState::Stopped && self.physical.state != VmState::Stopped {
             return Err("report claims a halt while a run exists");
         }
-        if report.superseded.is_some() != self.unresolved {
+        if report.superseded.is_empty() == self.unresolved {
             return Err("superseded run diverged from the driver's stale refusals");
         }
-        if let Some(superseded) = report.superseded {
+        for superseded in report.superseded {
             if superseded.state() == VmState::Stopped
                 || superseded
                     .generation()
@@ -425,14 +423,14 @@ impl Scenario {
         Ok(())
     }
 
-    /// A refused run that the driver no longer names stays unresolved:
-    /// nothing proves when it halted.
     fn reconciled(&mut self) {
-        if self
-            .reconciling
-            .take()
-            .is_some_and(|run| self.physical.generation != Some(run))
+        let previous = self.machine.report().inventory;
+        if self.physical.generation.is_some()
+            && previous.generation().is_some()
+            && previous.generation() != self.physical.generation
+            && previous.state() != VmState::Stopped
         {
+            self.refused.insert(previous.generation().unwrap());
             self.unresolved = true;
         }
     }
@@ -544,7 +542,7 @@ impl Scenario {
             if let Some(run) = named {
                 if let Some(completion) = self.stale(run) {
                     refused = true;
-                    self.reconciling = Some(run);
+                    self.unresolved = true;
                     decision = self.machine.complete(Instant(self.host), completion);
                     continue;
                 }
@@ -805,13 +803,9 @@ impl Scenario {
         // This process has not been refused anything, and only a run the
         // durable report kept apart on this boot stays unresolved.
         self.refused_here.clear();
-        self.reconciling = None;
-        self.unresolved = self
-            .record
-            .last_report
-            .filter(|report| report.origin.boot == self.config.boot)
-            .and_then(|report| report.superseded)
-            .is_some();
+        self.unresolved = self.record.last_report.as_ref().is_some_and(|report| {
+            report.origin.boot == self.config.boot && !report.superseded.is_empty()
+        });
         self.machine = Machine::recover(self.config, Instant(self.host), Some(&self.record));
         self.record = self.machine.startup_record().unwrap();
         self.machine.startup_committed();
@@ -889,7 +883,7 @@ impl Scenario {
                         self.execute(decision, 0)?;
                         return Ok(());
                     }
-                    self.record = staged;
+                    self.record = staged.clone();
                     self.request_number += 1;
                     let sent = Request {
                         origin: ClockOrigin {
@@ -1346,6 +1340,7 @@ fn oracle_requires_progress_after_a_stale_generation_refusal() {
         Action::Reply(0),
         Action::Start,
         Action::Supersede,
+        Action::FailObserve,
         Action::Poll,
         Action::Advance(1),
         Action::Poll,
@@ -1366,7 +1361,10 @@ fn oracle_requires_progress_after_a_stale_generation_refusal() {
         assert_eq!(scenario.refused.len(), 1);
         assert!(scenario.unresolved);
         let report = scenario.machine.report();
-        assert_eq!(report.superseded.map(|run| run.generation()), Some(first));
+        assert_eq!(
+            report.superseded.first().map(|run| run.generation()),
+            Some(first)
+        );
         assert_eq!(report.condition, Some(Condition::RunSuperseded));
         assert_eq!(report.inventory.state(), VmState::Stopped);
         assert_ne!(report.inventory.generation(), first);

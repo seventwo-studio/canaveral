@@ -104,8 +104,7 @@ pub enum Condition {
     StopBoundUnproven,
     UnexpectedExecution,
     DriverOperationFailed,
-    /// The driver refused a run as no longer current while its halt was
-    /// unproven. Admission stays closed until a reboot or operator reset.
+    /// A displaced run has no halt proof. Admission stays closed.
     RunSuperseded,
 }
 
@@ -118,20 +117,23 @@ pub enum EmergencyStopResult {
     TimedOut,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Report {
     pub target: Target,
     pub origin: ClockOrigin,
+    /// Highest usable sample on this boot at this checkpoint.
+    pub clock_floor: Instant,
     pub placement: Option<Placement>,
     pub authority: Option<Deadline>,
     /// The run, its state and every piece of evidence about it, keyed by
     /// its generation. No evidence lives outside it.
     pub inventory: Inventory,
-    /// A run the driver no longer treats as current, whose halt was never
-    /// proven. Its whole value is kept unchanged and none of it describes the
-    /// current run. While it is set the workload cannot be admitted.
-    pub superseded: Option<Inventory>,
+    /// Displaced generations whose halt is unproven. Each retains its own
+    /// evidence and prevents admission until matching halt proof or a reboot.
+    pub superseded: Vec<Inventory>,
     pub emergency_stop: Option<EmergencyStopResult>,
+    /// Generation named by the escalation worker, if it found one.
+    pub emergency_generation: Option<Uuid>,
     pub condition: Option<Condition>,
 }
 
@@ -203,6 +205,7 @@ pub struct Config {
     pub has_other_node: bool,
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub struct Machine {
     target: Target,
     origin: ClockOrigin,
@@ -219,8 +222,7 @@ pub struct Machine {
     // Authority usable for the current placement. Recovery never restores it.
     eligible: Option<Deadline>,
     pending: Option<Command>,
-    // The run the driver just refused as stale, awaiting a fresh observation.
-    refused: Option<Uuid>,
+    reconciled_stale: bool,
     sleeping: bool,
     report: Report,
 }
@@ -235,8 +237,12 @@ impl Machine {
             has_other_node,
         } = config;
         let managed = protected && has_other_node;
-        let durable = record.copied().filter(|record| record.target == target);
-        let counter = durable.and_then(|record| record.process_counter.checked_add(1));
+        let durable = record
+            .filter(|record| record.target == target && record.valid())
+            .cloned();
+        let counter = durable
+            .as_ref()
+            .and_then(|record| record.process_counter.checked_add(1));
         let blocked = managed;
         let origin = ClockOrigin {
             boot,
@@ -245,10 +251,15 @@ impl Machine {
         // A previous boot's generation is stopped, so only this boot's runs
         // carry over.
         let prior = durable
-            .and_then(|record| record.last_report)
+            .as_ref()
+            .and_then(|record| record.last_report.as_ref())
             .filter(|report| report.origin.boot == origin.boot);
-        let prior_run = prior.filter(|report| report.inventory.state() != VmState::Stopped);
-        let superseded = prior.and_then(|report| report.superseded);
+        let now = prior.map_or(now, |report| now.max(report.clock_floor));
+        let prior_run = prior
+            .map(|report| report.inventory)
+            .filter(|inventory| inventory.state() != VmState::Stopped);
+        let superseded = prior.map_or_else(Vec::new, |report| report.superseded.clone());
+        let placement = durable.as_ref().map(|record| record.placement);
         Self {
             target,
             origin,
@@ -264,27 +275,29 @@ impl Machine {
             pause_requested: None,
             eligible: None,
             pending: None,
-            refused: None,
+            reconciled_stale: false,
             sleeping: false,
             report: Report {
                 target,
                 origin,
-                placement: durable.map(|record| record.placement),
+                clock_floor: now,
+                placement,
                 authority: None,
-                inventory: Inventory::recovered(prior_run.map(|report| report.inventory)),
+                inventory: Inventory::recovered(prior_run),
                 superseded,
                 emergency_stop: None,
+                emergency_generation: None,
                 condition: if blocked {
                     Some(Condition::DurableStateUnavailable)
                 } else {
-                    superseded.map(|_| Condition::RunSuperseded)
+                    None
                 },
             },
         }
     }
 
     pub fn startup_record(&self) -> Option<Record> {
-        let mut record = self.durable?;
+        let mut record = self.durable.clone()?;
         if self.origin.supervisor == 0
             || !self.managed
             || record.process_counter >= self.origin.supervisor
@@ -301,7 +314,8 @@ impl Machine {
         if let Some(record) = self.startup_record() {
             self.durable = Some(record);
             self.blocked = false;
-            self.report.condition = self.report.superseded.map(|_| Condition::RunSuperseded);
+            self.report.condition =
+                (!self.report.superseded.is_empty()).then_some(Condition::RunSuperseded);
         }
     }
 
@@ -310,6 +324,7 @@ impl Machine {
             return false;
         }
         self.now = now;
+        self.report.clock_floor = now;
         true
     }
 
@@ -317,14 +332,14 @@ impl Machine {
         self.managed
     }
     pub fn report(&self) -> Report {
-        self.report
+        self.report.clone()
     }
     pub fn durable(&self) -> Option<Record> {
-        self.durable
+        self.durable.clone()
     }
 
     pub fn record_to_commit(&self) -> Option<Record> {
-        self.staged
+        self.staged.clone()
     }
 
     pub(crate) fn stop_bound(&self) -> std::time::Duration {
@@ -332,20 +347,21 @@ impl Machine {
     }
 
     pub(crate) fn report_to_persist(&self) -> Option<Record> {
-        let mut record = self.durable?;
-        let same = record.last_report.is_some_and(|previous| {
+        let mut record = self.durable.clone()?;
+        let same = record.last_report.as_ref().is_some_and(|previous| {
             previous
                 .inventory
                 .same_apart_from_sample(&self.report.inventory)
                 && Report {
                     inventory: self.report.inventory,
-                    ..previous
+                    clock_floor: self.report.clock_floor,
+                    ..previous.clone()
                 } == self.report
         });
         if self.blocked || (same && record.outstanding == self.outstanding) {
             return None;
         }
-        record.last_report = Some(self.report);
+        record.last_report = Some(self.report.clone());
         record.outstanding = self.outstanding;
         Some(record)
     }
@@ -396,8 +412,12 @@ impl Machine {
             challenge: self.next_challenge,
             sent: now,
         };
-        let mut record = self.durable.ok_or(Outcome::DurableStateUnavailable)?;
+        let mut record = self
+            .durable
+            .clone()
+            .ok_or(Outcome::DurableStateUnavailable)?;
         record.outstanding = Some(request);
+        record.last_report = Some(self.report.clone());
         Ok(record)
     }
 
@@ -411,6 +431,7 @@ impl Machine {
 
     pub fn step(&mut self, now: Instant, event: Event<'_>) -> Decision {
         assert!(self.pending.is_none(), "complete the pending command first");
+        self.reconciled_stale = false;
         if !self.managed {
             return Self::outcome(Outcome::Unmanaged);
         }
@@ -508,12 +529,12 @@ impl Machine {
                 Decision::default()
             }
             (Command::ForceStop(_), Completion::Stopped(StopOutcome::ExitedUnverified)) => {
-                self.report.inventory.suspect(Some(now));
+                self.report.inventory.unsettled(Some(now));
                 self.report.condition = Some(Condition::ExitWithoutHaltProof);
                 Decision::default()
             }
             (Command::ForceStop(_), Completion::Stopped(_) | Completion::Failed) => {
-                self.report.inventory.suspect(Some(now));
+                self.report.inventory.unsettled(Some(now));
                 self.report.condition = Some(Condition::StopUnconfirmed);
                 Decision::default()
             }
@@ -552,7 +573,7 @@ impl Machine {
             return Self::outcome(Outcome::ForeignOrigin);
         }
         let p = grant.placement;
-        if let Some(record) = self.durable {
+        if let Some(record) = &self.durable {
             let old = record.placement;
             if p.epoch < old.epoch
                 || p.incarnation < old.incarnation
@@ -586,12 +607,15 @@ impl Machine {
 
         // Persist authenticated fencing high-water marks even for an expired
         // reply or one that cannot admit the workload.
-        let same_epoch = self.durable.filter(|old| old.placement.epoch == p.epoch);
+        let same_epoch = self
+            .durable
+            .as_ref()
+            .filter(|old| old.placement.epoch == p.epoch);
         let required = admission
             .required_revocation
             .max(same_epoch.map_or(0, |old| old.required_revocation.max(old.applied_revocation)));
         let applied = admission.applied_revocation;
-        let still_denied = self.durable.is_some_and(|old| {
+        let still_denied = self.durable.as_ref().is_some_and(|old| {
             old.placement == p
                 && !old.admitted
                 && applied <= old.required_revocation.max(old.applied_revocation)
@@ -612,7 +636,7 @@ impl Machine {
             request: Some(grant.request),
             duration_ns: grant.duration_ns,
             deadline,
-            last_report: Some(self.report),
+            last_report: Some(self.report.clone()),
         };
         self.staged = Some(record);
         self.issue(Command::Persist)
@@ -620,7 +644,7 @@ impl Machine {
 
     fn persisted(&mut self, record: Record) -> Decision {
         let changed = self.report.placement.is_some_and(|p| p != record.placement);
-        self.durable = Some(record);
+        self.durable = Some(record.clone());
         self.report.placement = Some(record.placement);
         self.report.authority = record.deadline;
         let result = if !record.admitted {
@@ -785,66 +809,65 @@ impl Machine {
         self.issue(Command::Observe)
     }
 
-    /// The driver refused `run` as no longer its current run. Retrying it
-    /// can never succeed, so reconcile against a fresh observation instead.
+    /// A stale refusal settles the dispatch, never the run's halt. Move the
+    /// identity out of the mutation path before asking the driver again.
     fn stale(&mut self, run: Uuid) -> Decision {
-        self.invalidate();
-        if self.report.inventory.generation() == Some(run) {
-            self.report.inventory.unsettled(Some(self.now));
+        debug_assert_eq!(self.report.inventory.generation(), Some(run));
+        self.displace_current();
+        if std::mem::replace(&mut self.reconciled_stale, true) {
+            Decision::default()
+        } else {
+            self.issue(Command::Observe)
         }
-        self.refused = Some(run);
-        self.issue(Command::Observe)
     }
 
-    /// Keep a run whose halt is unproven, whole, outside the current value.
-    /// The earliest such run stays reported; any later one also leaves
-    /// admission closed and needs the same reconciliation.
-    fn supersede(&mut self) {
-        let run = std::mem::replace(&mut self.report.inventory, Inventory::unknown(None));
+    fn displace_current(&mut self) {
+        self.invalidate();
+        let mut run = std::mem::replace(&mut self.report.inventory, Inventory::unknown(None));
         if run.state() != VmState::Stopped && run.generation().is_some() {
-            self.report.superseded.get_or_insert(run);
+            run.unsettled(run.observed_at());
+            self.report.superseded.push(run);
+            self.report.condition = Some(Condition::RunSuperseded);
         }
-        self.report.condition = Some(Condition::RunSuperseded);
     }
 
     fn observed(&mut self, observed: Observation) -> Decision {
-        let refused = self.refused.take();
-        let mut prev = self.report.inventory;
-        let other_run = prev.state() != VmState::Stopped
-            && prev.generation().is_some()
-            && match observed.state {
-                VmState::Stopped => prev.generation() != observed.generation,
-                _ => observed
-                    .generation
-                    .is_some_and(|run| Some(run) != prev.generation()),
-            };
-        if other_run {
-            if refused.is_some() && refused == prev.generation() {
-                // The driver refused the named run as stale and now names
-                // another or none. That proves the named run is not current,
-                // not that it halted, so it is kept apart, unresolved.
-                self.supersede();
-                prev = self.report.inventory;
-            } else {
-                // A view of another generation cannot prove this run's
-                // absence. Stop the named run; a stale refusal reconciles.
+        if let Some(index) = self
+            .report
+            .superseded
+            .iter()
+            .position(|run| run.generation() == observed.generation)
+        {
+            if observed.state != VmState::Stopped {
+                self.invalidate();
+                return Decision::default();
+            }
+            // Positive proof is the only way to clear a named run on this boot.
+            let run = self.report.superseded.remove(index);
+            let current = self.report.inventory;
+            if current.generation().is_some() && current.state() != VmState::Stopped {
                 return self.fence(Some(Condition::InventoryUnknown));
             }
-        } else if refused.is_some() && refused == observed.generation {
-            // The driver names the run it just refused. Do not retry within
-            // this event; the next tick observes again.
-            self.report.inventory.unsettled(Some(self.now));
-            self.report.condition = Some(Condition::InventoryUnknown);
+            self.report.inventory = run;
+            self.stop_confirmed();
             return Decision::default();
         }
-        let observed = match observed.state {
-            VmState::ExitedUnverified | VmState::Unknown | VmState::LaunchUnknown => {
-                Observation::new(observed.state, observed.generation.or(prev.generation()))
-            }
-            _ => observed,
-        };
-        // A different generation replaces every fact about the previous one,
-        // which by now was stopped, unnamed or kept apart as superseded.
+        let mut prev = self.report.inventory;
+        if observed.generation.is_none()
+            && prev.generation().is_some()
+            && prev.state() != VmState::Stopped
+        {
+            // Loss of the ownership or inventory record is no proof about a
+            // run it used to name. Keep the identity until it can be settled.
+            return self.fence(Some(Condition::InventoryUnknown));
+        }
+        if observed.generation.is_some()
+            && prev.generation().is_some()
+            && observed.generation != prev.generation()
+        {
+            self.displace_current();
+            prev = self.report.inventory;
+        }
         self.report.inventory.observe(observed, self.now);
         match observed.state {
             VmState::Stopped => {
@@ -906,21 +929,36 @@ impl Machine {
         result: EmergencyStopResult,
         clock_valid: bool,
     ) {
+        let result = match (generation, result) {
+            (None, EmergencyStopResult::Driver(StopOutcome::Stopped)) => {
+                EmergencyStopResult::GenerationUnknown
+            }
+            _ => result,
+        };
         self.report.emergency_stop = Some(result);
-        // Another generation replaces the whole inventory value, and the
-        // escalation worker records proof without inventing timestamps. If
-        // the worker found a different current run while this one was
-        // unresolved, this one is kept apart rather than dropped.
-        let named = self.report.inventory;
-        if generation.is_some()
-            && named.generation().is_some()
-            && named.generation() != generation
-            && named.state() != VmState::Stopped
-        {
-            self.supersede();
-        }
+        self.report.emergency_generation = generation;
         let halted = result == EmergencyStopResult::Driver(StopOutcome::Stopped);
-        self.report.inventory.escalated(generation, halted);
+        let named = self.report.inventory;
+        if let Some(index) = self
+            .report
+            .superseded
+            .iter()
+            .position(|run| run.generation() == generation)
+        {
+            if halted {
+                self.report.superseded.remove(index);
+                if named.generation().is_none() {
+                    self.report.inventory.escalated(generation, true);
+                }
+            }
+        } else if generation.is_some() {
+            if named.generation().is_some() && named.generation() != generation {
+                self.displace_current();
+            }
+            self.report.inventory.escalated(generation, halted);
+        } else {
+            self.report.inventory.unsettled(None);
+        }
         if clock_valid {
             self.report.condition = Some(if halted {
                 Condition::DriverOperationFailed
@@ -954,13 +992,10 @@ impl Machine {
         if self.report.inventory.state() == VmState::Stopped {
             return Decision::default();
         }
-        let named = self.report.inventory.generation();
-        if let Some(generation) = named.filter(|run| self.refused != Some(*run)) {
+        if let Some(generation) = self.report.inventory.generation() {
             self.issue(Command::ForceStop(generation))
         } else {
-            // No run can be named, or the driver refused the named one as
-            // stale and only an observation can reconcile it.
-            // Stay ineligible and observe on the next tick.
+            // No current run can be named. Observe again on the next tick.
             self.report.inventory.unsettled(Some(self.now));
             self.report
                 .condition
@@ -992,6 +1027,7 @@ impl Machine {
 
     fn expired(&self, now: Instant) -> bool {
         self.report
+            .clone()
             .inventory
             .armed()
             .is_some_and(|arm| arm.deadline.due <= now)
@@ -1002,7 +1038,7 @@ impl Machine {
             self.report.inventory.state(),
             VmState::Stopped | VmState::Paused | VmState::Running
         ) && !self.expired(now)
-            && self.report.superseded.is_none()
+            && self.report.superseded.is_empty()
     }
 
     /// Every command that can change what runs or what is armed makes the
@@ -1037,3 +1073,7 @@ impl Machine {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "oracle.rs"]
+mod oracle;

@@ -1,4 +1,4 @@
-use crate::{AppliedPlacement, Deadline, Placement, Report, Request, Target};
+use crate::{AppliedPlacement, Deadline, EmergencyStopResult, Placement, Report, Request, Target};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -8,13 +8,12 @@ use std::{
 };
 
 const MAGIC: &[u8; 4] = b"CNVS";
-// Version 3 added the superseded run and the inventory's dispatch time. An
-// older record is refused, and refusal fences the workload like any load failure.
-const VERSION: u8 = 3;
+// Version 4 stores displaced runs as a set and derives execution bounds from halt proof.
+const VERSION: u8 = 4;
 const HEADER: usize = MAGIC.len() + 1 + 32;
-const MAX_SIZE: usize = 8192;
+const MAX_SIZE: usize = 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Record {
     pub target: Target,
     pub placement: Placement,
@@ -47,7 +46,13 @@ impl From<io::Error> for RecordError {
 
 impl Record {
     pub fn encode(&self) -> Result<Vec<u8>, RecordError> {
+        if !self.valid() {
+            return Err(RecordError::Malformed);
+        }
         let payload = serde_json::to_vec(self).map_err(|_| RecordError::Malformed)?;
+        if payload.len() > MAX_SIZE - HEADER {
+            return Err(RecordError::Malformed);
+        }
         let mut bytes = Vec::with_capacity(HEADER + payload.len());
         bytes.extend_from_slice(MAGIC);
         bytes.push(VERSION);
@@ -69,19 +74,42 @@ impl Record {
             return Err(RecordError::Checksum);
         }
         let record: Self = serde_json::from_slice(payload).map_err(|_| RecordError::Malformed)?;
-        if record
-            .last_report
-            .is_some_and(|report| report.target != record.target)
-            || record.deadline.is_some_and(|deadline| {
-                record
-                    .request
-                    .is_none_or(|request| request.sent != deadline.sent)
-                    || deadline.duration_ns != record.duration_ns
-            })
-        {
+        if !record.valid() {
             return Err(RecordError::Malformed);
         }
         Ok(record)
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.last_report.as_ref().is_none_or(|report| {
+            let mut generations = std::collections::HashSet::new();
+            report.target == self.target
+                && report.origin.supervisor <= self.process_counter
+                && (report.emergency_stop.is_some() || report.emergency_generation.is_none())
+                && (report.emergency_stop
+                    != Some(EmergencyStopResult::Driver(
+                        canaveral_vm::StopOutcome::Stopped,
+                    ))
+                    || report.emergency_generation.is_some())
+                && report.inventory.valid()
+                && report.inventory.clock_floor() <= Some(report.clock_floor)
+                && report.authority.is_none_or(|deadline| deadline.valid())
+                && report.superseded.iter().all(|run| {
+                    run.valid()
+                        && run.clock_floor() <= Some(report.clock_floor)
+                        && run.state() == canaveral_vm::VmState::Unknown
+                        && run.generation().is_some_and(|generation| {
+                            Some(generation) != report.inventory.generation()
+                                && generations.insert(generation)
+                        })
+                })
+        }) && self.deadline.is_none_or(|deadline| {
+            deadline.valid()
+                && self
+                    .request
+                    .is_some_and(|request| request.sent == deadline.sent)
+                && deadline.duration_ns == self.duration_ns
+        })
     }
 }
 

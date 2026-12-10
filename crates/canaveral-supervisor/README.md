@@ -99,12 +99,13 @@ controller reservation and proposal formulas are inputs to that calibration
 and remain on the controller side.
 
 Before an arm or extension, the binding must successfully commit the record.
-Version 3 has a bounded JSON payload and a SHA-256 checksum in a versioned
+Version 4 has a bounded JSON payload and a SHA-256 checksum in a versioned
 header. The local store writes a private temporary file, syncs it, atomically
 renames it over the record, and syncs the containing directory. The directory
 must be trusted, owner-only, and have one writer. The record carries placement
 and admission watermarks, the process counter, outstanding challenge, original
-send time and accepted grant, candidate deadline, and last report. A record
+send time and accepted grant, candidate deadline, and last report. Decoding
+checks generation identity and timestamp ordering before accepting evidence. A record
 of an older version is refused rather than reinterpreted, so it takes the load
 failure path below and fences the workload. A successful
 write followed by a crash may leave only the older timer armed. `DriverBinding::recover`
@@ -124,37 +125,22 @@ previous placement is stopped, quiesce or contain every supervisor and driver
 worker, and reconcile the placement with the control plane. Reprovision only
 with a fresh verified placement at a current epoch and incarnation.
 
-Reports carry the identities and latest authority, and one `Inventory` value
-that holds everything known about one physical run: its state and generation,
-the dispatched operation whose outcome is still unknown, the sample time, pause
-time, stop initiation, stop completion, last-execution bound, and the confirmed
-and unconfirmed timer arms with their epoch, and the time of the latest
-dispatch to the run. No evidence lives outside it. Its
-fields are private and change only through the module that owns them. Any
-value for another generation replaces the whole value, so evidence about one
-run can never be read as evidence about another. The last-execution field is
-an upper bound obtained from pause or halt proof, because `Driver` does not
-expose the time of the last guest instruction or watchdog initiation. No halt or
-pause time is ever earlier than the latest dispatch to the run: the value
-refuses such a stamp and carries no time instead. A halt proven without a clock
-reading, by the escalation worker, carries no time at all rather than the
-earlier sample.
+Reports carry the current inventory, the set of displaced generations whose
+halt is unproven, and a boot-scoped clock floor. Each inventory carries the
+state and evidence for one generation. A pause acknowledgement dates that
+pause. Only irreversible halt proof yields a last-execution bound, because
+a guest can resume after the pause. A halt proven by the escalation worker
+carries no timestamp. A sample older than the saved same-boot floor disables
+admission and uses that escalation path.
 
-Dispatching an operation that can change what runs or what is armed makes the
-value uncertain before the driver call. A start replaces it with
-`LaunchUnknown` naming no run, because a start whose reply is lost may have
-created a run the supervisor cannot name. A resume, pause or stop makes the
-same run `Unknown`, and a resume drops the pause time and bound. An arm records
-its deadline as unconfirmed. Only a generation-matched reply or observation
-makes the value definite again. `Stopped` is therefore always halt proof for
-the run it names, and fencing skips containment only on that proof. If no run
-can be named, the binding stays ineligible for challenges and starts, and
-observes again on the next tick before stopping whatever run it finds. The
-binding persists the uncertain report before it dispatches a start, an arm or
-a resume, and never dispatches when that write fails. A pause or stop is not
-preceded by a write: the saved report already admits execution, and a write
-would delay stop initiation. Between those writes the saved report can trail
-the live report. Recovery never trusts it as inventory and observes first.
+Before start, arm or resume, the binding persists uncertainty and the
+dispatch floor. A start can create a guest before the driver returns its
+identity. A resume, pause or stop makes the named generation uncertain.
+An arm persists the requested deadline before the driver acknowledges it.
+The binding dispatches start, arm and resume only after the write succeeds.
+Pauses and stops can proceed without a preceding write because saved evidence
+already admits execution and writes would delay containment. A saved report
+can therefore trail live inventory. Recovery observes before taking authority.
 
 The driver contract refuses a stale generation before changing the current
 run ([driver contract](../canaveral-vm/README.md)). The binding maps that
@@ -165,42 +151,33 @@ the binding and starts the escalation worker.
 
 | Operation | Inventory before dispatch | On success | On driver error | On worker timeout | Evidence kept |
 | --- | --- | --- | --- | --- | --- |
-| Observe | Unchanged. | The observed state. A stop observed for the named run is halt proof. While a run is named and not proven stopped, a view naming another generation stops the named run first. After a stale refusal of the named run, it moves whole to `superseded` and a new value starts for the observed run. | Fence: a `Stopped` value stays, a named run is force stopped, no named run stays uncertain until the next tick. | `Unknown` for the same run, then escalation. | All of the same run, none of another. Bounds drop for any state that is not stopped, paused or running. |
-| `StartPaused` | `LaunchUnknown`, no run, persisted. | `Paused` for the new run, as a new value. | Stays `LaunchUnknown`. Observe at once, then fence what it finds. | Stays `LaunchUnknown`. Escalation stops the late run by the generation the call returns. | None from the previous run. |
-| `Arm` | Unchanged state. The new deadline is unconfirmed, persisted. | The deadline becomes the confirmed arm. | Fence and force stop. The unconfirmed deadline stays reported. | `Unknown`, then escalation. | All of the run. Only the confirmed arm drives expiry. |
-| `Resume` | `Unknown` for the run, pause time and bound dropped, persisted. | `Running`. | Fence and force stop. | `Unknown`, then escalation. | Arms and stop initiation. |
-| `Pause` | `Unknown` for the run. | `Paused`, with the pause time as the bound. | Fence and force stop, reported as a late pause once expired. | `Unknown`, then escalation. | Arms. |
-| `ForceStop` | `Unknown` for the run. Stop initiation is set on the first stop for that run. | `Stopped`, with completion time and a bound no later than it. Arms cleared. | `Unknown` with no bound or completion. `ExitedUnverified` takes the same path. | `Unknown`, then escalation. | Stop initiation. A pause bound survives a proven stop. |
-| Emergency stop | No dispatch from the machine. | `Stopped` for the run the worker names, with no timestamps and the earlier sample cleared. Another run gets a new value, and an unproven named run moves to `superseded`. | `Unknown` for the named run. | `Unknown`. | All of the same run, none of another. |
-| Stale refusal | Any run mutation above. | Not applicable. | `StaleRun`: no retry. The value turns `Unknown` and the binding observes at once. A failed observation leaves it for the next tick, without stopping the refused run again. | Not applicable. | All of the refused run, moved whole. |
-| Clock loss | Not a dispatch. | `Unknown` without a sample time, then escalation. | Not applicable. | Not applicable. | Proven facts of the same run. |
-| Recovery | Not a dispatch. | `Unknown` for the previously reported run unless it was stopped, then observe. A superseded run from the same boot stays. | Not applicable. | Not applicable. | Arms only. |
+| Observe | Unchanged. | A named stop is halt proof. A different named generation displaces an unproved current run. An unnamed result cannot clear a named run. | Keep positive stop proof, force-stop a named uncertain run, or wait for the next tick if the run is unnamed. | Uncertain, then escalation. | Same-generation evidence only. |
+| `StartPaused` | `LaunchUnknown` without a generation, persisted. | `Paused` for the returned generation. | Observe immediately and contain what the driver finds. | `LaunchUnknown`, then escalation using the late generation if available. | The start's dispatch time follows the returned identity. |
+| `Arm` | Persist the unconfirmed deadline. | Confirm the arm. | Fence and force-stop. | Uncertain, then escalation. | Confirmed and unconfirmed deadlines for this generation. Only a confirmed arm drives expiry. |
+| `Resume` | `Unknown`, persisted. | `Running`. | Fence and force-stop. | Uncertain, then escalation. | Dispatch history and arms. |
+| `Pause` | `Unknown`. | `Paused` with the acknowledgement time. | Fence and force-stop. A failure at expiry is a late pause. | Uncertain, then escalation. | Dispatch history and arms. |
+| `ForceStop` | `Unknown`. Record the first stop initiation. | `Stopped` with a completion time that also bounds last execution. | Uncertain. `ExitedUnverified` also leaves halt unproved. | Uncertain, then escalation. | Stop initiation and dispatch history. Clear the arms on halt proof. |
+| Emergency stop | Independent worker. | The report names the generation the worker proved halted. The proof carries no sample or completion time. | Keep an unnamed result from displacing a named run. A different named run displaces the prior unproved run. | Uncertain. | Known generation identities and their own dispatch history. |
+| Stale refusal | Any named run mutation above. | — | Move the refused run to `superseded` and observe once. A second stale refusal in the same tick records the run and yields to the next tick. | — | Dispatch and arm history of each refused run. |
+| Clock loss | — | Disable admission and escalate without a sample time. | — | — | The last usable floor and generation identities. |
+| Recovery | — | Restore same-boot uncertain runs and observe first. A reboot resolves the previous boot's displaced runs. | An invalid record fences admission. | — | The durable clock floor, dispatch history and arms of unresolved same-boot runs. |
 
-A superseded run is one the driver refused as no longer current while its halt
-was unproven. The driver contract names one current generation per instance
-and refuses older ones, but it does not say a generation stops being current
-only after a halt: an acknowledged unverified exit also lets the instance move
-on, and that establishes containment without halt proof. So a different current
-generation proves the refused run is not current, not that it halted or when.
-The report keeps its whole value in `superseded`, none of it moves to the
-current run, the condition is `RunSuperseded`, and challenges and starts stay
-refused. The binding does not retry it, so each tick only observes. A host
-reboot resolves it, because the contract stops a previous boot's generations,
-as does an operator reset after proving it stopped. A driver clause that a
-generation is superseded only after halt proof, or a query for a past
-generation's terminal outcome, would let the supervisor resolve it itself. The
-report names the earliest such run; any later one also keeps admission closed
-until the same resolution.
+A superseded run is an unproved generation displaced by a different named
+observation, a stale refusal or an escalation that names another generation.
+Every such run has its own entry in `superseded`, and any entry prevents a
+challenge or start. An unnamed observation, including `Unknown(None)` or
+`NotOwned(None)`, provides no halt proof. The binding never dispatches
+another mutation to an entry in the set. Only matching halt proof, a reboot,
+or a deliberate operator reset can clear it.
 
 | Time stamped on `Inventory` | Source | Why it holds |
 | --- | --- | --- |
-| Dispatch time | The machine's clock when it issues a start, resume, pause, stop or arm. | Floor for every later halt or pause time of that run. A start's floor carries over to the run it creates. |
-| Sample time | The machine's clock at a reply, observation or fence. Recovery and clock loss set none. | Readings are monotonic per process. A sample before the dispatch floor is refused. |
-| Stop initiation | The first stop dispatch for the run. | Initiation is the dispatch itself. |
-| Pause time and execution bound | The machine's clock at the pause acknowledgement. | A paused guest runs only after a resume, which clears both. |
-| Stop completion and execution bound | The machine's clock at a stop reply or stopped observation for the named run. | The run was proven halted at or before that reading, after the floor. An earlier pause bound is kept because the guest has not run since. |
-| Escalated halt | None. | The worker has no clock reading, so no time is recorded or inherited. |
-| Driver timeout | The sample already on the value. | It dates the uncertain value, not a proof, and a later proof replaces or clears it. |
+| Dispatch time | The boot clock sample when the machine issues a mutation. | A floor for later samples about the same generation. It follows a start only when the reply identifies that run. |
+| Sample time | The boot clock at an acknowledgement or observation, or at an uncertain transition. | Stale values retain an earlier valid sample when available. Clock loss and untimed escalation supply no fresh sample. |
+| Stop initiation | The first force-stop dispatch for this generation. | Dates the request for containment. |
+| Pause time | The boot clock at the pause acknowledgement. | Dates that pause. |
+| Stop completion and execution bound | The boot clock at a matching stop or stopped observation. | The generation halted at or before this sample. |
+| Escalated halt | The escalation worker's generation-matched proof. | The worker supplies no timestamp. |
 
 | Driver error | Mapped to | Why it holds |
 | --- | --- | --- |
@@ -271,23 +248,27 @@ worker before replacing its binding. A timeout alone does not establish that
 an old driver mutation has finished.
 
 The library and hosted fixtures supply the host state machine and driver
-binding. A service entry point, IPC, independent interlocks, and the native
-timing and physical-containment trials are integration work. Hosted histories
-use a script-derived authority ledger and check each physical generation and its execution horizon with simulated interlocks. A per-run ledger of creation, latest execution and halt checks every reported time, bound and stop proof against the run the report names. A report must never claim a halt while any run exists. A separate mode
-removes both interlocks and the fixture watchdog and audits the supervisor's
-execution and stop commands. The oracle derives request identity and execution
-permission from the script, tries supervisor and machine restarts at each event
-boundary, and rejects a mutation that omits stop after admission denial. A
-reboot halts the surviving run under its own generation. Faults let a resume
-run the guest while losing its reply, let a start create a run while losing
-its reply, fail an observation, time out a stop before an escalation proves
-the halt a wait budget later, and replace the run outside the supervisor so
-its mutations are refused as stale. Every halt time must follow both the
-physical halt and the last dispatch to the live run. A stale refusal must be
-reconciled by the next command, an observation, and the refused run is never
-dispatched again by that process. The oracle also checks the report the
-binding would persist before each start and resume. A real blocked call test runs two bindings against
-the same in-memory driver. Native timing and containment require hardware trials.
+binding. A service entry point, IPC, independent interlocks, and native
+timing and physical-containment trials are integration work.
+
+The inventory oracle exhausts 11,831,721 six-step continuations from five
+prepared checkpoints: empty, running, paused, awaiting a stop of a replaced
+run, and after the resume intent is saved. The enabled actions vary by
+checkpoint. They cover lifecycle events, observations of named and unnamed
+runs, delivered or lost replies, refusals, failures, timeouts, worker
+return, replacement, exit and removal, crash before dispatch or reply, same-boot
+restart with a clock below its saved floor, and reboot. Every prefix checks
+live and saved evidence against independent generation and execution ledgers.
+It checks that unresolved identities survive, admission remains closed when
+required, stale mutations are not retried within a tick, and a tick reaches
+a return within ten commands. The normal suite also runs four fixed-seed
+histories of 2,048 steps each and the separate lease-authority simulator.
+
+The finite model assumes generation-scoped driver proof and trusted boot
+identity. A crash can lose an observation before its identity reaches a
+checkpoint. A clock fault that still returns samples at or above the saved
+floor cannot be detected from the record alone. Native hardware trials
+must verify the boot clock, stop evidence and driver timing.
 
 Promise carrying, membership activation, recovery and maintenance grants
 return `NotSupportedYet` without changing the deadline while the model

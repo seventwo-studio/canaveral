@@ -1,6 +1,6 @@
 use crate::{Deadline, Instant};
 use canaveral_vm::{Observation, VmState};
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 /// A driver operation whose effect on the run is not yet known.
@@ -30,8 +30,13 @@ pub struct Arm {
 /// No halt or pause time is ever earlier than the latest dispatch to this run:
 /// a proof stamped before the operation that produced it is refused, so the
 /// value carries no time for it rather than a backdated one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct Inventory(Evidence);
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Inventory {
+#[serde(deny_unknown_fields)]
+struct Evidence {
     state: VmState,
     generation: Option<Uuid>,
     uncertain: Option<Dispatched>,
@@ -39,10 +44,19 @@ pub struct Inventory {
     observed_at: Option<Instant>,
     paused_at: Option<Instant>,
     stop_initiated_at: Option<Instant>,
-    last_execution_by: Option<Instant>,
     stop_completed: Option<Instant>,
     armed: Option<Arm>,
     arming: Option<Arm>,
+}
+
+impl<'de> Deserialize<'de> for Inventory {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let inventory = Self(Evidence::deserialize(deserializer)?);
+        if !inventory.valid() {
+            return Err(de::Error::custom("inconsistent run evidence"));
+        }
+        Ok(inventory)
+    }
 }
 
 impl Inventory {
@@ -51,7 +65,7 @@ impl Inventory {
     }
 
     fn fresh(state: VmState, generation: Option<Uuid>, at: Option<Instant>) -> Self {
-        Self {
+        Self(Evidence {
             state,
             generation,
             uncertain: None,
@@ -59,73 +73,80 @@ impl Inventory {
             observed_at: at,
             paused_at: None,
             stop_initiated_at: None,
-            last_execution_by: None,
             stop_completed: None,
             armed: None,
             arming: None,
-        }
+        })
     }
 
-    /// A new process keeps the run identity and its timer arms, not the
-    /// previous process's timestamps.
+    /// Keep the same-boot history needed to date the next proof. Begin
+    /// with uncertain inventory even if an earlier process observed a pause.
     pub(crate) fn recovered(prior: Option<Self>) -> Self {
         let Some(prior) = prior else {
             return Self::unknown(None);
         };
-        Self {
-            armed: prior.armed,
-            arming: prior.arming,
-            ..Self::unknown(prior.generation)
-        }
+        Self(Evidence {
+            uncertain: prior.0.uncertain,
+            dispatched_at: prior.0.dispatched_at,
+            stop_initiated_at: prior.0.stop_initiated_at,
+            armed: prior.0.armed,
+            arming: prior.0.arming,
+            ..Self::unknown(prior.0.generation).0
+        })
+    }
+
+    /// A same-boot reading before any durable sample cannot date new evidence.
+    pub(crate) fn clock_floor(&self) -> Option<Instant> {
+        self.0.dispatched_at.max(self.0.observed_at)
     }
 
     pub fn state(&self) -> VmState {
-        self.state
+        self.0.state
     }
     pub fn generation(&self) -> Option<Uuid> {
-        self.generation
+        self.0.generation
     }
     pub fn observation(&self) -> Observation {
-        Observation::new(self.state, self.generation)
+        Observation::new(self.0.state, self.0.generation)
     }
     /// The dispatched operation whose outcome this value still awaits.
     pub fn uncertain(&self) -> Option<Dispatched> {
-        self.uncertain
+        self.0.uncertain
     }
     /// When the supervisor last dispatched an operation that can change this
     /// run or its timer. Every later halt or pause time is at or after it.
     pub fn dispatched_at(&self) -> Option<Instant> {
-        self.dispatched_at
+        self.0.dispatched_at
     }
     /// When the supervisor established this value for this generation.
     pub fn observed_at(&self) -> Option<Instant> {
-        self.observed_at
+        self.0.observed_at
     }
     pub fn paused_at(&self) -> Option<Instant> {
-        self.paused_at
+        self.0.paused_at
     }
     pub fn stop_initiated_at(&self) -> Option<Instant> {
-        self.stop_initiated_at
+        self.0.stop_initiated_at
     }
-    /// Upper bound from pause or halt proof about this generation.
+    /// Upper bound from irreversible halt proof about this generation.
     pub fn last_execution_by(&self) -> Option<Instant> {
-        self.last_execution_by
+        self.0.stop_completed
     }
     pub fn stop_completed(&self) -> Option<Instant> {
-        self.stop_completed
+        self.0.stop_completed
     }
     /// The latest arm the driver confirmed for this generation.
     pub fn armed(&self) -> Option<Arm> {
-        self.armed
+        self.0.armed
     }
     /// An arm dispatched without confirmation. The timer may hold it.
     pub fn arming(&self) -> Option<Arm> {
-        self.arming
+        self.0.arming
     }
 
     /// Start from scratch unless the generation is the same one.
     fn scope(&mut self, generation: Option<Uuid>) {
-        if self.generation != generation {
+        if self.0.generation != generation {
             *self = Self::unknown(generation);
         }
     }
@@ -134,22 +155,24 @@ impl Inventory {
     /// dispatch. Proof cannot be older than the operation that produced it.
     fn stamp(&self, at: Option<Instant>) -> Option<Instant> {
         at.filter(|at| {
-            self.dispatched_at
+            self.0
+                .dispatched_at
                 .is_none_or(|dispatched| *at >= dispatched)
         })
     }
 
     fn set(&mut self, state: VmState, at: Option<Instant>) {
-        self.state = state;
-        self.observed_at = self.stamp(at);
-        if state == VmState::Running {
-            self.paused_at = None;
-            self.last_execution_by = None;
-            self.stop_completed = None;
+        self.0.state = state;
+        self.0.observed_at = self.stamp(at);
+        if state != VmState::Paused {
+            self.0.paused_at = None;
+        }
+        if state != VmState::Stopped {
+            self.0.stop_completed = None;
         }
     }
 
-    /// Record a driver observation. Only a definite state clears uncertainty.
+    /// Record an observation of the current generation or a newly named run.
     pub(crate) fn observe(&mut self, observed: Observation, at: Instant) {
         self.scope(observed.generation);
         self.set(observed.state, Some(at));
@@ -157,11 +180,7 @@ impl Inventory {
             observed.state,
             VmState::Stopped | VmState::Paused | VmState::Running
         ) {
-            self.uncertain = None;
-        } else {
-            self.paused_at = None;
-            self.last_execution_by = None;
-            self.stop_completed = None;
+            self.0.uncertain = None;
         }
     }
 
@@ -175,45 +194,36 @@ impl Inventory {
     ) {
         if operation == Dispatched::Start {
             *self = Self::fresh(VmState::LaunchUnknown, None, Some(at));
-            self.uncertain = Some(operation);
-            self.dispatched_at = Some(at);
+            self.0.uncertain = Some(operation);
+            self.0.dispatched_at = Some(at);
             return;
         }
         self.scope(generation);
-        self.dispatched_at = self.dispatched_at.max(Some(at));
+        self.0.dispatched_at = self.0.dispatched_at.max(Some(at));
         self.set(VmState::Unknown, Some(at));
-        self.uncertain = Some(operation);
-        match operation {
-            // A resume whose reply is lost may already have run the guest.
-            Dispatched::Resume => {
-                self.paused_at = None;
-                self.last_execution_by = None;
-            }
-            Dispatched::Stop => {
-                self.stop_initiated_at.get_or_insert(at);
-            }
-            Dispatched::Start | Dispatched::Pause => {}
+        self.0.uncertain = Some(operation);
+        if operation == Dispatched::Stop {
+            self.0.stop_initiated_at.get_or_insert(at);
         }
     }
 
     /// The start's dispatch time carries over to the run it created.
     pub(crate) fn started(&mut self, generation: Uuid, at: Instant) {
-        let dispatched = self.dispatched_at;
+        let dispatched = self.0.dispatched_at;
         *self = Self::fresh(VmState::Paused, Some(generation), None);
-        self.dispatched_at = dispatched;
+        self.0.dispatched_at = dispatched;
         self.set(VmState::Paused, Some(at));
     }
 
     pub(crate) fn resumed(&mut self, at: Instant) {
         self.set(VmState::Running, Some(at));
-        self.uncertain = None;
+        self.0.uncertain = None;
     }
 
     pub(crate) fn paused(&mut self, at: Instant) {
         self.set(VmState::Paused, Some(at));
-        self.uncertain = None;
-        self.paused_at = self.observed_at;
-        self.last_execution_by = self.observed_at;
+        self.0.uncertain = None;
+        self.0.paused_at = self.0.observed_at;
     }
 
     /// Halt proof for this generation at `at`, or without a clock reading.
@@ -222,31 +232,20 @@ impl Inventory {
     pub(crate) fn halted(&mut self, at: Option<Instant>) {
         let at = self.stamp(at);
         self.set(VmState::Stopped, at);
-        self.uncertain = None;
-        if let Some(at) = at {
-            self.last_execution_by.get_or_insert(at);
-            self.stop_completed = Some(at);
-        }
-        self.armed = None;
-        self.arming = None;
+        self.0.uncertain = None;
+        self.0.stop_completed = at;
+        self.0.armed = None;
+        self.0.arming = None;
     }
 
-    /// The state is no longer known. Facts already proven about this
-    /// generation stay true and remain reported.
+    /// The state is no longer known. Keep identity and dispatch history.
     pub(crate) fn unsettled(&mut self, at: Option<Instant>) {
-        let state = if self.uncertain == Some(Dispatched::Start) {
+        let state = if self.0.uncertain == Some(Dispatched::Start) {
             VmState::LaunchUnknown
         } else {
             VmState::Unknown
         };
         self.set(state, at);
-    }
-
-    /// A stop failed or exited without halt proof. Report no bound.
-    pub(crate) fn suspect(&mut self, at: Option<Instant>) {
-        self.unsettled(at);
-        self.last_execution_by = None;
-        self.stop_completed = None;
     }
 
     /// An escalation result names its own generation and carries no clock.
@@ -255,7 +254,7 @@ impl Inventory {
         if halted {
             self.halted(None);
         } else {
-            self.unsettled(self.observed_at);
+            self.unsettled(self.0.observed_at);
         }
     }
 
@@ -265,20 +264,72 @@ impl Inventory {
 
     pub(crate) fn arm_dispatched(&mut self, generation: Uuid, arm: Arm, at: Instant) {
         self.scope(Some(generation));
-        self.dispatched_at = self.dispatched_at.max(Some(at));
-        self.arming = Some(arm);
+        self.0.dispatched_at = self.0.dispatched_at.max(Some(at));
+        self.0.observed_at = None;
+        self.0.paused_at = None;
+        self.0.arming = Some(arm);
     }
 
     pub(crate) fn arm_confirmed(&mut self) {
-        self.armed = self.arming.take().or(self.armed);
+        self.0.armed = self.0.arming.take().or(self.0.armed);
+    }
+
+    /// Reject records that claim proof or a timer without a matching run, or
+    /// date evidence inconsistently with the samples that produced it.
+    pub(crate) fn valid(&self) -> bool {
+        let named = self.0.generation.is_some();
+        let has_run_evidence = self.0.paused_at.is_some()
+            || self.0.stop_initiated_at.is_some()
+            || self.0.stop_completed.is_some()
+            || self.0.armed.is_some()
+            || self.0.arming.is_some();
+        (!has_run_evidence || named)
+            && match self.0.uncertain {
+                Some(Dispatched::Start) => {
+                    !named
+                        && self.0.dispatched_at.is_some()
+                        && matches!(self.0.state, VmState::Unknown | VmState::LaunchUnknown)
+                }
+                Some(_) => {
+                    named && self.0.dispatched_at.is_some() && self.0.state == VmState::Unknown
+                }
+                None => true,
+            }
+            && self
+                .0
+                .observed_at
+                .is_none_or(|at| self.stamp(Some(at)).is_some())
+            && self
+                .0
+                .stop_initiated_at
+                .is_none_or(|at| Some(at) <= self.0.dispatched_at)
+            && self.0.paused_at.is_none_or(|at| {
+                self.0.state == VmState::Paused
+                    && Some(at) >= self.0.dispatched_at
+                    && Some(at) <= self.0.observed_at
+            })
+            && self.0.stop_completed.is_none_or(|at| {
+                self.0.state == VmState::Stopped
+                    && Some(at) >= self.0.dispatched_at
+                    && Some(at) <= self.0.observed_at
+            })
+            && (self.0.state != VmState::Stopped
+                || (self.0.uncertain.is_none()
+                    && self.0.armed.is_none()
+                    && self.0.arming.is_none()))
+            && (!matches!(self.0.state, VmState::Running | VmState::Paused) || named)
+            && [self.0.armed, self.0.arming]
+                .into_iter()
+                .flatten()
+                .all(|arm| arm.deadline.valid() && Some(arm.deadline.sent) <= self.0.dispatched_at)
     }
 
     /// Compare two reports' values without their sample times.
     pub(crate) fn same_apart_from_sample(&self, other: &Self) -> bool {
-        Self {
-            observed_at: other.observed_at,
-            ..*self
-        } == *other
+        Self(Evidence {
+            observed_at: other.0.observed_at,
+            ..self.0
+        }) == *other
     }
 }
 

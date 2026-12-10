@@ -9,7 +9,7 @@ use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::Duration;
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Dispatch {
     pub report: Report,
     pub outcome: Option<Outcome>,
@@ -310,7 +310,11 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
     }
 
     fn escalate(&mut self, generation: Option<Uuid>, outcome: Outcome) {
-        if self.report().emergency_stop == Some(EmergencyStopResult::Driver(StopOutcome::Stopped)) {
+        let report = self.report();
+        if report.emergency_stop == Some(EmergencyStopResult::Driver(StopOutcome::Stopped))
+            && report.emergency_generation == report.inventory.generation()
+            && report.inventory.state() == VmState::Stopped
+        {
             return;
         }
         if let Some(worker) = &self.pending_mutation {
@@ -329,13 +333,22 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         let generation = late_generation.or(generation);
         if self.escalation.is_none() {
             let quiesced = self.pending_mutation.is_none();
+            let displaced = report.superseded;
             let worker = self.worker(move |driver, instance| {
-                let stop = |generation| match driver.force_stop(&RunRef {
-                    instance: instance.clone(),
-                    generation,
-                }) {
-                    Ok(stop) => EmergencyStopResult::Driver(stop),
-                    Err(error) => EmergencyStopResult::DriverError(error),
+                let stop = |generation| {
+                    if displaced
+                        .iter()
+                        .any(|run| run.generation() == Some(generation))
+                    {
+                        return EmergencyStopResult::GenerationUnknown;
+                    }
+                    match driver.force_stop(&RunRef {
+                        instance: instance.clone(),
+                        generation,
+                    }) {
+                        Ok(stop) => EmergencyStopResult::Driver(stop),
+                        Err(error) => EmergencyStopResult::DriverError(error),
+                    }
                 };
                 let generation = if quiesced {
                     // Even a known prior handle can refer to an older generation.
@@ -427,7 +440,7 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         if let Ok(mut record) = self.store.load() {
             if record.target == report.target
                 && record.process_counter == report.origin.supervisor
-                && record.last_report != Some(report)
+                && record.last_report.as_ref() != Some(&report)
             {
                 record.last_report = Some(report);
                 record.outstanding = None;

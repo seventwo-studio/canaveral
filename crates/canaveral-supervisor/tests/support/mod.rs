@@ -1,5 +1,6 @@
 use canaveral_supervisor::*;
 use canaveral_vm::{testing::MemoryDriver, *};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -76,6 +77,7 @@ pub struct TestVm {
     /// Model a main actor stuck in a driver whose timer shares the actor.
     pub timer_blocked: Arc<AtomicBool>,
     pub observe_busy: Arc<AtomicBool>,
+    pub observations: Arc<Mutex<VecDeque<Observation>>>,
     pub pause_delay: Arc<AtomicU64>,
     pub clock_loss: Arc<AtomicU64>,
     pub watchdog_pad: Arc<AtomicU64>,
@@ -119,6 +121,7 @@ impl TestVm {
             helper_gone: Arc::new(false.into()),
             timer_blocked: Arc::new(false.into()),
             observe_busy: Arc::new(false.into()),
+            observations: Arc::default(),
             pause_delay: Arc::new(0.into()),
             clock_loss: Arc::new(0.into()),
             watchdog_pad: Arc::new(PAD.into()),
@@ -134,7 +137,7 @@ impl TestVm {
     }
 
     fn dispatched(&self, call: &'static str) {
-        let durable = *self.durable.lock().unwrap();
+        let durable = self.durable.lock().unwrap().clone();
         self.durable_at_dispatch
             .lock()
             .unwrap()
@@ -262,6 +265,9 @@ impl Driver for TestVm {
                 ErrorCode::InstanceLockUnavailable,
             ));
         }
+        if let Some(observation) = self.observations.lock().unwrap().pop_front() {
+            return Ok(observation);
+        }
         let observation = self.memory.observe(instance)?;
         if self.helper_gone.load(Relaxed) {
             return Ok(Observation::new(
@@ -294,16 +300,16 @@ pub struct MemoryStore {
 
 impl Store for MemoryStore {
     fn load(&self) -> std::result::Result<Record, RecordError> {
-        self.record.ok_or(RecordError::Malformed)
+        self.record.clone().ok_or(RecordError::Malformed)
     }
 
     fn save(&mut self, record: &Record) -> std::result::Result<(), RecordError> {
         if self.fail || self.fail_next.swap(false, Relaxed) {
             return Err(RecordError::Malformed);
         }
-        self.record = Some(*record);
+        self.record = Some(record.clone());
         if let Some(mirror) = &self.mirror {
-            *mirror.lock().unwrap() = Some(*record);
+            *mirror.lock().unwrap() = Some(record.clone());
         }
         assert!(
             self.crash_on_request.is_none() || self.crash_on_request != record.request,
@@ -352,7 +358,7 @@ pub fn binding<'a>(
 ) -> DriverBinding<'a, TestVm, MemoryStore> {
     store.record = match recovery {
         Recovery::Provision => Some(initial_record(TARGET, PLACEMENT)),
-        Recovery::Restored(record) => Some(*record),
+        Recovery::Restored(record) => Some(record.clone()),
         Recovery::Unavailable => None,
     };
     open(
@@ -424,16 +430,16 @@ pub fn envelope(
     )
 }
 
-pub fn mint(
-    binding: &mut DriverBinding<'_, TestVm, MemoryStore>,
+pub fn mint<S: Store>(
+    binding: &mut DriverBinding<'_, TestVm, S>,
     place: Placement,
     ns: u64,
 ) -> VerifiedEnvelope {
     envelope(binding.record_request().unwrap(), place, ns, 4, 4, true)
 }
 
-pub fn launch(
-    binding: &mut DriverBinding<'_, TestVm, MemoryStore>,
+pub fn launch<S: Store>(
+    binding: &mut DriverBinding<'_, TestVm, S>,
     duration: u64,
 ) -> VerifiedEnvelope {
     assert_eq!(

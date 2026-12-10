@@ -2565,7 +2565,7 @@ coverage:
       - feature:supervisor-older-record-version-fences
     checks:
       - job: core/host-supervisor
-        tests: [supervision::version_2_records_are_refused_and_fence]
+        tests: [supervision::earlier_records_are_refused_and_fence]
   - capabilities:
       - feature:supervisor-oracle-escalated-halt-time
     checks:
@@ -2576,6 +2576,40 @@ coverage:
     checks:
       - job: core/host-supervisor
         tests: [supervision::sequences::oracle_requires_progress_after_a_stale_generation_refusal]
+
+  - capabilities:
+      - feature:supervisor-bounded-inventory-oracle
+    checks:
+      - job: core/host-supervisor
+        tests:
+          - canaveral_supervisor::state::oracle::bounded_exhaustive_inventory_oracle
+          - canaveral_supervisor::state::oracle::seeded_inventory_soak
+  - capabilities:
+      - feature:supervisor-unnamed-observations-retain-unresolved-runs
+      - feature:supervisor-multiple-stale-refusals-end-tick
+    checks:
+      - job: core/host-supervisor
+        tests:
+          - supervision::stale_refusal_with_unnamed_observations_retains_identity_and_makes_progress
+          - canaveral_supervisor::state::oracle::second_stale_refusal_ends_the_tick_without_dropping_either_generation
+          - canaveral_supervisor::state::oracle::unknown_emergency_result_keeps_the_unproved_named_generation
+  - capabilities:
+      - feature:supervisor-same-boot-clock-floor
+      - feature:supervisor-irrevocable-execution-bound
+      - feature:supervisor-decode-checks-run-evidence
+    checks:
+      - job: core/host-supervisor
+        tests:
+          - supervision::out_of_band_resume_and_replacement_leave_no_old_execution_bound
+          - supervision::same_boot_clock_regression_cannot_date_recovered_halt
+          - supervision::inconsistent_evidence_in_checksummed_records_fences_on_recovery
+          - canaveral_supervisor::state::oracle::crash_after_resume_dispatch_uses_the_durable_same_boot_clock_floor
+          - canaveral_supervisor::state::oracle::replacing_an_untimed_emergency_run_does_not_borrow_the_old_clock_sample
+  - capabilities:
+      - feature:supervisor-operator-reset
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::manual_reset_requires_both_files_removed_and_fresh_provisioning]
 
 unhosted:
   - capability: vm-native-kvm-boot
