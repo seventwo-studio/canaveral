@@ -121,8 +121,9 @@ impl Agent {
     }
 
     fn invoke_checked(&mut self, request: Request) -> Result<Reply> {
-        if request.version != VERSION {
-            return Err(Error::InvalidRequest);
+        match ContractVersion::from_wire(request.version) {
+            Some(ContractVersion::V1) => {}
+            None => return Err(Error::InvalidRequest),
         }
         if !self.advertisement.supports(request.operation) {
             return Err(Error::CapabilityUnsupported);

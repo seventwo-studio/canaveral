@@ -1,6 +1,6 @@
 use crate::{Binding, Fault, Message, Result, Side, StreamBinding, StreamEvent, VERSION};
 use canaveral_capability::{
-    Error, Reply, ReplyValidator, Request, StreamRole, Verifier, CHUNK_BYTES,
+    ContractVersion, Error, Reply, ReplyValidator, Request, StreamRole, Verifier, CHUNK_BYTES,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,6 +11,9 @@ pub const MAX_STREAM_CREDIT: u32 = 128 * 1024;
 pub const CONTROL_EVENT_CREDIT: u32 = 1024;
 pub const MAX_CONNECTION_CREDIT: u32 = 1024 * 1024;
 pub const MAX_STREAM_TRANSFER_BYTES: u64 = 64 * 1024 * 1024;
+/// Separate ranges of stream IDs the node skipped on one connection. Each
+/// open above `watermark + 1` adds a range; a node that needs more reconnects.
+pub const MAX_SKIPPED_RANGES: usize = 1024;
 
 #[derive(Default, Eq, PartialEq)]
 enum Phase {
@@ -36,6 +39,9 @@ struct Flow {
     binding: StreamBinding,
     events: BTreeMap<u64, StreamEvent>,
     closing: [bool; 2],
+    /// Opened by a ticket that crossed the agent's abort of its control
+    /// stream. The agent must answer with StreamAbort, never StreamReady.
+    orphan: bool,
 }
 
 impl Flow {
@@ -60,9 +66,11 @@ pub struct Session {
     binding: Binding,
     phase: Phase,
     offered_contracts: Vec<u16>,
-    contract: Option<u16>,
+    contract: Option<ContractVersion>,
     request_watermark: u64,
     stream_watermark: u64,
+    /// Inclusive ranges at or below the watermark that were never opened.
+    skipped: BTreeMap<u64, u64>,
     requests: BTreeMap<u64, Pending>,
     streams: BTreeMap<u64, Flow>,
     planned: BTreeMap<u64, StreamBinding>,
@@ -85,6 +93,7 @@ impl Session {
             contract: None,
             request_watermark: 0,
             stream_watermark: 0,
+            skipped: BTreeMap::new(),
             requests: BTreeMap::new(),
             streams: BTreeMap::new(),
             planned: BTreeMap::new(),
@@ -98,7 +107,7 @@ impl Session {
         self.phase == Phase::Active
     }
 
-    pub fn contract_version(&self) -> Option<u16> {
+    pub fn contract_version(&self) -> Option<ContractVersion> {
         self.contract
     }
 
@@ -132,6 +141,40 @@ impl Session {
             .get(&id)
             .and_then(|flow| flow.lanes[self.local.peer().index().ok()?].as_ref())
             .map_or(0, |lane| lane.credit)
+    }
+
+    /// Whether `id` was opened on this connection and has since retired.
+    fn retired(&self, id: u64) -> bool {
+        id > 0
+            && id <= self.stream_watermark
+            && !self.streams.contains_key(&id)
+            && self
+                .skipped
+                .range(..=id)
+                .next_back()
+                .is_none_or(|(_, &end)| id > end)
+    }
+
+    /// Whether the stream was opened by a ticket that crossed the agent's
+    /// abort of its control stream and must be answered with an abort.
+    pub fn orphaned(&self, id: u64) -> bool {
+        self.streams.get(&id).is_some_and(|flow| flow.orphan)
+    }
+
+    /// Whether `id` is open on this end, including a stream that is closing.
+    pub fn stream_live(&self, id: u64) -> bool {
+        self.streams.contains_key(&id)
+    }
+
+    /// Whether a pending or approved request holds `id` as a reservation.
+    pub fn stream_reserved(&self, id: u64) -> bool {
+        self.planned.contains_key(&id)
+            || self.requests.values().any(|request| {
+                request
+                    .plan
+                    .as_ref()
+                    .is_some_and(|(stream, _)| *stream == id)
+            })
     }
 
     pub(crate) fn locally_aborting(&self, id: u64) -> bool {
@@ -196,6 +239,16 @@ impl Session {
                 {
                     return Err(Fault::Version);
                 }
+                // A node offers only versions it implements. A newer node may
+                // offer versions this side does not know; Ready selects one
+                // that both implement.
+                if from == self.local
+                    && contract_versions
+                        .iter()
+                        .any(|&version| ContractVersion::from_wire(version).is_none())
+                {
+                    return Err(Fault::Version);
+                }
                 self.offered_contracts.clone_from(contract_versions);
                 self.phase = Phase::Offered;
                 return Ok(());
@@ -211,13 +264,15 @@ impl Session {
                 if binding != &self.binding {
                     return Err(Fault::Binding);
                 }
-                if *version != VERSION || !self.offered_contracts.contains(&advertisement.version) {
+                let selected = ContractVersion::from_wire(advertisement.version)
+                    .filter(|_| self.offered_contracts.contains(&advertisement.version));
+                let Some(selected) = selected.filter(|_| *version == VERSION) else {
                     return Err(Fault::Version);
-                }
+                };
                 if advertisement.operations.len() > canaveral_capability::Operation::ALL.len() {
                     return Err(Fault::Limit);
                 }
-                self.contract = Some(advertisement.version);
+                self.contract = Some(selected);
                 self.phase = Phase::Active;
                 return Ok(());
             }
@@ -227,7 +282,8 @@ impl Session {
 
         match (from, message) {
             (Side::Node, Message::Request { id, request }) if *id > self.request_watermark => {
-                if Some(request.version) != self.contract {
+                let contract = self.contract.ok_or(Fault::Unexpected)?;
+                if request.version != contract.wire() {
                     return Err(Fault::Version);
                 }
                 if self.requests.len() == MAX_PENDING {
@@ -256,7 +312,7 @@ impl Session {
                     *id,
                     Pending {
                         plan,
-                        validate: request.success_validator(),
+                        validate: request.success_validator(contract),
                     },
                 );
                 self.request_watermark = *id;
@@ -292,7 +348,7 @@ impl Session {
             }
             (Side::Agent, Message::StreamReady { id }) => {
                 let flow = self.streams.get_mut(id).ok_or(Fault::Unexpected)?;
-                if flow.ready {
+                if flow.ready || flow.orphan {
                     return Err(Fault::Unexpected);
                 }
                 flow.ready = true;
@@ -302,13 +358,13 @@ impl Session {
                     return Err(Fault::Flow);
                 }
                 let index = from.peer().index()?;
-                // Credit can cross the producer's half-close.
+                // Credit can cross the producer's half-close or the close of
+                // a stream that was opened. It is discarded.
                 if from != self.local
-                    && *id > 0
-                    && *id <= self.stream_watermark
-                    && self.streams.get(id).is_none_or(|flow| {
-                        flow.lanes[index].as_ref().is_some_and(|lane| lane.ended)
-                    })
+                    && (self.retired(*id)
+                        || self.streams.get(id).is_some_and(|flow| {
+                            flow.lanes[index].as_ref().is_some_and(|lane| lane.ended)
+                        }))
                 {
                     return Ok(());
                 }
@@ -420,11 +476,8 @@ impl Session {
                     return Err(Fault::PeerReply);
                 }
                 let index = from.index()?;
-                if from != self.local
-                    && *id > 0
-                    && *id <= self.stream_watermark
-                    && !self.streams.contains_key(id)
-                {
+                // An abort can cross the close of a stream that was opened.
+                if from != self.local && self.retired(*id) {
                     if self.retired_abort_acks.len() == MAX_STREAMS {
                         return Err(Fault::Limit);
                     }
@@ -483,6 +536,7 @@ impl Session {
             return Err(Fault::Limit);
         }
         let mut ticket = None;
+        let mut orphan = false;
         let (offset, manifest) = match binding {
             StreamBinding::Transfer {
                 transfer, manifest, ..
@@ -498,9 +552,17 @@ impl Session {
             StreamBinding::ForwardConnection { control, event }
             | StreamBinding::DisplayFrame { control, event } => {
                 let parent = self.streams.get(control).ok_or(Fault::Unexpected)?;
-                if parent.closing != [false, false] {
+                // The node never accepts a ticket after its own abort. It may
+                // accept one before it sees the agent's abort: the agent keeps
+                // the ticket until the node acknowledges that abort, so the
+                // open is valid, consumes the ticket and creates an orphan
+                // that the agent answers with StreamAbort. Once the node has
+                // processed the agent's abort the ticket is gone, and its own
+                // session refuses the open locally.
+                if parent.closing[Side::Node.index()?] {
                     return Err(Fault::Unexpected);
                 }
+                orphan = parent.closing[Side::Agent.index()?];
                 let notification = parent.events.get(event).ok_or(Fault::Unexpected)?;
                 ticket = Some((*control, *event));
                 match (binding, notification) {
@@ -526,6 +588,10 @@ impl Session {
         }) || self.planned.keys().any(|&reserved| reserved < id)
         {
             return Err(Fault::Unexpected);
+        }
+        let skipped = (id > self.stream_watermark + 1).then(|| (self.stream_watermark + 1, id - 1));
+        if skipped.is_some() && self.skipped.len() == MAX_SKIPPED_RANGES {
+            return Err(Fault::Limit);
         }
         let index = binding.source().index()?;
         let check = manifest
@@ -554,8 +620,12 @@ impl Session {
                 binding: binding.clone(),
                 events: BTreeMap::new(),
                 closing: [false, false],
+                orphan,
             },
         );
+        if let Some((start, end)) = skipped {
+            self.skipped.insert(start, end);
+        }
         self.stream_watermark = id;
         Ok(())
     }

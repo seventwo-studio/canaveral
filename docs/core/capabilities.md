@@ -2,15 +2,21 @@
 
 A target publishes `Advertisement { version, operations, limits }`. Guests,
 driver adapters and standard-protocol fallbacks use the same contract (D15).
-The initial agent advertises Files, Commands and Terminal. An unadvertised
+Version 1 defines 38 operations across nine capabilities: the operations the
+[architecture](../architecture.md#reaching-into-a-target) names, plus
+`files.mkdir`. The initial agent advertises the 17 Files, Commands and
+Terminal operations on Linux and macOS and none on Windows. An unadvertised
 operation returns `capability_unsupported` before dispatch.
 
 Version 1 uses `Request { version, operation, mutation?, arguments }` and a
 reply of `{"status":"ok","value":…}` or `{"status":"error","value":"error_code"}`.
 Operations are named `capability.operation` in lower snake case. Known
 version 1 argument, result and channel records reject unrecognized fields.
-Add fields with changed semantics in a new contract version and offer both
-versions during negotiation. Advertisement extensions can be ignored.
+Add fields with changed semantics in a new contract version. Each end offers
+and accepts only versions it implements (`ContractVersion::IMPLEMENTED`), and
+argument and reply validation is selected by the negotiated version through
+one exhaustive match, so a new version forces a decision at each rule.
+Advertisement extensions can be ignored.
 Unknown operation names and enum values decode as `Unknown`. Unknown reply
 statuses and error codes are peer failures on the channel, including errors in
 stream aborts.
@@ -46,38 +52,84 @@ last entry and its directory. Pagination observes the live directory.
 `Page.skipped` counts names that had no wire representation across the scan.
 Symlinks, special files and multiply-linked regular files appear as `other`
 and are denied for reads and mutations. Colons and backslashes are legal
-segment characters on Unix. A Windows target rejects them. Relative paths
-are resolved from pinned directories. The supervisor provides a workspace
-filesystem boundary for untrusted workloads and excludes access to mounts
-and device creation. Linux uses `openat2` and procfs for exact-inode reads.
-macOS walks directory handles with no-follow opens and verifies the leaf
-type and identity. Writes, upload begin and mkdir accept permission bits
-up to octal 0777. Directory creation respects the process umask.
+segment characters on Unix. A Windows target rejects them. Paths never
+contain `.` or `..` segments or names starting with `.canaveral-`, which
+the agent reserves for staging. Writes, upload begin and mkdir accept
+permission bits up to octal 0777. Directory creation respects the process
+umask.
+
+### Workspace boundary
+
+Every file operation (list, stat, read, write, upload begin and finish,
+download open, mkdir, delete, and the working directory of a command or
+terminal) resolves its path afresh from the workspace root descriptor. No
+directory descriptor below the root survives the operation that resolved
+it: upload and download staging live in the root, and finish resolves the
+destination again. A later operation therefore never reaches a directory
+that was moved out of the root after an earlier one.
+
+| Platform | Resolution | Guaranteed |
+| --- | --- | --- |
+| Linux 5.6 and later | `openat2` with `RESOLVE_BENEATH`, `RESOLVE_NO_XDEV` and `RESOLVE_NO_SYMLINKS` for every resolution. Reads open the leaf with `O_PATH`, check its type, and reopen that inode through `/proc/self/fd`. | No symbolic link is followed at any component, resolution does not leave the root or cross a mount, and a read opens the inode whose type was checked. Requires procfs. |
+| Linux without `openat2` | When `openat2` returns `ENOSYS` or `EPERM` (an older kernel or a filtering sandbox), one `O_NOFOLLOW` open per component, each from the previous directory descriptor, with a device check per directory. | As above, except that a bind mount of the same device inside the workspace is not detected. |
+| macOS | The same component walk. Reads check the leaf's type and identity before and after opening it. | No symbolic link is followed at any component and resolution stays on the root's device. |
+| Windows | The agent advertises no Files operations. | Nothing. |
+
+Not guaranteed on any platform: neither Linux nor macOS has a variant of
+`mkdirat`, `unlinkat`, `linkat` or `renameat` that applies resolution flags,
+so each mutation acts on a directory descriptor resolved earlier in the same
+operation. If another process renames that directory out of the root in
+that window, the one in-flight mkdir, delete or publication lands in the
+moved directory. A read that has opened a file keeps reading it if it moves.
+The boundary therefore rests on a stated precondition that the supervisor
+provides: the workspace is its own mount (a bind mount on Linux, a separate
+volume on macOS), so the kernel refuses to rename a directory out of it with
+`EXDEV`, or nothing else in the guest renames directories out of the
+workspace. The supervisor also confines untrusted workloads and excludes
+access to other mounts and device creation.
+
+### Transfers
 
 Uploads support begin, chunk, status, finish and abort. Finish verifies
 the supplied length and SHA-256 from the staged descriptor after the last
-chunk and publishes its inode via the pinned parent. Linux uses anonymous
-`O_TMPFILE` staging and requires a workspace filesystem supporting it.
-The Linux agent executable sets `PR_SET_DUMPABLE=0` before opening private
-descriptors, including unlinked download snapshots. Embedders should call
-`protect_process` themselves. macOS uses named upload staging with inode
-checks and unlinks download staging before copying. A same-UID process on
-macOS can access named upload staging or race changes around the final check
-and publication. A Linux replacement briefly acquires a staging name during
-rename, and both platforms expose published files to whatever their final
-access rules allow. Separate workload identity or additional supervisor
-confinement is required when the workload must have no access at all.
-Consumers verify downloaded bytes against the manifest before committing them.
+chunk and publishes its inode into the destination's parent, resolved again
+at finish. Linux uses anonymous `O_TMPFILE` staging in the root and requires
+a workspace filesystem supporting it. The Linux agent executable sets
+`PR_SET_DUMPABLE=0` before opening private descriptors, including unlinked
+download snapshots. Embedders should call `protect_process` themselves.
+macOS uses named upload staging in the root with inode checks and unlinks
+download staging before copying. A same-UID process on macOS can access
+named upload staging or race changes around the final check and
+publication. A Linux replacement briefly acquires a staging name in the
+destination directory during rename, and both platforms expose published
+files to whatever their final access rules allow. Separate workload
+identity or additional supervisor confinement is required when the workload
+must have no access at all. Consumers verify downloaded bytes against the
+manifest before committing them.
+
+This agent serves uploads and downloads as calls only. It answers a
+transfer stream binding with `StreamAbort` and `capability_unsupported`.
+Each upload chunk and download read carries at most 32 KiB, a file and a
+transfer are each at most 64 MiB, and at most four transfers are open at
+once.
+
+### Processes
 
 `Process { program, args, env, cwd, stdin, timeout_ms }` runs an absolute
-guest program with literal arguments and environment entries. The working
-directory is relative to the pinned workspace. Commands feed bounded stdin
-then close it. Terminal uses `terminal.write` for input. The supervisor starts
-the process under the configured unprivileged user and group and supplies
-filesystem and process containment. Wrapping a shell explicitly is allowed.
-Process groups for commands are cancelled on disconnect. A retained terminal
-can reconnect at a byte cursor within its detach window. Cleanup failures
-become `failed` command status with a typed `failure` and do not close the channel.
+guest program with literal arguments and environment entries. The agent
+calls `execve(2)` itself after fork, never `execvp`, so no shell is tried:
+a file the kernel cannot run directly (`ENOEXEC`) fails with
+`invalid_request`. The kernel still honours a `#!` interpreter line.
+Wrapping a shell explicitly is allowed. The working directory is resolved
+from the workspace root like any other path. Commands feed bounded stdin
+then close it. Terminal uses `terminal.write` for input. The supervisor
+starts the process under the configured unprivileged user and group and
+supplies filesystem and process containment. `CommandStatus` reports `code`
+for a normal exit and `signal` for the signal that ended the process.
+Process groups for commands are cancelled on disconnect. A retained
+terminal can reconnect at a byte cursor within its detach window. Cleanup
+failures become `failed` command status with a typed `failure` and do not
+close the channel.
 
 On Linux, terminal cleanup also walks session members and signals checked
 members by pidfd. A process that creates a new session, or forks outside the
@@ -120,7 +172,8 @@ forwarded-port subscription or display subscription it puts its chosen ID
 in the capability request. A successful reply approves the exact binding.
 The node opens that ID with the originating request ID and port or view
 parameters. A pending or approved-but-unopened reservation blocks every
-higher stream ID. With defaults, an unanswered request can delay such an
+higher stream ID. A reservation is released when its request fails or is
+cancelled. With defaults, an unanswered request can delay such an
 open for up to 35 seconds, including cancellation grace. The node capability
 API should open approved reservations promptly, cancel abandoned reservations
 and bound concurrent reservations. It can leave unused lower IDs for urgent
@@ -131,12 +184,17 @@ handles and display frame sequences are separate from channel IDs.
 
 | Operation | Typed stream use | Progress policy |
 | --- | --- | --- |
-| Files upload and download | Optional transfer binding identifies the scoped transfer and producer. RPC chunking also works. | Upload waits up to 10 seconds for send credit. Download waits up to 30 seconds for data when receive credit is outstanding. |
+| Files upload and download | Optional transfer binding identifies the scoped transfer and producer. RPC chunking also works. This agent implements calls only. | Upload waits up to 10 seconds for send credit. Download waits up to 30 seconds for data when receive credit is outstanding. |
 | Terminal attach and reconnect | Terminal binding names the scoped PTY session and byte cursor. | Output waits up to 30 seconds for data when receive credit is outstanding. |
 | Network tunnel | Node-selected duplex stream binds to the request and its destination port. | Data in either direction refreshes a 15-minute idle timer. The 1-hour absolute lifetime stays fixed. Quiet credit windows and ordinary backpressure are permitted. |
 | Network forward | Node-selected control stream binds to the request and its listening port. Each accepted guest connection produces one event. | The control stream can stay quiet for its lifetime. Each accepted duplex connection follows the same idle and absolute policy as a tunnel. |
 | Display frames | Node-selected control stream binds to the request, view, and starting frame cursor. Each frame produces a metadata event with length and digest. | The control stream can stay quiet for its lifetime. Each accepted frame waits up to 30 seconds for data when receive credit is outstanding. |
 | Commands, Input, Accessibility, Apps, Lifecycle | These operations use calls, results, or pages. Command output is read with inspect. | Stream timers do not apply. |
+
+The session and `NodeDriver` implement every binding in this table. The
+agent serves only terminal bindings and answers any other open with
+`StreamAbort`. Network and display bindings are exercised by the protocol
+suites, not by an agent implementation.
 
 A control stream is a one-way lane for small, typed guest notifications.
 Each event reserves 1 KiB of receiver credit and has a sequential ticket
@@ -145,7 +203,13 @@ fresh stream with its own ID and a binding to the control stream and ticket,
 or releases it with `StreamEventReject`. Accepting a forwarded connection
 opens a duplex stream. Accepting a display event opens a single-producer
 stream checked against the event's manifest. The same ticket can be used
-only once. The agent's notifications carry no channel ID for the new
+only once. The node never accepts a ticket after its own abort of the
+control stream. It can accept one before it sees the agent's abort, because
+the agent keeps outstanding tickets until the node acknowledges that abort.
+Such an open is valid, consumes the ticket and is an orphan: the agent
+answers it with `StreamAbort` and `cancelled`, never `StreamReady`, and the
+connection stays up. If the node has already processed the agent's abort,
+the ticket is gone and its own session refuses the open locally. The agent's notifications carry no channel ID for the new
 stream, so frame sequences and guest values cannot advance the node's ID
 allocator.
 
@@ -162,12 +226,45 @@ runtime setting for the slot count. Raising it requires raising
 `MAX_STREAMS` on both endpoints and updating the hosted capacity conformance
 case. The byte and ticket windows remain separate.
 
+The node may skip stream IDs, for example to leave lower IDs for urgent
+opens. Each end records which IDs were opened, and accepts late credit or a
+late abort only for a stream that was opened and has since closed. Naming
+an ID that was never opened is a protocol violation. One connection holds
+at most 1,024 separate skipped ranges. The node's session refuses an open
+that would add another, and the agent treats one as a violation; a node
+that needs more reconnects.
+
 A duplex stream has independent credit, cursors, and half-closes for its two
 directions. The connection reserves receive and send windows separately.
 Credit stays charged until the application consumes or discards the bytes.
 An abort closes both directions. The peer sends `StreamAborted` after
 processing the abort. Data already in flight can use its existing credit
 until that acknowledgement. The receiver discards it while aborting.
+
+### Crossing messages
+
+Messages that both ends send before seeing the other's cross on the wire.
+Each crossing has one defined outcome on both ends. Tests in
+`crates/canaveral-agent-protocol/tests/crossings.rs` run each one crossed
+and in both sequential orders.
+
+| Crossing pair | Defined outcome |
+| --- | --- |
+| Negotiation and anything | Nothing crosses Hello and Ready. The node sends nothing after Hello until Ready arrives, and its session refuses to. The agent sends nothing before Ready. Any other message before negotiation completes is a violation. |
+| Reply and Cancel | The reply is valid and the Cancel is ignored by the agent. Cancel releases any reservation the reply approved, on both ends. |
+| Open and abort of the same stream | The node may abort its own open before Ready arrives. A crossing Ready is accepted and the stream closes once both aborts are acknowledged. A crossing agent abort makes each end acknowledge the other's abort. |
+| Ticket acceptance and the agent's abort of its control stream | The open is valid and orphaned. The agent aborts it with `cancelled`. Only that stream closes. |
+| Ticket rejection and the agent's abort of its control stream | The rejection is valid. The control stream closes when the node acknowledges. |
+| Ticket issue and the node's abort of its control stream | The node discards the event and releases its credit. The agent's outstanding tickets close with the stream. |
+| Credit and StreamEnd | Credit for a lane that ended, or for a stream that was opened and closed, is discarded. |
+| Credit and abort | The aborting end accepts the credit and releases it when the abort is acknowledged. |
+| Data and abort | The consumer that aborted discards the data and releases its credit. The producer sends nothing after it processes the abort. |
+| StreamEnd and StreamEnd | Each direction half-closes independently. The stream closes when both have. |
+| StreamEnd and abort | An abort for a stream the receiver has already closed is acknowledged with `StreamAborted`. Otherwise the abort closes both directions. |
+| Abort and abort | Each end acknowledges the other's abort. The stream closes when both acknowledgements arrive. |
+| Ping or Pong and anything | Heartbeats do not interact with other messages. |
+
+### Driver
 
 The node uses `NodeDriver` to validate peer frames and reply shapes and calls
 `next` or `next_with` even during idle periods. A local refusal preserves
@@ -215,6 +312,7 @@ forwarding resource IDs or replay requests.
 | --- | --- |
 | Frame, chunk, frame I/O deadline | 128 KiB, 32 KiB, 30 s |
 | Offered versions per layer, pending calls, live streams | 8, 16, 16 |
+| Skipped stream ID ranges per connection | 1,024 |
 | Credit per stream direction and per connection direction | 128 KiB, 1 MiB |
 | Credit per control-stream notification | 1 KiB |
 | Manifest-bearing stream, file, transfer | 64 MiB each |

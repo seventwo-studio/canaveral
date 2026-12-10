@@ -4,12 +4,12 @@ export const rustRuns = [
   {
     job: 'core/capability-agent',
     command,
-    targets: ['contracts', 'protocol', 'node_driver', 'agent_conformance', 'canaveral_agent'],
+    targets: ['contracts', 'protocol', 'node_driver', 'crossings', 'agent_conformance', 'canaveral_agent'],
   },
   {
     job: 'core/capability-windows',
     command,
-    targets: ['contracts', 'protocol', 'node_driver', 'canaveral_agent'],
+    targets: ['contracts', 'protocol', 'node_driver', 'crossings', 'canaveral_agent'],
   },
 ];
 
@@ -22,6 +22,9 @@ export function derive(add, rustMembers, read) {
     [...read(`${capability}/src/lib.rs`).matchAll(/=> "([a-z]+\.[a-z_]+)":/g)].map(match => match[1]),
   );
   add('capability-error', rustMembers(`${capability}/src/lib.rs`, 'pub enum Error', variant).map(snakeCase));
+  add('capability-contract-version',
+    rustMembers(`${capability}/src/lib.rs`, 'pub enum ContractVersion', variant).map(name => name.toLowerCase()),
+  );
   add('agent-message', rustMembers(`${protocol}/src/lib.rs`, 'pub enum Message', variant).map(snakeCase));
   add('capability-limit', rustMembers(`${capability}/src/bounds.rs`, 'pub struct Limits', /^    pub (\w+):/gm));
   add('node-deadline', rustMembers(`${protocol}/src/driver.rs`, 'pub struct Deadlines', /^    pub (\w+):/gm));

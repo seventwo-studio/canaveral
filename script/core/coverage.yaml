@@ -2444,6 +2444,7 @@ coverage:
       - agent-protocol-limit:MAX_STREAM_CREDIT
       - agent-protocol-limit:MAX_CONNECTION_CREDIT
       - agent-protocol-limit:MAX_STREAM_TRANSFER_BYTES
+      - agent-protocol-limit:MAX_SKIPPED_RANGES
     checks:
       - job: core/capability-agent
         tests:
@@ -2452,6 +2453,7 @@ coverage:
           - protocol::request_correlation_and_hostile_peers
           - protocol::multiplex_credit_and_hostile_streams
           - protocol::aborted_streams_keep_buffered_bytes_charged
+          - crossings::skipped_ranges_are_bounded
       - job: core/capability-windows
         tests:
           - protocol::oversized_truncated_and_slow_peers
@@ -2459,6 +2461,7 @@ coverage:
           - protocol::request_correlation_and_hostile_peers
           - protocol::multiplex_credit_and_hostile_streams
           - protocol::aborted_streams_keep_buffered_bytes_charged
+          - crossings::skipped_ranges_are_bounded
   - capabilities:
       - feature:agent-path-confinement
       - feature:agent-file-types
@@ -2466,6 +2469,69 @@ coverage:
       - job: core/capability-agent
         tests:
           - agent_conformance::file_symlink_race_and_path_types
+  - capabilities:
+      - feature:agent-workspace-boundary
+      - feature:agent-direct-execution
+      - feature:agent-command-signal
+      - feature:capability-unsupported-reservations
+    checks:
+      - job: core/capability-agent
+        tests:
+          - agent_conformance::in_process_conformance
+          - agent_conformance::child_process_conformance
+          - canaveral_agent::files::tests::component_walk_refuses_links_and_resolves_afresh
+  - capabilities:
+      - feature:agent-protocol-crossings
+    checks:
+      - job: core/capability-agent
+        tests:
+          - crossings::crossing_negotiation_and_anything
+          - crossings::crossing_reply_and_cancel
+          - crossings::crossing_open_and_abort_of_the_same_stream
+          - crossings::crossing_ticket_acceptance_and_control_abort
+          - crossings::crossing_ticket_rejection_and_control_abort
+          - crossings::crossing_ticket_issue_and_node_control_abort
+          - crossings::crossing_credit_and_close
+          - crossings::crossing_data_and_abort
+          - crossings::crossing_close_and_close
+          - crossings::crossing_heartbeat_and_anything
+      - job: core/capability-windows
+        tests:
+          - crossings::crossing_negotiation_and_anything
+          - crossings::crossing_reply_and_cancel
+          - crossings::crossing_open_and_abort_of_the_same_stream
+          - crossings::crossing_ticket_acceptance_and_control_abort
+          - crossings::crossing_ticket_rejection_and_control_abort
+          - crossings::crossing_ticket_issue_and_node_control_abort
+          - crossings::crossing_credit_and_close
+          - crossings::crossing_data_and_abort
+          - crossings::crossing_close_and_close
+          - crossings::crossing_heartbeat_and_anything
+  - capabilities:
+      - feature:agent-opened-stream-tracking
+    checks:
+      - job: core/capability-agent
+        tests:
+          - crossings::late_messages_are_admitted_only_for_opened_streams
+          - crossings::skipped_ranges_are_bounded
+          - crossings::data_after_abort_releases_credit_on_both_ends
+      - job: core/capability-windows
+        tests:
+          - crossings::late_messages_are_admitted_only_for_opened_streams
+          - crossings::skipped_ranges_are_bounded
+          - crossings::data_after_abort_releases_credit_on_both_ends
+  - capabilities:
+      - capability-contract-version:v1
+    checks:
+      - job: core/capability-agent
+        tests:
+          - node_driver::handshake_offers_and_accepts_only_implemented_contract_versions
+          - node_driver::driver_refuses_to_offer_unimplemented_contract_versions
+      - job: core/capability-windows
+        tests:
+          - node_driver::handshake_offers_and_accepts_only_implemented_contract_versions
+          - node_driver::driver_refuses_to_offer_unimplemented_contract_versions
+
   - capabilities:
       - feature:capability-path-and-page-bounds
       - feature:capability-chunk-and-resume
@@ -2490,7 +2556,11 @@ coverage:
           - canaveral_agent::processes::tests::failed_terminal_spawn_leaves_no_cleanup_entry
           - canaveral_agent::processes::tests::terminal_cleanup_during_unwind_with_no_session
   # Native Linux coverage gaps in the agent:
-  # - Cross-mount refusal by openat2, and openat2/procfs unavailable.
+  # - Cross-mount refusal by openat2, and selecting the component walk when
+  #   openat2 is unavailable (the walk itself runs in the unit test above),
+  #   and procfs unavailable.
+  # - A directory renamed out of the root inside one mutation. Only the
+  #   stated precondition (the workspace is its own mount) closes that window.
   # - Filesystem without O_TMPFILE support, and PR_SET_DUMPABLE refusal.
   # - A kernel task exposing session ID 0, pidfds unavailable or denied, and a
   #   member disappearing or changing session between enumeration and signaling.
@@ -2560,12 +2630,14 @@ coverage:
     checks:
       - job: core/capability-agent
         tests:
-          - node_driver::handshake_negotiates_contract_separately_and_preserves_strict_v1
+          - node_driver::handshake_offers_and_accepts_only_implemented_contract_versions
+          - node_driver::driver_refuses_to_offer_unimplemented_contract_versions
           - node_driver::network_has_independent_directions_and_half_closes
           - protocol::bidirectional_network_goldens
       - job: core/capability-windows
         tests:
-          - node_driver::handshake_negotiates_contract_separately_and_preserves_strict_v1
+          - node_driver::handshake_offers_and_accepts_only_implemented_contract_versions
+          - node_driver::driver_refuses_to_offer_unimplemented_contract_versions
           - node_driver::network_has_independent_directions_and_half_closes
           - protocol::bidirectional_network_goldens
   - capabilities:
@@ -2791,6 +2863,8 @@ unhosted:
     reason: Physical NAT, firewall and power-loss behavior need approved real machines
   - capability: vm-apple-native-boot-and-guest-relay
     reason: Requires an authorized physical Mac, an entitled helper, and pinned Linux boot inputs
+  - capability: agent-workspace-own-mount
+    reason: A directory renamed out of the root inside one file mutation is refused only when the supervisor makes the workspace its own mount, which needs a native guest trial
   - capability: vm-apple-native-fencing-sleep-and-failover
     reason: Requires physical host sleep, Virtualization XPC lifetime measurements, and guest and disk progress evidence from the Apple trial
 

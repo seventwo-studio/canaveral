@@ -9,10 +9,11 @@ use rustix::process::{self, Pid, Signal, WaitId, WaitIdOptions};
 use rustix::pty::{self, OpenptFlags};
 use rustix::termios::{self, Winsize};
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -54,11 +55,86 @@ fn pty(size: Winsize) -> Result<(File, File)> {
     Ok((master.into(), slave.into()))
 }
 
+/// Program, argument and environment vectors for `execve`, built in the parent
+/// so the child does not allocate after fork.
+///
+/// Commands run directly, never through a shell. `std::process::Command`
+/// cannot promise that: with a `pre_exec` callback it forks and, after the
+/// callbacks, calls `execvp` (Rust std `do_exec` in
+/// `library/std/src/sys/process/unix/unix.rs`). glibc's `execvp`
+/// (`posix/execvpe.c`, `maybe_script_execute`) and Apple Libc's `execvP`
+/// (`gen/FreeBSD/exec.c`) retry a file that fails with `ENOEXEC` through
+/// `/bin/sh`, even for an absolute path. The last callback therefore calls
+/// `execve(2)` itself: on success it does not return, and on failure it
+/// returns the error to `spawn` before std's `execvp` is reached, on Linux
+/// and macOS alike. The kernel still honours a `#!` interpreter line.
+struct Exec {
+    program: CString,
+    argv: Vec<*const libc::c_char>,
+    envp: Vec<*const libc::c_char>,
+    _strings: Vec<CString>,
+}
+
+// SAFETY: the pointer vectors refer into heap buffers owned by `_strings` and
+// `program`, which are never mutated or dropped while `Exec` is alive.
+unsafe impl Send for Exec {}
+// SAFETY: as above; `execute` only reads the vectors.
+unsafe impl Sync for Exec {}
+
+impl Exec {
+    fn new(spec: &Process, terminal: bool) -> Result<Self> {
+        let text = |value: &str| CString::new(value).map_err(|_| Error::InvalidRequest);
+        let program = text(&spec.program)?;
+        let mut environment = BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+        if terminal {
+            environment.insert("TERM".to_owned(), "xterm-256color".to_owned());
+        }
+        environment.extend(spec.env.clone());
+        let arguments = std::iter::once(spec.program.as_str())
+            .chain(spec.args.iter().map(String::as_str))
+            .map(text)
+            .collect::<Result<Vec<_>>>()?;
+        let entries = environment
+            .iter()
+            .map(|(key, value)| text(&format!("{key}={value}")))
+            .collect::<Result<Vec<_>>>()?;
+        let terminated = |strings: &[CString]| {
+            strings
+                .iter()
+                .map(|value| value.as_ptr())
+                .chain([std::ptr::null()])
+                .collect::<Vec<_>>()
+        };
+        let argv = terminated(&arguments);
+        let envp = terminated(&entries);
+        Ok(Self {
+            program,
+            argv,
+            envp,
+            _strings: arguments.into_iter().chain(entries).collect(),
+        })
+    }
+
+    /// Runs only in the forked child. Returns only on failure.
+    fn execute(&self) -> io::Error {
+        // SAFETY: all three arguments are NUL-terminated and owned by `self`.
+        unsafe {
+            libc::execve(
+                self.program.as_ptr(),
+                self.argv.as_ptr(),
+                self.envp.as_ptr(),
+            )
+        };
+        io::Error::last_os_error()
+    }
+}
+
 struct Running {
     child: Child,
     deadline: Instant,
     state: ProcessState,
     code: Option<i32>,
+    signal: Option<i32>,
     failure: Option<Error>,
     #[cfg(test)]
     stop_error: Option<Error>,
@@ -91,16 +167,12 @@ impl Running {
             return Err(Error::InvalidRequest);
         }
 
-        let mut command = Command::new(spec.program);
-        command
-            .args(spec.args)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin");
         let terminal = slave.is_some();
-        if terminal {
-            command.env("TERM", "xterm-256color");
-        }
-        command.envs(spec.env);
+        let exec = Exec::new(&spec, terminal)?;
+        let mut command = Command::new(&spec.program);
+        // The child never reaches std's own exec; see `Exec`. Clearing the
+        // inherited environment keeps even that unreachable path literal.
+        command.env_clear();
         if let Some(slave) = slave {
             command
                 .stdin(slave.try_clone().map_err(io_error)?)
@@ -119,8 +191,9 @@ impl Running {
         }
 
         // SAFETY: this callback runs after fork. It only uses async-signal-safe
-        // syscalls (fchdir/setsid/ioctl), leaves allocation to the parent, and
-        // uses stdin only after Command has installed the PTY slave there.
+        // syscalls (fchdir/setsid/ioctl/execve), leaves allocation to the
+        // parent, and uses stdin only after Command has installed the PTY
+        // slave there. `exec` owns every pointer it passes to execve.
         unsafe {
             command.pre_exec(move || {
                 process::fchdir(&dir)?;
@@ -130,15 +203,23 @@ impl Running {
                         return Err(io::Error::last_os_error());
                     }
                 }
-                Ok(())
+                Err(exec.execute())
             });
         }
-        let child = command.spawn().map_err(io_error)?;
+        let child = command
+            .spawn()
+            .map_err(|error| match error.raw_os_error() {
+                // The file exists and is executable but is not a format the
+                // kernel runs directly. No shell is tried.
+                Some(libc::ENOEXEC) => Error::InvalidRequest,
+                _ => io_error(error),
+            })?;
         Ok(Self {
             child,
             deadline: Instant::now() + Duration::from_millis(spec.timeout_ms.into()),
             state: ProcessState::Running,
             code: None,
+            signal: None,
             failure: None,
             #[cfg(test)]
             stop_error: None,
@@ -207,7 +288,10 @@ impl Running {
 
     fn reap(&mut self, state: ProcessState) -> Result<()> {
         match self.child.wait() {
-            Ok(status) => self.code = status.code(),
+            Ok(status) => {
+                self.code = status.code();
+                self.signal = status.signal();
+            }
             Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {}
             Err(error) => return Err(io_error(error)),
         }
@@ -533,6 +617,7 @@ impl Processes {
         Ok(CommandStatus {
             state: job.process.state,
             code: job.process.code,
+            signal: job.process.signal,
             failure: job.process.failure,
             stdout,
             stderr,

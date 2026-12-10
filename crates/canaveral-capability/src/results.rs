@@ -53,7 +53,18 @@ result_records! {
 }
 
 impl Request {
-    pub fn success_validator(&self) -> ReplyValidator {
+    /// The success shape for this request under the negotiated contract
+    /// version. A request whose own version differs is never valid.
+    pub fn success_validator(&self, negotiated: ContractVersion) -> ReplyValidator {
+        if ContractVersion::from_wire(self.version) != Some(negotiated) {
+            return |_| false;
+        }
+        match negotiated {
+            ContractVersion::V1 => self.v1_success_validator(),
+        }
+    }
+
+    fn v1_success_validator(&self) -> ReplyValidator {
         use Operation::*;
         let kind = match self.operation {
             FilesList => ResultKind::FilePage,

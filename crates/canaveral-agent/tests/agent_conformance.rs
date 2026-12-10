@@ -105,6 +105,70 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Harness for Client<R, W> {
         self.send(Message::Ping { nonce: 1 }).await;
         assert_eq!(self.receive().await, Message::Pong { nonce: 1 });
     }
+
+    fn stream_reserved(&self, stream: u64) -> bool {
+        self.session.stream_reserved(stream)
+    }
+}
+
+/// Another process in the guest that renames and relinks workspace
+/// directories. Its outside locations share the workspace's filesystem.
+struct Hostile {
+    root: std::path::PathBuf,
+    outside: tempfile::TempDir,
+    moved: u32,
+}
+
+impl Hostile {
+    fn new(root: &OsPath) -> Self {
+        Self {
+            root: root.to_owned(),
+            outside: workspace(),
+            moved: 0,
+        }
+    }
+
+    fn fresh(&mut self) -> std::path::PathBuf {
+        self.moved += 1;
+        self.outside.path().join(self.moved.to_string())
+    }
+}
+
+impl conformance::Workspace for Hostile {
+    fn root(&self) -> String {
+        self.root.to_str().unwrap().to_owned()
+    }
+
+    fn move_out(&mut self, path: &str) {
+        let destination = self.fresh();
+        std::fs::rename(self.root.join(path), destination).unwrap();
+    }
+
+    fn swap_for_link(&mut self, path: &str) {
+        let destination = self.fresh();
+        std::fs::rename(self.root.join(path), &destination).unwrap();
+        std::os::unix::fs::symlink(destination, self.root.join(path)).unwrap();
+    }
+
+    fn outside(&self) -> Vec<(String, Vec<u8>)> {
+        fn visit(base: &OsPath, path: &OsPath, entries: &mut Vec<(String, Vec<u8>)>) {
+            for entry in std::fs::read_dir(path).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.strip_prefix(base).unwrap().display().to_string();
+                let metadata = std::fs::symlink_metadata(&path).unwrap();
+                if metadata.is_dir() {
+                    entries.push((format!("{name}/"), Vec::new()));
+                    visit(base, &path, entries);
+                } else {
+                    entries.push((name, std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        visit(self.outside.path(), self.outside.path(), &mut entries);
+        entries.sort();
+        entries
+    }
 }
 
 type MemoryClient = Client<
@@ -152,7 +216,8 @@ fn process(program: &str, args: &[&str]) -> Process {
     }
 }
 
-async fn suite(client: &mut impl Harness) {
+async fn suite(client: &mut impl Harness, root: &OsPath) {
+    let mut hostile = Hostile::new(root);
     conformance::unsupported(client).await;
     conformance::files(client).await;
     conformance::processes(
@@ -162,13 +227,16 @@ async fn suite(client: &mut impl Harness) {
         process("/bin/cat", &[]),
     )
     .await;
+    conformance::direct_execution(client, &hostile).await;
+    conformance::process_signal(client, process("/bin/sh", &["-c", "kill -TERM $$"]), 15).await;
+    conformance::workspace_boundary(client, &mut hostile).await;
 }
 
 #[tokio::test]
 async fn in_process_conformance() {
     let root = workspace();
     let (mut client, task) = memory(agent(root.path(), Limits::default()), binding()).await;
-    tokio::time::timeout(OBSERVE, suite(&mut client))
+    tokio::time::timeout(OBSERVE, suite(&mut client, root.path()))
         .await
         .unwrap();
     drop(client);
@@ -196,7 +264,7 @@ async fn child_process_conformance() {
         .unwrap()
         .unwrap();
     let mut client = Client::connect(stdout, child.stdin.take().unwrap(), binding).await;
-    tokio::time::timeout(OBSERVE, suite(&mut client))
+    tokio::time::timeout(OBSERVE, suite(&mut client, root.path()))
         .await
         .unwrap();
     client.writer.shutdown().await.unwrap();
@@ -1005,6 +1073,9 @@ impl Harness for BrokerHarness {
     }
     async fn progress(&mut self) {
         self.client.as_mut().unwrap().progress().await
+    }
+    fn stream_reserved(&self, stream: u64) -> bool {
+        self.client.as_ref().unwrap().stream_reserved(stream)
     }
 }
 

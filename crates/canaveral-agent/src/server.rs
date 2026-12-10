@@ -164,6 +164,18 @@ async fn active(
             }
             Message::Ping { nonce } => emit(session, writer, Message::Pong { nonce }).await?,
             Message::Pong { .. } | Message::StreamCredit { .. } => {}
+            Message::StreamOpen { id, .. } if session.orphaned(id) => {
+                // A ticket crossed this side's abort of its control stream.
+                emit(
+                    session,
+                    writer,
+                    Message::StreamAbort {
+                        id,
+                        error: Error::Cancelled,
+                    },
+                )
+                .await?;
+            }
             Message::StreamOpen { id, binding } => {
                 let terminal = match binding {
                     StreamBinding::Terminal { terminal } => Some(terminal),

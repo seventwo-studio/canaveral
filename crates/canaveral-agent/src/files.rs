@@ -40,18 +40,22 @@ pub(crate) fn os_error(error: Errno) -> Error {
     }
 }
 
+/// A file being written before publication. It lives in the workspace root,
+/// never in a deeper directory, so no directory descriptor below the root
+/// survives the operation that resolved it.
 struct Staging {
-    parent: File,
+    root: File,
     name: Option<String>,
     file: File,
 }
 
 impl Staging {
-    fn new(parent: File) -> Result<Self> {
+    fn new(root: &Root) -> Result<Self> {
+        let root = root.file.try_clone().map_err(io_error)?;
         #[cfg(target_os = "linux")]
         let (file, name) = (
             fs::openat(
-                &parent,
+                &root,
                 ".",
                 OFlags::RDWR | OFlags::TMPFILE | OFlags::CLOEXEC,
                 Mode::RUSR | Mode::WUSR,
@@ -64,7 +68,7 @@ impl Staging {
         let (file, name) = {
             let name = format!(".canaveral-{}", Uuid::new_v4());
             let file = fs::openat(
-                &parent,
+                &root,
                 name.as_str(),
                 OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
                 Mode::RUSR | Mode::WUSR,
@@ -73,7 +77,7 @@ impl Staging {
             (file, Some(name))
         };
         Ok(Self {
-            parent,
+            root,
             name,
             file: file.into(),
         })
@@ -81,7 +85,7 @@ impl Staging {
 
     fn unlink_staging(&mut self) -> Result<()> {
         if let Some(name) = &self.name {
-            fs::unlinkat(&self.parent, name.as_str(), AtFlags::empty()).map_err(os_error)?;
+            fs::unlinkat(&self.root, name.as_str(), AtFlags::empty()).map_err(os_error)?;
             self.name = None;
         }
         Ok(())
@@ -105,7 +109,9 @@ impl Staging {
         Ok(())
     }
 
-    fn publish(&mut self, name: &str, replace: bool, mode: Mode) -> Result<()> {
+    /// Publish into `parent`, which the caller resolved from the root in this
+    /// same operation.
+    fn publish(&mut self, parent: &File, name: &str, replace: bool, mode: Mode) -> Result<()> {
         fs::fchmod(&self.file, mode).map_err(os_error)?;
         self.file.sync_all().map_err(io_error)?;
         #[cfg(target_os = "linux")]
@@ -119,42 +125,37 @@ impl Staging {
             fs::linkat(
                 fs::CWD,
                 proc_path.as_str(),
-                &self.parent,
+                parent,
                 destination.as_str(),
                 AtFlags::SYMLINK_FOLLOW,
             )
             .map_err(os_error)?;
             if replace {
-                self.name = Some(destination);
-                fs::renameat(
-                    &self.parent,
-                    self.name.as_deref().ok_or(Error::Io)?,
-                    &self.parent,
-                    name,
-                )
-                .map_err(os_error)?;
-                self.name = None;
+                if let Err(error) = fs::renameat(parent, destination.as_str(), parent, name) {
+                    let _ = fs::unlinkat(parent, destination.as_str(), AtFlags::empty());
+                    return Err(os_error(error));
+                }
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
             let staging = self.name.as_deref().ok_or(Error::Io)?;
             let at_name =
-                fs::statat(&self.parent, staging, AtFlags::SYMLINK_NOFOLLOW).map_err(os_error)?;
+                fs::statat(&self.root, staging, AtFlags::SYMLINK_NOFOLLOW).map_err(os_error)?;
             let open = fs::fstat(&self.file).map_err(os_error)?;
             if !same_inode(&at_name, &open) || open.st_nlink != 1 {
                 return Err(Error::Conflict);
             }
             if replace {
-                fs::renameat(&self.parent, staging, &self.parent, name).map_err(os_error)?;
+                fs::renameat(&self.root, staging, parent, name).map_err(os_error)?;
                 self.name = None;
             } else {
-                fs::linkat(&self.parent, staging, &self.parent, name, AtFlags::empty())
+                fs::linkat(&self.root, staging, parent, name, AtFlags::empty())
                     .map_err(os_error)?;
                 self.unlink_staging()?;
             }
         }
-        self.parent.sync_all().map_err(io_error)
+        parent.sync_all().map_err(io_error)
     }
 }
 
@@ -209,6 +210,8 @@ impl Root {
         Ok(Self { file, identity })
     }
 
+    /// Resolve `path` beneath the root descriptor. Every operation resolves
+    /// afresh from the root and keeps no deeper descriptor afterwards.
     fn lookup(&self, path: &str, flags: OFlags) -> Result<File> {
         let parts = path_parts(path, true)?;
         if parts.is_empty() {
@@ -220,26 +223,32 @@ impl Root {
         {
             use rustix::fs::ResolveFlags;
             let resolve = ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS;
-            fs::openat2(&self.file, path, flags, Mode::empty(), resolve)
-                .map(File::from)
-                .map_err(os_error)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let mut fd = self.file.try_clone().map_err(io_error)?;
-            let (last, ancestors) = parts.split_last().ok_or(Error::InvalidPath)?;
-            for part in ancestors {
-                fd = fs::openat(&fd, *part, DIRECTORY, Mode::empty())
-                    .map_err(os_error)?
-                    .into();
-                if fs::fstat(&fd).map_err(os_error)?.st_dev != self.identity.st_dev {
-                    return Err(Error::InvalidPath);
-                }
+            match fs::openat2(&self.file, path, flags, Mode::empty(), resolve) {
+                // Kernels before 5.6, or a sandbox that filters openat2,
+                // use the component walk below.
+                Err(Errno::NOSYS | Errno::PERM) => {}
+                result => return result.map(File::from).map_err(os_error),
             }
-            fs::openat(&fd, *last, flags, Mode::empty())
-                .map(File::from)
-                .map_err(os_error)
         }
+        self.walk(&parts, flags)
+    }
+
+    /// One no-follow open per component, each relative to the previous
+    /// directory descriptor and checked to stay on the root's device.
+    fn walk(&self, parts: &[&str], flags: OFlags) -> Result<File> {
+        let mut fd = self.file.try_clone().map_err(io_error)?;
+        let (last, ancestors) = parts.split_last().ok_or(Error::InvalidPath)?;
+        for part in ancestors {
+            fd = fs::openat(&fd, *part, DIRECTORY, Mode::empty())
+                .map_err(os_error)?
+                .into();
+            if fs::fstat(&fd).map_err(os_error)?.st_dev != self.identity.st_dev {
+                return Err(Error::InvalidPath);
+            }
+        }
+        fs::openat(&fd, *last, flags | OFlags::NOFOLLOW, Mode::empty())
+            .map(File::from)
+            .map_err(os_error)
     }
 
     fn parent<'a>(&self, path: &'a str) -> Result<(File, &'a str)> {
@@ -453,9 +462,7 @@ impl Files {
         if bytes.len() > limits.chunk_bytes as usize || bytes.len() as u64 > limits.file_bytes {
             return Err(Error::LimitExceeded);
         }
-        let (parent, name) = self.root.parent(&args.path)?;
-        self.root.allow_destination(&parent, name)?;
-        let mut stage = Staging::new(parent)?;
+        let mut stage = Staging::new(&self.root)?;
         stage.file.write_all(bytes).map_err(io_error)?;
         self.publish(&args.path, &mut stage, args.replace, mode)?;
         Ok(Written {
@@ -463,15 +470,11 @@ impl Files {
         })
     }
 
+    /// Resolve the destination's parent afresh and publish into it.
     fn publish(&self, path: &str, stage: &mut Staging, replace: bool, mode: Mode) -> Result<()> {
         let (parent, name) = self.root.parent(path)?;
-        let current = fs::fstat(&parent).map_err(os_error)?;
-        let pinned = fs::fstat(&stage.parent).map_err(os_error)?;
-        if !same_inode(&current, &pinned) {
-            return Err(Error::Conflict);
-        }
         self.root.allow_destination(&parent, name)?;
-        stage.publish(name, replace, mode)
+        stage.publish(&parent, name, replace, mode)
     }
 
     pub fn mkdir(&self, args: Mkdir) -> Result<Empty> {
@@ -505,9 +508,11 @@ impl Files {
                 let lifetime = self.admit(limits)?;
                 let check =
                     Verifier::new(args.manifest, limits.transfer_bytes.min(limits.file_bytes))?;
+                // Fail early on a bad destination. Finish resolves it again.
                 let (parent, name) = self.root.parent(&args.path)?;
                 self.root.allow_destination(&parent, name)?;
-                let stage = Staging::new(parent)?;
+                drop(parent);
+                let stage = Staging::new(&self.root)?;
                 self.uploads.insert(
                     identity,
                     Transfer {
@@ -591,7 +596,7 @@ impl Files {
                 if source.metadata().map_err(io_error)?.len() > max {
                     return Err(Error::LimitExceeded);
                 }
-                let mut stage = Staging::new(self.directory("")?)?;
+                let mut stage = Staging::new(&self.root)?;
                 stage.unlink_staging()?;
                 let mut file = stage.file.try_clone().map_err(io_error)?;
                 let mut digest = Sha256::new();
@@ -693,6 +698,38 @@ pub(crate) fn json(value: impl serde::Serialize) -> Result<serde_json::Value> {
 mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn component_walk_refuses_links_and_resolves_afresh() {
+        // The walk is the macOS resolver and the Linux fallback when openat2
+        // is unavailable, so it runs on every platform here.
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let outside = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        std::fs::create_dir_all(root.path().join("a/b")).unwrap();
+        std::fs::write(root.path().join("a/b/f"), b"inside").unwrap();
+        std::fs::write(outside.path().join("f"), b"outside").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("a/link")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("f"), root.path().join("a/b/leaf")).unwrap();
+        let resolver = Root::open(root.path()).unwrap();
+        assert!(resolver.walk(&["a", "b"], DIRECTORY).is_ok());
+        assert!(resolver.walk(&["a", "b", "f"], DATA_FILE).is_ok());
+        for parts in [&["a", "link"][..], &["a", "link", "f"]] {
+            assert!(matches!(
+                resolver.walk(parts, DATA_FILE),
+                Err(Error::InvalidPath)
+            ));
+        }
+        assert!(matches!(
+            resolver.walk(&["a", "b", "leaf"], DATA_FILE),
+            Err(Error::InvalidPath)
+        ));
+        // A directory moved out between two resolutions is not found again.
+        std::fs::rename(root.path().join("a/b"), outside.path().join("b")).unwrap();
+        assert!(matches!(
+            resolver.walk(&["a", "b", "f"], DATA_FILE),
+            Err(Error::NotFound)
+        ));
+    }
 
     #[test]
     fn upload_finish_checks_staged_digest_and_length_after_last_chunk() {
