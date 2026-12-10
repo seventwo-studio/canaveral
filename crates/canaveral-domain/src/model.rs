@@ -449,6 +449,8 @@ pub enum Mutation {
         name: String,
         inventory: NodeInventory,
         mesh_public_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enrolment_public_key: Option<String>,
         endpoints: Vec<String>,
     },
     ActivateNode {
@@ -460,6 +462,11 @@ pub enum Mutation {
     PublishControlCa {
         node: NodeActor,
         ca: PublicControlCa,
+    },
+    ReplaceNodeEnrolmentKey {
+        node: NodeActor,
+        previous_key: String,
+        replacement_key: String,
     },
     RemoveNode {
         node: NodeActor,

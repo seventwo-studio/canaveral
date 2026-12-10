@@ -2183,6 +2183,10 @@ components:
       additionalProperties: false
       required: ["certificateFingerprint","meshPublicKey","endpoints","revision"]
       properties:
+        enrolmentPublicKey:
+          type: "string"
+          readOnly: true
+          description: The enrolled TLS subject public key in standard base64-encoded DER.
         certificateFingerprint:
           anyOf: [{"type":"string","minLength":1,"maxLength":2048},{"type":"null"}]
         certificateIssuer:
