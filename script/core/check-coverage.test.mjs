@@ -7,7 +7,7 @@ import test from 'node:test';
 import { parse } from 'yaml';
 import { checkRegistry, checkSkippedTests, configLimits, jobRunners, leaseInventories, parseLeaseInventory, rustMembers, selectRustTests, simpleCommand, swiftTestNames, webInventory } from './check-coverage.mjs';
 import { sdkCapabilities, webRuns, webTestSources } from './foundation-web.coverage.mjs';
-import { createEvidence, evidenceCommand, evidenceLocation, readEvidence } from './web-evidence.mjs';
+import { beginInvocation, createEvidence, evidenceCommand, evidenceLocation, readEvidence, recordResult } from './web-evidence.mjs';
 import EvidenceReporter from './vitest-evidence-reporter.mjs';
 
 test('Swift inventory selects the workflow filter within the registered target', () => {
@@ -291,7 +291,12 @@ test('evidence is read only from this job run\'s fresh directory with its nonce'
     const env = { CANAVERAL_EVIDENCE_DIR: dir, CANAVERAL_EVIDENCE_NONCE: nonce, GITHUB_ACTIONS: 'true', RUNNER_TEMP: temp };
     assert.match(nonce, /^[0-9a-f]{64}$/);
     assert.notEqual(createEvidence({ RUNNER_TEMP: temp }).dir, dir);
-    const write = (file, report) => writeFileSync(join(dir, file), JSON.stringify(report));
+    // As the reporters write it: an attempt and a start record, then the result, all from
+    // one invocation.
+    const write = (file, report) => {
+      const started = beginInvocation({ file, format: report.format ?? 'vitest', env });
+      writeFileSync(join(dir, file), JSON.stringify({ ...report, invocation: started.invocation }));
+    };
     write('sdk-unit.json', vitestReport([vitestTest('a')], { nonce }));
     assert.equal(readEvidence({ file: 'sdk-unit.json', format: 'vitest', env, checkout }).tests.length, 1);
     // A report from another run, or one without a nonce, is rejected.
@@ -299,7 +304,7 @@ test('evidence is read only from this job run\'s fresh directory with its nonce'
     assert.throws(() => readEvidence({ file: 'stale.json', format: 'vitest', env, checkout }), /not written by this job run/);
     write('bare.json', { ...vitestReport([vitestTest('a')]), nonce: undefined });
     assert.throws(() => readEvidence({ file: 'bare.json', format: 'vitest', env, checkout }), /not written by this job run/);
-    write('old.json', { version: 1, status: 'passed', tests: [] });
+    write('old.json', { version: 1, format: 'playwright', status: 'passed', tests: [] });
     assert.throws(() => readEvidence({ file: 'old.json', format: 'playwright', env, checkout }), /not written by this job run/);
     assert.throws(() => readEvidence({ file: 'sdk-unit.json', format: 'playwright', env, checkout }), /not written by this job run/);
     assert.throws(() => readEvidence({ file: 'missing.json', format: 'vitest', env, checkout }), /No vitest results/);
@@ -373,9 +378,10 @@ test('the vitest reporter records each test with its expected-failure and retry 
     const inventory = webInventory(report, 'vitest', 'sdk-unit');
     assert.deepEqual([...inventory.names], ['sdk-unit::contract methods list']);
     assert.deepEqual([...inventory.skipped], ['sdk-unit::contract methods expected', 'sdk-unit::flaky']);
-    reporter.onInit({ config: { retry: 3 } });
-    reporter.onTestRunEnd([module], [{ message: 'unhandled' }], 'passed');
-    const failed = JSON.parse(readFileSync(join(dir, 'sdk-unit.json'), 'utf8'));
+    const other = new EvidenceReporter({ target: 'dashboard-unit' });
+    other.onInit({ config: { retry: 3 } });
+    other.onTestRunEnd([module], [{ message: 'unhandled' }], 'passed');
+    const failed = JSON.parse(readFileSync(join(dir, 'dashboard-unit.json'), 'utf8'));
     assert.equal(failed.status, 'failed');
     assert.equal(failed.retry, 3);
   } finally {
@@ -384,6 +390,98 @@ test('the vitest reporter records each test with its expected-failure and retry 
       else process.env[key] = value;
     }
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Evidence lives outside the checkout.
+const repoRoot = new URL('../../', import.meta.url).pathname;
+
+// Run the Vitest evidence reporter as one suite invocation in its own process, recording
+// `reason` as the run's outcome and exiting non-zero unless it passed.
+const reporterRun = `
+  const { default: Reporter } = await import(process.env.REPORTER);
+  const reason = process.argv.at(-1);
+  const module = { type: 'module' };
+  module.children = { allTests: function* () {
+    yield { name: 'list', parent: module, options: { mode: 'run' }, result: () => ({ state: reason }), diagnostic: () => ({ retryCount: 0, repeatCount: 0 }) };
+  } };
+  const reporter = new Reporter({ target: 'sdk-unit' });
+  reporter.onInit({ config: { retry: 0 } });
+  reporter.onTestRunEnd([module], [], reason);
+  process.exit(reason === 'passed' ? 0 : 1);
+`;
+
+test('a suite rerun under the same nonce cannot replace failed evidence or earn credit', () => {
+  const temp = mkdtempSync(join(tmpdir(), 'canaveral-runner-'));
+  try {
+    const { dir, nonce } = createEvidence({ RUNNER_TEMP: temp });
+    const env = { CANAVERAL_EVIDENCE_DIR: dir, CANAVERAL_EVIDENCE_NONCE: nonce };
+    const run = reason => `"${process.execPath}" --input-type=module -e "$RUN" ${reason}`;
+    // `a || a` inside a package script: the workflow command is unchanged.
+    const result = spawnSync('sh', ['-c', `${run('failed')} || ${run('passed')}`], {
+      env: { ...process.env, ...env, RUN: reporterRun, REPORTER: new URL('./vitest-evidence-reporter.mjs', import.meta.url).href },
+      encoding: 'utf8',
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /already ran with this job's evidence nonce/);
+    const report = JSON.parse(readFileSync(join(dir, 'sdk-unit.json'), 'utf8'));
+    assert.equal(report.status, 'failed');
+    assert.equal(readdirSync(dir).filter(name => name.startsWith('sdk-unit.attempt-')).length, 2);
+    assert.throws(() => readEvidence({ file: 'sdk-unit.json', format: 'vitest', env, checkout: repoRoot }), /invoked 2 times/);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('evidence is credited only from the single invocation that started the suite', () => {
+  const temp = mkdtempSync(join(tmpdir(), 'canaveral-runner-'));
+  try {
+    const fresh = () => {
+      const { dir, nonce } = createEvidence({ RUNNER_TEMP: temp });
+      return { dir, env: { CANAVERAL_EVIDENCE_DIR: dir, CANAVERAL_EVIDENCE_NONCE: nonce } };
+    };
+    const read = env => readEvidence({ file: 'sdk-unit.json', format: 'vitest', env, checkout: repoRoot });
+    const passing = { status: 'passed', retry: 0, tests: [vitestTest('a')] };
+    const begin = env => beginInvocation({ file: 'sdk-unit.json', format: 'vitest', env });
+
+    // One invocation: credited.
+    const once = fresh();
+    recordResult(begin(once.env), passing);
+    assert.equal(read(once.env).tests.length, 1);
+    // A result is never replaced, and neither is the start record.
+    const twice = fresh();
+    const first = begin(twice.env);
+    recordResult(first, { ...passing, status: 'failed' });
+    assert.throws(() => recordResult(first, passing), /EEXIST/);
+    assert.throws(() => begin(twice.env), /already ran with this job's evidence nonce/);
+    assert.equal(JSON.parse(readFileSync(join(twice.dir, 'sdk-unit.start.json'), 'utf8')).invocation, first.invocation);
+    assert.equal(JSON.parse(readFileSync(join(twice.dir, 'sdk-unit.json'), 'utf8')).status, 'failed');
+    assert.throws(() => read(twice.env), /invoked 2 times/);
+
+    // A result from a different invocation than the one that started the suite.
+    const swapped = fresh();
+    recordResult({ ...begin(swapped.env), invocation: 'c'.repeat(32) }, passing);
+    assert.throws(() => read(swapped.env), /do not come from the invocation that started the suite/);
+    // A result without a start record, or with a start record from another nonce.
+    const unstarted = fresh();
+    writeFileSync(join(unstarted.dir, 'sdk-unit.json'), JSON.stringify({ ...vitestReport([vitestTest('a')]), nonce: unstarted.env.CANAVERAL_EVIDENCE_NONCE }));
+    assert.throws(() => read(unstarted.env), /do not come from the invocation that started the suite/);
+    const foreign = fresh();
+    const started = begin(foreign.env);
+    recordResult(started, passing);
+    const start = JSON.parse(readFileSync(join(foreign.dir, 'sdk-unit.start.json'), 'utf8'));
+    rmSync(join(foreign.dir, 'sdk-unit.start.json'));
+    writeFileSync(join(foreign.dir, 'sdk-unit.start.json'), JSON.stringify({ ...start, nonce: 'f'.repeat(64) }));
+    assert.throws(() => read(foreign.env), /do not come from the invocation that started the suite/);
+    // An attempt that never reached the start record still counts as an invocation.
+    const attempted = fresh();
+    recordResult(begin(attempted.env), passing);
+    writeFileSync(join(attempted.dir, `sdk-unit.attempt-${'d'.repeat(32)}.json`), '{}');
+    assert.throws(() => read(attempted.env), /invoked 2 times/);
+    // Without the job's evidence directory nothing is recorded.
+    assert.equal(beginInvocation({ file: 'sdk-unit.json', format: 'vitest', env: {} }), undefined);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
   }
 });
 
@@ -410,6 +508,21 @@ test('the browser reporter records every attempt, the configured retries and the
     assert.throws(() => webInventory(report, 'playwright'), /retries are configured/);
     // The test passed only on its retry, so nothing is credited.
     assert.throws(() => webInventory({ ...report, projects: [{ name: 'sdk', retries: 0 }] }, 'playwright'), /Empty playwright inventory/);
+    // A second invocation with the same nonce fails, keeps the first result and is never
+    // credited, whatever it runs.
+    const error = console.error;
+    console.error = () => {};
+    try {
+      const again = new SafeReporter();
+      again.onBegin({ projects: [{ name: 'sdk', retries: 0 }] });
+      again.onTestEnd(testCase, { status: 'passed', retry: 0, duration: 1 });
+      assert.deepEqual(await again.onEnd({ status: 'passed' }), { status: 'failed' });
+    } finally {
+      console.error = error;
+    }
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'browser.json'), 'utf8')), report);
+    const env = { CANAVERAL_EVIDENCE_DIR: dir, CANAVERAL_EVIDENCE_NONCE: 'b'.repeat(64) };
+    assert.throws(() => readEvidence({ file: 'browser.json', format: 'playwright', env, checkout: repoRoot }), /invoked 2 times/);
   } finally {
     console.log = log;
     for (const [key, value] of [['CANAVERAL_EVIDENCE_DIR', saved.dir], ['CANAVERAL_EVIDENCE_NONCE', saved.nonce]]) {

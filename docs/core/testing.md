@@ -104,7 +104,14 @@ under `$RUNNER_TEMP` and a random nonce. Each registered test step and the
 per-job check step receive both as `CANAVERAL_EVIDENCE_DIR` and
 `CANAVERAL_EVIDENCE_NONCE` from that step's outputs. The Vitest evidence
 reporter and the Playwright safe reporter write their results there with the
-nonce. The check reads those files and never runs the tests again. It rejects
+nonce. Each suite runs once per nonce: before any test runs, the reporter
+records an attempt under a random invocation identity and creates the suite's
+start record exclusively, and it writes the result exclusively with the same
+identity. No record is ever replaced or removed, so a second invocation, such
+as `vitest run || vitest run` inside a package script, fails to start. The
+check rejects a suite with more than one attempt or whose result and start
+record name different invocations. The check reads those files and never runs
+the tests again. It rejects
 a file without the matching nonce, a directory inside the checkout and, on a
 hosted runner, one outside `$RUNNER_TEMP`. The registry check requires the
 evidence step before the test steps, the check step after them and the

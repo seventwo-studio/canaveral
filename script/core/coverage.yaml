@@ -709,6 +709,8 @@ coverage:
           - coverage-checker::the evidence step hands a fresh directory and nonce to later steps
           - coverage-checker::the vitest reporter records each test with its expected-failure and retry state
           - coverage-checker::the browser reporter records every attempt, the configured retries and the nonce
+          - coverage-checker::a suite rerun under the same nonce cannot replace failed evidence or earn credit
+          - coverage-checker::evidence is credited only from the single invocation that started the suite
           - coverage-checker::mapped web tests carry no expected-failure markers or retries
           - coverage-checker::the per-job check runs after the test steps whose results it inventories
           - coverage-checker::the job wires one evidence step to its test steps and its check

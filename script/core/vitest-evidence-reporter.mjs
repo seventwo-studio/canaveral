@@ -1,5 +1,4 @@
-import { writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { beginInvocation, recordResult } from './web-evidence.mjs';
 
 // Records what the required Vitest invocation itself ran, for the per-job coverage check
 // (see web-evidence.mjs). It writes nothing unless the job's evidence step passed a
@@ -11,14 +10,15 @@ export default class EvidenceReporter {
     this.target = target;
   }
 
+  // Runs before any test. A second invocation with the same nonce throws here, which stops
+  // the run, and leaves an attempt record that makes the check reject the suite.
   onInit(vitest) {
     this.vitest = vitest;
+    this.started = beginInvocation({ file: `${this.target}.json`, format: 'vitest' });
   }
 
   onTestRunEnd(testModules, unhandledErrors, reason) {
-    const dir = process.env.CANAVERAL_EVIDENCE_DIR;
-    const nonce = process.env.CANAVERAL_EVIDENCE_NONCE;
-    if (!dir || !nonce) return;
+    if (!this.started) return;
     const tests = [];
     for (const module of testModules) {
       for (const test of module.children.allTests()) {
@@ -36,14 +36,11 @@ export default class EvidenceReporter {
       }
     }
     const retry = this.vitest?.config?.retry;
-    writeFileSync(join(dir, `${this.target}.json`), JSON.stringify({
-      version: 2,
-      format: 'vitest',
-      nonce,
+    recordResult(this.started, {
       target: this.target,
       status: reason === 'passed' && !unhandledErrors.length ? 'passed' : 'failed',
       retry: typeof retry === 'object' && retry !== null ? retry.count ?? 0 : retry ?? 0,
       tests,
-    }));
+    });
   }
 }

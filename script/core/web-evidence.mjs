@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, mkdtempSync, readFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,13 @@ import { fileURLToPath } from 'node:url';
 // The reporters write their results there with the nonce, and the check reads them back,
 // rejecting any file without the matching nonce or outside a fresh per-job directory. It
 // never runs the tests again.
+//
+// Each suite runs once per nonce. Before any test runs, an invocation records an attempt
+// under its own random identity and then creates the suite's start record exclusively; it
+// writes its result exclusively, with the same identity, and nothing ever replaces or
+// removes a record. A second invocation (for example `vitest run || vitest run` inside a
+// package script) cannot create the start record, and its attempt record makes the check
+// reject the suite, so a rerun can neither replace failed results nor be credited.
 
 export const evidenceDirVariable = 'CANAVERAL_EVIDENCE_DIR';
 export const evidenceNonceVariable = 'CANAVERAL_EVIDENCE_NONCE';
@@ -51,17 +58,66 @@ export function evidenceLocation({ env = process.env, checkout }) {
   return { dir, nonce };
 }
 
-/** The report a registered web run wrote in this job run, bound by the nonce. */
+const invocationPattern = /^[0-9a-f]{32}$/;
+const stemOf = file => file.replace(/\.json$/, '');
+const startFile = file => `${stemOf(file)}.start.json`;
+const attemptPrefix = file => `${stemOf(file)}.attempt-`;
+
+/**
+ * Begin this suite's one invocation for the job run, before any test runs. The attempt
+ * record is written first under a fresh identity, so even a refused invocation leaves a
+ * trace; the start record is then created exclusively and a second invocation throws.
+ * Returns nothing when the job's evidence step passed no directory and nonce.
+ */
+export function beginInvocation({ file, format, env = process.env }) {
+  const dir = env[evidenceDirVariable];
+  const nonce = env[evidenceNonceVariable];
+  if (!dir || !nonce) return undefined;
+  const invocation = randomBytes(16).toString('hex');
+  const record = JSON.stringify({ version: evidenceVersion, format, nonce, invocation });
+  writeFileSync(join(dir, `${attemptPrefix(file)}${invocation}.json`), record, { flag: 'wx' });
+  try {
+    writeFileSync(join(dir, startFile(file)), record, { flag: 'wx' });
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error;
+    throw new Error(`${stemOf(file)} already ran with this job's evidence nonce; each suite runs once per job run`);
+  }
+  return { dir, file, format, nonce, invocation };
+}
+
+/** Record the result of the invocation `started`, never replacing an existing result. */
+export function recordResult(started, result) {
+  const { dir, file, format, nonce, invocation } = started;
+  writeFileSync(join(dir, file), JSON.stringify({ ...result, version: evidenceVersion, format, nonce, invocation }), { flag: 'wx' });
+}
+
+/**
+ * The report a registered web run wrote in this job run, bound by the nonce, from the one
+ * invocation that started the suite.
+ */
 export function readEvidence({ file, format, env = process.env, checkout }) {
   const { dir, nonce } = evidenceLocation({ env, checkout });
-  let report;
-  try {
-    report = JSON.parse(readFileSync(join(dir, file), 'utf8'));
-  } catch {
-    throw new Error(`No ${format} results at ${file} in this job's evidence directory`);
-  }
-  if (report?.version !== evidenceVersion || report.format !== format || report.nonce !== nonce) {
+  const read = name => {
+    try {
+      return JSON.parse(readFileSync(join(dir, name), 'utf8'));
+    } catch {
+      return undefined;
+    }
+  };
+  const report = read(file);
+  if (report === undefined) throw new Error(`No ${format} results at ${file} in this job's evidence directory`);
+  const current = record => record?.version === evidenceVersion && record.format === format && record.nonce === nonce;
+  if (!current(report)) {
     throw new Error(`The ${format} results in ${file} were not written by this job run`);
+  }
+  const start = read(startFile(file));
+  if (!current(start) || typeof start.invocation !== 'string' || !invocationPattern.test(start.invocation)
+      || report.invocation !== start.invocation) {
+    throw new Error(`The ${format} results in ${file} do not come from the invocation that started the suite`);
+  }
+  const attempts = readdirSync(dir).filter(name => name.startsWith(attemptPrefix(file)));
+  if (attempts.length !== 1 || attempts[0] !== `${attemptPrefix(file)}${start.invocation}.json`) {
+    throw new Error(`The ${format} suite for ${file} was invoked ${attempts.length} times with this job's nonce; it must run once`);
   }
   return report;
 }
