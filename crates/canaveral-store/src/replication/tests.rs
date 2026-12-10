@@ -984,8 +984,9 @@ async fn peer_cannot_propose_node_authority_for_another_node() {
     };
     let sender = group.identities[1];
     let before = leader.health().await.unwrap().last_applied;
-    // The domain accepts the forged node report; the peer check must refuse
-    // it, and internal authority for another node, before it is proposed.
+    // The domain accepts the forged report for another replication member;
+    // the peer check must refuse it, and internal authority for another
+    // node, before it is proposed.
     let initialise = crate::tests::initialise(leader.identity());
     for (label, command) in [
         ("node actor", report(Actor::Node(owner), owner, 7_000)),
@@ -1020,6 +1021,26 @@ async fn peer_cannot_propose_node_authority_for_another_node() {
             Ok(Response::Outcome(Outcome::V1(Applied::Rejected(_))))
         ),
         "seed {seed}: own report"
+    );
+    // So is a report relayed for a node outside the replication membership,
+    // which a control node authenticates over mutual TLS.
+    let worker = NodeActor {
+        node_id: Uuid::from_u128(77),
+        incarnation: 1,
+    };
+    let relayed = lane
+        .dispatch(
+            sender,
+            Request::Propose(report(Actor::Node(worker), worker, 7_004)),
+            &mut None,
+        )
+        .await;
+    assert!(
+        matches!(
+            relayed,
+            Ok(Response::Outcome(Outcome::V1(Applied::Rejected(_))))
+        ),
+        "seed {seed}: relayed member report"
     );
     // The leader's daemon may still report for itself.
     assert!(matches!(

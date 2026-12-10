@@ -819,7 +819,20 @@ impl Replication {
             }
             Request::Propose(command) => {
                 self.authorize(from).await?;
-                if !admission::peer_may_propose(&command, from) || !bounded_command(&command) {
+                let members = node
+                    .with_raft_state(|state| {
+                        state
+                            .membership_state
+                            .effective()
+                            .nodes()
+                            .map(|(id, _)| *id)
+                            .collect::<std::collections::BTreeSet<_>>()
+                    })
+                    .await
+                    .map_err(|_| unavailable())?;
+                if !admission::peer_may_propose(&command, from, |id| members.contains(&id))
+                    || !bounded_command(&command)
+                {
                     return Err(refused());
                 }
                 Ok(Response::Outcome(self.write_local(command).await?))

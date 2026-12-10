@@ -190,7 +190,9 @@ durably applied commands and receipts. A follower forwards writes with the
 original operation ID and forwards read authorization to the leader. The
 leader admits a forwarded write only under an explicit rule for its
 mutation. A command acting as a node must come from that node and name it.
-Internal authority is limited to the sender's own `Initialise`, `Reserve`
+The one exception is an inventory report a control node relays for a node
+outside the replication membership, which it authenticated over mutual TLS;
+a peer never acts as another member. Internal authority is limited to the sender's own `Initialise`, `Reserve`
 and `Release`, and to `SignIn` after the forwarding daemon verified the
 password. Session, key, setup and join credentials are relayed for the domain
 to check, and never carry node or internal authority. Anything else is
