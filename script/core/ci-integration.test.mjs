@@ -739,9 +739,9 @@ test('a ready pull request omits only ready-scoped jobs that its merge tree leav
     git(['update-ref', 'HEAD', tree]);
     return { head, tree };
   };
-  const ready = (changes, { event = {}, options = {} } = {}) => {
+  const ready = (changes, { event = {}, payload = {}, options = {} } = {}) => {
     const { head, tree } = merged(changes);
-    return { plan: planReady(cwd, readyEvent(base, head, event), workflows.validate, workflows.core, { sha: tree, ...options }), head, tree };
+    return { plan: planReady(cwd, { ...readyEvent(base, head, event), ...payload }, workflows.validate, workflows.core, { sha: tree, ...options }), head, tree };
   };
 
   // Unrelated input: every ready-scoped job whose areas are untouched is omitted.
@@ -755,6 +755,11 @@ test('a ready pull request omits only ready-scoped jobs that its merge tree leav
   assert.equal(unrelated.plan.validate['remote-tls-acceptance'], false);
   assert.equal(unrelated.plan.core.foundation, true);
   assert.deepEqual(gateErrors(readyResults(unrelated.plan), false, { full: true, ready: { sha: unrelated.tree } }), []);
+
+  const readme = ready({ 'dashboard/README.md': 'A documented class: bg-rose-900' }).plan;
+  assert.equal(readme.full, false, readme.reason);
+  assert.equal(readme.validate['container-images'], true);
+  assert.ok(readme.omitted.includes('browser-vm-image'));
 
   // Changed input: a lease model edit keeps the TLC suites, a browser image
   // edit keeps the browser image.
@@ -771,6 +776,11 @@ test('a ready pull request omits only ready-scoped jobs that its merge tree leav
     assert.deepEqual(omittedFlags(plan), []);
   };
   everything(ready({ 'unexpected.bin': 'new' }).plan);
+  const retargeted = ready({ 'dashboard/src/feature.txt': 'new' }, {
+    payload: { action: 'edited', changes: { base: { ref: { from: 'old-base' } } } },
+  }).plan;
+  everything(retargeted);
+  assert.equal(retargeted.reason, 'base retargeted');
   everything(ready({ '.github/workflows/validate.yaml': 'jobs: { changed: {} }' }).plan);
   everything(ready({ 'script/core/ci-areas.json': '{}' }).plan);
   everything(ready({ 'script/core/ci-gate.mjs': '' }).plan);
@@ -869,8 +879,8 @@ test('ready-scoped jobs read only inputs inside their areas', () => {
   }
   // A changed file selects the job, or makes the whole plan full. A README or
   // a docs page selects the jobs of the files that name it, like any document.
-  const selects = (id, path) => {
-    if (/(^|\/)README(?:\.[^/]+)?$/i.test(path) || /^docs\/.*\.md$/i.test(path)) return true;
+  const selects = (id, path, { allowDocument = true } = {}) => {
+    if (allowDocument && (/(^|\/)README(?:\.[^/]+)?$/i.test(path) || /^docs\/.*\.md$/i.test(path))) return true;
     const plan = planJobs(classify([path], new Map()), validate, core);
     return plan.full || (id.startsWith('core/') ? plan.core[id.slice(5)] : plan.validate[id]) === true;
   };
@@ -916,7 +926,7 @@ test('ready-scoped jobs read only inputs inside their areas', () => {
   assert.deepEqual([...reached].sort(), ['base', 'dashboard', 'node-build', 'orchestrator']);
   const copied = [...reached].flatMap(name => stages.get(name).copies).flatMap(source => named(source));
   assert.ok(copied.includes('qualification/promotions.json'));
-  for (const path of ['Dockerfile', '.dockerignore', ...copied]) assert.ok(selects('container-images', path), `container-images reads ${path}`);
+  for (const path of ['Dockerfile', '.dockerignore', ...copied]) assert.ok(selects('container-images', path, { allowDocument: false }), `container-images reads ${path}`);
   // The lease suites run only check.sh, which works inside models/lease/ and
   // checks the downloaded TLC release against a pinned checksum.
   const check = readFileSync(join(root, 'models/lease/check.sh'), 'utf8');

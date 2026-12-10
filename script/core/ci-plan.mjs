@@ -98,8 +98,11 @@ export function lockAreas(packages, ...graphs) {
 }
 
 const harnessPaths = [...config.paths['lease-model'], ...config.paths.lab];
+// Release image stages copy these trees. Build-time scanners can read a
+// document without its path appearing in application source.
+const imageInputTrees = ['coordination/', 'dashboard/', 'canaveral/schemas/'];
 const markdown = path => (/^docs\/.*\.md$/i.test(path) || /(^|\/)README(?:\.[^/]+)?$/i.test(path))
-  && !harnessPaths.some(entry => matches(path, entry));
+  && ![...harnessPaths, ...imageInputTrees].some(entry => matches(path, entry));
 
 const workflowFile = path => /^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(path);
 // A workflow that reads a changed input is a reader, not a change: its jobs
@@ -345,6 +348,7 @@ export function planReady(cwd, event, validate, core, { sha, attempt = 1, discov
   if (!sameRepository) return full('fork or unknown head repository');
   if (pr.labels?.some(label => label?.name === 'ci:full')) return full('ci:full label');
   if (attempt > 1) return full('rerun');
+  if (event.action === 'edited' && event.changes?.base) return full('base retargeted');
   let tested;
   try {
     const [tree, base, head, ...extra] = run(cwd, 'git', ['rev-list', '--parents', '-n', '1', 'HEAD']).trim().split(' ');
