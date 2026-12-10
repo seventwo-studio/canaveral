@@ -1,8 +1,9 @@
 # Landing the draft stack
 
-Status on 10 December 2026: **proposed, not yet decided by the owner.** The
-owner's hold still applies until the decisions below are settled: no pull
-request leaves draft and nothing reaches `main`.
+Decided by the owner on 10 December 2026 (CAN-9): M1 to M4 below were each
+put to the owner as a separate question, and the owner chose the recommended
+option every time. The hold now ends one wave at a time: no pull request in a
+wave leaves draft until the owner has said yes to that wave.
 
 The new core was built as a stack of draft pull requests that build on each
 other. On 10 December 2026 there were 52 open drafts, all chained down to
@@ -17,14 +18,14 @@ request is therefore not a release and does not claim native acceptance.
 
 ## Decisions
 
-| # | Question | Proposed default |
+| # | Question | Decision |
 | --- | --- | --- |
 | M1 | What must be true before a pull request merges | Independent review, green required checks, and a current "Not verified" list in its description. Native acceptance stays a phase milestone recorded in the documents, not a merge gate. |
 | M2 | One at a time or combined | Bottom-up, one pull request at a time, in the order below. The existing pull requests stay the review units; none is combined. |
 | M3 | Older drafts this run did not touch | They land in wave 3 under the same gate, once their parent has landed. None is closed without the owner's yes. |
 | M4 | Who merges | An agent, after the owner says yes to one wave as listed here. The agent stops at the first pull request that fails the gate and reports. |
 
-Why these defaults:
+Why:
 
 - **M1.** The phase proofs in the [architecture](architecture.md#build-order)
   need several lines of the stack together on several machines, so requiring

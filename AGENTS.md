@@ -4,4 +4,4 @@ Read the [architecture](docs/architecture.md) first. It defines what Canaveral i
 
 For changes to release 0.9 code, read [project guidance](docs/project-guidance.md) and the relevant technical contract. Keep implementation limits and native acceptance gaps explicit. Fixture coverage does not establish native runtime acceptance. Preserve isolation, scoped credentials, ownership checks and uncertain-operation recovery behavior. Run relevant portable checks; native experiments and deployment require operator authorization.
 
-Before marking any draft pull request ready or merging one, follow [landing the draft stack](docs/landing-the-draft-stack.md). Until its decisions are settled, nothing in the stack leaves draft.
+Before marking any draft pull request ready or merging one, follow [landing the draft stack](docs/landing-the-draft-stack.md). Nothing in a wave leaves draft until the owner has said yes to that wave.
