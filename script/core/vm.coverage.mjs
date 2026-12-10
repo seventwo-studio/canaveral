@@ -13,6 +13,14 @@ export const rustRuns = [
     platformJob: true,
   },
   {
+    job: 'core/vm-firecracker',
+    command: 'cargo test -p canaveral-vm --features testing --test firecracker_native --locked',
+    targets: ['firecracker_native'],
+    customTargets: ['firecracker_native'],
+    requiredSetup: { firecracker_native: ['CNV_FC_STORE', 'CNV_FC_FIXTURE_NS'] },
+    platformJob: true,
+  },
+  {
     job: 'core/apple-helper',
     command: 'cargo test -p canaveral-vm --features testing --lib --test apple_native --locked',
     targets: ['canaveral_vm', 'apple_native'],
