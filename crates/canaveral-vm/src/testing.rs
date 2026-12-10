@@ -321,15 +321,32 @@ pub fn driver_conformance(fixture: &impl Fixture) {
     fixture.reopen().destroy(&replacement.instance).unwrap();
 
     eprintln!("conformance supervised owner");
-    let owner = fixture.supervisor_token();
+    supervised_driver_conformance(
+        &fixture.reopen(),
+        &fixture.reopen(),
+        id,
+        &spec,
+        fixture.supervisor_token(),
+    );
+}
+
+/// Run the supervisor-ownership portion against an independently reopened
+/// driver. This also applies to backends which only offer supervised guests.
+pub fn supervised_driver_conformance(
+    driver: &dyn Driver,
+    reopened: &dyn Driver,
+    id: Uuid,
+    spec: &VmSpec,
+    owner: SupervisorToken,
+) {
+    use VmState::{Paused, Running, Unknown};
     let wrong = SupervisorToken::issue();
-    let driver = fixture.reopen();
     let scoped = driver.for_supervisor(&owner);
-    let protected = scoped.prepare(id, &spec).unwrap();
+    let protected = scoped.prepare(id, spec).unwrap();
     let instance = &protected.instance;
     let required = DriverError::Refused(ErrorCode::SupervisorTokenRequired);
     let mismatch = DriverError::Refused(ErrorCode::SupervisorTokenMismatch);
-    assert_eq!(driver.prepare(id, &spec), Err(required));
+    assert_eq!(driver.prepare(id, spec), Err(required));
     assert_eq!(driver.start(instance), Err(required));
     assert_eq!(driver.start_paused(instance), Err(required));
     assert_eq!(driver.destroy(instance), Err(required));
@@ -351,7 +368,6 @@ pub fn driver_conformance(fixture: &impl Fixture) {
         Err(mismatch)
     );
     scoped.arm_deadline(&run, later, 7).unwrap();
-    let reopened = fixture.reopen();
     assert_eq!(reopened.arm_deadline(&run, renewal, 7), Err(required));
     assert_eq!(
         reopened
@@ -365,9 +381,26 @@ pub fn driver_conformance(fixture: &impl Fixture) {
     assert_eq!(reopened.acknowledge_exit(&run), Err(required));
     assert_eq!(reopened.destroy(instance), Err(required));
     let recovered = reopened.for_supervisor(&owner);
-    assert_eq!(recovered.prepare(id, &spec).unwrap(), protected);
+    assert_eq!(recovered.prepare(id, spec).unwrap(), protected);
     recovered.arm_deadline(&run, renewal, 7).unwrap();
-    recovered.resume(&run).unwrap();
+    match recovered.resume(&run) {
+        Ok(()) => (),
+        Err(DriverError::OutcomeUnknown(_)) => {
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while recovered
+                .observe(instance)
+                .map(|observation| observation.state)
+                != Ok(Running)
+            {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "resume did not take effect"
+                );
+                std::thread::park_timeout(Duration::from_millis(5));
+            }
+        }
+        result => panic!("unexpected supervised resume outcome: {result:?}"),
+    }
     assert_eq!(recovered.observe(instance).unwrap().state, Running);
     assert_eq!(reopened.force_stop(&run), Err(required));
     assert_eq!(
@@ -835,6 +868,7 @@ mod tests {
                 network: Network::None,
                 serial_log: true,
                 agent_channel: true,
+                additional_devices: Vec::new(),
             }
         }
         fn interrupt_launch(&self, cut: LaunchCut) {

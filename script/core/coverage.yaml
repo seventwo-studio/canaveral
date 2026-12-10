@@ -4409,6 +4409,140 @@ coverage:
         tests:
           - apple_native::native_reboot_recovery_admission_matches_observation
           - apple_native::native_unreadable_boot_id_refuses_recovery
+  - capabilities:
+      - feature:firecracker-engine-selection
+      - feature:firecracker-minimal-device-rendering
+      - error:VmErrorCode.SandboxHostCredentialsNotAccepted
+    checks:
+      - job: core/vm-driver
+        tests: [canaveral_vm::firecracker::tests::selection_and_device_rendering_are_explicit]
+  - capabilities:
+      - error:VmErrorCode.LegacyIsolatedAttachment
+    checks:
+      - job: core/vm-driver
+        tests: [canaveral_vm::firecracker::tests::legacy_isolated_attachment_cannot_be_routed]
+  - capabilities:
+      - feature:firecracker-engine-pins-and-digest-refusal
+    checks:
+      - job: core/vm-driver
+        tests: [canaveral_vm::firecracker::tests::release_pins_and_digest_refusal]
+  - capabilities:
+      - error:VmErrorCode.FirecrackerEngineUnverified
+    checks:
+      - job: core/vm-driver
+        tests: [contract::complete_wire_vocabulary_roundtrips]
+      - job: core/vm-firecracker
+        tests: [firecracker_native::engine_refuses_unverified_executable]
+  - capabilities:
+      - error:VmErrorCode.FirecrackerIdentityExhausted
+      - feature:firecracker-unique-jail-identities
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::identities_are_isolated, firecracker_native::directory_transaction_recovery]
+  - capabilities:
+      - error:VmErrorCode.FirecrackerIdentityRangeInvalid
+      - error:VmErrorCode.FirecrackerIdentityInUse
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::jail_identity_range_policy]
+  - capabilities:
+      - error:VmErrorCode.FirecrackerIdentityLookupFailed
+    checks:
+      - job: core/vm-driver
+        tests: [contract::complete_wire_vocabulary_roundtrips]
+      - job: core/vm-linux
+        tests: [canaveral_vm::qemu::firecracker_ids::tests::refuses_identity_when_host_lookup_fails]
+  - capabilities:
+      - feature:firecracker-unpublished-identity-recovery
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::failed_prepares_release_identity]
+  - capabilities:
+      - feature:firecracker-pid-namespace-watchdog-containment
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::watchdog_kill_contains_guest, firecracker_native::watchdog_error_contains_guest]
+  - capabilities:
+      - feature:firecracker-agent-peer-authentication
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::rejects_untrusted_agent_socket, firecracker_native::jailed_lifecycle_and_network]
+  - capabilities:
+      - feature:firecracker-agent-endpoint-pinned-under-ownership-lock
+      - feature:firecracker-agent-refused-after-destroy-intent
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::retired_agent_handle_is_refused]
+  - capabilities:
+      - feature:firecracker-native-fixture-requires-setup
+    checks:
+      - job: validate
+        tests: [coverage-checker::native inventory rejects fixtures that silently skip missing setup, coverage-checker::Firecracker inventory runs both setup refusals with the other variable set]
+  - capabilities:
+      - feature:firecracker-fixture-source-provenance
+    checks:
+      - job: validate
+        tests: [coverage-checker::Firecracker setup records its commit and dirty state]
+  - capabilities:
+      - feature:firecracker-trusted-ip-locations
+    checks:
+      - job: core/vm-linux
+        tests: [canaveral_vm::qemu::firecracker_adapter::ip_tests::only_trusted_fixed_ip_locations_are_candidates]
+  - capabilities:
+      - feature:firecracker-isolation-positive-control
+      - feature:firecracker-disk-write-containment
+      - feature:firecracker-tap-has-no-addresses
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::isolation_positive_control, firecracker_native::jailed_lifecycle_and_network]
+  - capabilities:
+      - feature:vm-linux-serial-log-limit
+    checks:
+      - job: core/vm-linux
+        tests: [canaveral_vm::qemu::serial::tests::serial_log_is_capped_and_replaced_each_launch]
+  - capabilities:
+      - feature:vm-linux-qemu-refuses-isolated-sandbox-fallback
+    checks:
+      - job: core/vm-linux
+        tests: [canaveral_vm::qemu::args::tests::rejects_isolated_network_and_unimplemented_devices]
+  - capabilities:
+      - feature:firecracker-durable-runtime-ownership
+    checks:
+      - job: core/vm-driver
+        tests: [canaveral_vm::qemu_owner::tests::firecracker_record_preserves_protected_runtime]
+  - capabilities:
+      - feature:firecracker-jailed-kvm-lifecycle
+      - feature:firecracker-isolated-tap-and-private-agent-bytes
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::jailed_lifecycle_and_network]
+  - capabilities:
+      - feature:firecracker-supervised-ownership
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::shared_supervised_driver_conformance]
+  - capabilities:
+      - feature:firecracker-launch-crash-recovery
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::crash_cut_cleanup]
+  - capabilities:
+      - feature:firecracker-preparation-and-destruction-crash-recovery
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::directory_transaction_recovery]
+  - capabilities:
+      - feature:firecracker-directory-identity
+      - feature:firecracker-jail-teardown-containment
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::directory_substitution_is_refused, firecracker_native::jail_teardown_stays_inside_the_instance, firecracker_native::directory_transaction_recovery]
+  - capabilities:
+      - feature:firecracker-daemon-independent-deadline
+      - feature:firecracker-recovers-watchdog-cgroup-after-launcher-loss
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::deadline_after_launcher_death]
 
 unhosted:
   - capability: vm-native-kvm-boot
@@ -4443,6 +4577,10 @@ unhosted:
     reason: Requires authorized hosts and measured pre-wake inhibition and watchdog stop deadlines under driver or daemon stalls
   - capability: supervisor-native-replacement-worker-containment
     reason: Requires daemon wiring and approved host trials proving lingering workers cannot mutate an instance after binding replacement
+  - capability: firecracker-native-arm64
+    reason: The hosted job uses x86-64, and the same suite runs on ARM64 in the nested KVM lab
+  - capability: firecracker-physical-host-reboot
+    reason: Requires an authorized reboot with persistent state on a physical Linux host
 
 uncovered:
   # These packages remain gated in the lease acceptance table.
