@@ -55,6 +55,7 @@ fn actors() -> Vec<Actor> {
                 in_project: true,
                 project_read: true,
                 ephemeral_use: true,
+                permanent_write: false,
             },
         ),
         (
@@ -63,6 +64,7 @@ fn actors() -> Vec<Actor> {
                 in_project: false,
                 project_read: true,
                 ephemeral_use: true,
+                permanent_write: false,
             },
         ),
         (
@@ -71,6 +73,16 @@ fn actors() -> Vec<Actor> {
                 in_project: true,
                 project_read: false,
                 ephemeral_use: false,
+                permanent_write: false,
+            },
+        ),
+        (
+            "permanent_key",
+            Principal::ProjectKey {
+                in_project: true,
+                project_read: false,
+                ephemeral_use: false,
+                permanent_write: true,
             },
         ),
         ("unauthenticated", Principal::Anonymous),
@@ -282,7 +294,9 @@ fn contract_lint() {
             );
             assert_eq!(
                 params.contains(&"#/components/parameters/IfMatch"),
-                method == "patch" || (method == "delete" && id != "signOut"),
+                method == "patch"
+                    || (method == "delete" && id != "signOut")
+                    || matches!(id, "manageVm" | "manageService" | "manageRoute"),
                 "{id}"
             );
             let rules: Vec<Rule> =
@@ -457,6 +471,9 @@ fn conforms(root: &Value, schema: &Value, value: &Value) -> bool {
             "maxLength" => value
                 .as_str()
                 .is_some_and(|s| s.chars().count() <= constraint.as_u64().unwrap() as usize),
+            "minItems" => value
+                .as_array()
+                .is_some_and(|a| a.len() >= constraint.as_u64().unwrap() as usize),
             "maxItems" => value
                 .as_array()
                 .is_some_and(|a| a.len() <= constraint.as_u64().unwrap() as usize),
@@ -490,6 +507,13 @@ fn conforms(root: &Value, schema: &Value, value: &Value) -> bool {
                     .is_some_and(|s| {
                         !s.is_empty() && s.bytes().all(|ch| ch.is_ascii_lowercase() || ch == b'_')
                     }),
+                "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" => value.as_str().is_some_and(|s| {
+                    !s.is_empty()
+                        && !s.starts_with('-')
+                        && !s.ends_with('-')
+                        && s.bytes()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+                }),
                 pattern => panic!("unsupported pattern {pattern}"),
             },
             "description" | "readOnly" | "contentEncoding" | "contentMediaType" => true,
@@ -505,8 +529,8 @@ fn conforms(root: &Value, schema: &Value, value: &Value) -> bool {
 #[test]
 fn resource_event_and_problem_samples_match_the_contract() {
     use canaveral_domain::{
-        Applied, Change, ChangeRecord, Collection, Cursor, Me, Object, Outcome, Problem, Resource,
-        Subject, WatchMessage, WatchRefusal,
+        Applied, Change, ChangeRecord, Collection, Cursor, Me, Object, Outcome, PermanentKind,
+        Problem, Resource, Subject, WatchMessage, WatchRefusal,
     };
     let root: Value = serde_yaml_ng::from_str(CONTRACT).unwrap();
     let golden: Value = serde_json::from_str(include_str!("command_v2.json")).unwrap();
@@ -586,6 +610,20 @@ fn resource_event_and_problem_samples_match_the_contract() {
                 object(
                     Collection::ProjectKeys {
                         project: value.project,
+                    },
+                    value.id,
+                ),
+            ),
+            Resource::Permanent(value) => (
+                match value.spec.kind() {
+                    PermanentKind::Vm => "VmResource",
+                    PermanentKind::Service => "ServiceResource",
+                    PermanentKind::Route => "RouteResource",
+                },
+                object(
+                    Collection::Permanent {
+                        project: value.project,
+                        resource_kind: value.spec.kind(),
                     },
                     value.id,
                 ),
@@ -670,6 +708,9 @@ fn resource_event_and_problem_samples_match_the_contract() {
         seen,
         BTreeSet::from([
             "EphemeralRequest",
+            "VmResource",
+            "ServiceResource",
+            "RouteResource",
             "Installation",
             "Node",
             "NodeDefaults",
@@ -738,4 +779,50 @@ fn resource_event_and_problem_samples_match_the_contract() {
     };
     let body = serde_json::json!({"items": [candidate], "nextCursor": null});
     assert!(conforms(&root, &schemas["GrantCandidatePage"], &body));
+}
+
+#[test]
+fn permanent_additive_responses_and_architecture_principle() {
+    let root: Value = serde_yaml_ng::from_str(CONTRACT).unwrap();
+    let golden: Value = serde_json::from_str(include_str!("command_v2.json")).unwrap();
+    let mut vm = golden["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|value| {
+            let outcome: canaveral_domain::Outcome = serde_json::from_value(value.clone()).ok()?;
+            let canaveral_domain::Outcome::V1(canaveral_domain::Applied::Resource(
+                resource @ canaveral_domain::Resource::Permanent(_),
+            )) = outcome
+            else {
+                return None;
+            };
+            let body = resource.api_body().ok()?;
+            (body["spec"]["workload"]["kind"] == "vm").then_some(body)
+        })
+        .unwrap();
+    for pointer in [
+        "",
+        "/spec",
+        "/spec/workload",
+        "/spec/workload/config",
+        "/spec/workload/config/boot",
+        "/observed/0",
+        "/conditions/0",
+    ] {
+        vm.pointer_mut(pointer)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("futureField".into(), Value::Bool(true));
+    }
+    let schema = &root["components"]["schemas"]["VmResource"];
+    assert!(conforms(&root, schema, &vm));
+    vm["spec"]["schemaVersion"] = Value::String("1".into());
+    assert!(!conforms(&root, schema, &vm));
+
+    let architecture = include_str!("../../../docs/architecture.md");
+    assert!(architecture.contains("6. **Declared, then reconciled.** Every permanent resource"));
+    assert!(architecture.contains("| D36 | Service replica"));
+    assert!(architecture.contains("| D37 | Failing health checks"));
 }

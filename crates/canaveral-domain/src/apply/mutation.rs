@@ -45,7 +45,7 @@ impl Plan {
         plan
     }
 
-    fn delete(&mut self, object: Object, version: Version) -> Decision<()> {
+    pub(super) fn delete(&mut self, object: Object, version: Version) -> Decision<()> {
         let subject = Subject::Object(object);
         self.put(RecordKey::Subject(subject), Record::Tombstone);
         let version = version.checked_add(1).ok_or(StoreError::Corrupt)?;
@@ -58,6 +58,24 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
     use crate::routes::*;
     use Mutation::*;
     let (route, target, ids): (HttpRoute, Target, &[Uuid]) = match *mutation {
+        CreatePermanent { object, .. } => {
+            return permanent::path(object, "PUT", Action::WritePermanent)
+        }
+        EditPermanent { object, .. } => {
+            return permanent::path(object, "PATCH", Action::WritePermanent)
+        }
+        DeletePermanent { object } => {
+            return permanent::path(object, "DELETE", Action::WritePermanent)
+        }
+        ManagePermanent { object, .. } => {
+            return permanent::path(object, "PUT", Action::ManagePermanent)
+        }
+        PermitPermanentReport { object, .. } => return permanent::internal_path(object, "permit"),
+        ReportPermanent { object, .. } => return permanent::internal_path(object, "report"),
+        FencePermanentExecution { object, .. } => return permanent::internal_path(object, "fence"),
+        ConfirmPermanentRemoval { object } => {
+            return permanent::internal_path(object, "confirm-removal")
+        }
         Initialise { .. } | RefreshOperatorSetup { .. } => {
             return Ok(Access {
                 action: Action::Internal,
@@ -337,6 +355,14 @@ pub(super) fn prepare(
     let at = command.at;
     let version = command.if_match;
     match &command.mutation {
+        Mutation::CreatePermanent { .. }
+        | Mutation::EditPermanent { .. }
+        | Mutation::DeletePermanent { .. }
+        | Mutation::ManagePermanent { .. }
+        | Mutation::PermitPermanentReport { .. }
+        | Mutation::ReportPermanent { .. }
+        | Mutation::FencePermanentExecution { .. }
+        | Mutation::ConfirmPermanentRemoval { .. } => permanent::prepare(reader, identity, command),
         Mutation::RelativeTime { .. } | Mutation::AdvanceClock { .. } => {
             Err(StoreError::Corrupt.into())
         }
@@ -754,7 +780,12 @@ pub(super) fn prepare(
             verifier,
         } => {
             name(new_name)?;
-            if actions.len() > 2 || matches!(actions.as_slice(), [left, right] if left == right) {
+            if actions.len() > 3
+                || actions
+                    .iter()
+                    .enumerate()
+                    .any(|(i, action)| actions[..i].contains(action))
+            {
                 return Err(ErrorCode::InvalidRequest.into());
             }
             required(reader, project_object(*project))?;
@@ -1401,7 +1432,10 @@ fn delete(reader: &impl Reader, object: Object, version: Option<Version>) -> Dec
         Resource::Project(project) => {
             let scope = project.project;
             let usage = ephemeral::usage(reader, EphemeralScope::Project { project: scope })?;
-            if usage.waiting.count != 0 || usage.held.count != 0 {
+            if usage.waiting.count != 0
+                || usage.held.count != 0
+                || permanent::usage(reader, EphemeralScope::Project { project: scope })?.count != 0
+            {
                 return Err(ErrorCode::ParentNotEmpty.into());
             }
             if any_object(

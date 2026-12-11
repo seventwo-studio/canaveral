@@ -423,6 +423,16 @@ pub(super) fn prepare(
                 {
                     return Err(ErrorCode::NodeHasReservations.into());
                 }
+                // A4: containers run directly only on a node dedicated to
+                // their organisation. Sharing the node would let another
+                // organisation land beside them, so the operator drains first.
+                if *tenancy == NodeTenancy::Shared
+                    && ledger.reservations.values().any(|request| {
+                        crate::scheduler::runs_direct(request.role, request.workload_kind)
+                    })
+                {
+                    return Err(ErrorCode::NodeHasDirectReservations.into());
+                }
                 value.cluster.tenancy = *tenancy;
             }
             if let Some(budgets) = budgets {
@@ -749,11 +759,13 @@ pub(super) fn prepare(
             expected_revision,
             workload_id,
             request,
+            slot,
         } => {
             let value = current_node(reader, *node)?;
             let mut ledger = node_ledger(reader, node.node_id)?;
             expect_version(ledger.revision, Some(*expected_revision))?;
             request.validate()?;
+            permanent::bind_slot(reader, &value, *workload_id, request, slot.as_ref())?;
             let hold = ephemeral::assignment_hold(reader, node.node_id, at, &command.mutation)?;
             let key = RecordKey::AssignmentNode(*workload_id);
             match reader.get(&key)? {
@@ -787,7 +799,12 @@ pub(super) fn prepare(
                     failover: request.failover,
                 },
             )?;
+            let revision = ledger.revision;
             let mut plan = write_ledger(value, ledger, at)?;
+            plan.put(
+                RecordKey::AssignmentRevision(*workload_id),
+                Record::ExecutionRevision(revision),
+            );
             plan.put(key, Record::AssignmentNode(node.node_id));
             if let Some(hold) = hold {
                 ephemeral::consume_hold(&mut plan, reader, node.node_id, hold)?;
@@ -832,12 +849,16 @@ pub(super) fn prepare(
                 ledger.reservations.clear();
             }
             let mut plan = write_ledger(value, ledger, at)?;
+            if hold.fenced {
+                permanent::fence(&mut plan, reader, *node)?;
+            }
             let mut returned = ephemeral::HeldReturn::default();
             for key in released {
                 let RecordKey::AssignmentNode(workload) = key else {
                     return Err(StoreError::Corrupt.into());
                 };
                 ephemeral::fence_lease(&mut plan, &mut returned, reader, workload, *node)?;
+                plan.put(RecordKey::AssignmentRevision(workload), Record::Pruned);
                 plan.put(key, Record::Pruned);
             }
             returned.write(&mut plan);
@@ -890,6 +911,7 @@ pub(in crate::apply) fn ephemeral_assign(
             expected_revision: expected.expected_revision,
             workload_id: lease_id,
             request,
+            slot: None,
         },
     )
 }
@@ -926,5 +948,6 @@ fn unassign(
     }
     let mut plan = write_ledger(value, ledger, at)?;
     plan.put(key, Record::Pruned);
+    plan.put(RecordKey::AssignmentRevision(workload_id), Record::Pruned);
     Ok(plan)
 }

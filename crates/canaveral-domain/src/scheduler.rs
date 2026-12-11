@@ -20,6 +20,8 @@ pub enum WorkloadKind {
     General,
     MacosGuest,
     IosSimulator,
+    WindowsGuest,
+    IsolatedService,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -43,6 +45,15 @@ impl NodeTenancy {
             Self::Dedicated { organisation_id } => organisation == Some(organisation_id),
         }
     }
+}
+
+/// A reservation that runs its containers directly on the host, outside an
+/// organisation VM. Architecture default A4 allows that only on a node
+/// dedicated to the workload's organisation: no shared node ever holds one.
+/// Ephemeral placements never run direct containers, since every ephemeral
+/// kind maps to a VM, device or browser role.
+pub(crate) fn runs_direct(role: HostRole, workload: WorkloadKind) -> bool {
+    role == HostRole::Container && workload == WorkloadKind::General
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -76,6 +87,13 @@ impl PlacementRequest {
             || self.excluded_nodes.len() > 64
             || (self.preemptible && self.bucket != Bucket::Ephemeral)
             || (self.workload_kind == WorkloadKind::MacosGuest && self.role != HostRole::Vm)
+            || (matches!(
+                self.workload_kind,
+                WorkloadKind::WindowsGuest | WorkloadKind::IsolatedService
+            ) && self.bucket != Bucket::Permanent)
+            || (self.workload_kind == WorkloadKind::WindowsGuest && self.role != HostRole::Vm)
+            || (self.workload_kind == WorkloadKind::IsolatedService
+                && self.role != HostRole::Container)
             || (self.workload_kind == WorkloadKind::IosSimulator
                 && self.role != HostRole::MobileDevice)
         {
@@ -216,9 +234,36 @@ pub(crate) fn allocation(
     if node.inventory.architecture != request.architecture {
         return Err(ErrorCode::ArchitectureMismatch.into());
     }
-    if request.workload_kind != WorkloadKind::General
-        && node.inventory.platform != HostPlatform::Macos
-    {
+    let kvm = node
+        .inventory
+        .virtualisation
+        .as_ref()
+        .is_some_and(|capability| capability.kvm == Some(true));
+    let platform_matches = match request.workload_kind {
+        WorkloadKind::General => true,
+        WorkloadKind::MacosGuest | WorkloadKind::IosSimulator => {
+            node.inventory.platform == HostPlatform::Macos
+        }
+        WorkloadKind::WindowsGuest => {
+            node.inventory.platform == HostPlatform::Linux
+                && kvm
+                && node.inventory.virtualisation.as_ref().is_some_and(|caps| {
+                    caps.windows_uefi == Some(true) && caps.windows_vtpm == Some(true)
+                })
+        }
+        WorkloadKind::IsolatedService => {
+            node.cluster.roles.host.contains(&HostRole::Vm)
+                && match node.inventory.platform {
+                    HostPlatform::Macos => node
+                        .inventory
+                        .virtualisation
+                        .as_ref()
+                        .is_some_and(|caps| caps.apple_virtualization == Some(true)),
+                    HostPlatform::Linux => kvm,
+                }
+        }
+    };
+    if !platform_matches {
         return Err(ErrorCode::PlatformMismatch.into());
     }
     if !node
@@ -239,6 +284,11 @@ pub(crate) fn allocation(
     }
     if !node.cluster.roles.host.contains(&request.role) {
         return Err(ErrorCode::NoRole.into());
+    }
+    if node.cluster.tenancy == NodeTenancy::Shared
+        && runs_direct(request.role, request.workload_kind)
+    {
+        return Err(ErrorCode::NodeTenancyMismatch.into());
     }
 
     ledger.check_reservation_limit(request.failover)?;
