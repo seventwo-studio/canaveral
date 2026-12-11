@@ -71,6 +71,13 @@ macro_rules! operations {
         impl Operation {
             pub const ALL: &[Self] = &[$($(Self::$variant,)+)+];
 
+            pub fn wire_name(self) -> Option<&'static str> {
+                match self {
+                    $($(Self::$variant => Some($wire),)+)+
+                    Self::Unknown => None,
+                }
+            }
+
             pub fn capability(self) -> Capability {
                 match self {
                     $($(Self::$variant)|+ => Capability::$capability,)+
@@ -167,6 +174,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Advertisement {
+    /// Opt-in reported on the private guest channel only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_staging: bool,
     pub version: u16,
     pub operations: Vec<Operation>,
     pub limits: Limits,
@@ -199,6 +209,37 @@ impl Request {
             operation,
             mutation,
             arguments: serde_json::to_value(args).map_err(|_| Error::InvalidRequest)?,
+        })
+    }
+
+    pub fn managed_file_work(&self) -> bool {
+        matches!(
+            (
+                self.operation,
+                self.arguments.get("step").and_then(Value::as_str)
+            ),
+            (Operation::FilesUpload, Some("finish")) | (Operation::FilesDownload, Some("open"))
+        )
+    }
+
+    pub fn requires_mutation(&self) -> Result<bool> {
+        use Operation::*;
+        Ok(match self.operation {
+            FilesUpload => match self.args::<Upload>()? {
+                Upload::Status(_) => false,
+                Upload::Unknown => return Err(Error::CapabilityUnsupported),
+                _ => true,
+            },
+            FilesDownload => match self.args::<Download>()? {
+                Download::Read(_) => false,
+                Download::Unknown => return Err(Error::CapabilityUnsupported),
+                _ => true,
+            },
+            FilesWrite | FilesDelete | FilesMkdir | CommandsRun | CommandsCancel | TerminalOpen
+            | TerminalResize | TerminalWrite | TerminalClose | TerminalReconnect | DisplayOpen
+            | DisplayClose | InputPointer | InputKeys | InputText | InputGestures
+            | AccessibilityAct | AppsInstall | AppsLaunch | AppsTerminate => true,
+            _ => false,
         })
     }
 

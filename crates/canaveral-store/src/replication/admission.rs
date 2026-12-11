@@ -137,7 +137,9 @@ fn node_bound(actor: NodeActor, command: &CommandV2) -> Option<Relay> {
         | Mutation::NoticeEphemeralPreemption { .. }
         | Mutation::CancelEphemeralPreemption { .. }
         | Mutation::FinishEphemeralPreemption { .. } => Some(Relay::Voter),
-        Mutation::PermitPermanentReport { .. }
+        Mutation::AssignPermanent { .. }
+        | Mutation::SetPermanentProtection { .. }
+        | Mutation::PermitPermanentReport { .. }
         | Mutation::FencePermanentExecution { .. }
         | Mutation::ConfirmPermanentRemoval { .. } => Some(Relay::Voter),
         // The actor is the host of the lease; the domain binds the command
@@ -146,6 +148,9 @@ fn node_bound(actor: NodeActor, command: &CommandV2) -> Option<Relay> {
         | Mutation::FailEphemeral { .. }
         | Mutation::DestroyEphemeral { .. }
         | Mutation::ReportPermanent { .. } => Some(Relay::OwnNode),
+        Mutation::UpdatePermanentRun { work, .. } => {
+            (work.node() == actor).then_some(Relay::OwnNode)
+        }
         _ => None,
     }
 }
@@ -201,6 +206,9 @@ fn credential_authorized(mutation: &Mutation) -> bool {
         | Mutation::FinishEphemeralPreemption { .. }
         | Mutation::FailEphemeral { .. }
         | Mutation::DestroyEphemeral { .. }
+        | Mutation::AssignPermanent { .. }
+        | Mutation::SetPermanentProtection { .. }
+        | Mutation::UpdatePermanentRun { .. }
         | Mutation::PermitPermanentReport { .. }
         | Mutation::FencePermanentExecution { .. }
         | Mutation::ConfirmPermanentRemoval { .. }
@@ -238,6 +246,7 @@ fn credential_authorized(mutation: &Mutation) -> bool {
         | Mutation::CancelEphemeral { .. }
         | Mutation::RenewEphemeral { .. }
         | Mutation::ReleaseEphemeral { .. }
+        | Mutation::IssueLeaseKey { .. }
         | Mutation::CreatePermanent { .. }
         | Mutation::EditPermanent { .. }
         | Mutation::DeletePermanent { .. }
@@ -257,9 +266,11 @@ mod tests {
         match kind {
             "refresh_operator_setup" => None,
             "initialise" | "report_inventory" | "rotate_node_identity" => Some(Relay::OwnNode),
-            "ready_ephemeral" | "fail_ephemeral" | "destroy_ephemeral" | "report_permanent" => {
-                Some(Relay::OwnNode)
-            }
+            "ready_ephemeral"
+            | "fail_ephemeral"
+            | "destroy_ephemeral"
+            | "update_permanent_run"
+            | "report_permanent" => Some(Relay::OwnNode),
             "advance_clock" => None,
             // The fixture wraps an internal sign-in.
             "relative_time" => Some(Relay::Voter),
@@ -273,12 +284,49 @@ mod tests {
             | "publish_control_ca"
             | "replace_node_enrolment_key"
             | "set_placement_hold"
+            | "assign_permanent"
+            | "set_permanent_protection"
             | "permit_permanent_report"
             | "fence_permanent_execution"
             | "confirm_permanent_removal"
             | "sign_in"
             | "unassign" => Some(Relay::Voter),
-            _ => Some(Relay::Credential),
+            "accept_setup"
+            | "cancel_ephemeral"
+            | "configure_node"
+            | "create_join_token"
+            | "create_organisation"
+            | "create_organisation_member"
+            | "create_permanent"
+            | "create_project"
+            | "create_project_key"
+            | "create_project_member"
+            | "delete"
+            | "delete_permanent"
+            | "edit_installation"
+            | "edit_me"
+            | "edit_node"
+            | "edit_organisation"
+            | "edit_organisation_member"
+            | "edit_permanent"
+            | "edit_project"
+            | "edit_project_member"
+            | "enrol_node"
+            | "issue_first_owner_setup"
+            | "issue_lease_key"
+            | "issue_setup"
+            | "manage_permanent"
+            | "redeem_setup"
+            | "release_ephemeral"
+            | "remove_node"
+            | "renew_ephemeral"
+            | "revoke_join_token"
+            | "set_ephemeral_ceiling"
+            | "set_ephemeral_policy"
+            | "set_node_defaults"
+            | "sign_out"
+            | "submit_ephemeral" => Some(Relay::Credential),
+            _ => panic!("missing relay class for {kind}"),
         }
     }
 
@@ -359,10 +407,12 @@ mod tests {
             | Mutation::PublishControlCa { node, .. }
             | Mutation::ReplaceNodeEnrolmentKey { node, .. }
             | Mutation::RotateNodeIdentity { node, .. }
+            | Mutation::AssignPermanent { node, .. }
             | Mutation::Assign { node, .. }
             | Mutation::SetPlacementHold { node, .. }
             | Mutation::Unassign { node, .. } => *node = other,
             Mutation::Initialise { node_id, .. } => *node_id = other.node_id,
+            Mutation::UpdatePermanentRun { work, .. } => work.permit.node = other,
             _ => {}
         }
         Command::V2(command)
@@ -397,7 +447,7 @@ mod tests {
         let learner = peer(3, 1);
         let commands = fixtures();
         let kinds: BTreeSet<_> = commands.iter().map(|(kind, _)| kind.as_str()).collect();
-        assert_eq!(kinds.len(), 59, "the fixture names every mutation kind");
+        assert_eq!(kinds.len(), 63, "the fixture names every mutation kind");
         for (kind, command) in &commands {
             let rule = table(kind);
             // The originator's own command follows the table.
@@ -500,7 +550,11 @@ mod tests {
                 "{kind} as a session: needs a voter"
             );
         }
-        let (_, initialise) = &commands[0];
+        let (_, initialise) = commands
+            .iter()
+            .find(|(kind, _)| kind == "initialise")
+            .expect("the fixture has an initialise command");
+        assert!(permitted(&from(initialise, voter), voter, &voters));
         let foreign = PeerIdentity {
             installation_id: Uuid::from_u128(9),
             ..voter

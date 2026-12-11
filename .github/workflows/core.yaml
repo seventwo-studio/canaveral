@@ -47,7 +47,24 @@ jobs:
       - run: cargo clippy -p canaveral-domain -p canaveral-store --all-targets --all-features --locked -- -D warnings
       - run: cargo clippy -p canaverald --all-targets --locked -- -D warnings
       - run: cargo test -p canaveral-domain -p canaveral-store --all-features --locked
+      - run: cargo build -p canaveral-agent --features unverified-workspace --bin canaveral-agent-unverified-test --locked
       - run: cargo test -p canaverald --locked
+      - name: Report the RFB parser seed
+        run: cargo test -p canaverald --locked --lib seeded_hostile_frames -- --nocapture
+      - name: Install QEMU for the Unix-socket Display smoke test
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v qemu-system-x86_64; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends qemu-system-x86
+          fi
+      - name: Run RFB against QEMU software emulation
+        if: runner.os == 'Linux'
+        env:
+          CANAVERAL_RFB_QEMU_REQUIRED: '1'
+        run: cargo test -p canaverald --locked --test http display_qemu_software_smoke -- --nocapture
+      - name: Probe unprivileged OpenSSH
+        run: cargo test -p canaverald --locked --test http ssh_openssh_unprivileged_smoke -- --nocapture
       - name: Check the daemon with an embedded dashboard fixture
         env:
           CANAVERAL_DASHBOARD_DIST: ${{ github.workspace }}/crates/canaverald/tests/fixtures/dashboard
@@ -355,6 +372,7 @@ jobs:
       - run: cargo test -p canaveral-install --all-features --locked
       - run: cargo test -p canaverald --bin canaverald --test install_commands --test installer --locked
       - run: cargo clippy -p canaverald --all-targets --no-default-features --locked -- -D warnings
+      - run: cargo build -p canaveral-agent --features unverified-workspace --bin canaveral-agent-unverified-test --locked
       - run: cargo test -p canaverald --no-default-features --locked
       - run: node script/core/check-coverage.mjs --job core/installer
 
@@ -537,3 +555,32 @@ jobs:
       - run: cargo test -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --locked
         env:
           RUST_TEST_NOCAPTURE: '1'
+
+  storage-local:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['storage-local'] == true
+    name: Storage local (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: storage-local-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: cargo fmt -p canaveral-storage --check
+      - run: cargo clippy -p canaveral-storage --all-targets --locked -- -D warnings
+      - run: cargo test -p canaveral-storage --locked
+      - run: node script/core/check-coverage.mjs --job core/storage-local

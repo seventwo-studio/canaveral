@@ -1,6 +1,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
-//! A capability adapter for an already isolated guest. It opens no listener.
+//! A capability adapter for an already isolated guest. The private transport is provided by its supervisor.
 
 // The opt-out from the mount check exists for tests only.
 #[cfg(all(feature = "unverified-workspace", not(debug_assertions)))]
@@ -31,13 +31,16 @@ pub use unsupported::Agent;
 #[cfg(unix)]
 mod broker;
 pub mod executable;
+mod network;
 mod server;
 #[cfg(unix)]
 pub mod stdio;
 mod transport;
 #[cfg(unix)]
 pub use broker::{broker_from_fd, serve_broker};
-pub use server::{serve, serve_with_tick, ServedTarget, Shared, Transport, MAX_WRITE_BYTES, TICK};
+pub use server::{
+    serve, serve_with_tick, DeferredReply, ServedTarget, Shared, Transport, MAX_WRITE_BYTES, TICK,
+};
 
 /// Why an agent refused to start.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

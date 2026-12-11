@@ -1342,7 +1342,7 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         Mutation::ReplaceNodeEnrolmentKey { .. } => ReplaceKey,
         Mutation::RemoveNode { .. } => Remove,
         Mutation::RotateNodeIdentity { .. } => Rotate,
-        Mutation::Assign { .. } => Assign,
+        Mutation::Assign { .. } | Mutation::AssignPermanent { .. } => Assign,
         Mutation::Unassign { .. } => Unassign,
         Mutation::SetPlacementHold { .. } => Hold,
         Mutation::EditNode { .. } => EditNode,
@@ -1372,6 +1372,8 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::ManagePermanent { .. }
         | Mutation::PermitPermanentReport { .. }
         | Mutation::ReportPermanent { .. }
+        | Mutation::SetPermanentProtection { .. }
+        | Mutation::UpdatePermanentRun { .. }
         | Mutation::FencePermanentExecution { .. }
         | Mutation::ConfirmPermanentRemoval { .. }
         | Mutation::RelativeTime { .. }
@@ -1389,6 +1391,7 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::CancelEphemeralPreemption { .. }
         | Mutation::FinishEphemeralPreemption { .. }
         | Mutation::FailEphemeral { .. }
+        | Mutation::IssueLeaseKey { .. }
         | Mutation::DestroyEphemeral { .. } => return None,
     })
 }

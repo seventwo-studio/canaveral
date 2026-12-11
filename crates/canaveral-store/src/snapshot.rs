@@ -24,9 +24,10 @@ use uuid::Uuid;
 
 /// Format 3 stores failover provenance on each reservation and validates the
 /// node reservation limit by it. Format 2 images, written before that rule,
-/// are refused rather than installed under it. Format 5 adds permanent
-/// resource records, report permits and their quota totals; format 4 images
-/// lack them and are refused.
+/// are refused rather than installed under it. Format 27 added permanent
+/// resource records, report permits and quota totals. Format 28 added
+/// lease-key records, and format 29 added permanent reconcile records.
+/// Format 30 carries that state for control replication and refuses older markers.
 pub(crate) const FORMAT: &str = "CNVSNP30";
 const MAGIC: &[u8; 8] = match FORMAT.as_bytes().first_chunk() {
     Some(magic) if FORMAT.len() == 8 => magic,
@@ -1075,13 +1076,15 @@ async fn install_refuses_an_image_in_the_earlier_format() {
     )
     .await
     .unwrap();
-    let earlier = reframe(&mut built.snapshot, b"CNVSNP05");
-    let error = install(&receiver.database, built.meta.clone(), earlier)
-        .await
-        .unwrap_err();
-    assert_eq!(error.to_string(), "unsupported snapshot format");
-    assert_eq!(receiver.health().await.unwrap().last_applied, None);
-    assert!(current(&receiver.database).await.unwrap().is_none());
+    for magic in [b"CNVSNP04", b"CNVSNP05", b"CNVSNP27", b"CNVSNP28"] {
+        let earlier = reframe(&mut built.snapshot, magic);
+        let error = install(&receiver.database, built.meta.clone(), earlier)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "unsupported snapshot format");
+        assert_eq!(receiver.health().await.unwrap().last_applied, None);
+        assert!(current(&receiver.database).await.unwrap().is_none());
+    }
     // Only the identifier made the difference.
     let same = reframe(&mut built.snapshot, MAGIC);
     install(&receiver.database, built.meta, same).await.unwrap();
@@ -1097,8 +1100,9 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
         seed_ephemeral_queue,
     };
     use canaveral_domain::{
-        Actor, Applied, Collection, EphemeralPolicy, EphemeralPreemption, EphemeralScope,
-        EphemeralState, Mutation, Outcome, Query, QueryKind, Store, View,
+        Actor, Applied, Collection, CredentialKind, EphemeralPolicy, EphemeralPreemption,
+        EphemeralScope, EphemeralState, LeaseScope, LeaseTarget, Mutation, Outcome, Query,
+        QueryKind, Store, View,
     };
 
     let directory = tempfile::tempdir().unwrap();
@@ -1121,6 +1125,13 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
     else {
         panic!("missing candidate")
     };
+    let scope = LeaseScope {
+        project,
+        request_id: expected.request_id,
+        lease_id,
+    };
+    let token = CredentialKind::LeaseKey.generate().unwrap();
+    let verifier = CredentialKind::LeaseKey.verifier(&token).unwrap();
     for (index, (actor, mutation)) in [
         (
             operator(),
@@ -1142,6 +1153,25 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
         (
             Actor::Node(node),
             Mutation::AdmitEphemeral { expected, lease_id },
+        ),
+        (
+            operator(),
+            Mutation::IssueLeaseKey {
+                scope,
+                // The seeded request is the project's first.
+                generation: 1,
+                previous: None,
+                verifier,
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::ReadyEphemeral {
+                project,
+                request_id: scope.request_id,
+                generation: 1,
+                lease_id,
+            },
         ),
         (
             operator(),
@@ -1209,6 +1239,11 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
         |row| {
             if let Row::Record { ref key, ref value } = row {
                 let item = match (key, value) {
+                    (RecordKey::LeaseCredential(object), Record::LeaseCredential(_))
+                        if object.id == scope.request_id =>
+                    {
+                        Some("lease-key")
+                    }
                     (RecordKey::EphemeralQueue, _) => Some("queue"),
                     (RecordKey::EphemeralUsage(_), _) => Some("usage"),
                     (RecordKey::EphemeralShapeCount(_), Record::EphemeralShapeCount(1)) => {
@@ -1271,7 +1306,11 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
                 };
                 present.extend(item);
             }
-            entries.push(encode(&row).unwrap());
+            let encoded = encode(&row).unwrap();
+            assert!(!encoded
+                .windows(token.len())
+                .any(|window| window == token.as_bytes()));
+            entries.push(encoded);
             Ok(())
         },
     )
@@ -1301,6 +1340,7 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
             "terminal-index",
             "hold-index",
             "lease",
+            "lease-key",
             "waiting",
             "refused",
         ]
@@ -1327,6 +1367,26 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
     .unwrap();
     let mut restored = build(&receiver.database).await.unwrap();
     assert_same_snapshot(&mut image.snapshot, &mut restored.snapshot);
+    let restored_target = receiver
+        .database
+        .snapshot(move |rows| {
+            canaveral_domain::read_view(
+                rows,
+                Query {
+                    actor: Actor::Internal,
+                    at: 0,
+                    kind: QueryKind::LeaseTarget { scope, verifier },
+                },
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!(
+        restored_target,
+        View::LeaseTarget(LeaseTarget { scope, node })
+    );
 
     receiver
         .database
@@ -1373,8 +1433,9 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
     };
     use canaveral_domain::{
         Actor, Applied, Collection, HostRole, Mutation, NodeBudgets, NodeRoles, NodeTenancy,
-        Object, Outcome, PermanentKind, PermanentManager, PermanentSpec, PermanentState, Query,
-        QueryKind, ReplicaReport, ReplicaState, Resources, Store, View,
+        Object, Outcome, PermanentHold, PermanentKind, PermanentManager, PermanentObservation,
+        PermanentObservationState, PermanentRunUpdate, PermanentSpec, PermanentState,
+        PermanentWork, Query, QueryKind, ReplicaReport, ReplicaState, Resources, Store, View,
     };
 
     let directory = tempfile::tempdir().unwrap();
@@ -1484,6 +1545,56 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                 manager: PermanentManager::Direct,
             },
         ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let Outcome::V1(outcome) = source
+            .propose(command(actor, 1_000 + index as u64, version, mutation))
+            .await
+            .unwrap();
+        assert!(!matches!(outcome, Applied::Rejected(_)), "{outcome:?}");
+    }
+    let Outcome::V1(Applied::PermanentPermit(permit)) = source
+        .propose(command(
+            Actor::Node(node),
+            1_080,
+            None,
+            Mutation::PermitPermanentReport {
+                object: tombstone,
+                node,
+                replica: 0,
+                generation: 1,
+            },
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("cleanup fixture permit refused")
+    };
+    let cleanup = PermanentWork {
+        object: tombstone,
+        replica: 0,
+        permit,
+    };
+    for (offset, (actor, version, mutation)) in [
+        (
+            Actor::Node(node),
+            None,
+            Mutation::UpdatePermanentRun {
+                work: cleanup,
+                update: PermanentRunUpdate::Track { retiring: false },
+            },
+        ),
+        (
+            Actor::Node(node),
+            None,
+            Mutation::FencePermanentExecution {
+                object: tombstone,
+                replica: 0,
+                permit_id: permit.id,
+            },
+        ),
         (
             operator(),
             Some(1),
@@ -1499,7 +1610,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
     .enumerate()
     {
         let Outcome::V1(outcome) = source
-            .propose(command(actor, 1_000 + index as u64, version, mutation))
+            .propose(command(actor, 1_081 + offset as u64, version, mutation))
             .await
             .unwrap();
         assert!(!matches!(outcome, Applied::Rejected(_)), "{outcome:?}");
@@ -1539,21 +1650,6 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                 "restartPolicy":"never","volumes":[],"secrets":[]}]}}),
         ),
     ];
-    let View::Resource(Resource::Node(host)) = source
-        .read(Query {
-            actor: Actor::Internal,
-            at: 0,
-            kind: QueryKind::LocalNode {
-                node_id: node.node_id,
-            },
-        })
-        .await
-        .unwrap()
-        .unwrap()
-        .value
-    else {
-        unreachable!()
-    };
     let mut replay = None;
     for (offset, (id, resource_kind, workload)) in specs.into_iter().enumerate() {
         let object = Object {
@@ -1601,16 +1697,12 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                 Actor::Node(node),
                 base + 1,
                 None,
-                Mutation::Assign {
+                Mutation::AssignPermanent {
                     node,
                     expected_revision: ledger.revision,
-                    workload_id: canaveral_domain::permanent_assignment(object, 0),
-                    request: spec.placement_for(project, &host).unwrap(),
-                    slot: Some(canaveral_domain::PermanentSlot {
-                        object,
-                        replica: 0,
-                        generation: 1,
-                    }),
+                    object,
+                    replica: 0,
+                    generation: 1,
                 },
             ))
             .await
@@ -1660,6 +1752,52 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                 .unwrap(),
             Outcome::V1(Applied::Resource(_))
         ));
+        if id == vm {
+            let work = PermanentWork {
+                object,
+                replica: 0,
+                permit,
+            };
+            for (offset, update) in [
+                PermanentRunUpdate::Track { retiring: false },
+                PermanentRunUpdate::MarkDispatched {
+                    operation_id: Uuid::from_u128(211),
+                    unstarted: false,
+                },
+                PermanentRunUpdate::Observe(PermanentObservation {
+                    sequence: 1,
+                    exits: 1,
+                    restarts: 0,
+                    state: PermanentObservationState::Exited {
+                        container: None,
+                        failed: true,
+                        pending_hold: None,
+                    },
+                    uncertain_if_live: false,
+                }),
+                PermanentRunUpdate::Observe(PermanentObservation {
+                    sequence: 2,
+                    exits: 1,
+                    restarts: 0,
+                    state: PermanentObservationState::Absent,
+                    uncertain_if_live: true,
+                }),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let Outcome::V1(outcome) = source
+                    .propose(command(
+                        Actor::Node(node),
+                        base + 4 + offset as u64,
+                        None,
+                        Mutation::UpdatePermanentRun { work, update },
+                    ))
+                    .await
+                    .unwrap();
+                assert!(!matches!(outcome, Applied::Rejected(_)), "{outcome:?}");
+            }
+        }
         if id == service {
             assert!(matches!(
                 source
@@ -1673,6 +1811,29 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                     .unwrap(),
                 Outcome::V1(Applied::Resource(_))
             ));
+            let work = PermanentWork {
+                object,
+                replica: 0,
+                permit,
+            };
+            for (offset, update) in [
+                PermanentRunUpdate::Track { retiring: true },
+                PermanentRunUpdate::Hold(PermanentHold::Destroy),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let Outcome::V1(outcome) = source
+                    .propose(command(
+                        Actor::Node(node),
+                        base + 5 + offset as u64,
+                        None,
+                        Mutation::UpdatePermanentRun { work, update },
+                    ))
+                    .await
+                    .unwrap();
+                assert!(!matches!(outcome, Applied::Rejected(_)), "{outcome:?}");
+            }
         }
     }
     let mut image = build(&source.database).await.unwrap();
@@ -1694,13 +1855,74 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                     (RecordKey::PermanentExecutionFence(1), Record::ExecutionRevision(1)) => {
                         present.insert("fence");
                     }
-                    (RecordKey::PermanentPermitSequence, Record::ExecutionRevision(3)) => {
+                    (RecordKey::PermanentPermitSequence, Record::ExecutionRevision(4)) => {
                         present.insert("permit-sequence");
                     }
                     (RecordKey::AssignmentRevision(_), Record::ExecutionRevision(revision))
                         if revision > 0 =>
                     {
                         present.insert("reservation-instance");
+                    }
+                    (RecordKey::PermanentReservation(_), Record::PermanentReservation(value))
+                        if value.object.id == vm && value.node == node && value.generation == 1 =>
+                    {
+                        present.insert("declarative-reservation");
+                    }
+                    (
+                        RecordKey::Subject(Subject::Object(index)),
+                        Record::PermanentObject(object),
+                    ) if index.collection == Collection::PermanentReconcile && object.id == vm => {
+                        present.insert("reconcile-index");
+                    }
+                    (RecordKey::Subject(Subject::Object(index)), Record::PermanentWork(work))
+                        if index.collection == (Collection::PermanentRuns { node })
+                            && work.object.id == service =>
+                    {
+                        present.insert("run-index");
+                    }
+                    (
+                        RecordKey::Subject(Subject::Object(index)),
+                        Record::PermanentCleanupRun {
+                            run,
+                            revision,
+                            reported,
+                        },
+                    ) if index.collection == (Collection::PermanentRuns { node })
+                        && index.id == Uuid::from_u128(permit.id.into())
+                        && run.work == cleanup
+                        && run.retiring
+                        && revision == 3
+                        && !reported =>
+                    {
+                        present.insert("cleanup-run-index");
+                    }
+                    (RecordKey::PermanentRestart(object, 0), Record::PermanentRestart(restart))
+                        if object.id == vm
+                            && restart.generation == 1
+                            && restart.attempts == 1
+                            && restart.retry_at.is_some() =>
+                    {
+                        present.insert("restart-gate");
+                    }
+                    (RecordKey::PermanentRuns(object), Record::PermanentRuns(runs))
+                        if object.id == vm
+                            && runs.iter().any(|run| {
+                                run.sample.is_some_and(|sample| {
+                                    sample.sequence == 2
+                                        && sample.state == PermanentObservationState::Absent
+                                }) && run.exit.is_some_and(|exit| exit.count == 1 && exit.restart)
+                                    && run.first_dispatch == Some(Uuid::from_u128(211))
+                            }) =>
+                    {
+                        present.insert("accepted-sample-and-exit");
+                    }
+                    (RecordKey::PermanentRuns(object), Record::PermanentRuns(runs))
+                        if object.id == service
+                            && runs
+                                .iter()
+                                .any(|run| run.hold == Some(PermanentHold::Destroy)) =>
+                    {
+                        present.insert("held-cleanup");
                     }
                     (RecordKey::PermanentUsage(_), Record::PermanentUsage(value))
                         if value.count == 3 =>
@@ -1735,7 +1957,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                         && value
                             .observed
                             .first()
-                            .is_some_and(|report| report.state == ReplicaState::Starting) =>
+                            .is_some_and(|report| report.state == ReplicaState::Stopped) =>
                     {
                         present.insert("vm-observed");
                     }
@@ -1772,7 +1994,14 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
             "service-deleting",
             "fence",
             "permit-sequence",
-            "reservation-instance"
+            "reservation-instance",
+            "declarative-reservation",
+            "reconcile-index",
+            "run-index",
+            "cleanup-run-index",
+            "held-cleanup",
+            "restart-gate",
+            "accepted-sample-and-exit"
         ]
         .into_iter()
         .collect()

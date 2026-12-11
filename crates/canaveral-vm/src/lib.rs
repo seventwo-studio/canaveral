@@ -30,6 +30,29 @@ pub struct BootDisk {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MacOsRestoreImage {
+    #[serde(default, skip_serializing_if = "MacOsRestoreStaging::is_default")]
+    pub staging_policy: MacOsRestoreStaging,
+    pub path: PathBuf,
+    pub sha256: [u8; 32],
+}
+
+/// Controls whether a restore stage may duplicate the source's disk usage.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MacOsRestoreStaging {
+    #[default]
+    CopyFallback,
+    CloneOnly,
+}
+
+impl MacOsRestoreStaging {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Boot {
     Kernel {
         kernel: PathBuf,
@@ -38,6 +61,15 @@ pub enum Boot {
     },
     Efi,
     MacOs,
+    MacOsRestore {
+        restore: MacOsRestoreImage,
+    },
+}
+
+impl Boot {
+    pub fn is_macos(&self) -> bool {
+        matches!(self, Self::MacOs | Self::MacOsRestore { .. })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -149,6 +181,10 @@ pub enum VmState {
     Stopped,
     Running,
     Paused,
+    Installing,
+    Installed,
+    InstallFailed,
+    InstallCancelled,
     Suspended,
     LaunchUnknown,
     ExitedUnverified,
@@ -378,6 +414,17 @@ pub enum ErrorCode {
     KvmRequiresANativeGuestArchitecture,
     LaunchNotConfirmedWithinStartupWindow,
     LaunchPending,
+    MacOsGuestLimitReached,
+    MacOsSlotJournalUnavailable,
+    MacOsInstallRequired,
+    MacOsInstallFailed,
+    MacOsInstallOutcomeUnavailable,
+    MacOsRestoreCloneUnavailable,
+    MacOsRestoreRequired,
+    MacOsRestoreUnverified,
+    MacOsRestoreUnsupported,
+    MacOsRestoreTimedOut,
+    WrongGuestOs,
     LaunchWasCancelled,
     NoLiveInstanceToArm,
     PowerdownUnconfirmed,

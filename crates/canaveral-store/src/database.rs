@@ -862,7 +862,8 @@ fn migrate(
                 tx.execute("UPDATE identity SET raft_format = 6", [])
                     .map_err(open_sql)?;
             }
-            // Record the standalone or replicated store mode in the identity row.
+            // Format 38 builds on format 37's lease-key and permanent reconcile
+            // records and adds the standalone or replicated store mode to identity.
             SCHEMA_VERSION => {
                 tx.execute_batch("ALTER TABLE identity ADD COLUMN replicated INTEGER NOT NULL DEFAULT 0 CHECK (replicated IN (0,1));")
                     .map_err(open_sql)?;

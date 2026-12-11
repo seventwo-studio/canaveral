@@ -110,7 +110,8 @@
       "script/tooling.test.mjs",
       "script/verify_linux_boot_inputs.mjs",
       "script/verify_linux_boot_inputs.test.mjs"
-    ]
+    ],
+    "storage": []
   },
   "cargo": {
     "rust": {
@@ -197,6 +198,11 @@
         "canaveral-store",
         "canaverald"
       ]
+    },
+    "storage": {
+      "packages": [
+        "canaveral-storage"
+      ]
     }
   },
   "workspaceGraph": [
@@ -226,7 +232,8 @@
       "rust"
     ],
     "core/foundation": [
-      "foundation"
+      "foundation",
+      "capability"
     ],
     "core/linux-capabilities": [
       "core",
@@ -288,7 +295,8 @@
     ],
     "core/installer": [
       "installer",
-      "foundation"
+      "foundation",
+      "capability"
     ],
     "core/installer-windows": [
       "installer",
@@ -336,6 +344,9 @@
     ],
     "browser-vm-image": [
       "browser"
+    ],
+    "core/storage-local": [
+      "storage"
     ]
   },
   "optionalJobs": {},
@@ -398,6 +409,7 @@
     "crates/canaveral-vm/src/lib.rs",
     "crates/canaveral-vm/tests/apple-control-transitions.json",
     "crates/canaveral-vm/tests/apple-protocol-v1.json",
+    "crates/canaveral-vm/tests/macos-restore-spec.json",
     "crates/guest-agent/worker.test.ts",
     "crates/guest-protocol/fixtures/canonical.json",
     "crates/guest-protocol/fixtures/launch-v2.json",

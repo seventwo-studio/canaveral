@@ -9,8 +9,10 @@
 //! or an approved, unopened one). A stream is admitted from its
 //! `StreamOpen` until both of its directions have ended on the wire, each by
 //! its producer's `StreamEnd` or by either end's `StreamAbort`, and no
-//! ticket on it is outstanding. An abort ends both directions and every
-//! outstanding ticket for admission at once.
+//! ticket on it is outstanding. The node's direction of a duplex stream
+//! ends only when the agent has also sent `StreamWriteDrained` for it. An
+//! abort ends both directions and every outstanding ticket for admission at
+//! once.
 //!
 //! Every fact that ends an admission is a frame, and each end learns it
 //! when it sends or receives that frame, so the count only falls as an end
@@ -86,6 +88,10 @@ struct Flow {
     aborted: [bool; 2],
     /// Which ends' aborts still await acknowledgement: bookkeeping only.
     closing: [bool; 2],
+    /// Whether the agent has written every byte of a duplex stream's node
+    /// direction to its target: set by `StreamWriteDrained`, a wire fact.
+    /// Simplex streams start with it set.
+    node_write_drained: bool,
     /// Opened by a ticket that crossed the agent's abort of its control
     /// stream. The agent must answer with StreamAbort, never StreamReady.
     orphan: bool,
@@ -93,11 +99,14 @@ struct Flow {
 
 impl Flow {
     /// Counts against `MAX_STREAMS`. Computed from wire facts only: an
-    /// abort by either end, each direction's end, and outstanding tickets.
-    /// Whether an abort has been acknowledged plays no part.
+    /// abort by either end, each direction's end, the agent's write-drain
+    /// confirmation on a duplex stream, and outstanding tickets. Whether an
+    /// abort has been acknowledged plays no part.
     fn admitted(&self) -> bool {
         self.aborted == [false, false]
-            && !(self.events.is_empty() && self.lanes.iter().flatten().all(|lane| lane.ended))
+            && !(self.events.is_empty()
+                && self.node_write_drained
+                && self.lanes.iter().flatten().all(|lane| lane.ended))
     }
 
     /// No longer admitted, and this end still holds unread data from it.
@@ -109,6 +118,7 @@ impl Flow {
 
     fn drained(&self) -> bool {
         self.closing == [false, false]
+            && self.node_write_drained
             && self
                 .lanes
                 .iter()
@@ -181,6 +191,7 @@ impl Session {
             | Message::StreamEventReject { id, .. }
             | Message::StreamReady { id }
             | Message::StreamEnd { id }
+            | Message::StreamWriteDrained { id }
                 if self.locally_aborting(*id) =>
             {
                 return Err(Fault::Unexpected)
@@ -192,6 +203,18 @@ impl Session {
 
     pub fn incoming(&mut self, message: &Message) -> Result<()> {
         self.apply(self.local.peer(), message)
+    }
+
+    pub(crate) fn has_stream(&self, id: u64) -> bool {
+        self.streams.contains_key(&id)
+    }
+
+    /// Whether `id` is still admitted on the wire, so this end may abort it.
+    /// A stream that has closed but whose unread bytes this end still holds
+    /// is bookkeeping only: the holder discards those bytes by consuming
+    /// them and must not abort it.
+    pub fn stream_admitted(&self, id: u64) -> bool {
+        self.streams.get(&id).is_some_and(Flow::admitted)
     }
 
     pub fn pending_capacity(&self) -> usize {
@@ -311,6 +334,10 @@ impl Session {
             .unwrap_or(false)
     }
 
+    pub(crate) fn can_reserve_stream(&self) -> bool {
+        self.admission() < MAX_STREAMS
+    }
+
     pub fn send_credit(&self, id: u64) -> u32 {
         self.local
             .index()
@@ -395,7 +422,12 @@ impl Session {
                 let Some(selected) = selected.filter(|_| *version == VERSION) else {
                     return Err(Fault::Version);
                 };
-                if advertisement.operations.len() > canaveral_capability::Operation::ALL.len() {
+                if advertisement.operations.len() > canaveral_capability::Operation::ALL.len()
+                    || advertisement
+                        .limits
+                        .network
+                        .is_some_and(|limits| !limits.is_valid())
+                {
                     return Err(Fault::Limit);
                 }
                 self.contract = Some(selected);
@@ -425,7 +457,7 @@ impl Session {
                     {
                         return Err(Fault::Unexpected);
                     }
-                    if self.admission() >= MAX_STREAMS {
+                    if !self.can_reserve_stream() {
                         return Err(Fault::Limit);
                     }
                 }
@@ -551,6 +583,19 @@ impl Session {
                     self.streams.remove(id);
                 }
             }
+            (Side::Agent, Message::StreamWriteDrained { id }) => {
+                let flow = self.streams.get_mut(id).ok_or(Fault::Unexpected)?;
+                let lane = flow.lanes[Side::Node.index()?]
+                    .as_ref()
+                    .ok_or(Fault::Flow)?;
+                if !flow.ready || flow.node_write_drained || !lane.ended || lane.buffered != 0 {
+                    return Err(Fault::Flow);
+                }
+                flow.node_write_drained = true;
+                if flow.drained() {
+                    self.streams.remove(id);
+                }
+            }
             (
                 Side::Agent,
                 Message::StreamEvent {
@@ -671,7 +716,7 @@ impl Session {
     }
     fn open_stream(&mut self, id: u64, binding: &StreamBinding) -> Result<()> {
         let planned = self.planned.get(&id);
-        if self.admission() >= MAX_STREAMS && planned.is_none() {
+        if planned.is_none() && !self.can_reserve_stream() {
             return Err(Fault::Limit);
         }
         let mut ticket = None;
@@ -760,6 +805,7 @@ impl Session {
                 events: BTreeMap::new(),
                 aborted: [false, false],
                 closing: [false, false],
+                node_write_drained: !binding.duplex(),
                 orphan,
             },
         );
@@ -785,6 +831,7 @@ impl Session {
 
     fn close_lanes(&mut self, id: u64) -> Result<()> {
         let flow = self.streams.get_mut(&id).ok_or(Fault::Unexpected)?;
+        flow.node_write_drained = true;
         let agent = Side::Agent.index()?;
         let tickets = flow.events.len() as u32 * CONTROL_EVENT_CREDIT;
         flow.events.clear();

@@ -22,6 +22,9 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
+#[path = "http/capability_routes.rs"]
+mod capability_routes;
+
 const PASSWORD: &str = "canaveral test credential password sentinel";
 const PROTOCOL: &str = "canaveral.watch.v1";
 const METHODS: &[&str] = &["get", "put", "patch", "delete"];
@@ -100,11 +103,11 @@ fn check_schema(key: String, schema_value: &Value, value: &Value) {
         .get_or_init(Mutex::default)
         .lock()
         .unwrap()
-        .entry(key)
+        .entry(key.clone())
         .or_insert_with(|| Arc::new(schema(schema_value)))
         .clone();
     // Validation errors can contain credential material. Keep output generic.
-    assert!(validator.is_valid(value), "response violated its schema");
+    assert!(validator.is_valid(value), "response violated schema {key}");
 }
 
 struct Reply {
@@ -174,7 +177,8 @@ impl Reply {
                         &value,
                     );
                 } else {
-                    let optional = (self.status == 412 && name == "ETag")
+                    let optional = spec["required"] == false
+                        || (self.status == 412 && name == "ETag")
                         || name == "Set-Cookie"
                         || (method == Method::PUT
                             && template == "/organisations/{organisationId}"
@@ -279,6 +283,7 @@ impl Server {
         };
         let diagnostics = Diagnostics {
             node_id: node.id,
+            incarnation: node.cluster.incarnation,
             started: Instant::now(),
             host_enabled: node.inventory.health.is_some(),
             health: |_| {
@@ -1621,7 +1626,13 @@ async fn first_owner_setup_receipt_replays_after_redemption() {
 #[tokio::test]
 async fn tenant_matrix() {
     for (method, template, operation) in operations() {
-        if uncovered_operations().contains(operation["operationId"].as_str().unwrap()) {
+        let name = operation["operationId"].as_str().unwrap();
+        // These use a lease-key fixture and the live agent in capability_routes.
+        if matches!(
+            name,
+            "issueLeaseKey" | "getCapabilities" | "invokeCapability" | "streamCapabilities"
+        ) || uncovered_operations().contains(name)
+        {
             continue;
         }
         let mut f = Fixture::build().await;
@@ -1629,7 +1640,6 @@ async fn tenant_matrix() {
         if let Some(kind) = kind {
             seed_permanent_matrix(&mut f, kind).await;
         }
-        let name = operation["operationId"].as_str().unwrap();
         if matches!(name, "removeNode" | "revokeJoinToken") {
             let View::Resource(Resource::Node(local)) =
                 f.s.read(Query {
@@ -4783,3 +4793,6 @@ async fn ephemeral_api_replays_committed_work_while_the_clock_is_frozen() {
         .code(ErrorCode::EphemeralClockUnavailable);
     server.stop().await;
 }
+
+#[path = "http/reconcile.rs"]
+mod reconcile_cases;

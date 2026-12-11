@@ -1,9 +1,9 @@
 use crate::{
     ControlCaIssuer, EphemeralAdmission, EphemeralPolicy, EphemeralPreemption, EphemeralRequest,
-    EphemeralScope, EphemeralSpec, Fingerprint, JoinToken, NodeActor, NodeBudgets, NodeCluster,
-    NodeDefaults, NodeRoles, NodeTenancy, PasswordHash, PermanentKind, PermanentManager,
-    PermanentResource, PermanentSpec, PlacementHold, PlacementRequest, PublicControlCa,
-    PublicNodeIdentity, ReplicaReport, Verifier,
+    EphemeralScope, EphemeralSpec, Fingerprint, JoinToken, LeaseScope, NodeActor, NodeBudgets,
+    NodeCluster, NodeDefaults, NodeRoles, NodeTenancy, PasswordHash, PermanentKind,
+    PermanentManager, PermanentResource, PermanentSpec, PlacementHold, PlacementRequest,
+    PublicControlCa, PublicNodeIdentity, ReplicaReport, Verifier,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -30,6 +30,10 @@ pub enum Collection {
     Permanent {
         project: ProjectScope,
         resource_kind: PermanentKind,
+    },
+    PermanentReconcile,
+    PermanentRuns {
+        node: NodeActor,
     },
     PermanentLive {
         project: ProjectScope,
@@ -487,6 +491,14 @@ pub enum Mutation {
         object: Object,
         report: ReplicaReport,
     },
+    SetPermanentProtection {
+        object: Object,
+        protection: crate::PermanentProtection,
+    },
+    UpdatePermanentRun {
+        work: crate::PermanentWork,
+        update: crate::PermanentRunUpdate,
+    },
     FencePermanentExecution {
         object: Object,
         replica: u16,
@@ -572,6 +584,13 @@ pub enum Mutation {
     RotateNodeIdentity {
         node: NodeActor,
         identity: PublicNodeIdentity,
+    },
+    AssignPermanent {
+        object: Object,
+        replica: u16,
+        generation: Version,
+        node: NodeActor,
+        expected_revision: Version,
     },
     Assign {
         node: NodeActor,
@@ -722,6 +741,14 @@ pub enum Mutation {
         project: ProjectScope,
         request_id: Uuid,
         generation: u64,
+    },
+    /// Claims the lease key of `scope`. Like the other client lifecycle
+    /// commands it names the request generation it acts on.
+    IssueLeaseKey {
+        scope: LeaseScope,
+        generation: u64,
+        previous: Option<Fingerprint>,
+        verifier: Verifier,
     },
     ExpireEphemeral {
         project: ProjectScope,
@@ -909,6 +936,26 @@ errors! {
     EphemeralPolicyDenied => ("ephemeral_policy_denied", 409, "Request is outside ephemeral policy"),
     EphemeralUnsatisfiable => ("ephemeral_unsatisfiable", 409, "No configured node can fit an empty placement"),
     EphemeralAdmissionChanged => ("ephemeral_admission_changed", 409, "Fair admission candidate or revision changed"),
+    LeaseKeyClaimRaced => ("lease_key_claim_raced", 503, "Lease key claim raced with another proposal"),
+    LeaseKeyAlreadyIssued => ("lease_key_already_issued", 409, "Lease key already issued"),
+    CapabilityNotFound => ("capability_not_found", 404, "Capability resource not found"),
+    CapabilityUnsupported => ("capability_unsupported", 422, "Capability operation unsupported"),
+    CapabilityUnavailable => ("capability_unavailable", 503, "Target capability session unavailable"),
+    CapabilityRemote => ("capability_remote", 503, "Target is on another node"),
+    CapabilityBusy => ("capability_busy", 429, "Target capability session at capacity"),
+    CapabilityLeaseEnded => ("capability_lease_ended", 410, "Capability lease ended"),
+    CapabilityChannelLost => ("capability_channel_lost", 503, "Target capability channel lost"),
+    CapabilityPublishUncertain => ("capability_publish_uncertain", 503, "Capability upload publication is uncertain"),
+    CapabilityInvalidPath => ("invalid_path", 400, "Invalid capability path"),
+    CapabilityPermissionDenied => ("permission_denied", 403, "Capability permission denied"),
+    CapabilityConflict => ("conflict", 409, "Capability state conflict"),
+    CapabilityLimitExceeded => ("limit_exceeded", 422, "Capability limit exceeded"),
+    CapabilityDisplaySizeExceeded => ("display_size_exceeded", 422, "Display dimensions exceed the view limit"),
+    CapabilityIntegrityMismatch => ("integrity_mismatch", 422, "Capability transfer integrity mismatch"),
+    CapabilityCancelled => ("cancelled", 409, "Capability operation cancelled"),
+    CapabilityDeadlineExceeded => ("deadline_exceeded", 504, "Capability deadline exceeded"),
+    CapabilityIo => ("io", 502, "Target capability I/O failed"),
+    CapabilitySshHostKeyChanged => ("ssh_host_key_changed", 502, "SSH host key changed"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
     VoterRequired => ("voter_required", 503, "Send the request to a control voter"),

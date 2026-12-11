@@ -19,6 +19,10 @@ impl NodeIdentity {
     pub fn from_local_replica(actor: NodeActor) -> Self {
         Self(actor)
     }
+
+    pub fn actor(self) -> NodeActor {
+        self.0
+    }
 }
 
 pub struct Bootstrap {

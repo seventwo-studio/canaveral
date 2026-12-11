@@ -347,7 +347,7 @@ impl Serve {
                         .local_addr()
                         .map_err(|_| local("could not read listener address"))?;
                     tracing::info!(%address, "control role listening");
-                    let diagnostics = Diagnostics::sqlite(&store, host, started);
+                    let diagnostics = Diagnostics::sqlite(&store, host, started, bootstrap.node.actor().incarnation);
                     serve_with_diagnostics(
                         listener,
                         Arc::clone(&store),

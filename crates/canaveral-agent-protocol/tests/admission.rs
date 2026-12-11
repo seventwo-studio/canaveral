@@ -5,13 +5,14 @@
 //! only, in the same way, so an open or a reserving request that is valid for
 //! the node is never refused by the agent for the limit. A stream stops
 //! counting exactly when both directions have ended on the wire (by
-//! `StreamEnd` or by either end's `StreamAbort`) and no ticket on it is
-//! outstanding. Abort-acknowledgement bookkeeping never holds or reclaims a
-//! slot.
+//! `StreamEnd` or by either end's `StreamAbort`, and for the node's
+//! direction of a duplex stream also the agent's `StreamWriteDrained`) and
+//! no ticket on it is outstanding. Abort-acknowledgement bookkeeping never
+//! holds or reclaims a slot.
 //!
 //! The model drives two `Session` ends with seeded random interleavings of
-//! every stream event (open, ready, credit, data, end, abort, abort
-//! acknowledgement, reserving request, reply, cancel, ticket issue, ticket
+//! every stream event (open, ready, credit, data, end, write drain, abort,
+//! abort acknowledgement, reserving request, reply, cancel, ticket issue, ticket
 //! acceptance and rejection, and the application consuming bytes), starting
 //! from and repeatedly returning to full capacity. Frames wait in one ordered
 //! queue per direction and are delivered in random order between the two
@@ -79,6 +80,7 @@ struct Stats {
     requests_at_capacity: u64,
     aborts_crossing_end: u64,
     duplex_opens: u64,
+    write_drains: u64,
     tickets_accepted: u64,
     orphans: u64,
     quiescent_checks: u64,
@@ -92,6 +94,7 @@ fn short(message: &Message) -> &'static str {
         Message::StreamCredit { .. } => "credit",
         Message::StreamData { .. } => "data",
         Message::StreamEnd { .. } => "end",
+        Message::StreamWriteDrained { .. } => "drained",
         Message::StreamAbort { .. } => "abort",
         Message::StreamAborted { .. } => "aborted",
         Message::StreamEvent { .. } => "event",
@@ -169,6 +172,7 @@ impl Model {
             version: VERSION,
             binding: binding(),
             advertisement: Advertisement {
+                managed_staging: false,
                 version: canaveral_capability::VERSION,
                 operations: vec![Operation::NetworkTunnel, Operation::NetworkForward],
                 limits: Limits::default(),
@@ -233,6 +237,9 @@ impl Model {
             }
             Message::StreamEnd { id } => {
                 self.ended.insert((index(from), *id));
+            }
+            Message::StreamWriteDrained { .. } => {
+                self.stats.write_drains += 1;
             }
             Message::StreamAbort { id, .. } if self.ended.contains(&(index(peer(from)), *id)) => {
                 self.stats.aborts_crossing_end += 1;
@@ -539,8 +546,17 @@ impl Model {
                     );
                 }
             }
-            79..=84 => {
+            79..=81 => {
                 self.send(side, Message::StreamEnd { id });
+            }
+            82..=84 => {
+                // The agent confirms it wrote the node's direction out; the
+                // node's End usually precedes it, so retry until accepted.
+                if side == AGENT || rng.chance(20) {
+                    self.send(side, Message::StreamWriteDrained { id });
+                } else {
+                    self.send(side, Message::StreamEnd { id });
+                }
             }
             85..=87 => {
                 self.send(
@@ -661,6 +677,7 @@ fn run(seed: u64, stats: &mut Stats) {
     stats.requests_at_capacity += s.requests_at_capacity;
     stats.aborts_crossing_end += s.aborts_crossing_end;
     stats.duplex_opens += s.duplex_opens;
+    stats.write_drains += s.write_drains;
     stats.tickets_accepted += s.tickets_accepted;
     stats.orphans += s.orphans;
     stats.quiescent_checks += s.quiescent_checks;
@@ -682,6 +699,7 @@ fn admission_model_never_refuses_a_valid_open() {
     assert!(stats.aborts_crossing_end > 1_000, "{stats:?}");
     assert!(stats.tickets_accepted > 100, "{stats:?}");
     assert!(stats.orphans > 0, "{stats:?}");
+    assert!(stats.write_drains > 100, "{stats:?}");
 }
 
 fn transfer(model: &mut Model, id: u64, source: Side) {
@@ -753,14 +771,20 @@ fn full_with_tunnel() -> Model {
     model
 }
 
-/// The agent half-closes the tunnel, then aborts it while the node's final
-/// `StreamEnd` is in flight. The node, having seen the agent's end, sends
+/// The agent aborts a node-sourced transfer while the node's final
+/// `StreamEnd` is in flight. The node, whose End retired the stream, sends
 /// the next frame before it sees the abort. The agent must admit it even
-/// though its abort is still unacknowledged.
+/// though its abort is still unacknowledged. (A duplex stream cannot cross
+/// this way: the agent's own `StreamWriteDrained` retires it.)
 fn crossing_end_and_abort(next: Message) {
-    let mut model = full_with_tunnel();
-    assert!(model.send(AGENT, Message::StreamEnd { id: 1 }));
-    model.deliver(0, NODE);
+    let mut model = Model::new();
+    transfer(&mut model, 1, NODE);
+    for id in 2..=MAX_STREAMS as u64 {
+        transfer(&mut model, id, AGENT);
+    }
+    for side in [NODE, AGENT] {
+        assert_eq!(model.view(side).admission(), MAX_STREAMS);
+    }
     assert!(model.send(
         AGENT,
         Message::StreamAbort {
@@ -776,6 +800,46 @@ fn crossing_end_and_abort(next: Message) {
     model.deliver(0, AGENT);
     model.deliver(0, NODE);
     assert!(model.send(NODE, Message::StreamAborted { id: 1 }));
+    model.deliver(0, AGENT);
+    for side in [NODE, AGENT] {
+        assert_eq!(model.view(side).admission(), MAX_STREAMS, "{side:?}");
+        assert!(model.view(side).active());
+    }
+}
+
+/// Both Ends do not retire a duplex tunnel: the node's direction ends when
+/// the agent has written it out. The agent learns that first, so its count
+/// is never above the node's, and the node's next open is admitted.
+#[test]
+fn duplex_tunnel_is_admitted_until_the_agent_drains_the_node_direction() {
+    let mut model = full_with_tunnel();
+    assert!(model.send(AGENT, Message::StreamEnd { id: 1 }));
+    assert!(model.send(NODE, Message::StreamEnd { id: 1 }));
+    model.deliver(0, NODE);
+    model.deliver(0, AGENT);
+    for side in [NODE, AGENT] {
+        assert_eq!(model.view(side).admission(), MAX_STREAMS, "{side:?}");
+        assert!(model.view(side).stream_live(1));
+    }
+    let open = Message::StreamOpen {
+        id: 17,
+        binding: StreamBinding::Transfer {
+            transfer: 17,
+            source: AGENT,
+            manifest: None,
+        },
+    };
+    assert_eq!(model.try_send(NODE, open.clone()), Err(Fault::Limit));
+    assert!(model.send(AGENT, Message::StreamWriteDrained { id: 1 }));
+    assert_eq!(model.view(AGENT).admission(), MAX_STREAMS - 1);
+    assert_eq!(model.view(NODE).admission(), MAX_STREAMS);
+    assert_eq!(
+        model.try_send(AGENT, Message::StreamWriteDrained { id: 1 }),
+        Err(Fault::Unexpected)
+    );
+    model.deliver(0, NODE);
+    assert!(!model.view(NODE).stream_live(1));
+    assert!(model.send(NODE, open));
     model.deliver(0, AGENT);
     for side in [NODE, AGENT] {
         assert_eq!(model.view(side).admission(), MAX_STREAMS, "{side:?}");
