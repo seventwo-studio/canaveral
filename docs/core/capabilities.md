@@ -920,11 +920,13 @@ Closing a listener invalidates its tickets immediately. The node waits for
 the agent to close the listener and its pending and accepted sockets before
 acknowledging a requested close.
 
-The host checks for release, expiry, preemption, organisation disablement
-and target incarnation change on committed notifications and polls once
-per second. An authorization check has a five-second deadline. If a
-check is already in flight and saw the prior state, that check can take
-five seconds too, for a bound of 11 seconds from a committed change to
+The host checks for release, expiry, preemption, organisation disablement,
+target incarnation change and loss of owner access (`UseEphemeral`
+permission revoked, project member removed or project key deleted) on
+committed notifications and polls once per second. An authorization check
+has a five-second deadline. If a check is already in flight and saw the
+prior state, that check can take five seconds too, for a bound of 11
+seconds from a committed change to
 channel closure. A live lease fails the clock check once the last
 observed progress is five seconds old. With no further clock advance,
 the same detection bound starts when that observation becomes stale.

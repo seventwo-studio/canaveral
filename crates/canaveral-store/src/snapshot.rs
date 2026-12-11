@@ -24,10 +24,10 @@ use uuid::Uuid;
 
 /// Format 3 stores failover provenance on each reservation and validates the
 /// node reservation limit by it. Format 2 images, written before that rule,
-/// are refused rather than installed under it. Format 5 added lease-key
-/// records on the capability branch. Format 27 added permanent resource
-/// records, report permits and quota totals on main. Format 28 combines both
-/// changes and refuses older markers.
+/// are refused rather than installed under it. Draft format 5 stored
+/// lease-key records. Format 27 added permanent resource records, report
+/// permits and quota totals. Format 28 adds lease-key records to format 27
+/// and refuses older markers.
 const MAGIC: &[u8; 8] = b"CNVSNP28";
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
