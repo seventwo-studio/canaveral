@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    mpsc, Arc,
+    mpsc, Arc, RwLock,
 };
 use std::time::Duration;
 use tempfile::TempDir;
@@ -21,6 +21,9 @@ use uuid::Uuid;
 
 const WAIT: Duration = Duration::from_secs(30);
 const CHILD: &str = "CANAVERAL_IMAGE_CACHE_CHILD";
+// A child transiently inherits even close-on-exec file descriptions during
+// startup. Keep lock probes in other tests outside that window.
+pub(crate) static CRASH_CHILD_STARTUP: RwLock<()> = RwLock::new(());
 const CONTENT: &[u8] = b"known image";
 const EXECUTION: Uuid = Uuid::from_u128(51);
 
@@ -44,7 +47,7 @@ fn asset(project: u128, content: &[u8]) -> (ImageId, Revision) {
     )
 }
 
-fn fixture() -> (TempDir, PathBuf) {
+pub(crate) fn fixture() -> (TempDir, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().canonicalize().unwrap().join("cache");
     fs::create_dir(&path).unwrap();
@@ -846,15 +849,18 @@ impl Drop for KilledChild {
 }
 
 fn kill_at(path: &Path, action: &str, point: &str, skip: usize) {
-    let child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "tests::crash_child", "--nocapture"])
-        .env(CHILD, path)
-        .env("CANAVERAL_IMAGE_ACTION", action)
-        .env("CANAVERAL_IMAGE_POINT", point)
-        .env("CANAVERAL_IMAGE_SKIP", skip.to_string())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let child = {
+        let _startup = CRASH_CHILD_STARTUP.write().unwrap();
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::crash_child", "--nocapture"])
+            .env(CHILD, path)
+            .env("CANAVERAL_IMAGE_ACTION", action)
+            .env("CANAVERAL_IMAGE_POINT", point)
+            .env("CANAVERAL_IMAGE_SKIP", skip.to_string())
+            .stdout(Stdio::piped())
+            .spawn()
+    }
+    .unwrap();
     let mut child = KilledChild(child);
     let stdout = child.0.stdout.take().unwrap();
     let (event, listen) = mpsc::channel();
@@ -1180,6 +1186,26 @@ async fn quarantine_withdraws_path_even_with_a_live_descriptor() {
     );
     drop(pin);
     fetch_bytes(&cache, id, revision, 3, CONTENT).await.unwrap();
+}
+
+#[tokio::test]
+async fn duplicated_pin_descriptor_protects_image_until_closed() {
+    let (_temp, path) = fixture();
+    let cache = Cache::create(&path, Limits::default()).unwrap();
+    let (id, revision) = asset(1, CONTENT);
+    fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap();
+    let pin = cache
+        .pin(id, EXECUTION, Exposure::Descriptor, op(2))
+        .unwrap();
+    let descriptor = pin.file().try_clone().unwrap();
+    cache.unpin(id, EXECUTION, op(3)).unwrap();
+    drop(pin);
+    assert_eq!(
+        cache.collect(id, op(4), &floors(1, &[])),
+        Err(Error::Pinned)
+    );
+    drop(descriptor);
+    cache.collect(id, op(4), &floors(1, &[])).unwrap();
 }
 
 #[test]

@@ -6978,6 +6978,7 @@ coverage:
         tests:
           - canaveral_image_cache::tests::private_root_and_live_lock_are_fail_closed
           - canaveral_image_cache::tests::substituted_files_links_and_parent_are_refused
+          - canaveral_image_cache::disk::tests::dropping_root_releases_locks_with_inherited_descriptions
   - capabilities:
       - image-error:Invalid
       - image-error:UnsupportedFilesystem
@@ -7039,6 +7040,7 @@ coverage:
         tests:
           - canaveral_image_cache::tests::pin_and_collect_have_a_deterministic_winner
           - canaveral_image_cache::tests::budget_refuses_without_evicting_and_ids_remain_scoped
+          - canaveral_image_cache::tests::duplicated_pin_descriptor_protects_image_until_closed
   - capabilities:
       - image-exposure:Path
       - image-pin:file

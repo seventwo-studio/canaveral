@@ -207,6 +207,8 @@ pub(crate) fn flush(file: &File) -> Result<(), Error> {
 }
 
 pub(crate) fn take_lock(file: &File, kind: FlockOperation) -> Result<(), Error> {
+    #[cfg(test)]
+    let _startup = crate::tests::CRASH_CHILD_STARTUP.read().unwrap();
     fs::flock(file, kind).map_err(|error| {
         if error == Errno::WOULDBLOCK {
             Error::Busy
@@ -801,6 +803,9 @@ impl Disk {
 impl Drop for Disk {
     fn drop(&mut self) {
         let _ = fs::flock(&self.lock, FlockOperation::Unlock);
+        // A fork can retain the open descriptions until exec even with
+        // CLOEXEC. Release both root claims before closing the descriptors.
+        let _ = fs::flock(&self.directory, FlockOperation::Unlock);
     }
 }
 
@@ -808,4 +813,23 @@ pub(crate) fn boundary(point: &str) {
     #[cfg(test)]
     crate::tests::boundary(point);
     let _ = point;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cache, Limits};
+
+    #[test]
+    fn dropping_root_releases_locks_with_inherited_descriptions() {
+        let (_temp, path) = crate::tests::fixture();
+        drop(Cache::create(&path, Limits::default()).unwrap());
+        let (disk, _) = Disk::acquire(&path, false).unwrap();
+        let inherited_directory = disk.directory.try_clone().unwrap();
+        let inherited_lock = disk.lock.try_clone().unwrap();
+        drop(disk);
+
+        assert!(Cache::open(&path, Limits::default()).is_ok());
+        drop((inherited_directory, inherited_lock));
+    }
 }
