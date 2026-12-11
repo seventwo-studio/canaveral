@@ -4689,7 +4689,7 @@ fn ephemeral_drop_project_follows_history_by_sequence() {
 
 #[test]
 fn lease_verifier_requires_live_parents_node_and_notice() {
-    let (mut tx, _, owner, _) = world();
+    let (mut tx, _, owner, account) = world();
     let scope = LeaseScope {
         project: PROJECT,
         request_id: id(601),
@@ -4800,6 +4800,18 @@ fn lease_verifier_requires_live_parents_node_and_notice() {
     let wrong_verifier = super::verifier(61);
     refused(&tx, scope, HOST, wrong_verifier, Revoked);
     assert_eq!(public(&tx, scope, wrong_verifier), Err(ErrorCode::NotFound));
+    let mut removed_owner = tx.clone();
+    removed_owner
+        .put(
+            RecordKey::ProjectGrant(scope.project, account),
+            Record::Pruned,
+        )
+        .unwrap();
+    refused(&removed_owner, scope, HOST, verifier, Revoked);
+    assert_eq!(
+        public(&removed_owner, scope, verifier),
+        Err(ErrorCode::NotFound)
+    );
     let mut revoked = tx.clone();
     let mut control = fixture_node(&revoked, CONTROL);
     control.cluster.roles.control = false;
@@ -4838,6 +4850,21 @@ fn lease_verifier_requires_live_parents_node_and_notice() {
     let Some(Record::Resource(Resource::Ephemeral(request))) = tx.get(&key).unwrap() else {
         panic!("expected request fixture");
     };
+    // Both IDs and the verifier can still match a credential from a prior generation.
+    let mut stale_credential = tx.clone();
+    let mut newer_request = request.clone();
+    newer_request.generation += 1;
+    stale_credential
+        .put(
+            key.clone(),
+            Record::Resource(Resource::Ephemeral(newer_request)),
+        )
+        .unwrap();
+    refused(&stale_credential, scope, HOST, verifier, Revoked);
+    assert_eq!(
+        public(&stale_credential, scope, verifier),
+        Err(ErrorCode::NotFound)
+    );
     let lease = request.lease.unwrap();
     for (state, lease, reason) in [
         (

@@ -357,20 +357,20 @@ async fn managed_child_snapshots_default_ceiling_within_the_relay_deadline() {
         .unwrap();
     let (mut client, child) = launch_child(root.path(), Some(private.path()), None, None).await;
     assert!(client.advertisement().managed_staging);
-    let ready: DownloadReady = tokio::time::timeout(
-        Duration::from_secs(15),
-        invoke(
-            &mut client,
-            Operation::FilesDownload,
-            Some(1),
-            Download::Open(DownloadOpen {
-                path: "source".into(),
-            }),
-        ),
+    let request = Request::new(
+        Operation::FilesDownload,
+        Some(1),
+        Download::Open(DownloadOpen {
+            path: "source".into(),
+        }),
     )
-    .await
-    .unwrap()
     .unwrap();
+    client.last = 1;
+    client.send(Message::Request { id: 1, request }).await;
+    let Message::Reply { id: 1, reply } = read_managed_reply(&mut client).await else {
+        panic!("expected a snapshot reply within the managed relay deadline");
+    };
+    let ready: DownloadReady = reply.decode().unwrap();
     assert_eq!(ready.manifest.bytes, DEFAULT_MANAGED_TRANSFER_BYTES);
     let bytes: ByteRange = invoke(
         &mut client,
@@ -390,11 +390,13 @@ async fn managed_child_snapshots_default_ceiling_within_the_relay_deadline() {
     stop_child(client, child).await;
 }
 
-#[cfg(debug_assertions)]
 async fn read_managed_reply(client: &mut ChildClient) -> Message {
     let mut heartbeat = tokio::time::interval(wire::KEEPALIVE_INTERVAL);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut nonce = 1u64;
-    let reply = async {
+    let mut ping_pending = false;
+    let mut reply = None;
+    let exchange = async {
         loop {
             let frame = {
                 let read = wire::receive(&mut client.reader, wire::MANAGED_FILE_WORK_TIMEOUT);
@@ -402,22 +404,33 @@ async fn read_managed_reply(client: &mut ChildClient) -> Message {
                 loop {
                     tokio::select! {
                         result = &mut read => break result.unwrap(),
-                        _ = heartbeat.tick() => {
+                        _ = heartbeat.tick(), if !ping_pending && reply.is_none() => {
                             nonce += 1;
                             let ping = Message::Ping { nonce };
                             client.session.outgoing(&ping).unwrap();
                             wire::send(&mut client.writer, &ping, OBSERVE).await.unwrap();
+                            ping_pending = true;
                         }
                     }
                 }
             };
             client.session.incoming(&frame).unwrap();
-            if !matches!(frame, Message::Pong { .. }) {
-                return frame;
+            // Drain the pending heartbeat before handing the session back.
+            match frame {
+                Message::Pong { .. } => {
+                    ping_pending = false;
+                    if let Some(reply) = reply.take() {
+                        return reply;
+                    }
+                }
+                frame if !ping_pending => return frame,
+                frame => {
+                    assert!(reply.replace(frame).is_none());
+                }
             }
         }
     };
-    tokio::time::timeout(wire::MANAGED_FILE_WORK_TIMEOUT, reply)
+    tokio::time::timeout(wire::MANAGED_FILE_WORK_TIMEOUT, exchange)
         .await
         .unwrap()
 }

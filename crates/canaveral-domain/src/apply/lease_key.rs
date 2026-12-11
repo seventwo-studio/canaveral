@@ -287,10 +287,17 @@ pub(super) fn check_bulk(
         Err(Failure::Rejected(_)) => return Ok(Err(Revoked)),
         Err(error) => return Err(error),
     };
-    if !credential.issued.is_some_and(|issued| {
-        issued.lease_id == scope.lease_id && issued.verifier.matches(verifier)
-    }) {
+    if request.generation != credential.generation
+        || !credential.issued.is_some_and(|issued| {
+            issued.lease_id == scope.lease_id && issued.verifier.matches(verifier)
+        })
+    {
         return Ok(Err(Revoked));
+    }
+    match credential.owner.check_access(reader, scope.project) {
+        Ok(()) => {}
+        Err(Failure::Rejected(_)) => return Ok(Err(Revoked)),
+        Err(error) => return Err(error),
     }
     if lease.node.node_id != target.node.node_id {
         return Ok(Err(WrongExecution));

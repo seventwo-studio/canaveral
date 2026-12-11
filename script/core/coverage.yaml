@@ -6094,6 +6094,7 @@ coverage:
     checks:
       - job: core/foundation
         tests:
+          # Includes owner access loss and stale credential generations.
           - canaveral_domain::apply::cluster_tests::ephemeral_tests::lease_verifier_requires_live_parents_node_and_notice
   - capabilities:
       - feature:bulk-capability-enrolled-node-routing
@@ -6153,6 +6154,7 @@ coverage:
       - job: core/capability-agent
         tests:
           - canaveral_agent::unix::tests::managed_transfer_bound_is_explicit_and_does_not_change_default_limits
+          # Uses the managed relay deadline with protocol keepalives.
           - agent_conformance::managed_child_snapshots_default_ceiling_within_the_relay_deadline
           - agent_conformance::managed_child_heartbeats_continue_during_slow_copy_and_verify
   - capabilities:
