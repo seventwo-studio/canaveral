@@ -16,7 +16,7 @@ use std::{io, time::Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
-const MAGIC: &[u8; 4] = b"CNV2";
+const MAGIC: &[u8; 4] = b"CNV4";
 const HEADER_BYTES: usize = 4 + 1 + 8 + 48 * 2;
 const REQUEST: u8 = 0;
 const RESPONSE: u8 = 1;
@@ -33,6 +33,7 @@ pub(super) enum Request {
     Append(AppendEntriesRequest<Types>, bool),
     Barrier,
     Progress,
+    ActiveLeafPin,
     Propose(Command),
     /// The Raft voters of the responder's committed and effective
     /// configurations, asked of a voter the requester already trusts.
@@ -59,6 +60,7 @@ impl Request {
             | Self::Append(..)
             | Self::Barrier
             | Self::Progress
+            | Self::ActiveLeafPin
             | Self::Propose(_)
             | Self::Voters => false,
         }
@@ -72,6 +74,7 @@ pub(super) enum Response {
     Append(StreamAppendResult<Types>, Option<LogId>),
     Boundary(LogId),
     Progress(Option<LogId>),
+    ActiveLeafPin(Option<Vec<u8>>),
     Outcome(Outcome),
     /// The responder's committed configuration's log ID and its Raft voters.
     /// Never an uncommitted proposal, which a later leader may abandon.

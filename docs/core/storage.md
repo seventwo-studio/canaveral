@@ -154,6 +154,8 @@ of 37, 34, and `CNVSNP29` for control replication. The store refuses
 older or mixed markers before replay or snapshot install. Schema and state
 40, Raft 37 and snapshot marker `CNVSNP32` carry the volume records forward
 and add control membership intents, effects, receipts and trust evidence.
+Schema and state 41, Raft 38 and `CNVSNP33` carry them forward and add leaf
+pins, endpoint updates and trust checkpoint archives to the control state.
 
 This package defines the domain and host exchange. The local adapter owns
 actual provision, I/O and attach. The local engine's raw sparse binding and

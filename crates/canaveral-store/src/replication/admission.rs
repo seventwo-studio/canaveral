@@ -58,7 +58,11 @@ pub(super) fn append_relay(payload: &Payload) -> AppendRelay {
     match payload {
         Payload::Blank
         | Payload::Normal(Prepared::Command { .. })
-        | Payload::Normal(Prepared::MembershipIntent(_) | Prepared::MembershipAbort { .. })
+        | Payload::Normal(
+            Prepared::MembershipIntent(_)
+            | Prepared::MembershipAbort { .. }
+            | Prepared::ArchiveTrust(_),
+        )
         | Payload::Membership(_)
         | Payload::Control(..) => AppendRelay::LeaderOnly,
         Payload::ControlProposal(_) => AppendRelay::LocalOnly,
@@ -433,6 +437,7 @@ mod tests {
             },
             previous: revision,
             step,
+            domain_effect: None,
         };
         let entries = [
             (
@@ -442,6 +447,7 @@ mod tests {
                     expected_revision: revision,
                     change: MembershipChange::Transition {
                         voters: BTreeSet::from([revision.leader]),
+                        departing: BTreeMap::new(),
                     },
                 }))),
                 AppendRelay::LeaderOnly,
@@ -455,6 +461,16 @@ mod tests {
                 AppendRelay::LeaderOnly,
             ),
             (
+                "archive_trust",
+                Payload::Normal(Prepared::ArchiveTrust(Box::new(
+                    super::super::TrustCheckpointArchive {
+                        position: effect(MembershipStep::Prepare).intent_position,
+                        signatures: BTreeMap::new(),
+                    },
+                ))),
+                AppendRelay::LeaderOnly,
+            ),
+            (
                 "membership_add_learner",
                 Payload::Control(old.membership().clone(), effect(MembershipStep::AddLearner)),
                 AppendRelay::LeaderOnly,
@@ -464,6 +480,22 @@ mod tests {
                 Payload::Control(
                     old.membership().clone(),
                     effect(MembershipStep::RemoveLearner),
+                ),
+                AppendRelay::LeaderOnly,
+            ),
+            (
+                "membership_update_endpoints",
+                Payload::Control(
+                    old.membership().clone(),
+                    effect(MembershipStep::UpdateEndpoints),
+                ),
+                AppendRelay::LeaderOnly,
+            ),
+            (
+                "membership_retire_leaf_pin",
+                Payload::Control(
+                    old.membership().clone(),
+                    effect(MembershipStep::RetireLeafPin),
                 ),
                 AppendRelay::LeaderOnly,
             ),

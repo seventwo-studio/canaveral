@@ -45,6 +45,10 @@ pub struct Configuration {
     pub voter_sets: Vec<BTreeSet<Uuid>>,
     pub learners: BTreeMap<Uuid, Peer>,
     pub peers: BTreeMap<Uuid, Peer>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub leaf_pins: BTreeMap<Uuid, Vec<u8>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alternate_leaf_pins: BTreeMap<Uuid, Vec<u8>>,
     pub endpoints: BTreeMap<Uuid, Vec<std::net::SocketAddr>>,
 }
 
@@ -77,6 +81,9 @@ pub struct MembershipView {
     pub pending: Option<PendingTransition>,
     pub progress: BTreeMap<Uuid, PeerProgress>,
     pub pending_intent: Option<super::PendingMembership>,
+    /// A retained edge through the pending joint checkpoint that still needs
+    /// archived signatures before the final configuration can commit.
+    pub checkpoint_blocker: Option<LogPosition>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,6 +103,19 @@ pub enum PromotionBlocker {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LeaderBarrier {
+    pub leader: super::PeerIdentity,
+    pub through: LogPosition,
+    pub api_address: std::net::SocketAddr,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeaderBarrierError {
+    QuorumUnavailable,
+    MissingApiAddress,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MembershipError {
     Unavailable,
     StaleRevision,
@@ -106,9 +126,12 @@ pub enum MembershipError {
     /// configuration has not. Call `transition` again with this revision and
     /// the same target, or let the Raft leader finish it.
     Interrupted(Revision),
+    StaleLearner,
     PolicyRefused,
     IntentConflict,
     EvidenceUnavailable,
+    CheckpointRequired(LogPosition),
+    LeafKeyInactive,
 }
 
 /// The joint configuration a transition left pending, if any, and whether
@@ -268,7 +291,7 @@ impl Replication {
     /// the entry has committed, so no leader truncates it. The membership
     /// precondition ties the append to the joint configuration checked here.
     async fn finish(
-        &self,
+        self: &Arc<Self>,
         joint: &Membership,
         wait: Duration,
     ) -> Result<Revision, MembershipError> {
@@ -349,7 +372,10 @@ impl Replication {
         }
     }
 
-    async fn resume_once(&self, seen: &mut Option<Revision>) -> Result<(), MembershipError> {
+    async fn resume_once(
+        self: &Arc<Self>,
+        seen: &mut Option<Revision>,
+    ) -> Result<(), MembershipError> {
         #[cfg(test)]
         if self
             .resume_disabled
@@ -397,7 +423,10 @@ impl Replication {
         self.finish(&joint, Duration::ZERO).await.map(|_| ())
     }
 
-    async fn submit_control(self: &Arc<Self>, command: Prepared) -> Result<(), MembershipError> {
+    pub(super) async fn submit_control(
+        self: &Arc<Self>,
+        command: Prepared,
+    ) -> Result<(), MembershipError> {
         use futures_util::StreamExt;
         let writer = self.clone();
         let task = tokio::spawn(async move {
@@ -440,7 +469,7 @@ impl Replication {
     }
 
     async fn append_config(
-        &self,
+        self: &std::sync::Arc<Self>,
         old: &Membership,
         proposed: Voters,
         step: MembershipStep,
@@ -451,18 +480,25 @@ impl Replication {
         })
         .await
         .map_err(|_| MembershipError::Unavailable)?;
-        self.check_membership_policy(
-            step,
-            Some(old),
-            Some(&proposed),
-            intent.map(|(pending, _)| &pending.intent),
-        )?;
+        // A committed joint entry already authorized its final configuration.
+        if step != MembershipStep::Final {
+            self.check_membership_policy(
+                step,
+                Some(old),
+                Some(&proposed),
+                intent.map(|(pending, _)| &pending.intent),
+            )?;
+        }
         let base = intent.map_or(Payload::Blank, |(pending, previous)| {
             Payload::ControlProposal(MembershipEffect {
                 operation_id: pending.intent.operation_id,
                 intent_position: pending.position,
                 previous,
                 step,
+                domain_effect: self
+                    .database
+                    .membership_domain_effect()
+                    .map(|effect| effect.version().to_owned()),
             })
         });
         let entries = [GateEntry {
@@ -489,6 +525,27 @@ impl Replication {
         if !vote.is_committed() || *vote.leader_id().node_id() != self.local.node_id {
             return Err(MembershipError::Unavailable);
         }
+        if let Some((pending, _)) = intent {
+            match &pending.intent.change {
+                super::MembershipChange::UpdateEndpoints {
+                    leaf_spki: Some(_), ..
+                } => {
+                    self.wait_pin_overlap(old, pending.position).await?;
+                }
+                super::MembershipChange::RetireLeafPin { identity, .. } => {
+                    self.check_active_leaf_pin(old, *identity).await?;
+                }
+                _ => {}
+            }
+        }
+        let progress = if step == MembershipStep::Joint {
+            let [_, target] = proposed.get_joint_config().as_slice() else {
+                return Err(MembershipError::InvalidConfiguration);
+            };
+            self.catch_up_sample(old, target).await?
+        } else {
+            Vec::new()
+        };
         let mut flushed = self.database.flushed_appends();
         flushed.borrow_and_update();
         let leader = vote.leader_id().to_committed();
@@ -514,6 +571,12 @@ impl Replication {
                 .ok_or(MembershipError::Unavailable)?;
             (tail, LogId::new(leader, tail.index + 1))
         };
+        if progress.iter().any(|(position, floor, promotion)| {
+            position.index < *floor
+                || (*promotion && position.index.saturating_add(64) < tail.index)
+        }) {
+            return Err(MembershipError::LearnerBehind);
+        }
         if let Some((pending, _)) = intent {
             // An abort can be in the suffix before its application is visible.
             // Require that the preconditioned tail is applied, then recheck the intent.
@@ -589,16 +652,33 @@ impl SqliteStore {
             .as_ref()
             .ok_or(MembershipError::Unavailable)?;
         let (committed, effective) = cluster.memberships(true).await?;
-        let configuration = cluster.config_view(&effective);
+        let state = self.read_control_state().await?;
+        let config_view = |membership: &Membership| {
+            state
+                .evidence
+                .last_key_value()
+                .map(|(_, evidence)| &evidence.configuration)
+                .filter(|configuration| {
+                    configuration.revision == membership.log_id().map(Revision::from_log_id)
+                })
+                .cloned()
+                .unwrap_or_else(|| cluster.config_view(membership))
+        };
+        let configuration = config_view(&effective);
         let progress =
             cluster.peer_progress(&configuration, committed.log_id() != effective.log_id());
         Ok(MembershipView {
             epoch: self.marker().epoch,
-            committed: cluster.config_view(&committed),
+            committed: config_view(&committed),
             effective: configuration,
             progress,
             pending: cluster.report(&committed, &effective).await,
-            pending_intent: self.read_control_state().await?.pending,
+            checkpoint_blocker: state
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.joint)
+                .and_then(|_| super::archive::missing_checkpoint(&state)),
+            pending_intent: state.pending,
         })
     }
 
@@ -729,33 +809,9 @@ impl SqliteStore {
             // another target: the escape when a target voter never stores
             // the joint entry. The new joint configuration keeps the old
             // voter set, so its majorities meet those of the current one.
+            // `append_config` samples each promoted learner's progress
+            // against the tail it admits the joint entry after.
             [_] | [_, _] => {
-                let tail = deadline(cluster.clock(), RPC_TIMEOUT, async {
-                    cluster
-                        .node()?
-                        .with_raft_state(|state| state.log_ids.last().map(|id| id.index))
-                        .await
-                        .map_err(|_| super::unavailable())
-                })
-                .await
-                .map_err(|_| MembershipError::Unavailable)?;
-                // Voters of the observed configuration already replicate as
-                // voters; the joint entry's own check in `finish` covers them.
-                let current_voters = observed.voter_ids().collect::<BTreeSet<_>>();
-                for id in target.difference(&current_voters) {
-                    let peer = members[id].peer(cluster.local);
-                    let response = cluster
-                        .rpc(&peer, super::Request::Progress, RPC_TIMEOUT)
-                        .await;
-                    let Ok(super::Response::Progress(Some(position))) = response else {
-                        return Err(MembershipError::LearnerBehind);
-                    };
-                    if position.index < expected_revision.index
-                        || tail.is_some_and(|last| position.index.saturating_add(64) < last)
-                    {
-                        return Err(MembershipError::LearnerBehind);
-                    }
-                }
                 let voters = vec![old_voters.clone(), target.clone()];
                 let revision = match cluster
                     .append_config(
@@ -849,6 +905,15 @@ impl SqliteStore {
         {
             return Err(MembershipError::InvalidConfiguration);
         }
+        if let super::MembershipChange::Transition { voters, .. } = &intent.change {
+            if voters
+                .iter()
+                .any(|id| state.revoked_learner_cas.contains(id))
+            {
+                return Err(MembershipError::InvalidConfiguration);
+            }
+        }
+        control::check_pin_change(&old, &state, &intent.change)?;
         let (_, proposed) = control::next_config(&old, &intent.change, cluster.local)?;
         cluster.check_membership_policy(
             MembershipStep::Prepare,
@@ -871,6 +936,7 @@ impl SqliteStore {
 
     /// Abort an operator-authorized intent before its joint configuration commits.
     /// Retrying with the same operation ID and preparation position returns the retained receipt.
+    /// The membership policy screens the abort as `MembershipStep::Abort`.
     pub async fn abort_membership(
         &self,
         operation_id: Uuid,
@@ -905,6 +971,15 @@ impl SqliteStore {
         if pending.joint.is_some() {
             return Err(MembershipError::InProgress);
         }
+        let old = cluster
+            .at_revision(pending.intent.expected_revision)
+            .await?;
+        cluster.check_membership_policy(
+            MembershipStep::Abort,
+            Some(&old),
+            None,
+            Some(&pending.intent),
+        )?;
         cluster
             .submit_control(Prepared::MembershipAbort {
                 operation_id,
@@ -948,12 +1023,12 @@ impl SqliteStore {
             }
             let (step, proposed) =
                 control::next_config(&old, &pending.intent.change, cluster.local)?;
-            if let (MembershipStep::Joint, super::MembershipChange::Transition { voters }) =
-                (step, &pending.intent.change)
-            {
-                cluster.require_caught_up(&old, voters, revision).await?;
-            }
             if step == MembershipStep::Final {
+                if let Some(position) =
+                    super::archive::missing_checkpoint(&self.read_control_state().await?)
+                {
+                    return Err(MembershipError::CheckpointRequired(position));
+                }
                 cluster.confirm_joint(&old, RPC_TIMEOUT).await?;
             }
             revision = cluster
@@ -972,6 +1047,52 @@ impl SqliteStore {
             }
             pending.joint = Some(revision);
         }
+    }
+
+    /// Confirm a quorum read and bind its producing leadership to a
+    /// committed HTTP API endpoint. Daemons own HTTP request forwarding.
+    pub async fn leader_barrier(&self) -> Result<LeaderBarrier, LeaderBarrierError> {
+        let cluster = self
+            .replication
+            .as_ref()
+            .ok_or(LeaderBarrierError::QuorumUnavailable)?;
+        let unavailable = |_| LeaderBarrierError::QuorumUnavailable;
+        let leader = super::timeout(cluster, cluster.local_leader())
+            .await
+            .map_err(unavailable)?;
+        let (identity, through) = if leader {
+            deadline(cluster.clock(), RPC_TIMEOUT, async {
+                cluster.allow_local(&[]).await?;
+                let node = cluster.node()?;
+                let (boundary, _) = node
+                    .get_read_log_id(openraft::ReadPolicy::ReadIndex)
+                    .await
+                    .map_err(|_| super::unavailable())?;
+                node.wait(None)
+                    .applied_index_at_least(Some(boundary.index()), "local leader read boundary")
+                    .await
+                    .map_err(|_| super::unavailable())?;
+                Ok((cluster.local, LogPosition::from_log_id(boundary.log_id())))
+            })
+            .await
+            .map_err(|_| LeaderBarrierError::QuorumUnavailable)?
+        } else {
+            cluster.forward_read_boundary().await.map_err(unavailable)?
+        };
+        let observed = self.applied_trust();
+        let observed = observed.borrow();
+        let api_address = observed
+            .issuers
+            .get(&identity.node_id)
+            .filter(|(peer, _)| *peer == identity)
+            .and_then(|_| observed.endpoints.get(&identity.node_id))
+            .and_then(|endpoints| endpoints.api)
+            .ok_or(LeaderBarrierError::MissingApiAddress)?;
+        Ok(LeaderBarrier {
+            leader: identity,
+            through,
+            api_address,
+        })
     }
 
     /// Returns local durable evidence for this exact applied membership entry.
@@ -1004,24 +1125,105 @@ impl SqliteStore {
 }
 
 impl Replication {
-    async fn require_caught_up(
+    async fn wait_pin_overlap(
+        self: &std::sync::Arc<Self>,
+        old: &Membership,
+        staged: LogPosition,
+    ) -> Result<(), MembershipError> {
+        let peers = self.database.applied_trust();
+        let identities = peers.borrow().issuers.keys().copied().collect::<Vec<_>>();
+        let checks = identities
+            .into_iter()
+            .filter(|id| *id != self.local.node_id)
+            .map(|id| async move {
+                let member = old.get_node(&id).ok_or(MembershipError::StaleRevision)?;
+                let response = self
+                    .rpc(
+                        &member.peer(self.local),
+                        super::Request::Progress,
+                        RPC_TIMEOUT,
+                    )
+                    .await;
+                match response {
+                    Ok(super::Response::Progress(Some(position)))
+                        if position.index >= staged.index =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(MembershipError::LearnerBehind),
+                }
+            });
+        futures_util::future::try_join_all(checks).await.map(|_| ())
+    }
+
+    async fn check_active_leaf_pin(
+        self: &std::sync::Arc<Self>,
+        old: &Membership,
+        identity: super::PeerIdentity,
+    ) -> Result<(), MembershipError> {
+        let expected = self
+            .database
+            .applied_trust()
+            .borrow()
+            .leaf_pins
+            .get(&identity.node_id)
+            .cloned()
+            .ok_or(MembershipError::LeafKeyInactive)?;
+        let active = if identity == self.local {
+            self.options.transport.active_leaf_pin()
+        } else {
+            let member = old
+                .get_node(&identity.node_id)
+                .ok_or(MembershipError::StaleRevision)?;
+            match self
+                .rpc(
+                    &member.peer(self.local),
+                    super::Request::ActiveLeafPin,
+                    RPC_TIMEOUT,
+                )
+                .await
+            {
+                Ok(super::Response::ActiveLeafPin(pin)) => pin,
+                _ => None,
+            }
+        };
+        (active.as_ref() == Some(&expected))
+            .then_some(())
+            .ok_or(MembershipError::LeafKeyInactive)
+    }
+
+    async fn catch_up_sample(
         self: &std::sync::Arc<Self>,
         old: &Membership,
         target: &BTreeSet<Uuid>,
-        revision: Revision,
-    ) -> Result<(), MembershipError> {
-        let tail = deadline(self.clock(), RPC_TIMEOUT, async {
-            self.node()?
-                .with_raft_state(|state| state.log_ids.last().map(|id| id.index))
-                .await
-                .map_err(|_| super::unavailable())
-        })
-        .await
-        .map_err(|_| MembershipError::Unavailable)?;
-        for id in target.difference(&old.voter_ids().collect()) {
-            let member = old
-                .get_node(id)
-                .ok_or(MembershipError::InvalidConfiguration)?;
+    ) -> Result<Vec<(LogPosition, u64, bool)>, MembershipError> {
+        let revision = old.log_id().ok_or(MembershipError::StaleRevision)?.index;
+        let old_voters: BTreeSet<_> = old.voter_ids().collect();
+        let promotions: BTreeSet<_> = target.difference(&old_voters).copied().collect();
+        let removing = !old_voters.is_subset(target);
+        let managed = control::trusted(old);
+        let observes_old_quorum = managed && !promotions.is_empty();
+        let old_majority = old_voters.len() / 2 + 1;
+        let mut informed_old_voters = usize::from(old_voters.contains(&self.local.node_id));
+        let mut observations = Vec::new();
+        for (id, member) in old.nodes() {
+            if *id == self.local.node_id {
+                continue;
+            }
+            let promotion = promotions.contains(id);
+            let old_voter = old_voters.contains(id);
+            // Retained voters must authenticate a possible new leader. A departing
+            // voter is needed only if its observation completes the old majority.
+            let retained = observes_old_quorum && old_voter && target.contains(id);
+            let departing = observes_old_quorum && old_voter && !retained;
+            let learner = managed && removing && !old_voter && !promotion;
+            if !promotion
+                && !retained
+                && !learner
+                && (!departing || informed_old_voters >= old_majority)
+            {
+                continue;
+            }
             let response = self
                 .rpc(
                     &member.peer(self.local),
@@ -1030,14 +1232,22 @@ impl Replication {
                 )
                 .await;
             let Ok(super::Response::Progress(Some(position))) = response else {
+                if departing {
+                    continue;
+                }
                 return Err(MembershipError::LearnerBehind);
             };
-            if position.index < revision.index
-                || tail.is_some_and(|last| position.index.saturating_add(64) < last)
-            {
-                return Err(MembershipError::LearnerBehind);
+            if position.index < revision && departing {
+                continue;
             }
+            if old_voter {
+                informed_old_voters += 1;
+            }
+            observations.push((LogPosition::from_log_id(&position), revision, promotion));
         }
-        Ok(())
+        if observes_old_quorum && informed_old_voters < old_majority {
+            return Err(MembershipError::LearnerBehind);
+        }
+        Ok(observations)
     }
 }

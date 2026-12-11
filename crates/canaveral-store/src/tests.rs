@@ -475,6 +475,10 @@ async fn foreign_or_newer_store_refused() {
         (database::SCHEMA_VERSION, 36),
         (38, database::RAFT_FORMAT),
         (database::SCHEMA_VERSION, 35),
+        (40, 37),
+        (40, 36),
+        (40, database::RAFT_FORMAT),
+        (database::SCHEMA_VERSION, 37),
         (database::SCHEMA_VERSION, 34),
         (18, 15),
         (36, database::RAFT_FORMAT),
@@ -512,7 +516,7 @@ async fn foreign_or_newer_store_refused() {
             }
         );
         assert_eq!(error.to_string(), format!(
-            "store has schema {schema} and Raft format {found}, expected schema 40 and Raft format 37. Recreate the store in a fresh state directory."
+            "store has schema {schema} and Raft format {found}, expected schema 41 and Raft format 38. Recreate the store in a fresh state directory."
         ));
         assert!(before == fs::read(&path).unwrap());
     }
@@ -2080,7 +2084,7 @@ async fn current_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 40 is newer than supported schema 2"
+        "store schema 41 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();
@@ -3197,7 +3201,7 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!((version, database::SCHEMA_VERSION), (40, 40));
+    assert_eq!((version, database::SCHEMA_VERSION), (41, 41));
     // Schema 3 adds the epoch and schema 4 the bootstrap flag.
     let (epoch, bootstrap_pending, raft_format): (i64, bool, u32) = db
         .query_row(
@@ -3208,7 +3212,7 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
         .unwrap();
     assert_eq!(
         (epoch, bootstrap_pending, raft_format),
-        (database::sql_index(marker.epoch).unwrap(), false, 37)
+        (database::sql_index(marker.epoch).unwrap(), false, 38)
     );
     for table in [
         "identity",

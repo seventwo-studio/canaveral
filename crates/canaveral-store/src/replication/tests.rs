@@ -8,7 +8,7 @@ use crate::{
 use canaveral_domain::Store;
 use openraft::{async_runtime::WatchReceiver, RaftLogReader, ServerState};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -42,14 +42,84 @@ impl MembershipPolicy for TestMembershipPolicy {
     }
 }
 
+fn control_fixture_keys() -> &'static [Vec<u8>; 6] {
+    static KEYS: std::sync::OnceLock<[Vec<u8>; 6]> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let directory =
+            std::env::var_os("CANAVERAL_TLS_TEST_DIRECTORY").map(std::path::PathBuf::from);
+        std::array::from_fn(|index| match &directory {
+            Some(directory) => std::fs::read(
+                directory
+                    .parent()
+                    .unwrap()
+                    .join(format!("control-fixture-{index}.pk8")),
+            )
+            .unwrap(),
+            None => rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+                .unwrap()
+                .serialize_der(),
+        })
+    })
+}
+
 fn control_ca(index: usize) -> canaveral_domain::PublicControlCa {
-    let encoded = match index {
-        0 => include_str!("../../../canaveral-domain/tests/fixtures/control-ca-1.b64"),
-        1 => include_str!("../../../canaveral-domain/tests/fixtures/control-ca-2.b64"),
-        2 => include_str!("tests/control-ca-3.b64"),
-        _ => panic!("missing public CA fixture"),
+    let key = rcgen::KeyPair::try_from(control_fixture_keys()[index].as_slice()).unwrap();
+    let mut params = rcgen::CertificateParams::default();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    canaveral_domain::PublicControlCa::from_der(params.self_signed(&key).unwrap().der()).unwrap()
+}
+
+async fn archive_test_checkpoint(
+    store: &SqliteStore,
+    position: LogPosition,
+) -> Result<(), MembershipError> {
+    use rcgen::SigningKey;
+    let evidence = store.committed_trust_evidence(position).await?;
+    let message = evidence
+        .checkpoint_bytes(evidence.predecessor_digest())
+        .unwrap();
+    let previous = evidence.predecessor.as_ref().unwrap();
+    let sets = match (
+        previous.voter_sets.as_slice(),
+        evidence.configuration.voter_sets.as_slice(),
+    ) {
+        ([_, _], [target]) => vec![target],
+        (old, _) => old.iter().collect(),
     };
-    canaveral_domain::PublicControlCa::from_base64(encoded.trim()).unwrap()
+    let signatures = sets
+        .into_iter()
+        .flatten()
+        .map(|id| {
+            let authority = &evidence.predecessor_trust_bundle.as_ref().unwrap()[id];
+            let index = (0..control_fixture_keys().len())
+                .find(|index| authority.shares_key_with(&control_ca(*index)))
+                .unwrap();
+            let key = rcgen::KeyPair::try_from(control_fixture_keys()[index].as_slice()).unwrap();
+            (*id, key.sign(&message).unwrap())
+        })
+        .collect();
+    store
+        .archive_trust_checkpoint(TrustCheckpointArchive {
+            position,
+            signatures,
+        })
+        .await
+}
+
+async fn apply_test_membership(
+    store: &SqliteStore,
+    operation: Uuid,
+    mut revision: Revision,
+) -> Result<MembershipReceipt, MembershipError> {
+    loop {
+        match store.apply_membership(operation, revision).await {
+            Err(MembershipError::CheckpointRequired(position)) => {
+                archive_test_checkpoint(store, position).await?;
+                revision = store.view().await?.committed.revision.unwrap();
+            }
+            result => return result,
+        }
+    }
 }
 
 fn log_position(revision: Revision) -> LogPosition {
@@ -343,6 +413,7 @@ impl Group {
                     change: MembershipChange::AddLearner {
                         peer: group.peer(index),
                         ca: control_ca(index),
+                        leaf_spki: None,
                         endpoints: vec![format!("127.0.0.1:87{index}").parse().unwrap()],
                     },
                 };
@@ -395,6 +466,7 @@ impl Group {
                 expected_revision: rev,
                 change: MembershipChange::Transition {
                     voters: target.clone(),
+                    departing: Default::default(),
                 },
             };
             group
@@ -402,9 +474,7 @@ impl Group {
                 .prepare_membership(intent.clone())
                 .await
                 .unwrap();
-            group
-                .node(0)
-                .apply_membership(intent.operation_id, rev)
+            apply_test_membership(group.node(0), intent.operation_id, rev)
                 .await
                 .unwrap()
                 .position
@@ -517,6 +587,14 @@ impl Group {
     }
 
     async fn restart(&mut self, index: usize) {
+        self.restart_with_effect(index, None).await;
+    }
+
+    async fn restart_with_effect(
+        &mut self,
+        index: usize,
+        effect: Option<Arc<dyn MembershipDomainEffect>>,
+    ) {
         let transport = {
             let seed = self.seed;
             // A task of the stopped store can hold its transport in a timed
@@ -535,7 +613,8 @@ impl Group {
             .await
             .unwrap_or_else(|_| panic!("seed {seed}: transport of {index} did not close"))
         };
-        let options = self.options_for_transport(index, transport);
+        let mut options = self.options_for_transport(index, transport);
+        options.membership_domain_effect = effect;
         self.nodes[index] = Some(
             SqliteStore::open_replicated(self.path(index), self.marker(index), options)
                 .await
@@ -767,7 +846,11 @@ async fn seeded_replication_soak() {
     let start = std::env::var("CANAVERAL_TEST_SEED").map_or(100, |seed| {
         seed.parse::<u64>().expect("a u64 replication seed")
     });
-    seeded_schedules(start..start.checked_add(64).expect("room for 64 seeds")).await;
+    let end = start.checked_add(64).expect("room for 64 seeds");
+    seeded_schedules(start..end).await;
+    for seed in start..end {
+        seeded_managed_membership_round(seed).await;
+    }
 }
 
 async fn seeded_schedules(seeds: std::ops::Range<u64>) {
@@ -4865,7 +4948,31 @@ fn readme_classifies_every_store_entry_point() {
 
 #[tokio::test(start_paused = true)]
 async fn control_membership_resumes_and_preserves_exact_evidence() {
-    let mut group = Group::start_group(238, 3, GateMode::Test, true).await;
+    managed_joint_snapshot_round(238).await;
+}
+
+async fn assert_durable_voters(group: &Group, index: usize, expected: Vec<BTreeSet<Uuid>>) {
+    let seed = group.seed;
+    group
+        .node(index)
+        .database
+        .run(move |handle| {
+            let committed: crate::raft::Membership =
+                crate::database::raft_state(&handle.connection, crate::raft::MEMBERSHIP)?.unwrap();
+            assert_eq!(
+                committed.get_joint_config(),
+                &expected,
+                "seed {seed}, node {index}"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+async fn managed_joint_snapshot_round(seed: u64) {
+    println!("seed {seed}: managed joint membership and snapshot recovery");
+    let mut group = Group::start_group(seed, 3, GateMode::Test, true).await;
     let removed = group.id(2);
     let voters = BTreeSet::from([group.id(0), group.id(1)]);
     let revision = group
@@ -4886,11 +4993,20 @@ async fn control_membership_resumes_and_preserves_exact_evidence() {
         expected_revision: revision,
         change: MembershipChange::Transition {
             voters: voters.clone(),
+            departing: [(group.id(2), DepartingVoter::Remove)]
+                .into_iter()
+                .collect(),
         },
     };
     let mut changed = intent.clone();
     changed.change = MembershipChange::Transition {
         voters: BTreeSet::from([group.id(0)]),
+        departing: [
+            (group.id(1), DepartingVoter::Remove),
+            (group.id(2), DepartingVoter::Remove),
+        ]
+        .into_iter()
+        .collect(),
     };
     let prepared = group
         .node(0)
@@ -4906,13 +5022,28 @@ async fn control_membership_resumes_and_preserves_exact_evidence() {
         Err(MembershipError::EvidenceUnavailable)
     );
 
-    *group.policy.0.lock().unwrap() = Some(MembershipStep::Final);
+    group.applied(2, prepared.index).await;
+    group
+        .node(2)
+        .update_gate_state(move |state| {
+            state.put("hold-suffix", &(prepared.index + 1).to_be_bytes())
+        })
+        .await
+        .unwrap();
+    group
+        .node(0)
+        .update_gate_state(|state| state.put("hold-uniform", b"yes"))
+        .await
+        .unwrap();
     assert_eq!(
         group
             .node(0)
             .apply_membership(intent.operation_id, revision)
             .await,
-        Err(MembershipError::PolicyRefused)
+        Err(MembershipError::CheckpointRequired({
+            let state = group.node(0).read_control_state().await.unwrap();
+            super::archive::missing_checkpoint(&state).unwrap()
+        }))
     );
     let joint = group
         .node(0)
@@ -4941,17 +5072,80 @@ async fn control_membership_resumes_and_preserves_exact_evidence() {
     );
     assert!(joint_evidence.trust_bundle.contains_key(&removed));
     group.applied(1, joint.index).await;
+    // Voter 2 cannot apply the joint append. Restore the exact
+    // pending intent through the authenticated snapshot lane instead.
+    let first = group.node(0);
+    println!("seed {seed}: building snapshot at joint revision {joint:?}");
+    let joint_image = snapshot::build(&first.database).await.unwrap();
+    let vote = first
+        .raft
+        .with_raft_state(|state| *state.vote_ref())
+        .await
+        .unwrap();
+    wire::send_snapshot(
+        first.replication.as_ref().unwrap(),
+        &group.peer(2),
+        vote,
+        joint_image,
+    )
+    .await
+    .unwrap();
+    println!("seed {seed}: joint snapshot sent");
     group.applied(2, joint.index).await;
+    let expected = vec![
+        BTreeSet::from([group.id(0), group.id(1), group.id(2)]),
+        voters.clone(),
+    ];
+    let canonical = joint_evidence.checkpoint_bytes(Some([0x42; 32])).unwrap();
+    for index in 0..3 {
+        assert_durable_voters(&group, index, expected.clone()).await;
+        let replica = group
+            .node(index)
+            .committed_trust_evidence(log_position(joint))
+            .await
+            .unwrap();
+        assert_eq!(
+            replica.checkpoint_bytes(Some([0x42; 32])).unwrap(),
+            canonical
+        );
+    }
+    assert_eq!(
+        group.node(2).health().await.unwrap().snapshot_last_index,
+        Some(joint.index)
+    );
+    assert_eq!(
+        group
+            .node(2)
+            .view()
+            .await
+            .unwrap()
+            .pending_intent
+            .unwrap()
+            .joint,
+        Some(joint)
+    );
+    group
+        .node(2)
+        .update_gate_state(|state| state.remove("hold-suffix"))
+        .await
+        .unwrap();
     group.gates[2]
         .postpone_campaign
         .store(true, Ordering::Release);
+    println!("seed {seed}: restarting original leader");
     group.stop(0).await;
+    println!("seed {seed}: stopped original leader");
     group.restart(0).await;
+    println!("seed {seed}: restarted original leader");
     let leader = group.leader(2).await;
-    *group.policy.0.lock().unwrap() = None;
-    let receipt = group
-        .node(leader)
-        .apply_membership(intent.operation_id, joint)
+    group
+        .node(0)
+        .update_gate_state(|state| state.remove("hold-uniform"))
+        .await
+        .unwrap();
+    *group.policy.0.lock().unwrap() = Some(MembershipStep::Final);
+    println!("seed {seed}: completing the joint plan on leader {leader}");
+    let receipt = apply_test_membership(group.node(leader), intent.operation_id, joint)
         .await
         .unwrap();
     assert_eq!(
@@ -4977,6 +5171,22 @@ async fn control_membership_resumes_and_preserves_exact_evidence() {
     assert!(!trust.configuration.peers.contains_key(&removed));
     assert!(!trust.configuration.endpoints.contains_key(&removed));
 
+    let other = if leader == 0 { 1 } else { 0 };
+    group.applied(other, receipt.position.index).await;
+    let expected = vec![BTreeSet::from([group.id(0), group.id(1)])];
+    for index in 0..2 {
+        assert_durable_voters(&group, index, expected.clone()).await;
+    }
+    let replica = group
+        .node(other)
+        .committed_trust_evidence(receipt.position)
+        .await
+        .unwrap();
+    let canonical = trust.checkpoint_bytes(Some([0x42; 32])).unwrap();
+    assert_eq!(
+        replica.checkpoint_bytes(Some([0x42; 32])).unwrap(),
+        canonical
+    );
     let store = group.node(leader);
     store.raft.trigger().snapshot().await.unwrap();
     store
@@ -5033,6 +5243,11 @@ async fn control_membership_resumes_and_preserves_exact_evidence() {
         expected_revision: store.view().await.unwrap().committed.revision.unwrap(),
         change: MembershipChange::Transition {
             voters: BTreeSet::from([group.id(leader)]),
+            departing: store.view().await.unwrap().committed.voter_sets[0]
+                .iter()
+                .filter(|id| **id != group.id(leader))
+                .map(|id| (*id, DepartingVoter::Remove))
+                .collect(),
         },
     };
     let next_position = store.prepare_membership(next.clone()).await.unwrap();
@@ -5071,6 +5286,14 @@ async fn control_membership_resumes_and_preserves_exact_evidence() {
         .receipts
         .values()
         .any(|(_, _, saved)| *saved == receipt));
+    let restored = receiver
+        .committed_trust_evidence(receipt.position)
+        .await
+        .unwrap();
+    assert_eq!(
+        restored.checkpoint_bytes(Some([0x42; 32])).unwrap(),
+        canonical
+    );
     receiver.shutdown().await.unwrap();
     group.close().await;
 }
@@ -5085,6 +5308,7 @@ async fn abort_before_joint_is_replay_safe_and_survives_snapshot() {
         expected_revision: revision,
         change: MembershipChange::Transition {
             voters: group.ids(&[0, 1]),
+            departing: BTreeMap::from([(group.id(2), DepartingVoter::Remove)]),
         },
     };
     let position = store.prepare_membership(intent.clone()).await.unwrap();
@@ -5124,6 +5348,7 @@ async fn abort_before_joint_is_replay_safe_and_survives_snapshot() {
         operation_id: Uuid::from_u128(401),
         change: MembershipChange::Transition {
             voters: group.ids(&[0, 2]),
+            departing: BTreeMap::from([(group.id(1), DepartingVoter::Remove)]),
         },
         ..intent.clone()
     };
@@ -5171,8 +5396,7 @@ async fn abort_before_joint_is_replay_safe_and_survives_snapshot() {
     receiver.shutdown().await.unwrap();
 
     *group.policy.0.lock().unwrap() = None;
-    let completed = store
-        .apply_membership(next.operation_id, revision)
+    let completed = apply_test_membership(store, next.operation_id, revision)
         .await
         .unwrap();
     assert!(!completed.aborted);
@@ -5200,6 +5424,7 @@ async fn control_proposal_is_refused_on_inbound_append() {
         intent_position: log_position(revision),
         previous: revision,
         step: MembershipStep::Joint,
+        domain_effect: None,
     });
     let from = group.identities[0];
     let request = Request::Append(
@@ -5294,6 +5519,7 @@ async fn membership_policy_screens_every_operation() {
         change: MembershipChange::AddLearner {
             peer: learner.clone(),
             ca: control_ca(1),
+            leaf_spki: None,
             endpoints: vec![],
         },
     };
@@ -5349,6 +5575,9 @@ async fn membership_policy_screens_every_operation() {
         expected_revision: revision,
         change: MembershipChange::Transition {
             voters: BTreeSet::from([managed.id(0), managed.id(1)]),
+            departing: [(managed.id(2), DepartingVoter::Remove)]
+                .into_iter()
+                .collect(),
         },
     };
     *managed.policy.0.lock().unwrap() = Some(MembershipStep::Prepare);
@@ -5466,6 +5695,9 @@ async fn uncommitted_membership_fork_never_yields_trust_evidence() {
         expected_revision: revision,
         change: MembershipChange::Transition {
             voters: BTreeSet::from([group.id(0), group.id(1)]),
+            departing: [(group.id(2), DepartingVoter::Remove)]
+                .into_iter()
+                .collect(),
         },
     };
     let prepared = old.prepare_membership(intent.clone()).await.unwrap();
@@ -5515,5 +5747,856 @@ async fn uncommitted_membership_fork_never_yields_trust_evidence() {
     );
     assert_eq!(old.view().await.unwrap().committed.revision, Some(revision));
     assert!(!old.gate_faulted());
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_releases_a_stalled_membership_intent() {
+    let group = Group::start_group(246, 1, GateMode::Test, true).await;
+    let leader = group.node(0);
+    let revision = leader.view().await.unwrap().committed.revision.unwrap();
+    let peer = Peer {
+        identity: PeerIdentity {
+            node_id: Uuid::from_u128(350),
+            ..group.identities[0]
+        },
+        addresses: Vec::new(),
+    };
+    let grant = MembershipIntent {
+        operation_id: Uuid::from_u128(600),
+        expected_revision: revision,
+        change: MembershipChange::AddLearner {
+            peer: peer.clone(),
+            ca: control_ca(1),
+            leaf_spki: None,
+            endpoints: Vec::new(),
+        },
+    };
+    leader.prepare_membership(grant.clone()).await.unwrap();
+    leader
+        .apply_membership(grant.operation_id, revision)
+        .await
+        .unwrap();
+    let revision = leader.view().await.unwrap().committed.revision.unwrap();
+    let promotion = MembershipIntent {
+        operation_id: Uuid::from_u128(601),
+        expected_revision: revision,
+        change: MembershipChange::Transition {
+            voters: BTreeSet::from([group.id(0), peer.identity.node_id]),
+            departing: Default::default(),
+        },
+    };
+    let prepared = leader.prepare_membership(promotion.clone()).await.unwrap();
+    assert_eq!(
+        leader
+            .apply_membership(promotion.operation_id, revision)
+            .await,
+        Err(MembershipError::LearnerBehind)
+    );
+    *group.policy.0.lock().unwrap() = Some(MembershipStep::Abort);
+    assert_eq!(
+        leader
+            .abort_membership(promotion.operation_id, prepared)
+            .await,
+        Err(MembershipError::PolicyRefused)
+    );
+    *group.policy.0.lock().unwrap() = None;
+    let receipt = leader
+        .abort_membership(promotion.operation_id, prepared)
+        .await
+        .unwrap();
+    assert!(receipt.aborted);
+    assert_eq!(
+        leader
+            .abort_membership(promotion.operation_id, prepared)
+            .await
+            .unwrap(),
+        receipt
+    );
+    assert_eq!(
+        leader
+            .apply_membership(promotion.operation_id, revision)
+            .await,
+        Ok(receipt)
+    );
+    let removal = MembershipIntent {
+        operation_id: Uuid::from_u128(602),
+        expected_revision: revision,
+        change: MembershipChange::RemoveLearner {
+            identity: peer.identity,
+        },
+    };
+    leader.prepare_membership(removal.clone()).await.unwrap();
+    leader
+        .apply_membership(removal.operation_id, revision)
+        .await
+        .unwrap();
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn retained_evidence_keeps_evicted_anchor_and_receipts_remain_bounded() {
+    let group = Group::start_group(247, 1, GateMode::Test, true).await;
+    let leader = group.node(0);
+    let mut revision = leader.view().await.unwrap().committed.revision.unwrap();
+    let peer = Peer {
+        identity: PeerIdentity {
+            node_id: Uuid::from_u128(351),
+            ..group.identities[0]
+        },
+        addresses: Vec::new(),
+    };
+    for seq in 0..129u128 {
+        let intent = MembershipIntent {
+            operation_id: Uuid::from_u128(700 + seq),
+            expected_revision: revision,
+            change: if seq % 2 == 0 {
+                MembershipChange::AddLearner {
+                    peer: peer.clone(),
+                    ca: control_ca(1),
+                    leaf_spki: None,
+                    endpoints: Vec::new(),
+                }
+            } else {
+                MembershipChange::RemoveLearner {
+                    identity: peer.identity,
+                }
+            },
+        };
+        leader.prepare_membership(intent.clone()).await.unwrap();
+        leader
+            .apply_membership(intent.operation_id, revision)
+            .await
+            .unwrap();
+        revision = leader.view().await.unwrap().committed.revision.unwrap();
+    }
+    leader
+        .database
+        .run(|handle| {
+            let state = control_state(&handle.connection)?;
+            assert_eq!(state.receipts.len(), 128);
+            assert!(state
+                .receipts
+                .values()
+                .all(|(intent, ..)| intent.operation_id != Uuid::from_u128(700)));
+            assert_eq!(state.evidence.len(), 16);
+            let evidence = state.evidence.first_key_value().unwrap().1;
+            let predecessor = evidence.predecessor.as_ref().unwrap();
+            assert!(!state
+                .evidence
+                .contains_key(&predecessor.revision.unwrap().index));
+            assert!(evidence
+                .predecessor_trust_bundle
+                .as_ref()
+                .unwrap()
+                .contains_key(&Uuid::from_u128(100)));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_rotation_requires_resolving_unpromoted_learners() {
+    let group = Group::start_group(250, 3, GateMode::Test, true).await;
+    let leader = group.node(0);
+    group
+        .applied(1, leader.health().await.unwrap().last_applied.unwrap())
+        .await;
+    let initial = leader.view().await.unwrap().committed.revision.unwrap();
+    let demotion = MembershipIntent {
+        operation_id: Uuid::from_u128(950),
+        expected_revision: initial,
+        change: MembershipChange::Transition {
+            voters: BTreeSet::from([group.id(0), group.id(1)]),
+            departing: [(group.id(2), DepartingVoter::RetainLearner { keep_ca: true })]
+                .into_iter()
+                .collect(),
+        },
+    };
+    leader.prepare_membership(demotion.clone()).await.unwrap();
+    let receipt = apply_test_membership(leader, demotion.operation_id, initial)
+        .await
+        .unwrap();
+    let evidence = leader
+        .committed_trust_evidence(receipt.position)
+        .await
+        .unwrap();
+    assert!(evidence.configuration.learners.contains_key(&group.id(2)));
+    assert!(evidence.trust_bundle.contains_key(&group.id(2)));
+    let revision = leader.view().await.unwrap().committed.revision.unwrap();
+    let rotation = MembershipIntent {
+        operation_id: Uuid::from_u128(951),
+        expected_revision: revision,
+        change: MembershipChange::Transition {
+            voters: BTreeSet::from([group.id(0)]),
+            departing: [(group.id(1), DepartingVoter::Remove)]
+                .into_iter()
+                .collect(),
+        },
+    };
+    assert_eq!(
+        leader.prepare_membership(rotation).await,
+        Err(MembershipError::StaleLearner)
+    );
+    assert!(leader.view().await.unwrap().pending.is_none());
+    let remove = MembershipIntent {
+        operation_id: Uuid::from_u128(952),
+        expected_revision: revision,
+        change: MembershipChange::RemoveLearner {
+            identity: group.identities[2],
+        },
+    };
+    leader.prepare_membership(remove.clone()).await.unwrap();
+    let receipt = leader
+        .apply_membership(remove.operation_id, revision)
+        .await
+        .unwrap();
+    let rotation = MembershipIntent {
+        operation_id: Uuid::from_u128(953),
+        expected_revision: Revision {
+            index: receipt.position.index,
+            term: receipt.position.term,
+            leader: receipt.position.leader,
+        },
+        change: MembershipChange::Transition {
+            voters: BTreeSet::from([group.id(0)]),
+            departing: [(
+                group.id(1),
+                DepartingVoter::RetainLearner { keep_ca: false },
+            )]
+            .into_iter()
+            .collect(),
+        },
+    };
+    leader.prepare_membership(rotation.clone()).await.unwrap();
+    let receipt = apply_test_membership(leader, rotation.operation_id, rotation.expected_revision)
+        .await
+        .unwrap();
+    let evidence = leader
+        .committed_trust_evidence(receipt.position)
+        .await
+        .unwrap();
+    assert!(evidence.configuration.learners.contains_key(&group.id(1)));
+    assert!(!evidence.trust_bundle.contains_key(&group.id(1)));
+    assert!(!evidence.configuration.peers.contains_key(&group.id(2)));
+    assert_eq!(
+        evidence.configuration.voter_sets,
+        vec![BTreeSet::from([group.id(0)])]
+    );
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn committed_endpoint_update_supplies_the_leader_api_address() {
+    let group = Group::start_group(251, 1, GateMode::Test, true).await;
+    let leader = group.node(0);
+    assert_eq!(
+        leader.leader_barrier().await,
+        Err(LeaderBarrierError::MissingApiAddress)
+    );
+    let revision = leader.view().await.unwrap().committed.revision.unwrap();
+    let targets = ControlEndpoints {
+        replication: vec!["127.0.0.1:18181".parse().unwrap()],
+        enrolment: vec!["127.0.0.1:18182".parse().unwrap()],
+        api: Some("127.0.0.1:18183".parse().unwrap()),
+    };
+    let intent = MembershipIntent {
+        operation_id: Uuid::from_u128(952),
+        expected_revision: revision,
+        change: MembershipChange::UpdateEndpoints {
+            identity: group.identities[0],
+            endpoints: targets.clone(),
+            leaf_spki: Some(rcgen::PublicKeyData::subject_public_key_info(
+                &rcgen::KeyPair::generate().unwrap(),
+            )),
+        },
+    };
+    leader.prepare_membership(intent.clone()).await.unwrap();
+    let receipt = leader
+        .apply_membership(intent.operation_id, revision)
+        .await
+        .unwrap();
+    let evidence = leader
+        .committed_trust_evidence(receipt.position)
+        .await
+        .unwrap();
+    assert_eq!(
+        evidence.configuration.peers[&group.id(0)].addresses,
+        targets.replication
+    );
+    assert_eq!(
+        evidence.configuration.endpoints[&group.id(0)],
+        targets.enrolment
+    );
+    let view = leader.view().await.unwrap();
+    assert_eq!(view.committed, evidence.configuration);
+    assert_eq!(view.effective, evidence.configuration);
+    assert_eq!(
+        leader.applied_trust().borrow().endpoints[&group.id(0)],
+        targets
+    );
+    let barrier = leader.leader_barrier().await.unwrap();
+    assert_eq!(barrier.leader, group.identities[0]);
+    assert_eq!(Some(barrier.api_address), targets.api);
+    assert!(barrier.through.index >= receipt.position.index);
+    group.close().await;
+}
+
+impl Group {
+    async fn stage_test_learner(&mut self, leader: usize) -> usize {
+        let index = self.identities.len();
+        self.identities.push(PeerIdentity {
+            node_id: Uuid::from_u128(100 + index as u128),
+            ..self.identities[leader]
+        });
+        self.gates.push(Arc::new(TestGate::default()));
+        self.vouch_disabled.push(Arc::default());
+        let peer = self.peer(index);
+        let mut options = self.options(index);
+        options.seed_peers = vec![self.peer(leader)];
+        println!("seed {}: opening learner {index}", self.seed);
+        let learner =
+            SqliteStore::create_replicated_learner(self.path(index), self.marker(index), options)
+                .await
+                .unwrap();
+        println!("seed {}: learner {index} opened", self.seed);
+        self.nodes.push(Some(learner));
+        let store = self.node(leader);
+        let revision = store.view().await.unwrap().committed.revision.unwrap();
+        let intent = MembershipIntent {
+            operation_id: Uuid::from_u128(4_600 + index as u128),
+            expected_revision: revision,
+            change: MembershipChange::AddLearner {
+                peer,
+                ca: control_ca(index),
+                endpoints: Vec::new(),
+                leaf_spki: Some(rcgen::PublicKeyData::subject_public_key_info(
+                    &rcgen::KeyPair::generate().unwrap(),
+                )),
+            },
+        };
+        store.prepare_membership(intent.clone()).await.unwrap();
+        println!("seed {}: learner {index} intent prepared", self.seed);
+        let receipt = store
+            .apply_membership(intent.operation_id, revision)
+            .await
+            .unwrap();
+        println!(
+            "seed {}: learner {index} admission committed at {}",
+            self.seed, receipt.position.index
+        );
+        if self.identities.len() > 2 {
+            // The test starts from an admitted learner with the preceding roster.
+            // Install that known image before scheduling voter promotion and failure.
+            let vote = store
+                .raft
+                .with_raft_state(|state| *state.vote_ref())
+                .await
+                .unwrap();
+            let image = snapshot::build(&store.database).await.unwrap();
+            self.node(index)
+                .raft
+                .install_full_snapshot(vote, image)
+                .await
+                .unwrap();
+        }
+        self.applied(index, receipt.position.index).await;
+        index
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn archived_checkpoint_survives_replacement_of_the_only_old_voter() {
+    let seed = 261;
+    let mut group = Group::start_group(seed, 1, GateMode::Test, true).await;
+    let original = group
+        .node(0)
+        .view()
+        .await
+        .unwrap()
+        .committed
+        .revision
+        .unwrap();
+    let index = group.stage_test_learner(0).await;
+    let store = group.node(0);
+    let revision = store.view().await.unwrap().committed.revision.unwrap();
+    let intent = MembershipIntent {
+        operation_id: Uuid::from_u128(4_699),
+        expected_revision: revision,
+        change: MembershipChange::Transition {
+            voters: BTreeSet::from([group.id(index)]),
+            departing: BTreeMap::from([(group.id(0), DepartingVoter::Remove)]),
+        },
+    };
+    store.prepare_membership(intent.clone()).await.unwrap();
+    assert_eq!(
+        store.apply_membership(intent.operation_id, revision).await,
+        Err(MembershipError::CheckpointRequired(log_position(revision)))
+    );
+    assert_eq!(
+        store.view().await.unwrap().checkpoint_blocker,
+        Some(log_position(revision))
+    );
+    let joint = store.view().await.unwrap().committed.revision.unwrap();
+    assert_eq!(
+        store
+            .archive_trust_checkpoint(TrustCheckpointArchive {
+                position: log_position(revision),
+                signatures: BTreeMap::from([(group.id(0), vec![0x42])]),
+            })
+            .await,
+        Err(MembershipError::InvalidConfiguration)
+    );
+    archive_test_checkpoint(store, log_position(revision))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.apply_membership(intent.operation_id, joint).await,
+        Err(MembershipError::CheckpointRequired(log_position(joint)))
+    );
+    archive_test_checkpoint(store, log_position(joint))
+        .await
+        .unwrap();
+    let archive_position = store.health().await.unwrap().last_applied.unwrap();
+    group.applied(index, archive_position).await;
+    let receipt = store
+        .apply_membership(intent.operation_id, joint)
+        .await
+        .unwrap();
+    group.applied(index, receipt.position.index).await;
+    group.stop(0).await;
+    let survivor = group.node(index);
+    let first = survivor
+        .committed_trust_evidence(log_position(revision))
+        .await
+        .unwrap();
+    let last = survivor
+        .committed_trust_evidence(log_position(joint))
+        .await
+        .unwrap();
+    assert_eq!(first.predecessor.as_ref().unwrap().revision, Some(original));
+    assert_eq!(
+        first
+            .archived_signatures
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![group.id(0)]
+    );
+    assert!(super::archive::valid_signatures(
+        &last,
+        &last.archived_signatures
+    ));
+    let image = snapshot::build(&survivor.database).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let marker = StoreMarker {
+        node_id: Uuid::from_u128(400),
+        ..survivor.marker()
+    };
+    let restored = SqliteStore::create_empty_member(dir.path().join("store.db"), marker)
+        .await
+        .unwrap();
+    snapshot::install(&restored.database, image.meta, image.snapshot)
+        .await
+        .unwrap();
+    assert_eq!(
+        restored
+            .committed_trust_evidence(log_position(joint))
+            .await
+            .unwrap(),
+        last
+    );
+    restored.shutdown().await.unwrap();
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn departing_failed_voter_does_not_block_promotion() {
+    let seed = 262;
+    let mut group = Group::start_group(seed, 3, GateMode::Test, true).await;
+    println!("seed {seed}: initial majority established");
+    let learner = group.stage_test_learner(0).await;
+    let store = group.node(0);
+    let revision = store.view().await.unwrap().committed.revision.unwrap();
+    group.applied(1, revision.index).await;
+    let intent = MembershipIntent {
+        operation_id: Uuid::from_u128(4_698),
+        expected_revision: revision,
+        change: MembershipChange::Transition {
+            voters: BTreeSet::from([group.id(0), group.id(1), group.id(learner)]),
+            departing: BTreeMap::from([(group.id(2), DepartingVoter::Remove)]),
+        },
+    };
+    println!("seed {seed}: learner admitted, stopping departing voter");
+    group.stop(2).await;
+    println!("seed {seed}: departing voter stopped");
+    let store = group.node(0);
+    store.prepare_membership(intent.clone()).await.unwrap();
+    println!("seed {seed}: prepared replacement");
+    let receipt = apply_test_membership(store, intent.operation_id, revision)
+        .await
+        .unwrap();
+    println!("seed {seed}: replacement applied");
+    let evidence = store
+        .committed_trust_evidence(receipt.position)
+        .await
+        .unwrap();
+    assert!(!evidence.configuration.peers.contains_key(&group.id(2)));
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn leaf_rotation_waits_for_offline_learner_to_apply_overlap() {
+    let seed = 263;
+    let mut group = Group::start_group(seed, 1, GateMode::Test, true).await;
+    let pin =
+        || rcgen::PublicKeyData::subject_public_key_info(&rcgen::KeyPair::generate().unwrap());
+    let old = pin();
+    let new = pin();
+    let update = |revision, leaf_spki, operation_id, identity| MembershipIntent {
+        operation_id: Uuid::from_u128(operation_id),
+        expected_revision: revision,
+        change: MembershipChange::UpdateEndpoints {
+            identity,
+            endpoints: ControlEndpoints::default(),
+            leaf_spki: Some(leaf_spki),
+        },
+    };
+    let store = group.node(0);
+    let revision = store.view().await.unwrap().committed.revision.unwrap();
+    let bootstrap_pin = update(revision, old.clone(), 4_690, group.identities[0]);
+    store
+        .prepare_membership(bootstrap_pin.clone())
+        .await
+        .unwrap();
+    store
+        .apply_membership(bootstrap_pin.operation_id, revision)
+        .await
+        .unwrap();
+    let index = group.stage_test_learner(0).await;
+    group.stop(index).await;
+    let store = group.node(0);
+    let revision = store.view().await.unwrap().committed.revision.unwrap();
+    let change = update(revision, new.clone(), 4_691, group.identities[0]);
+    let staged = store.prepare_membership(change.clone()).await.unwrap();
+    assert_eq!(
+        store.apply_membership(change.operation_id, revision).await,
+        Err(MembershipError::LearnerBehind)
+    );
+    assert_eq!(store.applied_trust().borrow().leaf_pins[&group.id(0)], old);
+    assert_eq!(
+        store.applied_trust().borrow().alternate_leaf_pins[&group.id(0)],
+        new
+    );
+
+    group.restart(index).await;
+    group.applied(index, staged.index).await;
+    let store = group.node(0);
+    let receipt = store
+        .apply_membership(change.operation_id, revision)
+        .await
+        .unwrap();
+    let trust = store.applied_trust();
+    assert_eq!(trust.borrow().leaf_pins[&group.id(0)], new);
+    assert_eq!(trust.borrow().alternate_leaf_pins[&group.id(0)], old);
+    let rotation = store.view().await.unwrap().committed.revision.unwrap();
+    assert_eq!(rotation.index, receipt.position.index);
+    let retire = MembershipIntent {
+        operation_id: Uuid::from_u128(4_692),
+        expected_revision: rotation,
+        change: MembershipChange::RetireLeafPin {
+            identity: group.identities[0],
+            rotation,
+        },
+    };
+    store.prepare_membership(retire.clone()).await.unwrap();
+    assert_eq!(
+        store.apply_membership(retire.operation_id, rotation).await,
+        Err(MembershipError::LeafKeyInactive)
+    );
+    group.network.set_active_leaf_pin(group.id(0), new.clone());
+    let retired = store
+        .apply_membership(retire.operation_id, rotation)
+        .await
+        .unwrap();
+    group.applied(index, retired.position.index).await;
+    for index in [0, index] {
+        let store = group.node(index);
+        let watch = store.applied_trust();
+        assert_eq!(watch.borrow().leaf_pins[&group.id(0)], new);
+        assert!(!watch
+            .borrow()
+            .alternate_leaf_pins
+            .contains_key(&group.id(0)));
+    }
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn aborted_receipt_and_endpoint_survive_new_leader_and_snapshot() {
+    let seed = 264;
+    let mut group = Group::start_group(seed, 3, GateMode::Test, true).await;
+    let store = group.node(0);
+    let revision = store.view().await.unwrap().committed.revision.unwrap();
+    let address = "127.0.0.1:9301".parse().unwrap();
+    let endpoint = MembershipIntent {
+        operation_id: Uuid::from_u128(4_710),
+        expected_revision: revision,
+        change: MembershipChange::UpdateEndpoints {
+            identity: group.identities[1],
+            endpoints: ControlEndpoints {
+                api: Some(address),
+                ..ControlEndpoints::default()
+            },
+            leaf_spki: None,
+        },
+    };
+    store.prepare_membership(endpoint.clone()).await.unwrap();
+    store
+        .apply_membership(endpoint.operation_id, revision)
+        .await
+        .unwrap();
+    let revision = store.view().await.unwrap().committed.revision.unwrap();
+    let change = MembershipIntent {
+        operation_id: Uuid::from_u128(4_711),
+        expected_revision: revision,
+        change: MembershipChange::Transition {
+            voters: BTreeSet::from([group.id(0), group.id(1)]),
+            departing: BTreeMap::from([(group.id(2), DepartingVoter::Remove)]),
+        },
+    };
+    let prepared = store.prepare_membership(change.clone()).await.unwrap();
+    let aborted = store
+        .abort_membership(change.operation_id, prepared)
+        .await
+        .unwrap();
+    group.applied(1, aborted.position.index).await;
+    group.applied(2, aborted.position.index).await;
+    group.gates[2]
+        .postpone_campaign
+        .store(true, Ordering::Release);
+    group.stop(0).await;
+    assert_eq!(group.leader(0).await, 1, "seed {seed}");
+    let leader = group.node(1);
+    let barrier = leader.leader_barrier().await.unwrap();
+    assert_eq!(barrier.leader, group.identities[1]);
+    assert_eq!(barrier.api_address, address);
+    assert_eq!(
+        leader
+            .abort_membership(change.operation_id, prepared)
+            .await
+            .unwrap(),
+        aborted
+    );
+
+    let image = snapshot::build(&leader.database).await.unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let identity = PeerIdentity {
+        node_id: Uuid::from_u128(405),
+        ..barrier.leader
+    };
+    let marker = StoreMarker {
+        node_id: identity.node_id,
+        ..leader.marker()
+    };
+    let mut replica_options = ReplicationOptions::new(group.network.attach(identity).unwrap());
+    replica_options.seed_peers = vec![group.peer(1)];
+    let restored = SqliteStore::create_replicated_learner(
+        directory.path().join("store.db"),
+        marker,
+        replica_options,
+    )
+    .await
+    .unwrap();
+    snapshot::install(&restored.database, image.meta, image.snapshot)
+        .await
+        .unwrap();
+    assert_eq!(
+        restored
+            .abort_membership(change.operation_id, prepared)
+            .await
+            .unwrap(),
+        aborted
+    );
+    restored.shutdown().await.unwrap();
+    group.close().await;
+}
+
+struct UnexpectedDomainEffect;
+
+impl MembershipDomainEffect for UnexpectedDomainEffect {
+    fn version(&self) -> &str {
+        "mismatched-fixture/1"
+    }
+
+    fn remove_control_authority(
+        &self,
+        _: &mut dyn canaveral_domain::Transaction,
+        _: PeerIdentity,
+        _: LogPosition,
+    ) -> canaveral_domain::StorageResult<()> {
+        panic!("mismatched code must not execute")
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn replica_refuses_membership_with_a_different_domain_effect_version() {
+    let seed = 265;
+    let mut group = Group::start_group(seed, 3, GateMode::Test, true).await;
+    let before = group
+        .node(0)
+        .view()
+        .await
+        .unwrap()
+        .committed
+        .revision
+        .unwrap();
+    group.stop(2).await;
+    group
+        .restart_with_effect(2, Some(Arc::new(UnexpectedDomainEffect)))
+        .await;
+    let intent = MembershipIntent {
+        operation_id: Uuid::from_u128(4_712),
+        expected_revision: before,
+        change: MembershipChange::UpdateEndpoints {
+            identity: group.identities[0],
+            endpoints: ControlEndpoints::default(),
+            leaf_spki: None,
+        },
+    };
+    let leader = group.node(0);
+    let prepared = leader.prepare_membership(intent.clone()).await.unwrap();
+    group.applied(2, prepared.index).await;
+    let successful = leader
+        .apply_membership(intent.operation_id, before)
+        .await
+        .unwrap();
+    group.applied(1, successful.position.index).await;
+    let victim = group.node(2);
+    victim
+        .raft
+        .wait(Some(TEST_TIMEOUT))
+        .metrics(
+            |metrics| metrics.state == ServerState::Shutdown,
+            "domain effect mismatch stops affected replica",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        victim.health().await.unwrap().last_applied,
+        Some(prepared.index)
+    );
+    assert_eq!(
+        victim.committed_trust_evidence(successful.position).await,
+        Err(MembershipError::EvidenceUnavailable)
+    );
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_membership_scripts_match_the_durable_model() {
+    for seed in [266, 267, 268] {
+        seeded_managed_membership_round(seed).await;
+    }
+}
+
+async fn seeded_managed_membership_round(seed: u64) {
+    let mut group = Group::start_group(seed, 3, GateMode::Test, true).await;
+    let mut voters = BTreeSet::from([group.id(0), group.id(1), group.id(2)]);
+    let script = mix(seed);
+    for step in 0..2 {
+        let old = voters.clone();
+        let departed = if (script >> step) & 1 == 0 && voters.len() > 2 {
+            let eligible: Vec<_> = voters
+                .iter()
+                .copied()
+                .filter(|id| *id != group.id(0))
+                .collect();
+            let index = (mix(seed + step + 1) % eligible.len() as u64) as usize;
+            let id = eligible[index];
+            voters.remove(&id);
+            BTreeMap::from([(id, DepartingVoter::Remove)])
+        } else {
+            let learner = group.stage_test_learner(0).await;
+            voters.insert(group.id(learner));
+            BTreeMap::new()
+        };
+
+        println!("seed {seed}, step {step}: {old:?} -> {voters:?}");
+        let store = group.node(0);
+        let revision = store.view().await.unwrap().committed.revision.unwrap();
+        for index in 0..group.nodes.len() {
+            if group.nodes[index].is_some() {
+                group.applied(index, revision.index).await;
+                assert_durable_voters(&group, index, vec![old.clone()]).await;
+            }
+        }
+        let intent = MembershipIntent {
+            operation_id: Uuid::from_u128(4_730 + u128::from(step)),
+            expected_revision: revision,
+            change: MembershipChange::Transition {
+                voters: voters.clone(),
+                departing: departed.clone(),
+            },
+        };
+        store.prepare_membership(intent.clone()).await.unwrap();
+        assert!(matches!(
+            store.apply_membership(intent.operation_id, revision).await,
+            Err(MembershipError::CheckpointRequired(_))
+        ));
+        let joint = store.view().await.unwrap().committed.revision.unwrap();
+        for index in 0..group.nodes.len() {
+            if group.nodes[index].is_some() {
+                group.applied(index, joint.index).await;
+                assert_durable_voters(&group, index, vec![old.clone(), voters.clone()]).await;
+            }
+        }
+        let receipt = apply_test_membership(store, intent.operation_id, joint)
+            .await
+            .unwrap();
+        for index in 0..group.nodes.len() {
+            if group.nodes[index].is_none() {
+                continue;
+            }
+            if departed.contains_key(&group.id(index)) {
+                let old = old.clone();
+                let final_set = voters.clone();
+                group
+                    .node(index)
+                    .database
+                    .run(move |handle| {
+                        let membership: crate::raft::Membership = crate::database::raft_state(
+                            &handle.connection,
+                            crate::raft::MEMBERSHIP,
+                        )?
+                        .unwrap();
+                        let revision = membership.log_id().unwrap();
+                        let expected = if revision.index == receipt.position.index {
+                            vec![final_set]
+                        } else {
+                            assert_eq!(
+                                revision.index, joint.index,
+                                "seed {seed}, departing node {index}"
+                            );
+                            vec![old, final_set]
+                        };
+                        assert_eq!(
+                            membership.get_joint_config(),
+                            &expected,
+                            "seed {seed}, departing node {index}"
+                        );
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                group.stop(index).await;
+            } else {
+                group.applied(index, receipt.position.index).await;
+                assert_durable_voters(&group, index, vec![voters.clone()]).await;
+            }
+        }
+    }
     group.close().await;
 }

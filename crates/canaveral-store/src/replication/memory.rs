@@ -39,6 +39,8 @@ struct Links {
     noisy: bool,
     #[cfg(test)]
     observed: FaultCounts,
+    #[cfg(test)]
+    active_leaf_pins: HashMap<Uuid, Vec<u8>>,
 }
 
 #[cfg(test)]
@@ -107,6 +109,16 @@ impl MemoryNetwork {
     }
 
     #[cfg(test)]
+    pub(super) fn set_active_leaf_pin(&self, node: Uuid, pin: Vec<u8>) {
+        self.0
+            .network
+            .lock()
+            .unwrap()
+            .active_leaf_pins
+            .insert(node, pin);
+    }
+
+    #[cfg(test)]
     pub(super) fn pending_faults(&self, from: Uuid, to: Uuid) -> usize {
         self.0
             .network
@@ -149,6 +161,18 @@ impl Drop for Endpoint {
 }
 
 impl Transport for Endpoint {
+    #[cfg(test)]
+    fn active_leaf_pin(&self) -> Option<Vec<u8>> {
+        self.network
+            .0
+            .network
+            .lock()
+            .unwrap()
+            .active_leaf_pins
+            .get(&self.identity.node_id)
+            .cloned()
+    }
+
     fn identity(&self) -> PeerIdentity {
         self.identity
     }

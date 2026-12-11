@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 40;
-pub(crate) const RAFT_FORMAT: u32 = 37;
+pub(crate) const SCHEMA_VERSION: u32 = 41;
+pub(crate) const RAFT_FORMAT: u32 = 38;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -44,6 +44,10 @@ struct Connections {
     )>,
     vote_context:
         Mutex<std::collections::VecDeque<(crate::raft::Vote, Option<crate::raft::LogId>)>>,
+    trust_transport: std::sync::OnceLock<std::sync::Weak<dyn crate::replication::Transport>>,
+    membership_domain_effect:
+        std::sync::OnceLock<Arc<dyn crate::replication::MembershipDomainEffect>>,
+    trust: tokio::sync::watch::Sender<crate::replication::AppliedTrust>,
     gate_fault: std::sync::atomic::AtomicBool,
     append_flushed: tokio::sync::watch::Sender<Option<crate::raft::LogId>>,
     #[cfg(test)]
@@ -287,6 +291,9 @@ impl Database {
                 snapshot_build: snapshot::BuildQueue::default(),
                 gate: Default::default(),
                 vote_context: Default::default(),
+                trust_transport: Default::default(),
+                membership_domain_effect: Default::default(),
+                trust: tokio::sync::watch::Sender::new(crate::replication::AppliedTrust::default()),
                 gate_fault: Default::default(),
                 append_flushed: tokio::sync::watch::Sender::new(None),
                 #[cfg(test)]
@@ -416,6 +423,61 @@ impl Database {
         })
         .await
         .map_err(|_| StoreError::Unavailable)?
+    }
+
+    pub(crate) fn set_membership_domain_effect(
+        &self,
+        effect: Arc<dyn crate::replication::MembershipDomainEffect>,
+    ) {
+        let _ = self.connections.membership_domain_effect.set(effect);
+    }
+
+    pub(crate) fn membership_domain_effect(
+        &self,
+    ) -> Option<&dyn crate::replication::MembershipDomainEffect> {
+        self.connections
+            .membership_domain_effect
+            .get()
+            .map(AsRef::as_ref)
+    }
+
+    pub(crate) async fn set_trust_transport(
+        &self,
+        transport: Arc<dyn crate::replication::Transport>,
+    ) -> StorageResult<()> {
+        self.connections
+            .trust_transport
+            .set(Arc::downgrade(&transport))
+            .map_err(|_| StoreError::Corrupt)?;
+        let database = self.clone();
+        self.run(move |handle| database.reconcile_trust(&handle.connection))
+            .await
+    }
+
+    pub(crate) fn applied_trust(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::replication::AppliedTrust> {
+        self.connections.trust.subscribe()
+    }
+
+    /// Publish the committed trust view to the transport after a state change.
+    pub(crate) fn reconcile_trust(&self, connection: &Connection) -> StorageResult<()> {
+        let Some(transport) = self
+            .connections
+            .trust_transport
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+        else {
+            return Ok(());
+        };
+        let next = crate::replication::applied_trust(connection, self.marker())?;
+        if *self.connections.trust.borrow() != next {
+            transport
+                .apply_trust(&next)
+                .map_err(|_| StoreError::Unavailable)?;
+            self.connections.trust.send_replace(next);
+        }
+        Ok(())
     }
 
     pub(crate) fn set_gate(
@@ -815,7 +877,7 @@ fn migrate(
         .map_err(open_sql)?;
     // Schema IDs 10 through 37 belong to other drafts.
     // Existing stores must pass the format check before this initializer runs.
-    for next in (version + 1..=9).chain([38, 39, SCHEMA_VERSION]) {
+    for next in (version + 1..=9).chain([38, 39, 40, SCHEMA_VERSION]) {
         match next {
             1 => {
                 tx.execute_batch(include_str!("schema_v1.sql"))
@@ -877,6 +939,12 @@ fn migrate(
                     .map_err(open_sql)?;
             }
             // Format 40 adds control membership intents, effects, receipts and evidence.
+            40 => {
+                tx.execute("UPDATE identity SET raft_format = 37", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 41 adds leaf pins, endpoint updates, departing-voter
+            // dispositions, domain-effect versions and trust checkpoint archives.
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;

@@ -25,9 +25,11 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 The SQLite application ID identifies Canaveral. Open requires SQLite schema
-and state format 40 and Raft format 37 before replay. These markers add control
+and state format 41 and Raft format 38 before replay. These markers add leaf
+pins, endpoint updates, departing-voter dispositions, domain-effect versions
+and trust checkpoint archives to format 40 and Raft 37, which added control
 membership intents, effects, receipts and trust evidence to format 39 and
-Raft 36, which added volume resources, copy charges, attachment epochs and
+Raft 36. Those markers added volume resources, copy charges, attachment epochs and
 engine floors. Schema 38 and Raft 35 introduced the standalone or replicated
 store mode. An opener for the other mode is refused before Raft starts.
 Open requires both exact markers and refuses earlier formats and mixed pairs.
@@ -62,6 +64,9 @@ lease-key records bound to the request generation and one-time claim
 receipts. Raft format 34 adds permanent reconcile records to that format.
 Raft format 35 carries those records forward for control replication.
 Raft format 36 adds durable volume accounting and operation records.
+Raft format 37 adds control membership intents, effects and receipts.
+Raft format 38 adds leaf pins, endpoint and pin updates, pin retirement,
+departing-voter dispositions, versioned domain effects and trust archives.
 Voter data carries the node ID and an optional address list.
 
 Exact record lookups and pruning use the complete encoded key. Collection
@@ -74,8 +79,11 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-Snapshot install requires the exact marker `CNVSNP32` and Raft format 37.
-The header includes committed control membership state. `CNVSNP31` added
+Snapshot install requires the exact marker `CNVSNP33` and Raft format 38.
+The header includes committed control membership state. `CNVSNP33` adds
+leaf pins, endpoint overrides, retiring pins, revoked learner CAs and
+archived checkpoint signatures to the control state of `CNVSNP32`, which
+added control membership state. `CNVSNP31` added
 volume records to `CNVSNP30`, which carried permanent reconcile records
 forward for control replication. `CNVSNP29` added those reconcile records,
 including execution runs and restart deadlines. That format builds on the lease-key
@@ -171,8 +179,9 @@ After an interruption, supply the committed joint revision and the same final
 set to resume. Removed voters are removed from the peer list.
 
 Each TLS connection uses TLS 1.3, client and server certificate validation,
-and ALPN `canaveral-store/2`. Version 2 carries the new membership entries
-and reports applied positions in append replies. Its single leaf needs the URI SAN
+and ALPN `canaveral-store/3`. Version 2 carried the membership entries and
+reports applied positions in append replies. Version 3 adds leaf pins,
+endpoint updates, trust archives and the `ActiveLeafPin` query. Its single leaf needs the URI SAN
 `urn:canaveral:store:<installation>:<node>:<incarnation>:<epoch>` and the
 server DNS SAN `node-<uuid>.canaveral.invalid`. The client checks the
 expected full identity. The receiver checks the peer's identity, the frame's
@@ -196,7 +205,7 @@ and write races that deadline, so a peer that stalls inside a frame or
 stops reading cannot hold the channel past it. Renew a node's certificate
 before it expires and bind a new transport with it.
 
-On TLS, a four-byte network-order length prefixes each `CNV2` frame. The
+On TLS, a four-byte network-order length prefixes each `CNV3` frame. The
 frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
 64-bit correlation ID and the sender and destination identities. Control
 bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.
@@ -325,9 +334,12 @@ and the union of the voter sets for eligibility.
 | `view` | Committed member, voter or learner | The local incarnation is a member of this replica's committed membership; returns that membership, the effective one and any pending transition from the same observation, and no domain state | `learner_transport_admits_only_its_own_proposals`, `disjoint_transition_resumes_after_an_interruption_at_each_step` |
 | `add_learner` | Leader with control voter authority | Local authority, peer identity, limits and exact membership revision in `membership` | `learner_transport_admits_only_its_own_proposals`, `rejects_lagging_promotion_and_serializes_leader_removal` |
 | `prepare_membership` | Operator authorized by the caller | Current leader, exact revision and one durable intent at a time | `control_membership_resumes_and_preserves_exact_evidence` |
-| `abort_membership` | Operator authorized by the caller | Commits an abort receipt for the exact pending intent before Joint | `abort_before_joint_is_replay_safe_and_survives_snapshot` |
+| `abort_membership` | Operator authorized by the caller | Commits an abort receipt for the exact pending intent before Joint after the membership policy allows `Abort` | `abort_before_joint_is_replay_safe_and_survives_snapshot`, `abort_releases_a_stalled_membership_intent`, `aborted_receipt_and_endpoint_survive_new_leader_and_snapshot` |
 | `apply_membership` | Operator authorized by the caller | Matches the durable intent and revision before appending each membership step | `control_membership_sigkill_preserves_atomic_trust` |
 | `committed_trust_evidence` | Local process | Exact applied membership position in the retained history | `control_membership_resumes_and_preserves_exact_evidence` |
+| `archive_trust_checkpoint` | Daemon that gathered checkpoint signatures | Verifies the signer set and signatures against exact retained evidence, then commits the archive through the Raft leader. A self-verifying archive needs Raft leadership in the effective configuration, not voter authority in every set | `archived_checkpoint_survives_replacement_of_the_only_old_voter` |
+| `leader_barrier` | Control voter | Leader ReadIndex or a forwarded barrier, then the producing leader's committed API endpoint from applied trust | `committed_endpoint_update_supplies_the_leader_api_address` |
+| `applied_trust` | Local process, including learners | Reads only the committed trust view this replica applied | `committed_endpoint_update_supplies_the_leader_api_address` |
 | `transition` | Leader with control voter authority. Any Raft leader of a committed joint configuration can finish the pending change or re-target it. | Exact revision, target, progress of joining voters, a re-target naming only voters of the joint configuration, the leader's confirmation that every other target voter stores the joint entry before the final configuration, and Raft leadership in `membership`. A failure after the joint configuration commits returns `Interrupted` with its revision, or `InProgress` while a target voter lacks the joint entry | `joint_leader_in_only_one_set_cannot_serve_clients`, `rejects_lagging_promotion_and_serializes_leader_removal`, `interrupted_transition_resumes_on_the_old_leader`, `interrupted_transition_resumes_after_a_leader_change`, `interrupted_leader_removal_resumes_and_service_returns`, `disjoint_transition_resumes_after_an_interruption_at_each_step`, `disjoint_transition_resumes_after_a_leader_change`, `manual_retry_finishes_a_disjoint_transition_after_the_leader_stops_before_followers_learn_the_joint_commit`, `a_failed_joint_append_reports_a_committed_joint_configuration`, `a_joint_append_whose_reply_outlasts_the_deadline_reports_interrupted`, `final_configuration_waits_for_a_joining_voter_that_missed_the_joint_entry`, `final_configuration_waits_for_a_continuing_voter_that_missed_the_joint_entry`, `a_new_leader_confirms_every_joining_voter_before_the_final_configuration`, `an_operator_retargets_a_joint_configuration_without_a_stranded_voter`, `a_retarget_keeps_every_member_that_stored_the_joint_entry_able_to_follow`, `membership_transitions_stay_live_under_random_faults` |
 | `ephemeral_clock_available` | Local clock driver, including learners | Always false on a replicated store in this release (see [command time](#command-time)); on a store without replication, true only for its sole voter, as on main | `replicated_clock_ticks_stay_closed_until_term_evidence_exists`, `clock_proposals_are_local_to_standalone_until_term_provenance_exists` |
 | `propose` | Control voter, or an enrolled member acting for its own node as listed above. An internal clock tick only from a store without replication, as its sole voter | `proposal_route`, leader admission and deterministic apply check for forwarded commands; a replicated store refuses a tick before Raft, and apply refuses a bare tick under any membership but a sole voter | `learner_refuses_what_needs_a_voter_before_forwarding`, `forwarded_control_authority_needs_a_committed_voter`, `replicated_clock_ticks_stay_closed_until_term_evidence_exists` |
@@ -348,6 +360,7 @@ for domain operations and has no replicated membership API.
 | `SnapshotFinish` | Same peer as the snapshot begin, still admitted for Raft | `request_policy`, snapshot validation, membership recheck, vote, committed position and gate before install | `learner_transport_admits_only_its_own_proposals`, `slow_snapshot_install_keeps_channel_live_and_rechecks_removed_peer` |
 | `Voters` | Current member, or a voter vouched for | `request_policy`. The responder reports only the Raft voters of its committed configuration and that configuration's log ID, never an uncommitted proposal. The asker believes the answer only from a Raft voter it lists or already vouched for. | `only_a_listed_voter_vouches_and_only_for_voters`, `a_replaced_voter_that_returns_admits_the_new_leader_through_a_voter_it_lists`, `an_abandoned_promotion_never_vouches_for_its_voter` |
 | `Progress` | Control voter | `request_policy` checks committed and effective voter authority. The receiver reports only its own applied position. | `learner_transport_admits_only_its_own_proposals`, `rejects_lagging_promotion_and_serializes_leader_removal` |
+| `ActiveLeafPin` | Control voter | `request_policy` checks committed and effective voter authority. The receiver reports only the SPKI of the leaf its own transport serves. | `leaf_rotation_waits_for_offline_learner_to_apply_overlap` |
 | `Barrier` | Control voter | `request_policy` and post-ReadIndex recheck for the sender. The leader checks its own voter authority before and after the barrier. | `learner_transport_admits_only_its_own_proposals`, `joint_leader_in_only_one_set_cannot_serve_clients` |
 | `Propose` | Current member, with the authority in the mutation table | `request_policy`, committed and effective admission and leader authority at submission, then committed admission at apply. A clock tick has no rule and is always refused | `forwarded_control_authority_needs_a_committed_voter`, `replicated_clock_ticks_stay_closed_until_term_evidence_exists` |
 | `Reply` | Authenticated peer with a pending correlation ID | `Session` verifies the envelope and correlates the reply. RPC completion rechecks responder membership. Reads and proposals require a control voter reply. | `frame_and_membership_identity_are_checked_before_dispatch`, `slow_snapshot_install_keeps_channel_live_and_rechecks_removed_peer` |
@@ -761,9 +774,72 @@ CA removal, control endpoints, receipt and applied position commit together
 at full durability. Use the same operation ID on retries. The store retains
 the latest 128 completed membership receipts. Before Joint, call
 `abort_membership(operation_id, intent_position)` to clear the pending intent
-and record an aborted receipt. Retrying the same abort returns that receipt.
+and record an aborted receipt. The membership policy screens the abort as
+`MembershipStep::Abort`. Retrying the same abort returns that receipt, and
+`apply_membership` for that operation returns it too, with `aborted` set.
 After Joint, resume the intent using the joint revision when the target voters
-can catch up. Retargeting a managed joint configuration is deferred.
+can catch up. The joint step authorizes finalization, so the policy does not
+screen the final step and cannot strand a cluster in joint consensus.
+Retargeting a managed joint configuration is deferred.
+
+A transition names the disposition of every departing voter:
+`DepartingVoter::Remove`, or `RetainLearner { keep_ca }`. A retained learner
+can keep its CA or remain in the roster without control authority. Promotion
+checks the learner's applied position against the same tail used for
+admission. Retained voters and an old-set majority must have applied the
+learner's admission before promotion. An unavailable departing voter can be
+skipped when the informed old majority is already present. Before removing
+voters, resolve any retained learners by promoting or removing them. The
+store reports `StaleLearner` rather than rotating away their known leaders.
+A single transition cannot both promote new voters and retain a departing
+voter as a trusted learner.
+
+Provision the same versioned `MembershipDomainEffect` on each daemon through
+`ReplicationOptions::membership_domain_effect`. The apply transaction invokes
+it when control authority leaves the bundle. It receives the exact peer
+identity, log position and transactional domain rows. Implement it as a
+deterministic projection with no network, clock or authorization checks.
+Snapshot install restores its resulting rows. Each control proposal records
+the provisioned version, and a replica whose version differs fails to apply
+it rather than diverge.
+
+`AddLearner` and `UpdateEndpoints` carry an optional leaf SPKI pin, and
+`ReplicationOptions::bootstrap_leaf_spki` pins the first voter. Pins are
+part of the committed trust configuration and the checkpoint bytes. A pin
+must be a valid DER SubjectPublicKeyInfo, unique across members, and once
+any member is pinned every new learner needs one. Reissued CA keys are
+refused. `MembershipChange::UpdateEndpoints` commits replication, enrolment
+and HTTP API addresses separately from Openraft's immutable member data. An
+endpoint intent that changes the leaf SPKI first admits the prospective key
+alongside the current key. Applying that update makes the new pin primary
+only after every trusted replica reports application of the overlap intent,
+so a lagging member can still authenticate the old certificate to catch up.
+The previous pin stays as an alternate until `RetireLeafPin` names the
+activating revision and the target's transport reports the new key through
+`ActiveLeafPin`. Otherwise the store reports `LeafKeyInactive`.
+
+`applied_trust()` publishes the committed issuers, pending learner, leaf pins,
+alternate pins and endpoints on a watch channel. The store reconciles it on
+reopen, membership apply and snapshot install, and passes it to
+`Transport::apply_trust`. The TLS transport in this crate reports its active
+leaf SPKI. It still authenticates peers by trust chain and identity: binding
+each peer to its own issuer and pin belongs with the enrolment change that
+provisions pins on the daemon. `leader_barrier()` returns the quorum
+boundary, producing leader and committed HTTP API address. The daemon owns
+HTTP forwarding and should retry if either quorum or the address is absent.
+
+Managed control CAs use ECDSA P-256 for checkpoint signatures. The final
+joint step reports `CheckpointRequired(position)` until the cluster holds a
+verified archive for every retained predecessor edge through the joint
+checkpoint, and `view().checkpoint_blocker` names the first such edge. The
+daemon obtains signatures from the checkpoint's required signer set and calls
+`archive_trust_checkpoint(TrustCheckpointArchive { position, signatures })`.
+The store verifies the signer identities and bytes against exact evidence,
+then replicates the archive before finalization. `committed_trust_evidence`
+returns the archived signatures with the evidence, including after snapshot
+restore, so members never need a removed voter to verify the control set.
+Resume the final step at the joint revision after archiving each blocker.
+
 
 Set `ReplicationOptions::membership_policy` to screen bootstrap, intent
 preparation, and each individual local configuration proposal. The default
@@ -774,8 +850,10 @@ lets inbound traffic proceed during the wait for commitment.
 
 `committed_trust_evidence(position)` returns evidence for an exact, locally
 applied membership position. It includes the predecessor and resulting
-configurations with voter sets and authenticated member identities, the
-resulting public CA bundle, and the control endpoints. Use the predecessor
+configurations with voter sets, authenticated member identities and leaf
+pins, the resulting public CA bundle, the control endpoints and, for a joint
+step, the departing-voter dispositions. `checkpoint_bytes` is the canonical
+signing encoding; a golden test fixes it. Use the predecessor
 revision to link to an already trusted configuration. A verifier must check
 distinct signers from the pinned authorities and each constituent majority
 whenever the trusted step requires a joint quorum. The store does not sign

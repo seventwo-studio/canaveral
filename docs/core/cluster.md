@@ -293,8 +293,11 @@ version 1. SQLite schema and state format 38, Raft format 35 and snapshot
 `CNVSNP30` carry the scheduler, ephemeral and permanent records forward for
 control replication. Volume records extend those formats to schema and state
 39, Raft 36 and `CNVSNP31`. Schema and state 40, Raft 37 and `CNVSNP32`
-add control membership intents, effects, receipts and trust evidence. The
-store exposes applied trust evidence for the last 16 membership positions.
+add control membership intents, effects, receipts and trust evidence.
+Schema and state 41, Raft 38 and `CNVSNP33` add leaf pins, endpoint and pin
+updates, departing-voter dispositions, versioned membership domain effects
+and archived checkpoint signatures. The store exposes applied trust evidence
+for the last 16 membership positions.
 `CNVSNP29` added permanent reconcile records to `CNVSNP28`. Open checks the
 exact SQLite schema and Raft markers before
 replay, and snapshot install checks the exact image marker.
@@ -317,3 +320,16 @@ removed control's CA until re-enrolment and cannot learn a new control. The
 checkpoint verifier checks a signed chain against a supplied trust anchor,
 including both majorities across a joint configuration. The member protocol
 does not fetch or apply those proofs.
+
+The store side of managed control membership is in place for that work.
+Committed trust configurations carry each control's leaf SPKI pin and its
+separately committed replication, enrolment and HTTP API endpoints. A
+transition names the disposition of every departing voter, and one versioned
+membership domain effect, provisioned identically on every control, projects
+a removed control authority into domain rows in the same apply transaction.
+The final step of a joint change waits until every retained checkpoint edge
+through the joint step holds archived quorum signatures, so a member can
+verify the control set after the voters that signed an anchor have left.
+`leader_barrier` returns the producing leader and its committed API address
+for request forwarding. The daemon does not yet drive these interfaces, and
+the TLS transport does not yet bind each peer to its own issuer and pin.

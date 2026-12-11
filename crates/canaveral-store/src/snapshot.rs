@@ -29,8 +29,10 @@ use uuid::Uuid;
 /// lease-key records, and format 29 added permanent reconcile records.
 /// Format 30 carries that state for control replication. Format 31 adds
 /// durable volume records. Format 32 adds control membership intents,
-/// effects, receipts and trust evidence. Install requires the exact marker.
-pub(crate) const FORMAT: &str = "CNVSNP32";
+/// effects, receipts and trust evidence. Format 33 adds leaf pins, endpoint
+/// updates, departing-voter dispositions and trust checkpoint archives to the
+/// control state. Install requires the exact marker.
+pub(crate) const FORMAT: &str = "CNVSNP33";
 const MAGIC: &[u8; 8] = match FORMAT.as_bytes().first_chunk() {
     Some(magic) if FORMAT.len() == 8 => magic,
     _ => panic!("snapshot format is eight bytes"),
@@ -701,6 +703,9 @@ pub(crate) async fn install(
                 fault.snapshot(crate::tests::Point::SnapshotPublish)?;
             }
             tx.commit().map_err(sql)?;
+            gated_db
+                .reconcile_trust(&handle.connection)
+                .map_err(io_error)?;
             crate::raft::notify_storage(&gated_db, &change);
             #[cfg(test)]
             if let Some(fault) = &handle.fault {
@@ -857,6 +862,7 @@ fn format_version_is_checked_independently_of_checksum() {
         b"CNVSNP29",
         b"CNVSNP30",
         b"CNVSNP31",
+        b"CNVSNP32",
     ] {
         let mut legacy = tempfile::tempfile().unwrap();
         legacy.write_all(earlier).unwrap();
@@ -943,6 +949,30 @@ async fn preflight_rejects_malformed_bodies_with_valid_checksums() {
             .unwrap_err()
             .to_string(),
         "incompatible snapshot store format"
+    );
+    assert_eq!(store.health().await.unwrap().last_applied, before);
+
+    let mut invalid_control = serde_json::to_value(&header).unwrap();
+    invalid_control["control"]["endpoint_overrides"] = serde_json::json!({
+        "ffffffff-ffff-ffff-ffff-ffffffffffff": {
+            "replication": ["127.0.0.1:8080"],
+            "enrolment": [],
+            "api": null
+        }
+    });
+    let mut tampered = tempfile::tempfile().unwrap();
+    tampered.write_all(MAGIC).unwrap();
+    write_frame(&mut tampered, &[&encode(&invalid_control).unwrap()]).unwrap();
+    for row in records.iter().chain(&changes) {
+        write_frame(&mut tampered, &[row]).unwrap();
+    }
+    finish(&mut tampered, || Ok(())).unwrap();
+    assert_eq!(
+        install(&store.database, image.meta.clone(), tampered)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "invalid snapshot control state"
     );
     assert_eq!(store.health().await.unwrap().last_applied, before);
 
@@ -1121,6 +1151,7 @@ async fn install_refuses_an_image_in_the_earlier_format() {
         b"CNVSNP29",
         b"CNVSNP30",
         b"CNVSNP31",
+        b"CNVSNP32",
     ] {
         let earlier = reframe(&mut built.snapshot, magic);
         let error = install(&receiver.database, built.meta.clone(), earlier)
@@ -1885,7 +1916,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
     let mut magic = [0; 8];
     image.snapshot.rewind().unwrap();
     image.snapshot.read_exact(&mut magic).unwrap();
-    assert_eq!(&magic, b"CNVSNP32");
+    assert_eq!(&magic, b"CNVSNP33");
     let limits = crate::SnapshotLimits::default();
     let (header, bytes) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
     let mut present = std::collections::BTreeSet::new();

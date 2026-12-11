@@ -112,10 +112,12 @@ export function replicationCapabilities() {
           .map(method => `${name}.${method}`)),
       ...rustMembers(`${replication}/mod.rs`, 'pub trait ConsensusGate', methods)
         .map(method => `ConsensusGate.${method}`),
-      ...rustMembers(`${replication}/control.rs`, 'pub trait MembershipPolicy', methods)
-        .map(method => `MembershipPolicy.${method}`),
+      ...['MembershipPolicy', 'MembershipDomainEffect'].flatMap(name =>
+        rustMembers(`${replication}/control.rs`, `pub trait ${name}`, methods)
+          .map(method => `${name}.${method}`)),
     ],
-    'membership-op': rustMembers(`${replication}/membership.rs`, 'impl SqliteStore', /^    pub async fn (\w+)\b/gm),
+    'membership-op': ['membership', 'archive'].flatMap(file =>
+      rustMembers(`${replication}/${file}.rs`, 'impl SqliteStore', /^    pub async fn (\w+)\b/gm)),
     'membership-error': rustMembers(`${replication}/membership.rs`, 'pub enum MembershipError', variants),
     'gate-change': rustMembers(`${replication}/persistence.rs`, 'pub enum DurableChange', variants),
     'replication-limit': [...read(`${replication}/mod.rs`).matchAll(/^(?:pub )?const (MAX_\w+):/gm)]

@@ -99,6 +99,10 @@ pub(crate) struct Member {
     pub(crate) ca: Option<canaveral_domain::PublicControlCa>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) control_endpoints: Vec<std::net::SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) api_address: Option<std::net::SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) leaf_spki: Option<Vec<u8>>,
 }
 
 impl Member {
@@ -109,6 +113,8 @@ impl Member {
             incarnation: initial_incarnation(),
             ca: None,
             control_endpoints: Vec::new(),
+            api_address: None,
+            leaf_spki: None,
         }
     }
 
@@ -133,6 +139,11 @@ impl Member {
     pub(crate) fn valid_metadata(&self) -> bool {
         self.incarnation > 0
             && crate::replication::valid_control_endpoints(&self.control_endpoints)
+            && crate::replication::valid_control_endpoints(self.api_address.as_slice())
+            && self
+                .leaf_spki
+                .as_deref()
+                .is_none_or(crate::replication::valid_pin)
             && self.addresses.as_ref().is_none_or(|addresses| {
                 addresses.len() <= 4
                     && addresses
@@ -153,6 +164,8 @@ impl Member {
             incarnation: peer.identity.incarnation,
             ca: None,
             control_endpoints: Vec::new(),
+            api_address: None,
+            leaf_spki: None,
         }
     }
 
@@ -759,6 +772,17 @@ impl RaftStateMachine<Types> for Backend {
             Payload::Control(_, effect) => Some(effect.step),
             _ => None,
         });
+        let database = self.0.clone();
+        let trust_changed = entries.iter().any(|(entry, _)| {
+            matches!(
+                entry.payload,
+                Payload::Membership(_)
+                    | Payload::Control(..)
+                    | Payload::Normal(
+                        Prepared::MembershipIntent(_) | Prepared::MembershipAbort { .. }
+                    )
+            )
+        });
         let marker = self.0.marker();
         let replayable = self.0.gate().is_some()
             && entries.iter().all(|(entry, _)| {
@@ -837,6 +861,10 @@ impl RaftStateMachine<Types> for Backend {
                             })
                         }
 
+                        Payload::Normal(Prepared::ArchiveTrust(archive)) => {
+                            crate::replication::apply_trust_archive(&tx, *archive)?;
+                            None
+                        }
                         Payload::Normal(Prepared::MembershipAbort {
                             operation_id,
                             intent_position,
@@ -856,10 +884,29 @@ impl RaftStateMachine<Types> for Backend {
                                 _ => None,
                             };
                             let stored = Membership::new(Some(entry.log_id), membership.clone());
-                            crate::replication::apply_control_membership(
-                                &tx, marker, &stored, effect,
-                            )?;
+                            let prior = if let Some(effect) = effect {
+                                let handler = database.membership_domain_effect();
+                                if effect.domain_effect.as_deref() != handler.map(|handler| handler.version()) {
+                                    return Err(StoreError::Corrupt);
+                                }
+                                handler.map(|handler| {
+                                    crate::replication::applied_trust(&tx, marker).map(|trust| (handler, trust))
+                                }).transpose()?
+                            } else {
+                                None
+                            };
+                            crate::replication::apply_control_membership(&tx, marker, &stored, effect)?;
                             save_raft_state(&tx, MEMBERSHIP, &stored)?;
+                            if let Some((handler, prior)) = prior {
+                                let after = crate::replication::applied_trust(&tx, marker)?;
+                                let position = crate::replication::LogPosition::from_log_id(&entry.log_id);
+                                let mut rows = Rows::new(&tx, #[cfg(test)] handle.fault.as_ref());
+                                for (id, (identity, _)) in prior.issuers {
+                                    if !after.issuers.contains_key(&id) {
+                                        handler.remove_control_authority(&mut rows, identity, position)?;
+                                    }
+                                }
+                            }
                             if entry.log_id.index == 0 {
                                 tx.execute("UPDATE identity SET bootstrap_pending = 0 WHERE bootstrap_pending = 1", []).map_err(sql_error)?;
                             }
@@ -879,6 +926,10 @@ impl RaftStateMachine<Types> for Backend {
                     }
                 }
                 tx.commit().map_err(sql_error)?;
+                if trust_changed {
+                    database.reconcile_trust(&handle.connection)?;
+                }
+
                 #[cfg(test)]
                 if let Some(fault) = handle.fault.as_ref() {
                     match control_step {
@@ -978,6 +1029,7 @@ pub(crate) enum Prepared {
         forwarded_by: Option<crate::replication::PeerIdentity>,
     },
     MembershipIntent(Box<crate::replication::MembershipIntent>),
+    ArchiveTrust(Box<crate::replication::TrustCheckpointArchive>),
     MembershipAbort {
         operation_id: Uuid,
         intent_position: crate::replication::LogPosition,
@@ -1002,6 +1054,9 @@ enum EncodedCommand {
         command: Command,
     },
     Local(Command),
+    ArchiveTrust {
+        archive_trust: Box<crate::replication::TrustCheckpointArchive>,
+    },
     MembershipAbort {
         membership_abort: (Uuid, crate::replication::LogPosition),
     },
@@ -1021,6 +1076,7 @@ impl From<EncodedCommand> for Prepared {
                 forwarded_by: Some(forwarded_by),
             },
             EncodedCommand::Local(command) => Self::local(command),
+            EncodedCommand::ArchiveTrust { archive_trust } => Self::ArchiveTrust(archive_trust),
             EncodedCommand::MembershipAbort {
                 membership_abort: (operation_id, intent_position),
             } => Self::MembershipAbort {
@@ -1048,6 +1104,7 @@ impl From<Prepared> for EncodedCommand {
                 command,
                 forwarded_by: None,
             } => Self::Local(*command),
+            Prepared::ArchiveTrust(archive_trust) => Self::ArchiveTrust { archive_trust },
             Prepared::MembershipAbort {
                 operation_id,
                 intent_position,
