@@ -500,8 +500,19 @@ fn verified_image(image: OwnedFd, identity: Option<(u32, u64)>) -> Result<File> 
     Ok(File::from(image))
 }
 
+/// A held private lock file, released on drop.
+pub struct NativeLock(File);
+
+impl Drop for NativeLock {
+    fn drop(&mut self) {
+        // A spawned command holds a copy of the open file description between fork
+        // and exec. Closing only this descriptor would leave the flock held.
+        let _ = self.0.unlock();
+    }
+}
+
 impl Host for NativeHost {
-    type Lock = File;
+    type Lock = NativeLock;
 
     fn preflight(&self, layout: Layout, install: bool) -> Result<()> {
         if layout.platform == Platform::Linux {
@@ -568,7 +579,7 @@ impl Host for NativeHost {
         sys::fsync(&directory).map_err(errno)?;
         let file = File::from(file);
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(NativeLock(file)),
             Err(fs::TryLockError::WouldBlock) => Err(Error::Busy),
             Err(fs::TryLockError::Error(error)) => Err(error.into()),
         }
@@ -1144,6 +1155,18 @@ mod tests {
         host.create_link("/private-lock/lock", "/elsewhere")
             .unwrap();
         assert!(host.lock("/private-lock").is_err());
+    }
+
+    #[test]
+    fn dropping_the_lock_releases_an_inherited_description() {
+        let (_temp, host) = fixture();
+        let lock = host.lock("/private-lock").unwrap();
+        // Like a spawned command before exec, a duplicate keeps the same open
+        // file description alive after the installer's descriptor is closed.
+        let inherited = lock.0.try_clone().unwrap();
+        drop(lock);
+        host.lock("/private-lock").unwrap();
+        drop(inherited);
     }
 
     #[test]

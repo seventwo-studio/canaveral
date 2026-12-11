@@ -1429,6 +1429,12 @@ coverage:
           - linux_driver::watchdog with stalled proof
           - linux_driver::stop escalation
   - capabilities:
+      - feature:vm-linux-lock-release
+    checks:
+      - job: core/vm-linux
+        tests:
+          - canaveral_vm::qemu::disk::tests::dropping_a_lock_releases_an_inherited_description
+  - capabilities:
       - feature:vm-linux-pidfd-process-cleanup
     checks:
       - job: core/vm-linux
@@ -1524,6 +1530,7 @@ coverage:
           - apple_driver::configuring_one_instance_does_not_block_observe_or_stop_of_another
           - apple_driver::destroy_reclaims_lock_and_old_handle_cannot_touch_recreated_instance
           - apple_driver::held_instance_lock_reports_uncertainty
+          - canaveral_vm::apple::tests::dropping_a_lock_releases_an_inherited_description
           - canaveral_vm::apple::tests::unknown_handles_do_not_allocate_locks_or_session_entries
   - capabilities:
       - feature:vm-apple-recovered-helper-identity
@@ -1866,6 +1873,13 @@ coverage:
         tests:
           - canaveral_mesh::journal::tests::checksums_cover_each_bit_of_every_field
           - mesh::missing_and_corrupt_journal_never_bootstrap_on_reopen
+  - capabilities:
+      - feature:mesh-lock-release
+    checks:
+      - job: core/mesh-control
+        tests:
+          - canaveral_mesh::file_lock::tests::dropping_the_lock_releases_an_inherited_description
+          - canaveral_mesh::journal::tests::dropping_the_store_releases_an_inherited_lock
   - capabilities:
       - feature:mesh-journal-fail-closed
     checks:
@@ -3327,6 +3341,7 @@ coverage:
     checks:
       - job: core/installer
         tests:
+          - canaveral_install::host::native::tests::dropping_the_lock_releases_an_inherited_description
           - canaveral_install::host::native::tests::private_file_lock_survives_parent_contention_and_rejects_symlink
   - capabilities:
       - installer-error:Invalid
@@ -4869,6 +4884,7 @@ coverage:
     checks:
       - job: core/foundation
         tests:
+          - canaverald::capability_host::lifecycle::tests::dropping_the_directory_lock_releases_an_inherited_description
           - canaverald::capability_host::lifecycle::tests::lifecycle_reopen_holds_missing_and_rolled_back_ledgers
           - canaverald::capability_host::lifecycle::tests::lifecycle_execution_rechecks_the_persisted_pending_record_before_effect
           - http::capability_routes::lifecycle::lifecycle_http_holds_missing_or_old_ledger_and_refuses_stale_agent

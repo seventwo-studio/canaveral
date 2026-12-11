@@ -205,9 +205,28 @@ struct State {
 pub struct LifecycleProvider {
     target: LeaseTarget,
     directory: PathBuf,
-    lock: Option<File>,
+    lock: Option<DirectoryLock>,
     driver: Arc<dyn LifecycleDriver>,
     state: Mutex<State>,
+}
+
+/// The exclusive flock on the per-lease directory, released on drop.
+struct DirectoryLock(File);
+
+impl std::ops::Deref for DirectoryLock {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // A concurrent spawn can inherit the open file description before
+        // exec closes its CLOEXEC descriptor. Release this guard's lock now.
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
 }
 
 pub(super) enum Admission {
@@ -312,7 +331,7 @@ impl LifecycleProvider {
 
     fn new(
         directory: &Path,
-        lock: Option<File>,
+        lock: Option<DirectoryLock>,
         target: LeaseTarget,
         driver: Arc<dyn LifecycleDriver>,
         ledger: Option<Ledger>,
@@ -330,14 +349,14 @@ impl LifecycleProvider {
         })
     }
 
-    fn lock(directory: &Path) -> io::Result<File> {
+    fn lock(directory: &Path) -> io::Result<DirectoryLock> {
         let lock = File::from(rustix::fs::open(
             directory,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )?);
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
-        Ok(lock)
+        Ok(DirectoryLock(lock))
     }
 
     fn load(lock: &File, target: LeaseTarget) -> io::Result<Ledger> {
