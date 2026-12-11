@@ -226,7 +226,8 @@
       "rust"
     ],
     "core/foundation": [
-      "foundation"
+      "foundation",
+      "capability"
     ],
     "core/linux-capabilities": [
       "core",
@@ -288,7 +289,8 @@
     ],
     "core/installer": [
       "installer",
-      "foundation"
+      "foundation",
+      "capability"
     ],
     "core/installer-windows": [
       "installer",

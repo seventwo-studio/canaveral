@@ -101,6 +101,8 @@ impl Agent {
             return Err(StartError::Arguments);
         }
         let files = Files::new(root, precondition).map_err(start_error)?;
+        let mut operations = OPERATIONS.to_vec();
+        operations.extend([Operation::NetworkTunnel, Operation::NetworkForward]);
         Ok(Self {
             target,
             generation,
@@ -108,8 +110,11 @@ impl Agent {
             processes: Processes::default(),
             advertisement: Advertisement {
                 version: VERSION,
-                operations: OPERATIONS.to_vec(),
-                limits,
+                operations,
+                limits: Limits {
+                    network: Some(limits.network.unwrap_or_default()),
+                    ..limits
+                },
             },
             receipts: BTreeMap::new(),
             watermark: 0,
@@ -171,25 +176,6 @@ impl Agent {
         }
     }
 
-    fn mutation(request: &Request) -> Result<bool> {
-        use Operation::*;
-        Ok(match request.operation {
-            FilesUpload => match request.args::<Upload>()? {
-                Upload::Status(_) => false,
-                Upload::Unknown => return Err(Error::CapabilityUnsupported),
-                _ => true,
-            },
-            FilesDownload => match request.args::<Download>()? {
-                Download::Read(_) => false,
-                Download::Unknown => return Err(Error::CapabilityUnsupported),
-                _ => true,
-            },
-            FilesWrite | FilesDelete | FilesMkdir | CommandsRun | CommandsCancel | TerminalOpen
-            | TerminalResize | TerminalWrite | TerminalClose | TerminalReconnect => true,
-            _ => false,
-        })
-    }
-
     fn invoke_checked(&mut self, request: Request) -> Result<Reply> {
         match ContractVersion::from_wire(request.version) {
             Some(ContractVersion::V1) => {}
@@ -198,7 +184,7 @@ impl Agent {
         if !self.advertisement.supports(request.operation) {
             return Err(Error::CapabilityUnsupported);
         }
-        let mutating = Self::mutation(&request)?;
+        let mutating = request.requires_mutation()?;
         let id = match (mutating, request.mutation) {
             (false, None) => return Ok(Reply::from_result(self.call(&request, 0))),
             (true, Some(id)) if id > 0 => id,
@@ -250,6 +236,7 @@ fn valid_limits(limits: &Limits) -> bool {
         reconnect_ms,
         receipts,
     ) && limits.idle_ms <= limits.absolute_ms
+        && limits.network.is_none_or(NetworkLimits::is_valid)
 }
 
 impl Target for Agent {

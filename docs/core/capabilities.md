@@ -212,8 +212,12 @@ Three invariants hold for every command and terminal:
    process that was checked, never a recycled ID.
 2. No cleanup call blocks without bound. Stopping a process signals it and
    returns. The leader is collected with non-blocking waits on later ticks
-   for up to 10 seconds. `Agent::shutdown`, and dropping the agent, signal
-   every process and poll for all of them together for at most 100 ms.
+   for up to 10 seconds. `Agent::shutdown`, and dropping the agent, stop
+   every process and run all of their cleanups together for at most
+   100 ms. Within that window a failed signal round is retried an eighth
+   of the window later, as a tick would, not immediately: macOS refuses the
+   group signal for a terminal's session until its killed leader is
+   waitable. Rounds still due when the window closes run at once.
 3. Cleanup that cannot be completed is never dropped silently. A process is
    tracked from the moment it is spawned, so a setup step that fails after
    a successful spawn retires it like any other. A process that leaves the
@@ -281,6 +285,7 @@ node                         private ordered stream                    guest
  agent ------------ StreamEvent {id, event, notification} ---------> node
  node ------------------ StreamEventReject {id, event} -----------> agent
  producer ----------------------- StreamEnd {id} -----------------> consumer
+ agent ---------------------- StreamWriteDrained {id} -----------------> node
  either ------------------------- StreamAbort {id, error} -------> peer
  peer ------------------------- StreamAborted {id} ---------------> either
  node --------------------------- Ping {nonce} -------------------> agent
@@ -292,8 +297,10 @@ Frames carry a 4-byte big-endian JSON length followed by UTF-8 JSON.
 incarnation and one connection. Hello offers frame and contract versions
 independently. Ready chooses a frame version and carries its contract
 selection in `advertisement.version`. The selection must have been offered.
-A request's version must match that selection. The initial agent implements
-v1. Call IDs and stream IDs increase independently.
+A request's version must match that selection. The agent implements private
+frame version 2 and capability contract version 1. Frame version 2 adds the
+write completion acknowledgment for duplex streams. Call IDs and stream IDs
+increase independently.
 
 The node allocates every channel stream ID. For an outbound tunnel,
 forwarded-port subscription or display subscription it puts its chosen ID
@@ -351,8 +358,9 @@ Forwarded connections and their control streams share the default 16 live
 stream slots with all other streams on the channel. This is the current
 implementation limit, independent of the wire shape. This version has no
 runtime setting for the slot count. Raising it requires raising
-`MAX_STREAMS` on both endpoints and updating the hosted capacity conformance
-case. The byte and ticket windows remain separate.
+`MAX_STREAMS` on both endpoints and updating the Network advertisement
+bounds, OpenAPI schema and hosted capacity conformance case. The byte and
+ticket windows remain separate.
 
 The node may skip stream IDs, for example to leave lower IDs for urgent
 opens. Each end records which IDs were opened, and accepts late credit or a
@@ -365,6 +373,11 @@ that needs more reconnects.
 A duplex stream has independent credit, cursors, and half-closes for its two
 directions. The connection reserves receive and send windows separately.
 Credit stays charged until the application consumes or discards the bytes.
+For a duplex Network stream, the agent sends `StreamWriteDrained` after
+receiving the node’s `StreamEnd`, writing all its queued bytes into the local
+TCP socket, and shutting down the socket’s write direction. The agent can
+send its own `StreamEnd` before that acknowledgment. A write failure before
+the acknowledgment aborts the stream with a typed error.
 An abort closes both directions. The peer sends `StreamAborted` after
 processing the abort. Data already in flight can use its existing credit
 until that acknowledgement. The receiver discards it while aborting.
@@ -378,8 +391,12 @@ admitted streams plus reservations (a pending reserving request, or an
 approved one not yet opened or cancelled), at most 16. A stream is admitted
 from its `StreamOpen` until both of its directions have ended on the wire,
 each by its producer's `StreamEnd` or by either end's `StreamAbort`, and no
-ticket on it is outstanding. An abort ends both directions and its tickets
-for admission at once.
+ticket on it is outstanding. The node's direction of a duplex stream ends
+only when the agent has also sent `StreamWriteDrained` for it, so either end
+can still abort a duplex stream whose node bytes the agent has not written
+out, and a guest that never drains holds that slot rather than leaving the
+node to track an unbounded set of closed streams. An abort ends both
+directions and its tickets for admission at once.
 
 Each of those facts is a frame, so an end's count only falls as it sees
 more frames. The agent opens nothing and issues a ticket only on a
@@ -428,7 +445,8 @@ and in both sequential orders.
 | Credit and StreamEnd | Credit for a lane that ended, or for a stream that was opened and closed, is discarded. |
 | Credit and abort | The aborting end accepts the credit and releases it when the abort is acknowledged. |
 | Data and abort | The consumer that aborted discards the data and releases its credit. The producer sends nothing after it processes the abort. |
-| StreamEnd and StreamEnd | Each direction half-closes independently. The stream closes when both have. |
+| StreamEnd and StreamEnd | Each direction half-closes independently. The stream closes when both have and, on a duplex stream, the agent has sent `StreamWriteDrained`. |
+| StreamWriteDrained and the node's abort | The agent's acknowledgement retires a duplex stream whose agent direction had already ended. A crossing node abort is acknowledged with `StreamAborted`. An agent that processed the abort first sends no acknowledgement. |
 | StreamEnd and abort | An abort for a stream the receiver has already closed is acknowledged with `StreamAborted`. Otherwise the abort closes both directions. |
 | Abort and abort | Each end acknowledges the other's abort. The stream closes when both acknowledgements arrive. |
 | Ping or Pong and anything | Heartbeats do not interact with other messages. |
@@ -567,6 +585,14 @@ for 30 seconds. Once the first byte arrives, the separate frame I/O deadline
 applies. Heartbeats keep the channel alive without refreshing a duplex
 stream's data-idle timer.
 
+The agent reads and writes frames through separate bounded queues of 64
+frames each. A full input queue that cannot accept the next frame within
+one second closes the channel. The reader can observe EOF while the writer
+is blocked. While an ordinary call is queued, the agent selects dispatch
+after at most eight input frames. Under sustained input and ready ticks, a
+request at the head of the queue dispatches within nine ticks, including
+the tick before the agent reads the request.
+
 Frames, advertised limits and file metadata are peer claims. A digest
 proves consistency with a manifest. It cannot authenticate the contents of
 the guest filesystem.
@@ -616,7 +642,577 @@ forwarding resource IDs or replay requests.
 | Paths, program and arguments | 4,096 path bytes, 255 per segment, 128 arguments, 16 KiB for program plus arguments |
 | Process environment and stdin | 64 environment entries, 8 KiB total, 32 KiB stdin |
 
-The hosted suites exercise hostile byte streams and ordinary subprocesses.
-Hardware acceptance remains a separate trial. API forwarding through the
-node, lease-key authorization, the remaining six capability implementations,
-host-side adapters, SSH and VNC/RDP fallbacks are outside this package.
+## Lease capability routes
+
+The submitter can claim a lease key once admission assigns a lease ID. Use
+the same account or project key that submitted the request. The body names
+the request generation, as for cancel, renew and release: `{ "generation": n }`.
+A claim for another generation of the request ID returns
+`ephemeral_transition` and changes nothing. The key is a
+random 32-byte secret encoded as unpadded base64url with the prefix
+`cnv_lease_`. The state machine stores a SHA-256 verifier. The API returns
+a freshly generated key in a `201` response and disables caching. A replay
+after issuance returns `lease_key_already_issued`, including a replay of
+the successful `Operation-Id`. A timed-out claim may have committed even
+when the client closed its connection. The server cannot recover the raw
+key from a committed claim.
+
+Each handler pins the previous verifier digest at admission. It may make
+up to three proposals while that digest stays the same. A changed digest
+ends the handler with `lease_key_claim_raced` without another proposal.
+On that error, wait for `Retry-After` and retry with the same ID. If this
+returns `lease_key_already_issued` and you have no working key, the only
+way to obtain one is to release the lease through the owner API and request
+a new lease. A refusal recorded in a claim receipt keeps that outcome.
+Fingerprint conflicts keep `operation_conflict`.
+
+Set `Authorization: LeaseKey <key>` for every capability request and
+WebSocket upgrade. Access starts when the environment is ready. The claim
+binds the key to its organisation, project, request generation and lease ID,
+so a later generation that reuses the request or lease ID gets its own key. The host also checks the assigned node
+incarnation, fencing and tenant state. Release, expiry and the end of
+preemption notice revoke access. Every check also requires the request owner
+to retain ephemeral-use permission in the project. Removing the owner's
+membership, downgrading their role below that permission, or deleting the
+owning project key causes new calls to return the same concealed `not_found`
+as wrong scopes, wrong credentials and ended leases. Open calls and sockets
+receive `capability_lease_ended` at their next revalidation when the lease
+ends or the owner loses access. Withdrawing a preemption hold before its
+notice finishes restores the lease and its key while the owner remains
+authorised. If the guest cannot find a file or handle, its contract
+`not_found` becomes the HTTP problem `capability_not_found`. Project keys
+keep their existing management and inspection grants.
+
+The prefix for these routes is
+`/api/v1/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}`.
+
+| Method and suffix | Use |
+| --- | --- |
+| `PUT /key` | Claim the key. Send an `Operation-Id` UUID and `{ generation }`. |
+| `GET /capabilities` | Get `{ channel, advertisement }` for the live agent. |
+| `PUT /capabilities/{capabilityOperation}` | Invoke the named operation. Send `{ channel, request }` and receive the operation's JSON result or an RFC 9457 problem. Directory creation uses the `files.write` route and the `files.mkdir` request operation. |
+| `GET /capability-stream` | Upgrade with the `canaveral.capability.v1` WebSocket subprotocol. |
+
+Use the WebSocket for upload and download steps, command inspection, and
+terminal attach, reconnect and write. Send one `{ channel, request }` text
+frame at a time and wait for its result or problem frame. A result frame
+has `type: result` and `value`. A refusal has `type: problem` and an
+RFC 9457 `problem`. For uploads, resume at the offset returned by the
+transfer status call. For downloads and terminal output, resume at the
+last consumed byte. The channel stays open across API socket disconnects.
+Terminal reconnect restores the replay cursor, and command output can be
+inspected with independent stdout and stderr offsets. Only a text request
+refreshes the socket idle deadline. The server observes disconnects while
+calls are pending. A mutation dispatched before disconnect may still
+complete and retain its reply in the agent.
+
+| Close code | Client action after the problem frame |
+| --- | --- |
+| 4400 | Correct the invalid message or framing. |
+| 4408 | Reconnect after socket inactivity. |
+| 4410 | Stop using the ended or revoked credential. |
+| 4412 | Rediscover the channel before sending new work. |
+| 1013 | Retry with backoff after a clock or store failure. |
+
+For a mutation, keep the same channel, ordered mutation number and request
+arguments when retrying. On `capability_channel_lost`, obtain a fresh
+advertisement before making new calls. The old channel's mutations may
+have taken effect. The node refuses to forward retries from the old
+channel to the new one. [OpenAPI route and schema definitions](../../api/openapi.yaml)
+
+## Host sessions
+
+The host opens one ordered connection lazily per lease generation via
+`TargetConnector::connect(LeaseTarget)`. The connector reports the agent
+incarnation along with the read and write halves. The host uses the
+existing node driver for framing, liveness, request validation and
+correlated replies. It closes the channel on lease revocation, daemon
+shutdown, idle timeout or peer failure. Admission, dispatch and reply
+delivery check live committed state. Sessions also follow committed change
+notifications and check once per second for background state changes.
+New and active sessions require observed progress of the committed clock
+in the last five seconds. The observation bound covers time spent
+suspended. A stalled driver fails closed. After a sampling gap, the clock
+must advance between two fresh samples. A target assigned to the local node's
+new incarnation returns `capability_unavailable` until the daemon uses
+that incarnation. Capped requests receive `capability_busy` and
+`Retry-After`.
+
+A frame the session refuses locally, before it is written, fails only the
+call that needs it when the refusal is about that call: an oversized frame
+returns `payload_too_large`, and a terminal reconnect returns
+`capability_busy` when every stream admission is held or `invalid_request`
+for a handle the session rejects. The channel and its other streams
+continue. A Network stream that has closed on the wire while the host
+still holds unread bytes is no longer admitted: closing or dropping it
+discards those bytes and sends no abort.
+
+| Host bound | Default |
+| --- | --- |
+| Agent sessions and capability WebSockets per daemon | 32 each |
+| Agent sessions and capability WebSockets per organisation on a daemon | 16 each |
+| Capability WebSockets per lease | 4 |
+| Concurrent capability advertisement requests per lease | 2 |
+| In-flight requests and queued calls per lease | 1 and 8 |
+| Queued Network opens and stream commands per lease | 4 and 8 |
+| Host-to-agent terminal reconnect streams per lease | 1 at a time |
+| Request body, WebSocket message, and private protocol frame | 128 KiB each |
+| Buffered WebSocket writes | 256 KiB per socket |
+| Agent connection and handshake combined | 5 s |
+| Idle host channel and idle WebSocket receive | 5 min each |
+| WebSocket send | 5 s |
+
+Before lease authority is established, HTTP admission is shared. The
+listener defaults to 512 connections across the daemon and 64 per source
+prefix. Header, body and request deadlines default to 10, 5 and 15 seconds.
+An organisation using multiple prefixes can still contend for the shared
+slots before the per-organisation capability caps apply.
+
+The HTTP write timeout still applies to HTTP requests. Stream operation
+frames are paced by replies. An upload chunk reaches the guest only when
+the prior step has completed, and a download chunk requires an explicit
+read with its offset and byte limit. The current PTY reconnect handshake
+uses a private stream without granting data credit. Terminal output uses
+the existing bounded cursor operations. Session open, close and refusals
+are logged with identifiers and error codes where available.
+
+`CapabilityHop` is the control-to-host interface. The in-process hop
+carries the exact lease scope, assigned node incarnation, verifier and
+channel ID along with each bounded operation. The host checks lease
+authority independently. A future mesh hop must authenticate the sending
+control node before accepting that envelope. The hop needs a request
+identity, deadline and explicit cancellation, including cancellation when
+the upstream client disappears. The host must correlate the final
+outcome with that identity even when cancellation races dispatch. The
+hop must enforce one-request/one-reply pacing and carry stream IDs, credit
+and consumption acknowledgements for sustained data lanes. The in-process hop
+uses one serialized request and open lane plus a separate bounded stream lane.
+Each hop endpoint needs independent buffer limits and must retire its streams
+when the connection is lost. Losing the hop ends the call as
+`capability_channel_lost`. Replay across a new channel requires a new
+client decision. The in-process hop returns `capability_remote` for a
+target assigned elsewhere when a usable lease clock is available. The
+current multi-voter clock restriction can refuse admission earlier.
+
+### Provider bindings
+
+The node connector supplies an ordered list of operation bindings for each
+lease target. A binding selects the guest agent or a `HostCapabilityProvider`.
+The connector can remove an operation even when a provider supports it.
+The daemon exposes the operations supported by their selected providers and
+reports the lowest shared limits among them. TCP stream bindings use the
+guest's Network offer. Lifecycle comes from the supervisor's separate
+Lifecycle binding. Operations without a bound provider return
+`capability_unsupported`.
+
+Host adapters provide an advertisement and implement typed calls. They
+run behind the same lease checks, request queue and response validation
+as agent calls. A channel with host operations shares one bounded set of
+ordered mutation receipts across its providers. A replay of the same
+mutation returns its receipt. A changed request using that number returns
+`conflict`. Adapters enforce the per-operation limits they advertise.
+
+The daemon's default connector refuses with `capability_unavailable`.
+Hosted fixtures exercise the guest and host routes with child processes.
+The real VM transport, power and framebuffer bindings, mesh hop, agent-side
+display, gestures, Accessibility, Apps, RDP fallback, clipboard
+and audio remain to be built. Native VM acceptance is tracked separately
+from the hosted fixtures.
+
+## Lifecycle
+
+Start, stop and restart use the ordinary capability PUT route with empty
+arguments and an `Operation-Id` UUID. Omit the ordered mutation number.
+The node records the intent on the supervisor's private disk before
+dispatch. The same ID and operation recover the original result, even
+after daemon restart. A changed operation with the same ID returns
+`operation_conflict`. Rediscover the capability channel before retrying
+on a new connection. Snapshot and restore are reserved operations. The
+owner has yet to decide what a restore replaces and returns.
+
+A driver implements `LifecycleDriver` with a stable execution ID from the
+lease supervisor, a power observation, an effect call and an observation
+of a specified attempt. It must recheck the supplied `LifecycleAuthority`
+at the effect boundary and prevent delayed work from starting an ended
+lease. A definite observation carries the exact lease, execution and
+operation ID. A definite refusal proves the attempt has no pending
+effects. A missing or mismatched observation leaves the target on hold.
+The node keeps observing a held attempt and never dispatches it again.
+The effect deadline is 30 seconds.
+
+The VM supervisor calls `LifecycleProvider::create` exactly once while
+provisioning an execution, before exposing it for use. It calls
+`LifecycleProvider::open` when reattaching to an existing execution.
+Keep the version-2 ledger in the supervisor's private per-lease directory.
+It holds up to 128 receipts in 128 KiB and can be removed after confirmed
+lease destruction. Receipts stay for the life of the lease. Once all 128
+slots are used, every subsequent start, stop or restart with a new operation
+ID returns `limit_exceeded` for the rest of the lease. Existing receipts
+remain replayable. The supervisor persists an independent sequence in the
+execution record, reports it in `LifecycleStatus` and implements a durable
+compare-and-set in `LifecycleDriver::record_sequence`. The daemon reserves
+the next sequence there, writes the ledger, then confirms the sequence
+before dispatch. Keep the sequence record separate from the ledger's
+backup and restore lifecycle. Restoring both records to the same older,
+matching checkpoint is undetectable by the daemon. The supervisor must
+preserve the monotonic execution record across ledger restores.
+
+A missing, invalid, rolled-back or partially checkpointed ledger places the
+execution on hold. Lifecycle calls return `capability_unavailable` and
+the node refuses guest admission. The provider reports a held checkpoint
+through `LifecycleProvider::ledger_held` and logs the operator-visible
+condition `lifecycle_ledger_held` when reattachment enters the hold. The
+supervisor must retain that binding
+even if the ledger or its directory becomes unreadable. Hold the execution
+for recorded operator recovery, which requires independent proof of the
+last power effect and restoration of the matching execution record and
+ledger. This API has no operator recovery route.
+
+The host drops the old agent channel before a new power effect. Pending
+calls, attached terminal sockets and Network streams end with
+`capability_channel_lost`. A successful restart presents a new positive
+agent incarnation. The node only admits guest work after that agent
+attests through the private handshake. An ended lease or a preemption
+notice blocks new effects. Stop retains the lease and its capacity
+reservation. The ordinary lease teardown still owns destruction and
+releases capacity.
+
+**Agent generation drift.** When the supervisor reports a different agent
+generation for the same execution outside Lifecycle, the next guest call
+on the old channel receives `capability_channel_lost`. On rediscovery the
+guest operations are absent and calls to them return
+`capability_unsupported`. A successful Lifecycle power operation establishes
+a new observed baseline, and a running agent must attest before guest
+operations return.
+
+**Execution replacement.** A supervisor execution ID that differs from the
+ledger also closes the old guest channel on its next guest call. Lifecycle
+returns `capability_unavailable` for that lease. Release the lease and
+request a new one to get a new execution, or hold the existing execution for
+recorded operator recovery.
+
+An unknown host-provider reply ends the capability channel and returns
+`capability_channel_lost`. Rediscovery issues a fresh channel. Resolve the
+uncertain effect before submitting a replacement mutation.
+
+## Network
+
+A lease holder uses `network.tunnel` to dial a TCP port in the guest and
+`network.forward` to listen for guest TCP connections. Both operations pin
+the endpoint to the literal IPv4 address `127.0.0.1`. The client supplies
+only a nonzero port. Other loopback addresses, IPv6, hostnames, and
+destination rewrites are outside the contract. The holder can reach any
+TCP service listening on that guest address, and processes in the guest
+can reach a forwarded listener there. Workload ingress, UDP, and the mesh
+hop to another node are outside this implementation.
+
+The guest advertises an IPv4 loopback endpoint, four listeners, and up to
+16 streams per channel. A listener and each accepted connection occupy
+separate slots in the shared channel stream limit. The node-to-agent
+channel uses 32 KiB of credit per direction. Bytes replenish credit after
+consumption, and a stalled TCP peer stops its own stream as its window
+fills. The agent gives a dial up to five seconds to connect. Each listener
+can hold one offered socket for up to ten seconds. Expiry closes the
+pending socket and the node retires its ticket.
+Duplex sockets expire after 15 minutes without byte activity,
+and both listeners and sockets have an absolute one-hour lifetime.
+Closing a listener invalidates its tickets immediately. The node waits for
+the agent to close the listener and its pending and accepted sockets before
+acknowledging a requested close.
+
+The host checks for release, expiry, preemption, organisation disablement,
+target incarnation change and loss of owner access (`UseEphemeral`
+permission revoked, project member removed or project key deleted) on
+committed notifications and polls once per second. An authorization check
+has a five-second deadline. If a check is already in flight and saw the
+prior state, that check can take five seconds too, for a bound of 11
+seconds from a committed change to
+channel closure. A live lease fails the clock check once the last
+observed progress is five seconds old. With no further clock advance,
+the same detection bound starts when that observation becomes stale.
+
+The host drops the channel as soon as a check fails. On transport EOF the
+agent discards its TCP sockets on the next reader poll, independently of
+outbound frame backpressure. If the input queue is also saturated, its
+one-second enqueue deadline closes the channel. A silent transport failure
+takes up to the existing 30-second peer-idle or frame-read deadline to
+detect. These bounds assume the host and agent runtimes are scheduled.
+
+Use the authenticated lease `capability-stream` route with WebSocket
+subprotocol `canaveral.network.v1`. The first text frame specifies the
+current channel and an operation with its port, or `accept` with an opaque
+ticket received from a listener. Wait for the `open` event. A listener can
+reject a ticket instead of accepting it. Each accepted connection uses its
+own WebSocket and counts toward the four sockets per lease shared with
+other capability streams. A ticket can be used once on its original lease
+and channel. Write binary frames only within the send credit announced in
+`credit` events. Send `half_close` to end the write direction and continue
+reading until the peer ends its direction. A clean close sends a `close`
+event after both directions finish and queued bytes have been written to
+the local TCP and WebSocket connections. The peer application consumes
+those bytes independently. A `close` command on a duplex data socket
+cancels the stream. An abnormal end sends a typed problem followed by a
+WebSocket close frame. Network uses neither Operation-Id nor replay. After channel loss,
+rediscover the channel before explicitly opening a new stream.
+
+## Display and Input
+
+The supervisor binds an `RfbProvider` to an assigned lease target with a
+usable `RfbEndpoint`. The bound operations are advertised alongside any
+guest or other host providers. The Apple driver has no such endpoint and
+does not advertise these operations. Gestures return
+`capability_unsupported`.
+
+`display.open` opens one view per target and accepts a maximum width and
+height up to 1280 × 1024. The client calls `display.frames` on the lease's
+`capability-stream` route with WebSocket subprotocol `canaveral.display.v1`.
+Send the current channel, view ID, a nonzero control identity and the last
+completed frame sequence as the cursor. Use zero for a fresh view. After
+`open`, grant exactly 4,194,304 bytes with a `credit` control to receive at
+most one frame. Each grant is spent on that frame. Wait for it to complete
+before sending another grant.
+
+The stream sends a `frame` descriptor followed by binary chunks of at most
+32 KiB and a `frame_end` event with the same sequence. A descriptor names
+`image/png`, the current dimensions, and the length and SHA-256 digest of
+one complete lossless RGB24 PNG. Verify the manifest and wait for
+`frame_end` before presenting the image. A `resize` precedes the first
+frame with changed dimensions. A reconnect on the same view receives the
+latest frame newer than its cursor. Skipped sequences are normal. Send
+`close` to detach, or invoke `display.close` to release the view.
+
+The node sends up to four frames a second, each up to 4 MiB. It waits for
+a grant before requesting and encoding a new frame. The first request
+and the request after a resize ask for the full surface. Later requests
+are incremental. A desktop that stays unchanged can leave a grant pending
+without expiring the view. With no grant, there is no new framebuffer
+read or encode work. Input-only sessions make no framebuffer requests.
+The adapter keeps a decoded surface, the newest image, a snapshot held
+by the viewer, and at most one image under construction. A WebSocket
+waiting for its next grant closes after five minutes.
+
+Lease revocation interrupts frame delivery and prevents an incomplete
+image from being committed. A Lifecycle restart ends the old view with
+`capability_channel_lost`. Rediscover the channel and open a view on the
+replacement execution. A resize beyond the negotiated dimensions ends the
+view with `display_size_exceeded`. A malformed update or stalled rectangle
+ends it with `capability_channel_lost`. After a display endpoint failure,
+open a fresh view. The next Display or Input call reconnects the endpoint.
+
+Input uses the ordinary lease capability PUT route and ordered mutation
+numbers. Pointer positions are framebuffer pixels. Button bits 0–2 are
+left, middle and right. Bits 3–6 request up, down, left and right scroll
+pulses. Each pulse sends a press and release while preserving held buttons.
+Keys use DOM physical code identifiers for letters, digits, punctuation,
+modifiers, navigation and F1–F12. Unmapped codes are refused. Each call
+allows up to 32 key codes. Text accepts up to 64 printable ASCII characters
+(U+0020 through U+007E) on a US keyboard layout with Caps Lock off. It
+synthesizes Shift for upper case and shifted punctuation, releases modifiers
+that would change the text and restores their prior held state. A lease
+target allows 128 RFB input events per one-second window, including scroll
+pulses and modifier changes. The node rechecks live lease access for every
+call. It holds no detached input queue. Viewer detach, view close, endpoint
+failure, lease revocation and Lifecycle restart release the keys and buttons
+held by the connection. The release attempt has a 500 ms deadline. A peer
+that has already closed its socket cannot accept that cleanup.
+
+The adapter speaks RFB 3.8, chooses SecurityType None and selects 32-bit
+little-endian pixels with 24-bit RGB color and shifts 16, 8 and 0. It
+decodes Raw and CopyRect plus the DesktopSize pseudo-encoding. Frame and
+rectangle dimensions, source and destination geometry, pixel layout,
+encoding, name length and rectangle count are checked before using them.
+The parser caps the desktop name at 4 KiB, an update at 256 rectangles
+and the combined rectangle area at one surface. The adapter discards Bell and
+ServerCutText and allows up to 64 notification messages and 64 KiB per
+clipboard message while waiting for an update. The handshake and writes
+have three-second deadlines. Once an update or clipboard body starts it
+must finish within three seconds.
+SecurityType None is allowed on the supervisor's private Unix socket.
+The adapter treats the RFB server as hostile even over that socket.
+
+For QEMU the VM supervisor creates a mode-0700 directory owned by the node
+user, with a fresh socket name for each execution. Launch QEMU with
+`-vnc unix:/absolute/private/path` and no TCP VNC listener. The supervisor
+sets the socket to mode 0600 before passing it to `RfbSocket::connect`.
+The constructor checks the parent, socket type, owner, mode and connected
+peer UID. The supervisor retains the same per-lease provider across
+channel rediscovery and supplies the replacement execution's path after
+Lifecycle restart. Remove the old path only after the old execution has
+ended. The SDK and dashboard must adopt the authenticated subprotocol,
+frame credit and manifest check, and input mappings above.
+
+## SSH fallback
+
+A supervisor can bind the node's SSH adapter to a lease execution running a
+standard SSH service. The API continues to use the ordinary lease capability
+routes and ordered mutation numbers. The client receives neither an SSH
+credential nor an address it can dial. An SSH binding can coexist with
+Display and Input over RFB and with the Lifecycle provider.
+
+| Capability | Operations supplied |
+| --- | --- |
+| Commands | Run, inspect stdout and stderr by byte cursor, cancel by requesting KILL and waiting for an exit report |
+| Terminal | Open an SSH PTY, read or write it, request a resize, reconnect to the same live PTY, and close |
+| Files | List, stat, read, write, upload, download, and delete over SFTP v3 when the supervisor supplies a confined workspace |
+| Other operations | Return `capability_unsupported`, including Files mkdir and all forwarding |
+
+The supervisor binds an `SshBinding` and implements `SshEndpoint::connect`
+on the lease's private attachment. The endpoint must fence the binding's
+execution ID before returning a stream. The binding supplies the destination,
+account and credential reference. Supply a new binding and execution ID
+after a restart that replaces the SSH endpoint.
+
+Credentials are Ed25519 keys. For injection the node creates an `SshKey`
+and retains its private half in memory. The supervisor receives the public
+half for first boot. For a supplied key the supervisor binds an
+`SshProjectSecret`, and the node checks that its project matches the lease
+before invoking `SshSecretResolver`. The resolver reads and decodes the
+secret from the project store. Credential material is excluded from capability
+receipts, events, problems and logs. Actual secret storage and first-boot
+injection belong to their respective packages.
+
+The driver can supply the expected Ed25519 host key from a trusted image
+manifest or supervisor observation. That key is checked during key exchange,
+before user authentication. Otherwise the first authenticated connection
+establishes a trust-on-first-use pin. Before that connection the node knows
+the lease attachment and execution identity, and has no independent proof of
+the server's host key. Later connections compare the host key to the
+execution-scoped SHA-256 pin in the supervisor's private directory. A change
+returns `ssh_host_key_changed` before authentication. Keep the pin with the
+execution record through daemon restarts.
+
+The node uses `russh` with the workspace's `ring` backend and `russh-sftp`.
+The client requires strict key exchange and offers Curve25519, Ed25519,
+AES-GCM, and no compression. The library exposes the server key only during
+the initial exchange, so any key re-exchange retires the transport. The node
+never rekeys on elapsed time. It keeps the AES-GCM limit of 1 GiB in each
+direction, and reaching it retires the transport as a server-initiated
+rekey does. SSH is the compatibility route and keeps this limit. Only the
+job on that transport is affected; the next job opens a fresh transport
+that authenticates against the existing pin. A command or terminal running
+when its transport retires has no exit report and becomes unknown, and a
+command's pending record holds new commands for the rest of that
+execution. A file call in flight fails with `capability_channel_lost`, and
+the next file call opens a new transport. Each such retirement logs the
+operator warning `ssh_transport_retired_at_rekey` with the lease and
+execution IDs. A job that moves more than 1 GiB in one direction should
+expect it. Larger transfers need a separate transport route without this
+rekey limit, which is not built yet. SSH messages
+advertise a 32 KiB maximum channel packet and window, with a four-message
+channel queue. The library bounds identification lines at 255 bytes and
+accepts at most 20 preceding lines. It rejects transport packet lengths above
+256 KiB plus 33 bytes of framing and padding before allocation. SFTP permits
+one outstanding request, 64 KiB packets and handles up to 256 bytes.
+
+The node never requests agent forwarding, X11, port forwarding or a remote
+listener. It refuses every channel the server opens toward it, whether
+session, agent, X11, direct or forwarded TCP/IP, or direct or forwarded Unix
+socket, as administratively prohibited before a channel exists. The library
+refuses unknown channel types. A refusal leaves the transport and its
+running commands intact.
+
+Each command, terminal and file session opens its own SSH transport. The
+node attaches through the endpoint, checks the host key against the pin,
+resolves the credential and authenticates for every job, and closes the
+transport when the job ends: on exit, an acknowledged cancel, its deadline,
+eviction, the end of its capability channel, or a failure of the task that
+reads it. A command whose output nobody reads pauses only its own transport,
+so other jobs on the same target keep running. The cost is one attachment,
+key exchange and authentication per job, and a project secret is resolved
+for each one. Handshakes on one target run one at a time, so a slow
+handshake delays other calls on that target but not on others. A failed
+handshake fails only the job that needed it. A target holds at most five
+transports: two commands, two terminals and one file session. A node holds
+at most 64 across all targets, or the bound it passes to every provider in
+`SshTransports::new`. A job over either bound is refused at once with
+`limit_exceeded` and the operator warning `ssh_transport_limit_reached`,
+which names the bound, `target` or `node`, with the lease and execution
+IDs. Nothing queues. A closed file session transport is replaced on the
+next file call.
+
+Secret resolution, attachment, identification and key exchange, authentication,
+channel and session requests, and each SFTP request have five-second phase
+deadlines. The node probes each SSH transport with one ping at a time: ten seconds
+after the last answer it sends a ping, and when no answer arrives within
+twenty seconds it closes the transport, so probes never queue behind a
+server that keeps sending but never answers. The inactivity timeout is five
+minutes. The node rechecks
+the lease before dispatch and drops every transport on lease end,
+revocation or Lifecycle transition. The SSH service and the supervisor remain responsible
+for reaping remote processes that survive a channel close.
+
+Commands and Terminal require a POSIX login shell and pass literal arguments.
+The adapter quotes the arguments and supplies only `TERM`, `LANG`, `LC_ALL`,
+and `LC_CTYPE` from the caller's environment. There are two command and two
+PTY slots. Stdout, stderr and PTY replay are bounded to 128 KiB each.
+A full command buffer pauses reads on that command's own transport until
+inspect advances its cursor.
+Finished jobs retain their slot until both output cursors acknowledge their
+bytes. Cancellation preserves buffered output and can discard further
+remote output to read a pending exit report. Its reply requires an SSH exit
+status or signal. An already received report survives a missing close
+packet. A close or deadline without an exit report yields an unknown outcome.
+A cancel acknowledged by a termination signal reports `cancelled` at once,
+discards output that arrives later and closes the command's channel and
+transport. A cancel that finds an exit status
+returns at once, but the command stays running until its channel closes,
+because SSH can deliver output after the exit status. Evicting or dropping
+a command closes its channel and transport.
+
+The SSH adapter runs the shared contract checks the agent runs for
+unsupported operations, processes, files, output backpressure and process
+timeouts, against the scripted server and, where the runner has OpenSSH,
+the processes checks against a real `sshd`. Its exceptions are protocol
+limits. A command that reaches its timeout reports `unknown` rather than
+`timed_out`, because the server gives no proof the process ended. Files
+mkdir returns `capability_unsupported`. Commands and terminals do not
+survive a daemon restart, so the agent's restart reattachment checks do not
+apply. The hard-link and special-file checks do not apply because SFTP v3
+cannot prove a link count; Files requires a confined workspace instead.
+
+Both terminal read operations require the same live capability channel and
+expire after 30 seconds without cursor progress. Repeating an acknowledged
+cursor, including on another socket, does not extend the deadline.
+Commands use scoped mutation receipts. Before exec the node records a
+durable execution-scoped pending attempt. An explicit exec rejection or an
+exit report clears that attempt. Lost evidence, daemon restart or a
+cancelled operation leaves the pending record and holds new commands on that
+execution. A supervisor must preserve the state directory for the lifetime
+of the execution and confirm exclusion before assigning a new execution ID.
+Each provider holds a shared lock on its execution's state. At execution
+end, after fencing, the execution supervisor reads the unresolved command
+mutations and publication records with `SshProvider::unresolved_execution`,
+which changes nothing, and surfaces each as a named condition. Once those
+outcomes are recorded durably, it calls `SshProvider::remove_execution`.
+Removal takes the lock exclusively, refuses with `WouldBlock` while a
+provider is still bound, and deletes the pin, pending records and lock.
+Removal lifts the execution's holds, so its ID is never bound again.
+Leaving removal uncalled is safe: the records stay and keep holding that
+execution.
+
+The node validates relative SFTP paths, checks every component with `lstat`,
+and rejects visible symlinks and special files for reads and mutations. SFTP
+v3 cannot pin remote directory handles across path requests or prove a file
+has one hard link. Bind Files only for a supervisor-confined workspace
+whose account and filesystem prevent those alias and race escapes.
+Listing scans at most 1,024 entries. Two transfers can hold up to 4 MiB each.
+Uploads are staged and verified in the node, written to an exclusive sibling in
+the target, checked over the remote handle, and renamed into place. Replacement
+requires `posix-rename@openssh.com`. Atomic publication and confirmed
+completion are separate. Before rename the node records the destination,
+staging name, manifest and mutation in private execution state. An
+unconfirmed reply holds new file mutations on that execution, including
+after provider reattachment. The supervisor must reconcile that record at
+the execution boundary. Abandoning a provider call retires its transport so
+a cancelled SFTP request cannot leave active handles on a reused connection.
+Downloads advertise a manifest for the
+bounded copy held by the node. Applications that edit the remote file in place
+must coordinate with the reader if they require a point-in-time copy. Staged
+remote names left by a severed connection belong to supervisor cleanup of that
+workspace.
+
+The SDK and dashboard use the existing capability advertisements, WebSocket
+requests and cursor handling. They must handle an SSH host-key refusal and
+rediscover capabilities after channel loss. The fixtures cover POSIX
+behavior. Windows OpenSSH path and process behavior is outside this adapter's
+verified scope.

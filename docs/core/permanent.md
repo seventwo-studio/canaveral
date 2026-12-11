@@ -142,9 +142,10 @@ failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
-The store requires schema and state format 35 and Raft format 32 at open
-before replay, and `CNVSNP27` at snapshot install. The former draft markers
-10, 7 and `CNVSNP05` are refused. Snapshots include intent, observations,
+The store requires schema and state format 36 and Raft format 33 at open
+before replay, and `CNVSNP28` at snapshot install. It refuses the earlier
+permanent-model markers 35, 32 and `CNVSNP27` and the lease-key draft markers
+10, 7 and `CNVSNP05`. Snapshots include intent, observations,
 report permits, quota totals, live-list indexes and final tombstones.
 Tests check the permanent state after every applied command, with the
 ephemeral queue's check: the live-list copy and quota totals match the

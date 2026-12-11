@@ -3667,6 +3667,9 @@ coverage:
       - job: core/capability-windows
         tests:
           - contracts::operation_and_error_goldens
+      - job: core/foundation
+        tests:
+          - http::capability_routes::api_conformance_against_child_agent
   - capabilities:
       - capability-error:capability_unsupported
       - capability-error:invalid_request
@@ -3703,6 +3706,7 @@ coverage:
       - agent-message:stream_event
       - agent-message:stream_event_reject
       - agent-message:stream_end
+      - agent-message:stream_write_drained
       - agent-message:stream_abort
       - agent-message:stream_aborted
       - agent-message:ping
@@ -3849,6 +3853,7 @@ coverage:
           - crossings::crossing_data_and_abort
           - crossings::crossing_close_and_close
           - crossings::closed_streams_with_unread_bytes_free_their_slots
+          - crossings::duplex_node_bytes_hold_the_slot_until_the_agent_drains_them
           - crossings::crossing_heartbeat_and_anything
       - job: core/capability-windows
         tests:
@@ -3862,6 +3867,7 @@ coverage:
           - crossings::crossing_data_and_abort
           - crossings::crossing_close_and_close
           - crossings::closed_streams_with_unread_bytes_free_their_slots
+          - crossings::duplex_node_bytes_hold_the_slot_until_the_agent_drains_them
           - crossings::crossing_heartbeat_and_anything
   - capabilities:
       - feature:agent-stream-admission
@@ -3871,11 +3877,13 @@ coverage:
           - admission::admission_model_never_refuses_a_valid_open
           - admission::replacement_open_crossing_an_unacknowledged_abort_is_admitted
           - admission::reserving_request_crossing_an_unacknowledged_abort_is_admitted
+          - admission::duplex_tunnel_is_admitted_until_the_agent_drains_the_node_direction
       - job: core/capability-windows
         tests:
           - admission::admission_model_never_refuses_a_valid_open
           - admission::replacement_open_crossing_an_unacknowledged_abort_is_admitted
           - admission::reserving_request_crossing_an_unacknowledged_abort_is_admitted
+          - admission::duplex_tunnel_is_admitted_until_the_agent_drains_the_node_direction
   - capabilities:
       - feature:agent-opened-stream-tracking
     checks:
@@ -3925,6 +3933,8 @@ coverage:
           - canaveral_agent::processes::tests::unexpected_wait_error_signals_nothing_and_is_unresolved
           - canaveral_agent::processes::tests::post_spawn_setup_failure_is_tracked_and_reported
           - canaveral_agent::processes::tests::shutdown_returns_unresolved_cleanup
+          - canaveral_agent::processes::tests::shutdown_spreads_failed_rounds_over_its_window
+          - canaveral_agent::processes::tests::shutdown_collects_a_live_terminal_without_unresolved_cleanup
           - canaveral_agent::processes::tests::shutdown_signals_terminal_before_closing_its_pty
           - canaveral_agent::processes::tests::sigchld_disposition_is_checked_and_established
           - canaveral_agent::processes::tests::failed_terminal_spawn_leaves_no_cleanup_entry
@@ -4048,12 +4058,16 @@ coverage:
         tests:
           - node_driver::handshake_offers_and_accepts_only_implemented_contract_versions
           - node_driver::driver_refuses_to_offer_unimplemented_contract_versions
+          - node_driver::driver_refuses_an_agent_selecting_frame_v1
+          - protocol::frame_v1_is_refused_by_both_roles
           - node_driver::network_has_independent_directions_and_half_closes
           - protocol::bidirectional_network_goldens
       - job: core/capability-windows
         tests:
           - node_driver::handshake_offers_and_accepts_only_implemented_contract_versions
           - node_driver::driver_refuses_to_offer_unimplemented_contract_versions
+          - node_driver::driver_refuses_an_agent_selecting_frame_v1
+          - protocol::frame_v1_is_refused_by_both_roles
           - node_driver::network_has_independent_directions_and_half_closes
           - protocol::bidirectional_network_goldens
   - capabilities:
@@ -4436,7 +4450,7 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - canaveral_store::tests::current_format_refuses_the_format_five_store_before_replay
+          - canaveral_store::tests::current_format_refuses_earlier_stores_before_replay
           - canaveral_store::tests::clock_proposals_are_local_to_standalone_until_term_provenance_exists
   - capabilities:
       - command:RelativeTime
@@ -4455,6 +4469,594 @@ coverage:
           - http::ephemeral_api_refuses_new_work_without_a_clock_driver
           - canaveral_store::tests::clock_proposals_are_local_to_standalone_until_term_provenance_exists
           - canaveral_store::replication::tests::replicated_clock_ticks_stay_closed_until_term_evidence_exists
+
+  # Lease keys and the API-to-agent path
+  - capabilities:
+      - feature:lease-key-owner-access-revocation
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::lease_keys_and_open_sessions_follow_current_owner_access
+  - capabilities:
+      - api:issueLeaseKey
+      - command:IssueLeaseKey
+      - query:LeaseTarget
+      - error:lease_key_already_issued
+      - error:capability_unavailable
+      - error:capability_remote
+      - feature:lease-key-scope
+      - feature:one-time-lease-key
+      - feature:lease-key-snapshot
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::lease_keys_are_one_time_and_conceal_other_scopes
+          - canaveral_store::snapshot::populated_ephemeral_snapshot_round_trips_and_refuses_older_format
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - api:getCapabilities
+      - api:invokeCapability
+      - api:streamCapabilities
+      - trait:TargetConnector.connect
+      - trait:CapabilityHop.advertisement
+      - trait:CapabilityHop.invoke
+      - error:capability_unsupported
+      - error:invalid_path
+      - error:conflict
+      - error:limit_exceeded
+      - error:integrity_mismatch
+      - feature:capabilities-through-the-api
+      - feature:command-cancel-reaps-process
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::api_conformance_against_child_agent
+          - http::capability_routes::api_conformance_against_host_provider
+  - capabilities:
+      - trait:TargetConnector.providers
+      - trait:HostCapabilityProvider.advertisement
+      - trait:HostCapabilityProvider.invoke
+      - trait:HostCapabilityProvider.disconnected
+      - feature:mixed-capability-providers
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::api_conformance_against_host_provider
+          - http::capability_routes::lifecycle::lifecycle_mixed_advertisement_and_stale_agent_after_restart
+  - capabilities:
+      - feature:lease-release-organisation-disable-race
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::host_in_flight_streams_end_on_release_expiry_and_preemption
+          - http::capability_routes::in_flight_streams_end_on_release_expiry_and_preemption
+  - capabilities:
+      - trait:RfbEndpoint.connect
+      - trait:HostCapabilityProvider.open_display
+      - trait:CapabilityHop.open_display
+      - feature:host-rfb-endpoint-privacy
+      - feature:host-display-view-credit-coalescing-and-resize
+      - feature:host-display-same-view-resume
+      - feature:host-display-channel-activity
+      - feature:host-display-qemu-software-endpoint
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::heartbeat_tests::display_delivery_refreshes_the_mixed_channel_idle_deadline
+          - canaverald::capability_host::rfb::tests::superseded_display_images_are_released_while_the_viewer_is_stalled
+          - canaverald::capability_host::rfb::protocol::tests::png_uses_rgb24_and_stays_within_the_maximum_frame
+          - http::capability_routes::rfb::rfb_socket_refuses_public_paths_symlinks_and_regular_files
+          - http::capability_routes::rfb::display_credit_controls_reads_and_input_reaches_only_the_bound_endpoint
+          - http::capability_routes::rfb::display_child_endpoint_refuses_excess_credit_and_allows_resume
+          - http::capability_routes::rfb::display_qemu_software_smoke
+  - capabilities:
+      - feature:host-display-live-revocation
+      - feature:host-display-lifecycle-endpoint-generation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::api::capability_display::tests::revoked_image_has_no_completion_marker
+          - http::capability_routes::rfb::display_truncated_frame_never_completes_after_lease_end
+          - http::capability_routes::rfb::display_restart_ends_the_old_view_and_uses_the_new_endpoint
+  - capabilities:
+      - feature:host-rfb-hostile-parsing-and-io-bounds
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::rfb::protocol::tests::handshake_validates_dimensions_pixel_format_and_name_before_allocation
+          - canaverald::capability_host::rfb::protocol::tests::handshake_refuses_other_versions_security_and_failed_authentication
+          - canaverald::capability_host::rfb::protocol::tests::refuses_oversized_count_sizes_copy_source_and_unrequested_encodings
+          - canaverald::capability_host::rfb::protocol::tests::cumulative_rectangles_cannot_cover_more_than_one_surface
+          - canaverald::capability_host::rfb::protocol::tests::a_server_stalled_mid_rectangle_hits_the_total_read_deadline
+          - canaverald::capability_host::rfb::protocol::tests::seeded_hostile_frames_stay_within_the_allocated_surface
+          - canaverald::capability_host::rfb::protocol::tests::raw_copy_rect_and_desktop_size_are_bounded
+  - capabilities:
+      - error:display_size_exceeded
+      - feature:host-display-fault-recovery
+      - feature:host-display-incremental-idle
+      - feature:host-rfb-full-frame-deadline
+      - feature:host-rfb-input-release
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::rfb::display_faults_release_held_input_and_reopen_the_endpoint
+          - http::capability_routes::rfb::idle_display_keeps_the_view_and_detach_releases_input
+          - http::capability_routes::rfb::display_truncated_frame_never_completes_after_lease_end
+          - http::capability_routes::rfb::display_restart_ends_the_old_view_and_uses_the_new_endpoint
+          - canaverald::capability_host::rfb::protocol::tests::incremental_idle_can_stay_silent_and_interleaved_notices_are_discarded
+          - canaverald::capability_host::rfb::protocol::tests::silent_full_frame_times_out_even_after_bell
+  - capabilities:
+      - feature:host-rfb-input-channel-and-live-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::rfb::input_only_applies_http_wire_event_budget_without_requesting_frames
+          - http::capability_routes::rfb::display_truncated_frame_never_completes_after_lease_end
+          - canaverald::capability_host::rfb::tests::stale_channel_cannot_write_input_on_a_live_rfb_connection
+          - canaverald::capability_host::heartbeat_tests::host_call_queued_before_revocation_never_reaches_the_provider
+  - capabilities:
+      - feature:host-rfb-input-mapping-and-budget
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::rfb::input::tests::key_table_round_trips_press_and_release_and_refuses_unmapped_keys
+          - canaverald::capability_host::rfb::input::tests::scroll_emits_bounded_wheel_pulses_and_preserves_held_buttons
+          - canaverald::capability_host::rfb::input::tests::text_types_shifted_ascii_and_restores_held_modifiers
+          - http::capability_routes::rfb::display_qemu_software_smoke
+          - canaverald::capability_host::rfb::tests::input_budget_refuses_excess_and_refills_once_per_second
+          - http::capability_routes::rfb::display_credit_controls_reads_and_input_reaches_only_the_bound_endpoint
+  - capabilities:
+      - trait:SshEndpoint.connect
+      - error:ssh_host_key_changed
+      - feature:ssh-execution-host-key-and-private-attachment
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_changed_host_key_is_refused_before_authentication_and_unknown_exec_is_held
+          - http::capability_routes::ssh::ssh_rekey_closes_the_unverified_transport
+          - http::capability_routes::ssh::ssh_credential_and_attested_key_refusals_do_not_create_a_tofu_pin
+          - http::capability_routes::ssh::ssh_openssh_unprivileged_smoke
+  - capabilities:
+      - feature:ssh-shared-process-and-file-conformance
+      - feature:ssh-acknowledged-cancel-publishes-final-state
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_cancel_after_an_exit_status_keeps_trailing_output
+          - http::capability_routes::ssh::ssh_acknowledged_cancel_closes_its_channel_and_transport
+          - canaverald::capability_host::ssh::process::tests::only_an_acknowledged_signal_cancel_discards_later_output
+          - http::capability_routes::ssh::ssh_passes_the_shared_process_checks
+          - http::capability_routes::ssh::ssh_passes_the_shared_file_checks
+          - http::capability_routes::ssh::ssh_openssh_unprivileged_smoke
+  - capabilities:
+      - feature:ssh-no-time-rekey-and-byte-retirement
+      - feature:ssh-rekey-retirement-operator-warning
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::ssh::transport::tests::the_client_never_rekeys_on_time_and_keeps_the_byte_limits
+          - http::capability_routes::ssh::ssh_rekey_closes_the_unverified_transport
+  - capabilities:
+      - feature:ssh-per-job-transport-isolation
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_stalled_reader_blocks_only_its_own_job
+          - http::capability_routes::ssh::ssh_failed_handshake_affects_only_its_own_job
+          - http::capability_routes::ssh::ssh_file_session_reopens_after_its_transport_retires
+          - http::capability_routes::ssh::ssh_rekey_closes_the_unverified_transport
+          - http::capability_routes::ssh::ssh_openssh_unprivileged_smoke
+  - capabilities:
+      - feature:ssh-transport-bounds-refuse-without-queueing
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_transport_bound_refuses_instead_of_queueing
+          - canaverald::capability_host::ssh::transport::tests::each_bound_refuses_its_extra_transport_without_waiting
+  - capabilities:
+      - feature:ssh-job-transport-closed-on-every-exit
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_acknowledged_cancel_closes_its_channel_and_transport
+          - http::capability_routes::ssh::ssh_refuses_every_channel_the_server_opens_toward_the_node
+          - http::capability_routes::ssh::ssh_process_timeout_without_an_exit_report_is_unknown
+          - http::capability_routes::ssh::ssh_credential_and_attested_key_refusals_do_not_create_a_tofu_pin
+          - http::capability_routes::ssh::ssh_pty_bad_dimensions_and_rejection_leave_no_open_channel
+          - http::capability_routes::ssh::ssh_output_flood_is_bounded_and_lease_end_closes_the_transport
+          - canaverald::capability_host::ssh::transport::tests::a_panicking_job_task_closes_its_transport_and_returns_its_permits
+  - capabilities:
+      - feature:ssh-liveness-probe-bounded
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::ssh::transport::tests::liveness_keeps_one_probe_outstanding_and_stops_when_it_is_unanswered
+          - canaverald::capability_host::ssh::transport::tests::an_idle_answering_transport_outlives_the_inactivity_timeout
+  - capabilities:
+      - feature:ssh-refuses-server-opened-channels
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_refuses_every_channel_the_server_opens_toward_the_node
+  - capabilities:
+      - trait:SshSecretResolver.resolve
+      - feature:ssh-scoped-ed25519-credentials
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::ssh::transport::tests::injected_keys_are_fresh_and_expose_only_the_public_half
+          - http::capability_routes::ssh::ssh_project_secret_stays_out_of_captured_logs_and_responses
+          - http::capability_routes::ssh::ssh_and_rfb_share_lifecycle_binding_and_restart_fences_old_channels
+  - capabilities:
+      - feature:ssh-command-and-terminal-replay
+      - feature:ssh-command-uncertainty
+      - feature:ssh-live-lease-and-lifecycle-teardown
+      - feature:ssh-output-backpressure
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_commands_terminal_replay_exit_and_cancel_over_loopback
+          - http::capability_routes::ssh::ssh_changed_host_key_is_refused_before_authentication_and_unknown_exec_is_held
+          - http::capability_routes::ssh::ssh_output_flood_is_bounded_and_lease_end_closes_the_transport
+          - http::capability_routes::ssh::ssh_revocation_interrupts_a_command_waiting_for_its_exec_reply
+          - http::capability_routes::ssh::ssh_and_rfb_share_lifecycle_binding_and_restart_fences_old_channels
+          - canaverald::capability_host::heartbeat_tests::host_call_queued_before_revocation_never_reaches_the_provider
+          - canaverald::capability_host::ssh::process::tests::command_output_exhaustion_caps_memory_and_terminal_replay_keeps_the_tail
+  - capabilities:
+      - feature:ssh-bounded-phases-and-parsing
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::ssh::transport::tests::oversized_ssh_banner_and_packet_are_refused_without_waiting_for_more_bytes
+          - canaverald::capability_host::ssh::transport::tests::attachment_identification_and_key_exchange_stalls_time_out
+          - http::capability_routes::ssh::ssh_auth_channel_open_and_subsystem_phases_have_deadlines
+  - capabilities:
+      - feature:ssh-confined-sftp-integrity
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_sftp_pages_files_transfers_and_symlink_refusals_over_unix
+  - capabilities:
+      - feature:ssh-exit-evidence-and-persistent-intent
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_close_without_exit_reports_unknown
+          - http::capability_routes::ssh::ssh_exit_evidence_survives_deadline_without_channel_close
+          - http::capability_routes::ssh::ssh_cancel_without_exit_report_cannot_succeed
+          - http::capability_routes::ssh::ssh_process_timeout_without_an_exit_report_is_unknown
+          - canaverald::capability_host::ssh::process::tests::a_signal_exit_reports_its_portable_number
+          - http::capability_routes::ssh::ssh_changed_host_key_is_refused_before_authentication_and_unknown_exec_is_held
+  - capabilities:
+      - feature:ssh-command-slots-retain-unread-output
+      - feature:ssh-terminal-reattachment-and-refusal-cleanup
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_finished_commands_keep_their_slot_until_output_is_acknowledged
+          - http::capability_routes::ssh::ssh_output_flood_is_bounded_and_lease_end_closes_the_transport
+          - http::capability_routes::ssh::ssh_both_terminal_routes_refuse_a_stale_reattachment
+          - http::capability_routes::ssh::ssh_pty_bad_dimensions_and_rejection_leave_no_open_channel
+          - canaverald::capability_host::ssh::process::tests::repeated_pty_cursor_does_not_extend_the_exact_attach_deadline
+  - capabilities:
+      - feature:ssh-unconfirmed-publication-and-transport-retirement
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_sftp_lost_rename_reply_is_held_without_a_second_commit
+          - http::capability_routes::ssh::ssh_sftp_checks_eof_slots_scan_and_atomic_replace
+          - canaverald::capability_host::heartbeat_tests::abandoned_host_call_requires_channel_retirement
+  - capabilities:
+      - feature:ssh-execution-state-retirement
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_unresolved_records_are_read_before_removal_and_removal_waits_for_providers
+  - capabilities:
+      - trait:TargetConnector.lifecycle
+      - trait:CapabilityHop.invoke_lifecycle
+      - trait:LifecycleDriver.status
+      - trait:LifecycleDriver.apply
+      - feature:lifecycle-operation-replay
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::lifecycle::tests::lifecycle_conformance_against_fake_driver
+          - http::capability_routes::lifecycle::lifecycle_conformance_against_child_driver
+  - capabilities:
+      - trait:LifecycleDriver.record_sequence
+      - feature:lifecycle-checkpoint-hold
+      - feature:lifecycle-checkpoint-operator-condition
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::lifecycle::tests::lifecycle_reopen_holds_missing_and_rolled_back_ledgers
+          - canaverald::capability_host::lifecycle::tests::lifecycle_execution_rechecks_the_persisted_pending_record_before_effect
+          - http::capability_routes::lifecycle::lifecycle_http_holds_missing_or_old_ledger_and_refuses_stale_agent
+          - http::capability_routes::lifecycle::lifecycle_daemon_crash_recovers_each_effect_boundary
+  - capabilities:
+      - feature:lifecycle-execution-replacement-and-agent-drift
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::lifecycle::tests::lifecycle_prepare_refuses_a_replaced_execution
+          - http::capability_routes::lifecycle::lifecycle_http_reports_agent_drift_and_execution_replacement
+          - http::capability_routes::lifecycle::lifecycle_http_restart_refuses_an_unchanged_agent
+  - capabilities:
+      - feature:host-unknown-reply-closes-capability-channel
+      - feature:mixed-provider-network-progress
+      - feature:mixed-provider-sibling-cancellation
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::providers::host_unknown_ends_the_channel_in_host_only_and_mixed_modes
+  - capabilities:
+      - trait:LifecycleDriver.observe
+      - feature:lifecycle-durable-uncertainty
+      - limit:LIFECYCLE_EFFECT_TIMEOUT
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::lifecycle::tests::unknown_effect_requires_definite_observation_of_the_same_attempt
+          - canaverald::capability_host::lifecycle::tests::lifecycle_effect_deadline_preserves_the_hold
+          - http::capability_routes::lifecycle::lifecycle_daemon_crash_recovers_each_effect_boundary
+  - capabilities:
+      - limit:MAX_LIFECYCLE_RECEIPTS
+      - limit:MAX_LIFECYCLE_LEDGER_BYTES
+      - feature:lifecycle-ledger-format-and-bounds
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::lifecycle::tests::lifecycle_receipts_remain_replayable_at_the_ledger_limit
+  - capabilities:
+      - trait:CapabilityHop.channel_end
+      - feature:lifecycle-agent-teardown-and-reattestation
+      - feature:lifecycle-stop-retains-reservation
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::lifecycle::lifecycle_stop_closes_command_terminal_and_network_and_keeps_reservation
+          - http::capability_routes::lifecycle::lifecycle_mixed_advertisement_and_stale_agent_after_restart
+  - capabilities:
+      - query:LifecycleLeaseTarget
+      - trait:LifecycleAuthority.check
+      - feature:lifecycle-lease-fencing
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::lifecycle::lease_end_wins_over_restart_and_prevents_start
+          - http::capability_routes::lifecycle::lifecycle_refuses_an_ending_lease_during_preemption_notice
+  - capabilities:
+      - trait:CapabilityHop.open_network
+      - feature:lease-network-websocket
+      - feature:network-ticket-isolation-and-rejection
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::network_websockets_route_duplex_and_isolate_tickets
+  - capabilities:
+      - feature:network-live-revocation
+      - feature:network-websocket-admission
+      - feature:network-daemon-and-channel-loss
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::network_streams_end_on_live_revocation
+          - http::capability_routes::network_channel_loss_is_explicit_and_closes_the_socket
+          - http::capability_routes::network_shutdown_closes_socket_and_guest_connections
+  - capabilities:
+      - feature:network-listener-close-invalidates-tickets
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::network::tests::close_invalidates_ticket_before_stream_retirement
+          - http::capability_routes::network_websockets_route_duplex_and_isolate_tickets
+  - capabilities:
+      - feature:network-unread-close-discards-without-abort
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::lane_tests::closed_network_stream_with_unread_bytes_retires_without_abort
+      - job: core/capability-agent
+        tests:
+          - node_driver::closed_stream_with_unread_bytes_is_not_admitted
+      - job: core/capability-windows
+        tests:
+          - node_driver::closed_stream_with_unread_bytes_is_not_admitted
+  - capabilities:
+      - feature:capability-terminal-reconnect-local-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::lane_tests::terminal_reconnect_validation_error_answers_only_that_call
+          - canaverald::capability_host::lane_tests::terminal_reconnect_without_stream_capacity_is_busy_for_that_call
+  - capabilities:
+      - feature:network-write-drain
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::network_half_close_reports_late_guest_write_failure
+      - job: core/capability-agent
+        tests:
+          - canaveral_agent::network::tcp_tests::tcp_eof_while_guest_writes_are_blocked_can_end_in_io_error
+          - protocol::network_write_drain_requires_end_and_all_local_bytes_consumed
+      - job: core/capability-windows
+        tests:
+          - protocol::network_write_drain_requires_end_and_all_local_bytes_consumed
+  - capabilities:
+      - agent-protocol-limit:FRAME_QUEUE_DEPTH
+      - agent-protocol-limit:FRAME_QUEUE_STALL
+      - agent-protocol-limit:MAX_INPUT_BEFORE_DISPATCH
+      - feature:guest-network-revocation-under-backpressure
+      - feature:guest-network-dispatch-fairness
+    checks:
+      - job: core/capability-agent
+        tests:
+          - agent_conformance::network::channel_eof_closes_tcp_with_blocked_protocol_output
+          - agent_conformance::network::queued_file_request_dispatches_during_network_burst
+          - canaveral_agent::server::tests::saturated_ticks_and_input_dispatch_within_nine_ticks
+      - job: core/capability-windows
+        tests:
+          - canaveral_agent::server::tests::saturated_ticks_and_input_dispatch_within_nine_ticks
+  - capabilities:
+      - capability-limit:network
+      - capability-limit:network.endpoint
+      - capability-limit:network.listeners
+      - capability-limit:network.streams
+      - capability-limit:network.window_bytes
+      - capability-limit:network.connect_ms
+      - capability-limit:network.accept_ms
+      - capability-limit:network.idle_ms
+      - capability-limit:network.lifetime_ms
+      - feature:guest-network-duplex-and-half-close
+      - feature:guest-network-credit-isolation
+      - feature:network-limit-advertisement-compatibility
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::network_websockets_route_duplex_and_isolate_tickets
+      - job: core/capability-agent
+        tests:
+          - agent_conformance::in_process_conformance
+          - agent_conformance::child_process_conformance
+          - agent_conformance::network::network_refuses_caller_selected_addresses
+          - agent_conformance::network::network_window_stalls_only_the_uncredited_stream
+          - agent_conformance::network::network_listener_and_channel_stream_bounds
+          - agent_conformance::network::network_tickets_idle_and_absolute_lifetimes
+          - canaveral_agent::network::tests::network_connect_timeout_is_distinct_from_refusal
+          - protocol::ready_rejects_malformed_network_limits_in_both_directions
+      - job: core/capability-windows
+        tests:
+          - protocol::ready_rejects_malformed_network_limits_in_both_directions
+  - capabilities:
+      - feature:network-crossed-abort
+    checks:
+      - job: core/capability-agent
+        tests:
+          - node_driver::crossed_network_abort_does_not_interrupt_another_stream
+          - protocol::ticket_open_crossing_listener_abort_keeps_the_channel
+      - job: core/capability-windows
+        tests:
+          - node_driver::crossed_network_abort_does_not_interrupt_another_stream
+          - protocol::ticket_open_crossing_listener_abort_keeps_the_channel
+  - capabilities:
+      - error:capability_busy
+      - error:capability_channel_lost
+      - feature:capability-host-admission
+      - feature:capability-host-peer-isolation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::tests::one_channel_per_lease_and_session_admission_is_bounded
+          - http::capability_routes::hostile_peer_and_stalled_queue_are_isolated
+  - capabilities:
+      - error:capability_lease_ended
+      - feature:capability-inflight-lease-revocation
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::in_flight_streams_end_on_release_expiry_and_preemption
+          - http::capability_routes::host_in_flight_streams_end_on_release_expiry_and_preemption
+  - capabilities:
+      - feature:capability-session-restart
+      - feature:capability-transfer-resumption
+      - feature:capability-terminal-reconnect
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::interrupted_transfer_and_terminal_resume_and_restart
+  - capabilities:
+      - error:capability_not_found
+      - error:permission_denied
+      - error:cancelled
+      - error:deadline_exceeded
+      - error:io
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::route_validation_precedes_dispatch_and_agent_errors_are_distinct
+
+  - capabilities:
+      - feature:capability-keepalives
+      - feature:capability-idle-channel-limit
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::heartbeat_tests::keepalives_preserve_idle_call_and_revalidation
+          - canaverald::capability_host::heartbeat_tests::idle_channel_expires_even_when_peer_answers_keepalives
+          - http::capability_routes::interrupted_transfer_and_terminal_resume_and_restart
+  - capabilities:
+      - feature:capability-tenant-node-and-notice-revocation
+      - feature:capability-clock-progress
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::lease_verifier_requires_live_parents_node_and_notice
+          - canaverald::capability_host::heartbeat_tests::poll_revalidates_exact_incarnation_without_a_change_notification
+          - canaverald::capability_host::heartbeat_tests::clock_progress_expires_even_when_store_reports_availability
+          - durable::acknowledged_cli_writes_survive_sigkill
+          - http::capability_routes::in_flight_streams_end_on_release_expiry_and_preemption
+          - http::capability_routes::host_in_flight_streams_end_on_release_expiry_and_preemption
+  - capabilities:
+      - feature:capability-claim-retry
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::claim_orphan_commits_before_retry
+          - http::capability_routes::claim_retry_commits_before_orphan
+          - http::capability_routes::claim_three_attempts_keep_the_last_successful_key
+          - http::capability_routes::refused_owner_claim_before_admission_stays_refused
+          - http::capability_routes::refused_owner_claim_after_issuance_stays_refused
+  - capabilities:
+      - query:LeaseKeyPrevious
+      - error:lease_key_claim_raced
+      - limit:MAX_LEASE_CLAIM_ATTEMPTS
+      - feature:lease-claim-compare-and-set
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::lease_claim_ordering_and_stale_preconditions
+          - http::capability_routes::claims_reread_and_bound_reproposals
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - feature:capability-claim-clock-gate
+      - feature:capability-clock-resume-gap
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::claim_refuses_stalled_clock
+          - canaverald::capability_host::heartbeat_tests::clock_requires_two_samples_after_monotonic_or_wall_gap
+  - capabilities:
+      - limit:MAX_CAPABILITY_SOCKETS_PER_ORGANISATION
+      - limit:MAX_CAPABILITY_SESSIONS_PER_ORGANISATION
+      - limit:MAX_CAPABILITY_ADVERTISEMENTS_PER_LEASE
+      - feature:capability-local-incarnation-unavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::api::capabilities::tests::socket_limits_are_global_per_organisation_and_per_lease
+          - canaverald::capability_host::tests::one_channel_per_lease_and_session_admission_is_bounded
+          - canaverald::capability_host::heartbeat_tests::advertisement_admission_releases_a_cancelled_request
+          - http::capability_routes::changed_local_incarnation_is_unavailable
+  - capabilities:
+      - feature:capability-socket-bounds-and-disconnect
+      - feature:capability-socket-close-codes
+      - feature:capability-socket-locality
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::api::capabilities::tests::socket_limits_are_global_per_organisation_and_per_lease
+          - canaverald::api::capabilities::tests::heartbeat_frames_do_not_extend_socket_idle_and_binary_is_refused
+          - http::capability_routes::closing_socket_with_a_pending_call_releases_its_lease_slot
+          - http::capability_routes::in_flight_streams_end_on_release_expiry_and_preemption
+          - http::capability_routes::host_in_flight_streams_end_on_release_expiry_and_preemption
+          - http::capability_routes::lease_keys_are_one_time_and_conceal_other_scopes
+  - capabilities:
+      - feature:capability-validate-before-guest-dispatch
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::route_validation_precedes_dispatch_and_agent_errors_are_distinct
   - capabilities:
       - query:Replay
       - feature:ephemeral-frozen-clock-replays-receipts
@@ -5580,7 +6182,7 @@ coverage:
       - job: core/foundation
         tests:
           - canaveral_store::snapshot::permanent_snapshot_round_trips_observations_permits_and_tombstones
-          - canaveral_store::tests::current_format_refuses_the_ephemeral_queue_store_before_replay
+          - canaveral_store::tests::current_format_refuses_earlier_stores_before_replay
           - canaveral_store::tests::foreign_or_newer_store_refused
           - canaveral_store::snapshot::install_refuses_an_image_in_the_earlier_format
   - capabilities:
