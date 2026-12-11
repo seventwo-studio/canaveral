@@ -517,6 +517,71 @@ fn disk_full_allows_detach_and_delete_and_restores_headroom() {
 }
 
 #[test]
+fn detach_writeback_errors_leave_the_copy_held() {
+    for fault in [Hook::Sync(FsEvent::DataSync), Hook::MarkerSync] {
+        let (_dir, engine) = fixture();
+        provision(&engine);
+        let mut handle = attach(&engine);
+        let reserve = engine.root.path.join(RESERVE);
+        let inode = reserve.metadata().unwrap().ino();
+        engine.root.faults.borrow_mut().push(fault);
+
+        let error = engine
+            .detach(req(3, 2), Some(&mut handle), None, NO)
+            .unwrap_err();
+        assert!(no_space(&error), "{fault:?}: {error}");
+        assert!(handle.disk().is_none());
+        assert_eq!(reserve.metadata().unwrap().ino(), inode);
+        let restored = reopen(&engine).unwrap();
+        assert_eq!(state(&restored), VolumeState::AttachedUncertain);
+        assert_eq!(
+            restored.detach(req(3, 2), None, None, NO).unwrap(),
+            Outcome::Refused(Refusal::Interrupted)
+        );
+        assert_eq!(
+            refused_attach(&restored, req(4, 3)),
+            Outcome::Refused(Refusal::NotDetached)
+        );
+    }
+}
+
+#[test]
+fn checkpoint_flush_errors_abort_publication_before_effect() {
+    use FsEvent::*;
+    for event in [
+        JournalSync,
+        StageDirectorySync,
+        WatermarkSync,
+        JournalDirectorySync,
+    ] {
+        let (_dir, engine) = fixture();
+        provision(&engine);
+        let reserve = engine.root.path.join(RESERVE);
+        let inode = reserve.metadata().unwrap().ino();
+        events(&engine);
+        engine.root.faults.borrow_mut().push(Hook::Sync(event));
+
+        let error = engine.delete(req(2, 1), NO).unwrap_err();
+        assert!(no_space(&error), "{event:?}: {error}");
+        assert!(path(&engine).exists());
+        assert_eq!(reserve.metadata().unwrap().ino(), inode);
+        let failed_trace = events(&engine);
+        assert!(!failed_trace.contains(&event) && !failed_trace.contains(&Unlink));
+
+        if matches!(event, WatermarkSync | JournalDirectorySync) {
+            assert!(matches!(engine.observe(req(2, 1), NO), Err(Error::Busy)));
+        }
+        assert_eq!(engine.delete(req(2, 1), NO).unwrap(), deleted(1));
+        let recovered_trace = events(&engine);
+        let unlink = recovered_trace
+            .iter()
+            .position(|event| *event == Unlink)
+            .unwrap();
+        assert!(recovered_trace[..unlink].contains(&JournalDirectorySync));
+    }
+}
+
+#[test]
 fn observe_leaves_pending_journal_for_recovery() {
     for boundary in [1, 3] {
         let (_dir, engine) = fixture();

@@ -111,6 +111,10 @@ pins the new checkpoint's digest in the root watermark and flushes again,
 renames the staging file over the journal and flushes the directory. Only
 then does the engine perform the effect. Linux uses `fsync` for file and
 directory flushes. macOS uses `F_FULLFSYNC`.
+If a flush fails, the operation returns the I/O error. The engine never
+retries a flush to complete a failed publication. If the running engine
+already updated the watermark, it verifies the surviving checkpoint and
+writes a fresh staging file before acting on it.
 
 Recovery accepts only the journal whose digest the watermark pins. It
 completes a pinned publication from its staging file. It refuses an older
@@ -130,6 +134,10 @@ descriptor and is cleared only by a confirmed detach or resolution. When the
 journal and the record disagree, recovery takes the more restrictive one: an
 interrupted attach or detach writes the hold back to the record, and any
 other disagreement is `JournalBehind`, which holds the copy.
+A detach that encounters a data flush error closes its handle and returns
+the I/O error. The copy stays held, and a later resolution requires explicit
+stop proof. A successful subsequent flush cannot establish whether the
+failed writeback lost guest data.
 
 | Observation | Recovery decision |
 | --- | --- |
@@ -176,7 +184,7 @@ rejects extended ACLs through a descriptor-relative Darwin check.
   and disk budgets are the daemon's responsibility. The engine preallocates
   a private headroom file sized for a maximum checkpoint plus filesystem
   metadata. On ENOSPC, detach, resolution, delete, compaction and recovery
-  can release it to retry the failed step. The engine replenishes the
+  can release it to retry a failed allocation or write. The engine replenishes the
   reserve when space permits and requires it before admitting new provision,
   grow or attach effects. Concurrent writers, quotas and snapshots can still
   prevent the freed space from being available.

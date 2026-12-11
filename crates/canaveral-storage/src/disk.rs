@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
 pub(super) const JOURNAL: &str = ".volumes";
@@ -112,6 +113,8 @@ pub(super) enum Hook {
     JournalWrite,
     VolumeMarker,
     ReserveAllocate,
+    Sync(FsEvent),
+    MarkerSync,
 }
 
 pub(super) fn no_space(error: &Error) -> bool {
@@ -275,6 +278,9 @@ pub(super) struct Root {
     pub(super) directory: File,
     pub(super) path: PathBuf,
     pub(super) id: FileId,
+    // Accessed under the root transaction lock. A failed post-watermark
+    // flush requires a fresh publication before this root can act again.
+    rewrite_checkpoint: AtomicBool,
     #[cfg(test)]
     pub(super) events: std::cell::RefCell<Vec<FsEvent>>,
     #[cfg(test)]
@@ -322,6 +328,7 @@ impl Root {
             directory,
             path,
             id: FileId::from(&attributes),
+            rewrite_checkpoint: AtomicBool::new(false),
             #[cfg(test)]
             events: Default::default(),
             #[cfg(test)]
@@ -459,15 +466,14 @@ impl Root {
     }
 
     fn sync_file(&self, file: &File, event: FsEvent) -> Result<(), Error> {
+        self.fault(Hook::Sync(event))?;
         full_sync(file)?;
         self.record(event);
         Ok(())
     }
 
     fn sync_directory(&self, event: FsEvent) -> Result<(), Error> {
-        full_sync(&self.directory)?;
-        self.record(event);
-        Ok(())
+        self.sync_file(&self.directory, event)
     }
 
     pub(super) fn sync_data(&self, file: &File) -> Result<(), Error> {
@@ -541,13 +547,17 @@ impl Root {
         binding: Binding,
         state: MarkerState,
         event: FsEvent,
+        use_reserve: bool,
     ) -> Result<(), Error> {
         let marker = VolumeMarker {
             nonce: binding.nonce,
             state,
         };
-        write_attribute(file, MARKER, &marker, XattrFlags::REPLACE)?;
+        self.retry_with_reserve(use_reserve, || {
+            write_attribute(file, MARKER, &marker, XattrFlags::REPLACE)
+        })?;
         self.record(event);
+        self.fault(Hook::MarkerSync)?;
         self.sync_data(file)
     }
 
@@ -560,7 +570,7 @@ impl Root {
     ) -> Result<Binding, Error> {
         let staging = staging_name(nonce);
         let root = self.watermark()?.ok_or(Error::JournalBehind)?.root;
-        let file = self.create_private(&staging, |file, id| {
+        let (_, file) = self.create_private(&staging, |file, id| {
             write_attribute(
                 file,
                 STAGE_MARKER,
@@ -590,7 +600,7 @@ impl Root {
         &self,
         name: &str,
         prepare: impl FnOnce(&mut File, FileId) -> Result<(), Error>,
-    ) -> Result<FileId, Error> {
+    ) -> Result<(File, FileId), Error> {
         let mut file = self.open_file(name, OFlags::RDWR | OFlags::CREATE | OFlags::EXCL)?;
         let id = FileId::of(&fs::fstat(&file)?);
         if let Err(error) = fs::fchmod(&file, Mode::RUSR | Mode::WUSR)
@@ -600,7 +610,7 @@ impl Root {
             self.discard(name, id);
             return Err(error);
         }
-        Ok(id)
+        Ok((file, id))
     }
 
     fn rename_new(&self, from: &str, to: &str) -> Result<(), Error> {
@@ -614,8 +624,8 @@ impl Root {
         Ok(())
     }
 
-    pub(super) fn set_len(&self, file: &File, size: u64) -> Result<(), Error> {
-        file.set_len(size)?;
+    pub(super) fn set_len(&self, file: &File, size: u64, use_reserve: bool) -> Result<(), Error> {
+        self.retry_with_reserve(use_reserve, || Ok(file.set_len(size)?))?;
         self.record(FsEvent::Size);
         self.sync_data(file)
     }
@@ -631,7 +641,7 @@ impl Root {
         })?;
         self.record(FsEvent::Unlink);
         let unlinked = verified.metadata()?.nlink() == 0;
-        self.retry_with_reserve(true, || self.sync_names())?;
+        self.sync_names()?;
         Ok(unlinked)
     }
 
@@ -705,10 +715,9 @@ impl Root {
         Ok(())
     }
 
-    /// Retry an individual, repeatable filesystem step. In particular, once
-    /// a watermark may have been pinned, keep its staging file and continue
-    /// that same publication.
-    pub(super) fn retry_with_reserve<T>(
+    /// Retry an individual allocation or write step. Never put a flush in
+    /// this closure: a later successful fsync can hide a writeback failure.
+    fn retry_with_reserve<T>(
         &self,
         enabled: bool,
         mut step: impl FnMut() -> Result<T, Error>,
@@ -728,6 +737,9 @@ impl Root {
     /// Read only the published checkpoint. Repairing a pinned stage requires
     /// a recovery call under the same root lock.
     pub(super) fn read_current(&self, cap: usize) -> Result<Vec<u8>, Error> {
+        if self.rewrite_checkpoint.load(Ordering::Relaxed) {
+            return Err(Error::Busy);
+        }
         let watermark = self.watermark()?.ok_or(Error::JournalBehind)?;
         if let Some(bytes) = self.read_checkpoint(JOURNAL, cap)? {
             if digest(&bytes) == watermark.checkpoint {
@@ -771,6 +783,7 @@ impl Root {
             self.publish_checkpoint(empty, lock.id, None, false, |_| Ok(()))?;
             return Ok(empty.to_vec());
         };
+        let rewrite = self.rewrite_checkpoint.load(Ordering::Relaxed);
         let bytes = match current {
             Some(bytes) if digest(&bytes) == watermark.checkpoint => bytes,
             _ => {
@@ -784,13 +797,22 @@ impl Root {
                 if digest(&bytes) != watermark.checkpoint {
                     return Err(Error::JournalBehind);
                 }
-                self.retry_with_reserve(true, || self.rename_checkpoint(&name))?;
+                if !rewrite {
+                    self.retry_with_reserve(true, || self.rename_checkpoint(&name))?;
+                }
                 bytes
             }
         };
-        // Make the selected checkpoint durable before acting on it.
-        self.retry_with_reserve(true, || self.sync_directory(FsEvent::RecoverySync))?;
-        self.clean_stages(max_entries, watermark.root)?;
+        // After a reported publication flush failure, stage and write a new
+        // checkpoint before trusting the surviving bytes for any effect.
+        if rewrite {
+            let pinned = staging_name(watermark.stage);
+            self.clean_stages(max_entries, watermark.root, Some(&pinned))?;
+            self.publish_checkpoint(&bytes, lock.id, Some(watermark.root), true, |_| Ok(()))?;
+        } else {
+            self.sync_directory(FsEvent::RecoverySync)?;
+        }
+        self.clean_stages(max_entries, watermark.root, None)?;
         Ok(bytes)
     }
 
@@ -821,7 +843,7 @@ impl Root {
         let root = root.unwrap_or_else(Uuid::new_v4);
         let stage = Uuid::new_v4();
         let staging = staging_name(stage);
-        self.retry_with_reserve(use_reserve, || {
+        let (file, id) = self.retry_with_reserve(use_reserve, || {
             self.create_private(&staging, |file, id| {
                 self.fault(Hook::StageMarker)?;
                 write_attribute(
@@ -832,10 +854,16 @@ impl Root {
                 )?;
                 self.fault(Hook::JournalWrite)?;
                 file.write_all(bytes)?;
-                self.sync_file(file, FsEvent::JournalSync)?;
-                self.sync_directory(FsEvent::StageDirectorySync)
+                Ok(())
             })
         })?;
+        if let Err(error) = self
+            .sync_file(&file, FsEvent::JournalSync)
+            .and_then(|()| self.sync_directory(FsEvent::StageDirectorySync))
+        {
+            self.discard(&staging, id);
+            return Err(error);
+        }
         boundary(Boundary::JournalStaged)?;
         // Pin the successor before renaming it. From here recovery can only
         // complete this publication; it can never select the former journal.
@@ -853,13 +881,18 @@ impl Root {
                 XattrFlags::empty(),
             )
         })?;
-        self.retry_with_reserve(use_reserve, || self.sync_directory(FsEvent::WatermarkSync))?;
+        if let Err(error) = self.sync_directory(FsEvent::WatermarkSync) {
+            self.rewrite_checkpoint.store(true, Ordering::Relaxed);
+            return Err(error);
+        }
         boundary(Boundary::JournalPinned)?;
         self.retry_with_reserve(use_reserve, || self.rename_checkpoint(&staging))?;
         boundary(Boundary::JournalRenamed)?;
-        self.retry_with_reserve(use_reserve, || {
-            self.sync_directory(FsEvent::JournalDirectorySync)
-        })?;
+        if let Err(error) = self.sync_directory(FsEvent::JournalDirectorySync) {
+            self.rewrite_checkpoint.store(true, Ordering::Relaxed);
+            return Err(error);
+        }
+        self.rewrite_checkpoint.store(false, Ordering::Relaxed);
         boundary(Boundary::JournalDurable)
     }
 
@@ -905,11 +938,20 @@ impl Root {
 
     /// Remove interrupted publications that this root provably staged.
     /// Anything else stays and is reported as unowned.
-    fn clean_stages(&self, max_entries: usize, root: Uuid) -> Result<(), Error> {
+    fn clean_stages(
+        &self,
+        max_entries: usize,
+        root: Uuid,
+        pinned: Option<&str>,
+    ) -> Result<(), Error> {
+        let max_entries = max_entries + usize::from(pinned.is_some());
         // One interrupted publication may exceed the entry budget by one.
         let mut removed = false;
         for name in self.scan(max_entries + 1)? {
-            if name.starts_with(STAGE_PREFIX.as_bytes()) && self.owns_stage(&name, root)? {
+            if name.starts_with(STAGE_PREFIX.as_bytes())
+                && pinned.is_none_or(|pinned| name != pinned.as_bytes())
+                && self.owns_stage(&name, root)?
+            {
                 self.retry_with_reserve(true, || {
                     fs::unlinkat(
                         &self.directory,
@@ -923,7 +965,7 @@ impl Root {
             }
         }
         if removed {
-            self.retry_with_reserve(true, || self.sync_directory(FsEvent::StageCleanupSync))?;
+            self.sync_directory(FsEvent::StageCleanupSync)?;
         }
         self.scan(max_entries)?;
         Ok(())

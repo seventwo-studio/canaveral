@@ -811,14 +811,13 @@ impl LocalVolumes {
                         self.root.data(&entry.identity.name(), entry.binding)?
                     {
                         if marker == before {
-                            self.root.retry_with_reserve(true, || {
-                                self.root.set_marker(
-                                    &file,
-                                    entry.binding,
-                                    entry.marker(),
-                                    FsEvent::Hold,
-                                )
-                            })?;
+                            self.root.set_marker(
+                                &file,
+                                entry.binding,
+                                entry.marker(),
+                                FsEvent::Hold,
+                                true,
+                            )?;
                         }
                     }
                     Outcome::Refused(Refusal::Interrupted)
@@ -838,14 +837,13 @@ impl LocalVolumes {
                             ..entry.marker()
                         };
                         if entry.attached.is_some() && marker == released {
-                            self.root.retry_with_reserve(true, || {
-                                self.root.set_marker(
-                                    &file,
-                                    entry.binding,
-                                    entry.marker(),
-                                    FsEvent::Hold,
-                                )
-                            })?;
+                            self.root.set_marker(
+                                &file,
+                                entry.binding,
+                                entry.marker(),
+                                FsEvent::Hold,
+                                true,
+                            )?;
                         }
                     }
                     Outcome::Refused(Refusal::Interrupted)
@@ -1192,7 +1190,7 @@ impl LocalVolumes {
         entry.last_holder = Some(identity);
         // Fence on the data file before the descriptor leaves the engine.
         self.root
-            .set_marker(&file, entry.binding, entry.marker(), FsEvent::Hold)?;
+            .set_marker(&file, entry.binding, entry.marker(), FsEvent::Hold, false)?;
         Ok(AttachReply {
             outcome: Outcome::Attached(CopyFloor::of(entry)),
             attachment: Some(Attachment {
@@ -1216,10 +1214,12 @@ impl LocalVolumes {
             if !owned_attachment(file, entry.binding)? {
                 return Ok(Outcome::Refused(Refusal::Ownership));
             }
-            self.root
-                .retry_with_reserve(true, || self.root.sync_data(file))?;
-            // Closing, rather than LOCK_UN, keeps inherited duplicate handles fenced.
-            drop(attachment.file.take());
+            // Close even if writeback fails. A later sync on this handle
+            // could succeed after the kernel already discarded dirty data.
+            // The pending intent still holds the copy. Inherited duplicates
+            // retain the lock because we close without LOCK_UN.
+            let file = attachment.file.take().ok_or(Error::Journal)?;
+            self.root.sync_data(&file)?;
         }
         let (file, marker) = match self.root.data(&entry.identity.name(), entry.binding)? {
             Ok(data) => data,
@@ -1236,10 +1236,8 @@ impl LocalVolumes {
             entry.last_resolution = proof;
         }
         // The flush after the release covers the data and the marker.
-        self.root.retry_with_reserve(true, || {
-            self.root
-                .set_marker(&file, entry.binding, entry.marker(), FsEvent::Release)
-        })?;
+        self.root
+            .set_marker(&file, entry.binding, entry.marker(), FsEvent::Release, true)?;
         Ok(outcome(CopyFloor::of(entry)))
     }
 
@@ -1260,8 +1258,7 @@ impl LocalVolumes {
         let data = self.root.data(&name, binding)?;
         if recovering && intent.action == Action::Delete && matches!(data, Err(Refusal::Missing)) {
             // Make the interrupted unlink durable before recording it.
-            self.root
-                .retry_with_reserve(true, || self.root.sync_names())?;
+            self.root.sync_names()?;
             let entry = &mut journal.entries[slot.ok_or(Error::Journal)?];
             entry.deleted = true;
             return Ok(Outcome::Deleted(CopyFloor::of(entry)));
@@ -1282,13 +1279,11 @@ impl LocalVolumes {
         let current = usage(&file)?.logical;
         match intent.action {
             Action::Provision(size) if current == 0 || current == size => {
-                self.root
-                    .retry_with_reserve(recovering, || self.root.set_len(&file, size))?;
+                self.root.set_len(&file, size, recovering)?;
                 Ok(Outcome::Provisioned(usage(&file)?, CopyFloor::of(&entry)))
             }
             Action::Grow(size) if current == entry.logical || (recovering && current == size) => {
-                self.root
-                    .retry_with_reserve(recovering, || self.root.set_len(&file, size))?;
+                self.root.set_len(&file, size, recovering)?;
                 let entry = &mut journal.entries[slot.ok_or(Error::Journal)?];
                 entry.logical = size;
                 Ok(Outcome::Grown(usage(&file)?, CopyFloor::of(entry)))
