@@ -4689,13 +4689,37 @@ fn ephemeral_drop_project_follows_history_by_sequence() {
 
 #[test]
 fn lease_verifier_requires_live_parents_node_and_notice() {
-    let (mut tx, _, owner, _) = world();
+    let (mut tx, _, owner, account) = world();
     let scope = LeaseScope {
         project: PROJECT,
         request_id: id(601),
         lease_id: id(701),
     };
     let verifier = verifier(60);
+    for actor in [CONTROL, HOST] {
+        let mut node = fixture_node(&tx, actor);
+        node.cluster.identity.enrolment_public_key = Some("fixture".into());
+        put_node(&mut tx, node);
+    }
+    let proof = |scope, node, verifier| QueryKind::BulkLease {
+        control: CONTROL,
+        target: LeaseTarget { scope, node },
+        verifier,
+    };
+    let bulk = |tx: &MemoryTransaction, kind| read_as(tx, Actor::Internal, kind);
+    let public = |tx: &MemoryTransaction, scope, verifier| {
+        read_as(
+            tx,
+            Actor::Internal,
+            QueryKind::LeaseTarget { scope, verifier },
+        )
+    };
+    let refused = |tx: &MemoryTransaction, scope, node, verifier, reason| {
+        assert_eq!(
+            bulk(tx, proof(scope, node, verifier)),
+            Ok(View::BulkLease(Err(reason)))
+        );
+    };
     send(
         &mut tx,
         owner,
@@ -4751,6 +4775,125 @@ fn lease_verifier_requires_live_parents_node_and_notice() {
         run(&mut tx, conflicting),
         Applied::Rejected(ErrorCode::OperationConflict)
     );
+    use BulkLeaseRefusal::*;
+    let good_proof = proof(scope, HOST, verifier);
+    assert_eq!(bulk(&tx, good_proof.clone()), Ok(View::BulkLease(Ok(110))));
+    assert_eq!(read_as(&tx, owner, good_proof), Err(ErrorCode::NotFound));
+    let other_tenant = LeaseScope {
+        project: ProjectScope {
+            organisation_id: id(603),
+            ..scope.project
+        },
+        ..scope
+    };
+    let other_execution = LeaseScope {
+        lease_id: id(704),
+        ..scope
+    };
+    for (wrong, reason) in [
+        (other_tenant, WrongTenant),
+        (other_execution, WrongExecution),
+    ] {
+        refused(&tx, wrong, HOST, verifier, reason);
+        assert_eq!(public(&tx, wrong, verifier), Err(ErrorCode::NotFound));
+    }
+    let wrong_verifier = super::verifier(61);
+    refused(&tx, scope, HOST, wrong_verifier, Revoked);
+    assert_eq!(public(&tx, scope, wrong_verifier), Err(ErrorCode::NotFound));
+    let mut removed_owner = tx.clone();
+    removed_owner
+        .put(
+            RecordKey::ProjectGrant(scope.project, account),
+            Record::Pruned,
+        )
+        .unwrap();
+    refused(&removed_owner, scope, HOST, verifier, Revoked);
+    assert_eq!(
+        public(&removed_owner, scope, verifier),
+        Err(ErrorCode::NotFound)
+    );
+    let mut revoked = tx.clone();
+    let mut control = fixture_node(&revoked, CONTROL);
+    control.cluster.roles.control = false;
+    put_node(&mut revoked, control);
+    refused(&revoked, scope, HOST, verifier, ControlAuthorityRevoked);
+    let mut fenced_control = tx.clone();
+    let mut control = fixture_node(&fenced_control, CONTROL);
+    control.cluster.placement.fenced = true;
+    put_node(&mut fenced_control, control);
+    refused(
+        &fenced_control,
+        scope,
+        HOST,
+        verifier,
+        ControlAuthorityRevoked,
+    );
+
+    refused(&tx, scope, CONTROL, verifier, WrongExecution);
+    refused(
+        &tx,
+        scope,
+        NodeActor {
+            incarnation: HOST.incarnation + 1,
+            ..HOST
+        },
+        verifier,
+        StaleIncarnation,
+    );
+
+    let key = RecordKey::Subject(Subject::Object(obj(
+        Collection::Ephemeral {
+            project: scope.project,
+        },
+        scope.request_id,
+    )));
+    let Some(Record::Resource(Resource::Ephemeral(request))) = tx.get(&key).unwrap() else {
+        panic!("expected request fixture");
+    };
+    // Both IDs and the verifier can still match a credential from a prior generation.
+    let mut stale_credential = tx.clone();
+    let mut newer_request = request.clone();
+    newer_request.generation += 1;
+    stale_credential
+        .put(
+            key.clone(),
+            Record::Resource(Resource::Ephemeral(newer_request)),
+        )
+        .unwrap();
+    refused(&stale_credential, scope, HOST, verifier, Revoked);
+    assert_eq!(
+        public(&stale_credential, scope, verifier),
+        Err(ErrorCode::NotFound)
+    );
+    let lease = request.lease.unwrap();
+    for (state, lease, reason) in [
+        (
+            EphemeralState::Ready,
+            EphemeralLease {
+                fenced: true,
+                ..lease
+            },
+            Fenced,
+        ),
+        (
+            EphemeralState::Ready,
+            EphemeralLease {
+                ended_as: Some(EphemeralState::Released),
+                ..lease
+            },
+            Revoked,
+        ),
+        (EphemeralState::Released, lease, Revoked),
+        (EphemeralState::Admitted, lease, TargetUnavailable),
+    ] {
+        let mut copy = tx.clone();
+        let mut request = request.clone();
+        request.state = state;
+        request.lease = Some(lease);
+        copy.put(key.clone(), Record::Resource(Resource::Ephemeral(request)))
+            .unwrap();
+        refused(&copy, scope, HOST, verifier, reason);
+    }
     let project = project_object(PROJECT);
     let delete = |seq, tx: &MemoryTransaction| {
         command(
@@ -4788,6 +4931,8 @@ fn lease_verifier_requires_live_parents_node_and_notice() {
         }
         put_node(&mut copy, node);
         assert_eq!(read(&copy), Err(ErrorCode::NotFound), "node case {changed}");
+        let reason = [Fenced, Revoked, StaleIncarnation][changed];
+        refused(&copy, scope, HOST, verifier, reason);
     }
     for deleted in [
         obj(Collection::Organisations, PROJECT.organisation_id),
@@ -4843,7 +4988,12 @@ fn lease_verifier_requires_live_parents_node_and_notice() {
         },
     ));
     let deadline = notices[0].deadline;
+    assert_eq!(
+        bulk(&tx, proof(scope, HOST, verifier)),
+        Ok(View::BulkLease(Ok(deadline)))
+    );
     advance_fixture_clock(&mut tx, deadline).unwrap();
+    refused(&tx, scope, HOST, verifier, Expired);
     assert_eq!(
         read(&tx),
         Err(ErrorCode::NotFound),

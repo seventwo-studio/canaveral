@@ -43,6 +43,7 @@ use std::io::{Read as _, Seek, SeekFrom, Write as _};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::Path as OsPath;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -74,11 +75,109 @@ pub(crate) fn os_error(error: Errno) -> Error {
     }
 }
 
+const MANAGED_STAGES: &str = ".canaveral-transfer-staging";
+
+struct PrivateStages(File);
+
+impl PrivateStages {
+    fn open(workspace: &OsPath, parent: &OsPath, root: &Root) -> Result<Self> {
+        let workspace = std::fs::canonicalize(workspace).map_err(io_error)?;
+        let canonical = std::fs::canonicalize(parent).map_err(io_error)?;
+        if canonical.starts_with(&workspace)
+            || workspace.starts_with(canonical.join(MANAGED_STAGES))
+        {
+            return Err(Error::InvalidPath);
+        }
+        let parent: File = fs::open(parent, DIRECTORY, Mode::empty())
+            .map_err(os_error)?
+            .into();
+        let info = fs::fstat(&parent).map_err(os_error)?;
+        if info.st_uid != rustix::process::geteuid().as_raw()
+            || Mode::from_raw_mode(info.st_mode).intersects(Mode::WGRP | Mode::WOTH)
+        {
+            return Err(Error::PermissionDenied);
+        }
+        if info.st_dev != root.identity.st_dev {
+            return Err(Error::InvalidPath);
+        }
+        if contains_directory(&root.identity, &parent)? {
+            return Err(Error::InvalidPath);
+        }
+        match fs::mkdirat(&parent, MANAGED_STAGES, Mode::RWXU) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(error) => return Err(os_error(error)),
+        }
+        let stage: File = fs::openat(&parent, MANAGED_STAGES, DIRECTORY, Mode::empty())
+            .map_err(os_error)?
+            .into();
+        let info = fs::fstat(&stage).map_err(os_error)?;
+        if info.st_uid != rustix::process::geteuid().as_raw()
+            || info.st_dev != root.identity.st_dev
+            || Mode::from_raw_mode(info.st_mode) != Mode::RWXU
+        {
+            return Err(Error::PermissionDenied);
+        }
+        if contains_directory(&info, &root.file)? {
+            return Err(Error::InvalidPath);
+        }
+        fs::flock(&stage, fs::FlockOperation::NonBlockingLockExclusive).map_err(os_error)?;
+        let stages = Self(stage);
+        stages.sweep()?;
+        Ok(stages)
+    }
+
+    fn sweep(&self) -> Result<()> {
+        for entry in Dir::read_from(&self.0).map_err(os_error)? {
+            let item = entry.map_err(os_error)?;
+            let name = item.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let info = fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW).map_err(os_error)?;
+            if FileType::from_raw_mode(info.st_mode) != FileType::RegularFile {
+                return Err(Error::InvalidPath);
+            }
+            fs::unlinkat(&self.0, name, AtFlags::empty()).map_err(os_error)?;
+        }
+        self.0.sync_all().map_err(io_error)
+    }
+
+    fn stage(&self) -> Result<Staging> {
+        Staging::named(self.0.try_clone().map_err(io_error)?)
+    }
+}
+
+fn contains_directory(ancestor: &Stat, descendant: &File) -> Result<bool> {
+    let mut directory = descendant.try_clone().map_err(io_error)?;
+    for _ in 0..MAX_PATH_BYTES {
+        let identity = fs::fstat(&directory).map_err(os_error)?;
+        if same_inode(ancestor, &identity) {
+            return Ok(true);
+        }
+        let parent: File = fs::openat(&directory, "..", DIRECTORY, Mode::empty())
+            .map_err(os_error)?
+            .into();
+        if same_inode(&identity, &fs::fstat(&parent).map_err(os_error)?) {
+            return Ok(false);
+        }
+        directory = parent;
+    }
+    Err(Error::InvalidPath)
+}
+
+impl Drop for PrivateStages {
+    fn drop(&mut self) {
+        // A fork can briefly retain this open description until exec.
+        let _ = fs::flock(&self.0, fs::FlockOperation::Unlock);
+    }
+}
+
 /// A file being written before publication. It lives in the workspace root,
 /// never in a deeper directory, so no directory descriptor below the root
 /// survives the operation that resolved it.
 struct Staging {
     root: File,
+    private: bool,
     name: Option<String>,
     file: File,
 }
@@ -112,9 +211,67 @@ impl Staging {
         };
         Ok(Self {
             root,
+            private: false,
             name,
             file: file.into(),
         })
+    }
+
+    fn named(parent: File) -> Result<Self> {
+        let name = Uuid::new_v4().to_string();
+        let file = fs::openat(
+            &parent,
+            name.as_str(),
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(os_error)?
+        .into();
+        Ok(Self {
+            root: parent,
+            private: true,
+            name: Some(name),
+            file,
+        })
+    }
+
+    fn publish_private(
+        &mut self,
+        parent: &File,
+        name: &str,
+        replace: bool,
+        unchanged: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        let staging = self.check_private_stage()?;
+        if replace {
+            unchanged()?;
+            fs::renameat(&self.root, staging, parent, name).map_err(os_error)?;
+            self.name = None;
+        } else {
+            fs::linkat(&self.root, staging, parent, name, AtFlags::empty()).map_err(os_error)?;
+            self.unlink_staging().map_err(|_| Error::Io)?;
+        }
+        // After the rename or link, any cleanup or durability failure has
+        // an uncertain publication outcome.
+        parent.sync_all().map_err(|_| Error::Io)?;
+        self.root.sync_all().map_err(|_| Error::Io)
+    }
+
+    fn check_private_stage(&self) -> Result<&str> {
+        let staging = self.name.as_deref().ok_or(Error::Io)?;
+        let staged =
+            fs::statat(&self.root, staging, AtFlags::SYMLINK_NOFOLLOW).map_err(os_error)?;
+        let opened = fs::fstat(&self.file).map_err(os_error)?;
+        if !same_inode(&staged, &opened) || opened.st_nlink != 1 {
+            return Err(Error::Conflict);
+        }
+        Ok(staging)
+    }
+
+    fn prepare_publish(&self, mode: Mode) -> Result<()> {
+        self.check_private_stage()?;
+        fs::fchmod(&self.file, mode).map_err(os_error)?;
+        self.file.sync_all().map_err(io_error)
     }
 
     fn unlink_staging(&mut self) -> Result<()> {
@@ -125,15 +282,17 @@ impl Staging {
         Ok(())
     }
 
-    fn verify(&mut self, manifest: &Manifest) -> Result<()> {
+    fn verify(&mut self, manifest: &Manifest, cancelled: Option<&AtomicBool>) -> Result<()> {
         let before = self.file.metadata().map_err(io_error)?;
         if before.len() != manifest.bytes {
             return Err(Error::IntegrityMismatch);
         }
         self.file.seek(SeekFrom::Start(0)).map_err(io_error)?;
         let mut digest = Sha256::new();
-        let read = std::io::copy(&mut (&mut self.file).take(manifest.bytes + 1), &mut digest)
-            .map_err(io_error)?;
+        let read = copy_digest(&mut self.file, &mut digest, manifest.bytes, cancelled)?;
+        if let Some(cancelled) = cancelled {
+            check_running(cancelled)?;
+        }
         if read != manifest.bytes
             || self.file.metadata().map_err(io_error)?.len() != manifest.bytes
             || format!("{:x}", digest.finalize()) != manifest.sha256
@@ -221,12 +380,110 @@ fn file_mode(value: u16) -> Result<Mode> {
     Ok(Mode::from_bits_truncate(value))
 }
 
+fn check_running(cancelled: &AtomicBool) -> Result<()> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
+}
+
+fn copy_digest(
+    source: &mut File,
+    destination: &mut impl std::io::Write,
+    maximum: u64,
+    cancelled: Option<&AtomicBool>,
+) -> Result<u64> {
+    let mut source = source.take(maximum + 1);
+    let mut bytes = 0;
+    let mut buffer = vec![0; CHUNK_BYTES];
+    loop {
+        if let Some(cancelled) = cancelled {
+            check_running(cancelled)?;
+        }
+        let count = match source.read(&mut buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            count => count.map_err(io_error)?,
+        };
+        if count == 0 {
+            return Ok(bytes);
+        }
+        bytes += count as u64;
+        if bytes > maximum {
+            return Ok(bytes);
+        }
+        destination.write_all(&buffer[..count]).map_err(io_error)?;
+    }
+}
+
+struct Snapshot {
+    source: File,
+    file: File,
+    maximum: u64,
+    lifetime: Lifetime,
+}
+
+impl Snapshot {
+    fn copy(mut self, cancelled: Option<&AtomicBool>) -> Result<Transfer<PendingDownload>> {
+        let mut digest = Sha256::new();
+        let mut writer = HashWriter {
+            file: &mut self.file,
+            digest: &mut digest,
+        };
+        let bytes = copy_digest(&mut self.source, &mut writer, self.maximum, cancelled)?;
+        if bytes > self.maximum {
+            return Err(Error::LimitExceeded);
+        }
+        let manifest = Manifest {
+            bytes,
+            sha256: format!("{:x}", digest.finalize()),
+        };
+        Ok(Transfer {
+            lifetime: self.lifetime,
+            value: PendingDownload {
+                file: self.file,
+                manifest,
+            },
+        })
+    }
+}
+
+struct HashWriter<'a> {
+    file: &'a mut File,
+    digest: &'a mut Sha256,
+}
+
+impl std::io::Write for HashWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let count = self.file.write(data)?;
+        self.digest.update(&data[..count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+pub(crate) type FileCompletion = Box<dyn FnOnce(&mut Files) -> Result<serde_json::Value> + Send>;
+pub(crate) type FileWork = Box<dyn FnOnce(&AtomicBool) -> Result<FileCompletion> + Send>;
+
 struct PendingUpload {
+    destination: Option<Stat>,
     path: String,
     replace: bool,
     mode: Mode,
     stage: Staging,
     check: Verifier,
+}
+
+impl PendingUpload {
+    fn verify(&mut self, cancelled: Option<&AtomicBool>) -> Result<()> {
+        self.stage.verify(self.check.manifest(), cancelled)?;
+        if self.stage.private {
+            self.stage.prepare_publish(self.mode)?;
+        }
+        Ok(())
+    }
 }
 
 struct PendingDownload {
@@ -587,6 +844,8 @@ pub(crate) struct Files {
     root: Root,
     uploads: BTreeMap<u64, Transfer<PendingUpload>>,
     downloads: BTreeMap<u64, Transfer<PendingDownload>>,
+    // Unlock the staging directory only after dropping its transfer files.
+    managed: Option<PrivateStages>,
 }
 
 /// Why `Files::new` refused a workspace root.
@@ -614,9 +873,26 @@ impl Files {
         }
         Ok(Self {
             root,
+            managed: None,
             uploads: BTreeMap::new(),
             downloads: BTreeMap::new(),
         })
+    }
+
+    pub fn enable_managed_staging(&mut self, workspace: &OsPath, parent: &OsPath) -> Result<()> {
+        self.managed = Some(PrivateStages::open(workspace, parent, &self.root)?);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn with_managed_staging(workspace: &OsPath, parent: &OsPath) -> Result<Self> {
+        let mut files =
+            Self::new(workspace, Precondition::Unverified).map_err(|error| match error {
+                Refusal::Open(error) => error,
+                _ => Error::InvalidPath,
+            })?;
+        files.enable_managed_staging(workspace, parent)?;
+        Ok(files)
     }
 
     pub fn directory(&self, path: &str) -> Result<File> {
@@ -632,6 +908,14 @@ impl Files {
             .retain(|_, transfer| transfer.lifetime.live(now));
         self.downloads
             .retain(|_, transfer| transfer.lifetime.live(now));
+    }
+
+    pub fn clear_transfers(&mut self) {
+        self.uploads.clear();
+        self.downloads.clear();
+        if let Some(stages) = &self.managed {
+            let _ = stages.sweep();
+        }
     }
 
     fn admit(&self, limits: &Limits) -> Result<Lifetime> {
@@ -737,19 +1021,34 @@ impl Files {
         }
         let mut stage = Staging::new(&self.root)?;
         stage.file.write_all(bytes).map_err(io_error)?;
-        self.publish(&args.path, &mut stage, args.replace, mode)?;
+        self.publish(&args.path, None, &mut stage, args.replace, mode)?;
         Ok(Written {
             bytes: bytes.len() as u32,
         })
     }
 
-    /// Resolve the destination's parent afresh and publish into it.
-    fn publish(&self, path: &str, stage: &mut Staging, replace: bool, mode: Mode) -> Result<()> {
+    fn publish(
+        &self,
+        path: &str,
+        destination: Option<&Stat>,
+        stage: &mut Staging,
+        replace: bool,
+        mode: Mode,
+    ) -> Result<()> {
         let (parent, name) = self.root.parent(path)?;
+        if let Some(destination) = destination {
+            let current = fs::fstat(&parent).map_err(os_error)?;
+            if !same_inode(&current, destination) {
+                return Err(Error::Conflict);
+            }
+        }
         let expected = self.root.allow_destination(&parent, name)?;
-        stage.publish(&parent, name, replace, mode, || {
-            self.root.unchanged(&parent, name, expected.as_ref())
-        })
+        let unchanged = || self.root.unchanged(&parent, name, expected.as_ref());
+        if stage.private {
+            stage.publish_private(&parent, name, replace, unchanged)
+        } else {
+            stage.publish(&parent, name, replace, mode, unchanged)
+        }
     }
 
     pub fn mkdir(&self, args: Mkdir) -> Result<Empty> {
@@ -781,13 +1080,19 @@ impl Files {
                 // Fail early on a bad destination. Finish resolves it again.
                 let (parent, name) = self.root.parent(&args.path)?;
                 self.root.allow_destination(&parent, name)?;
+                // Save the identity, not a directory descriptor below the root.
+                let destination = Some(fs::fstat(&parent).map_err(os_error)?);
                 drop(parent);
-                let stage = Staging::new(&self.root)?;
+                let stage = match &self.managed {
+                    Some(stages) => stages.stage()?,
+                    None => Staging::new(&self.root)?,
+                };
                 self.uploads.insert(
                     identity,
                     Transfer {
                         lifetime,
                         value: PendingUpload {
+                            destination,
                             path: args.path,
                             replace: args.replace,
                             mode: file_mode(args.mode)?,
@@ -833,15 +1138,9 @@ impl Files {
                     .offset(),
             ),
             Upload::Finish(args) => {
-                let mut upload = self
-                    .uploads
-                    .remove(&args.transfer)
-                    .ok_or(Error::NotFound)?
-                    .value;
-                upload.check.finish()?;
-                upload.stage.verify(upload.check.manifest())?;
-                self.publish(&upload.path, &mut upload.stage, upload.replace, upload.mode)?;
-                (args.transfer, upload.check.offset())
+                let mut upload = self.take_upload(args.transfer)?;
+                upload.value.verify(None)?;
+                return self.finish_upload(args.transfer, upload);
             }
             Upload::Abort(args) => {
                 self.uploads.remove(&args.transfer).ok_or(Error::NotFound)?;
@@ -852,6 +1151,92 @@ impl Files {
         json(TransferPosition { transfer, offset })
     }
 
+    fn take_upload(&mut self, transfer: u64) -> Result<Transfer<PendingUpload>> {
+        let upload = self.uploads.remove(&transfer).ok_or(Error::NotFound)?;
+        upload.value.check.finish()?;
+        Ok(upload)
+    }
+
+    fn finish_upload(
+        &self,
+        transfer: u64,
+        pending: Transfer<PendingUpload>,
+    ) -> Result<serde_json::Value> {
+        let mut upload = pending.value;
+        self.publish(
+            &upload.path,
+            upload.destination.as_ref(),
+            &mut upload.stage,
+            upload.replace,
+            upload.mode,
+        )?;
+        json(TransferPosition {
+            transfer,
+            offset: upload.check.offset(),
+        })
+    }
+
+    fn snapshot(&self, args: DownloadOpen, limits: &Limits) -> Result<Snapshot> {
+        let lifetime = self.admit(limits)?;
+        let source = self.root.regular(&args.path)?;
+        let maximum = limits.file_bytes.min(limits.transfer_bytes);
+        if source.metadata().map_err(io_error)?.len() > maximum {
+            return Err(Error::LimitExceeded);
+        }
+        let mut stage = match &self.managed {
+            Some(stages) => stages.stage()?,
+            None => Staging::new(&self.root)?,
+        };
+        stage.unlink_staging()?;
+        Ok(Snapshot {
+            source,
+            file: stage.file.try_clone().map_err(io_error)?,
+            maximum,
+            lifetime,
+        })
+    }
+
+    fn finish_download(
+        &mut self,
+        identity: u64,
+        snapshot: Transfer<PendingDownload>,
+    ) -> Result<serde_json::Value> {
+        let manifest = snapshot.value.manifest.clone();
+        self.downloads.insert(identity, snapshot);
+        json(DownloadReady {
+            transfer: identity,
+            manifest,
+        })
+    }
+
+    pub(crate) fn verify_upload(&mut self, transfer: TransferId) -> Result<FileWork> {
+        let mut upload = self.take_upload(transfer.transfer)?;
+        Ok(Box::new(move |cancelled| {
+            upload.value.verify(Some(cancelled))?;
+            Ok(Box::new(move |files: &mut Files| {
+                upload.lifetime.check_absolute()?;
+                files.finish_upload(transfer.transfer, upload)
+            }))
+        }))
+    }
+
+    pub(crate) fn copy_download(
+        &self,
+        args: DownloadOpen,
+        identity: u64,
+        limits: &Limits,
+    ) -> Result<FileWork> {
+        let snapshot = self.snapshot(args, limits)?;
+        Ok(Box::new(move |cancelled| {
+            let mut snapshot = snapshot.copy(Some(cancelled))?;
+            Ok(Box::new(move |files: &mut Files| {
+                snapshot.lifetime.check_absolute()?;
+                snapshot.lifetime.touch();
+                files.finish_download(identity, snapshot)
+            }))
+        }))
+    }
+
     pub fn download(
         &mut self,
         args: Download,
@@ -860,49 +1245,8 @@ impl Files {
     ) -> Result<serde_json::Value> {
         match args {
             Download::Open(args) => {
-                let lifetime = self.admit(limits)?;
-                let source = self.root.regular(&args.path)?;
-                let max = limits.file_bytes.min(limits.transfer_bytes);
-                if source.metadata().map_err(io_error)?.len() > max {
-                    return Err(Error::LimitExceeded);
-                }
-                let mut stage = Staging::new(&self.root)?;
-                stage.unlink_staging()?;
-                let mut file = stage.file.try_clone().map_err(io_error)?;
-                let mut digest = Sha256::new();
-                let mut source = source.take(max + 1);
-                let mut bytes = 0;
-                let mut buffer = vec![0; CHUNK_BYTES];
-                loop {
-                    let count = source.read(&mut buffer).map_err(io_error)?;
-                    if count == 0 {
-                        break;
-                    }
-                    bytes += count as u64;
-                    if bytes > max {
-                        return Err(Error::LimitExceeded);
-                    }
-                    digest.update(&buffer[..count]);
-                    file.write_all(&buffer[..count]).map_err(io_error)?;
-                }
-                let manifest = Manifest {
-                    bytes,
-                    sha256: format!("{:x}", digest.finalize()),
-                };
-                self.downloads.insert(
-                    identity,
-                    Transfer {
-                        lifetime,
-                        value: PendingDownload {
-                            file,
-                            manifest: manifest.clone(),
-                        },
-                    },
-                );
-                json(DownloadReady {
-                    transfer: identity,
-                    manifest,
-                })
+                let snapshot = self.snapshot(args, limits)?.copy(None)?;
+                self.finish_download(identity, snapshot)
             }
             Download::Read(args) => {
                 let pending = self
@@ -1363,6 +1707,159 @@ mod tests {
                 Err(Error::IntegrityMismatch)
             );
             assert!(!root.path().join("upload").exists());
+        }
+    }
+}
+
+#[cfg(test)]
+mod managed_stage_tests {
+    use super::*;
+
+    #[test]
+    fn managed_stage_refuses_symlinks_and_writable_parents_before_sweeping() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let workspace = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let private = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let unrelated = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let user_file = unrelated.path().join("keep");
+        std::fs::write(&user_file, b"user data").unwrap();
+        let entry = private.path().join(MANAGED_STAGES);
+        symlink(unrelated.path(), &entry).unwrap();
+        assert!(matches!(
+            Files::with_managed_staging(workspace.path(), private.path()),
+            Err(Error::InvalidPath | Error::PermissionDenied)
+        ));
+        assert_eq!(std::fs::read(&user_file).unwrap(), b"user data");
+        std::fs::remove_file(&entry).unwrap();
+
+        for mode in [0o720, 0o702] {
+            std::fs::set_permissions(private.path(), PermissionsExt::from_mode(mode)).unwrap();
+            assert!(matches!(
+                Files::with_managed_staging(workspace.path(), private.path()),
+                Err(Error::PermissionDenied)
+            ));
+            assert!(!entry.exists());
+        }
+        assert_eq!(os_error(Errno::XDEV), Error::InvalidPath);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn managed_stage_expiry_removes_only_the_idle_transfer() {
+        let workspace = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let private = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut files = Files::with_managed_staging(workspace.path(), private.path()).unwrap();
+        let limits = Limits {
+            idle_ms: 100,
+            absolute_ms: 300,
+            ..Limits::default()
+        };
+        for (id, path) in [(1, "idle"), (2, "active")] {
+            files
+                .upload(
+                    Upload::Begin(UploadBegin {
+                        path: path.into(),
+                        manifest: Manifest::of(b"data"),
+                        replace: false,
+                        mode: 0o600,
+                    }),
+                    id,
+                    &limits,
+                )
+                .unwrap();
+        }
+        tokio::time::advance(std::time::Duration::from_millis(75)).await;
+        files
+            .upload(
+                Upload::Chunk(UploadChunk {
+                    transfer: 2,
+                    offset: 0,
+                    data: Bytes::new(b"data".to_vec()).unwrap(),
+                }),
+                3,
+                &limits,
+            )
+            .unwrap();
+        tokio::time::advance(std::time::Duration::from_millis(26)).await;
+        files.tick(Instant::now());
+        assert_eq!(
+            files.upload(Upload::Status(TransferId { transfer: 1 }), 0, &limits),
+            Err(Error::NotFound)
+        );
+        assert_eq!(
+            std::fs::read_dir(private.path().join(MANAGED_STAGES))
+                .unwrap()
+                .count(),
+            1
+        );
+        files
+            .upload(Upload::Finish(TransferId { transfer: 2 }), 4, &limits)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(workspace.path().join("active")).unwrap(),
+            b"data"
+        );
+    }
+
+    #[test]
+    fn managed_stage_sweeps_only_private_files_and_publishes_verified_uploads() {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let private = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let workspace = root.path();
+        let managed = private.path().join(MANAGED_STAGES);
+        let user_file = workspace.join("published");
+        std::fs::write(&user_file, b"old").unwrap();
+        let agent = Files::with_managed_staging(workspace, private.path()).unwrap();
+        std::fs::write(managed.join("orphan"), b"abandoned").unwrap();
+        assert!(Files::with_managed_staging(workspace, private.path()).is_err());
+        assert!(managed.join("orphan").exists());
+        drop(agent);
+        let mut files = Files::with_managed_staging(workspace, private.path()).unwrap();
+        assert_eq!(std::fs::read_dir(&managed).unwrap().count(), 0);
+        assert_eq!(std::fs::read(&user_file).unwrap(), b"old");
+        assert!(matches!(
+            files.stat(MANAGED_STAGES),
+            Err(Error::InvalidPath)
+        ));
+        assert!(matches!(
+            Files::with_managed_staging(workspace, workspace),
+            Err(Error::InvalidPath)
+        ));
+
+        let limits = Limits::default();
+        for (id, bytes, expected) in [(1, &b"bad"[..], b"old"), (2, &b"new"[..], b"new")] {
+            files
+                .upload(
+                    Upload::Begin(UploadBegin {
+                        path: "published".into(),
+                        manifest: Manifest::of(b"new"),
+                        replace: true,
+                        mode: 0o600,
+                    }),
+                    id,
+                    &limits,
+                )
+                .unwrap();
+            assert_eq!(std::fs::read_dir(&managed).unwrap().count(), 1);
+            files
+                .upload(
+                    Upload::Chunk(UploadChunk {
+                        transfer: id,
+                        offset: 0,
+                        data: Bytes::new(bytes.to_vec()).unwrap(),
+                    }),
+                    id,
+                    &limits,
+                )
+                .unwrap();
+            let finish = files.upload(Upload::Finish(TransferId { transfer: id }), id, &limits);
+            if id == 1 {
+                assert_eq!(finish, Err(Error::IntegrityMismatch));
+            } else {
+                assert!(finish.is_ok());
+            }
+            assert_eq!(&std::fs::read(&user_file).unwrap(), expected);
+            assert_eq!(std::fs::read_dir(&managed).unwrap().count(), 0);
         }
     }
 }

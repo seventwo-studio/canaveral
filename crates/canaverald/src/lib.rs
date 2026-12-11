@@ -7,30 +7,38 @@ mod api;
 mod asset_types;
 mod auth;
 mod capability_host;
+pub mod control_proof;
 mod cursor;
+pub use capability_host::remote as capability_channel;
 mod dashboard;
 mod diagnostics;
 mod host;
 mod limits;
+pub mod reconcile;
 mod transport;
 mod watch;
+pub mod workload_host;
 
-pub use api::{router, router_with_connector, ApiConfig, API_ROUTES};
+pub use api::{
+    router, router_with_capability_channel, router_with_connector, ApiConfig, API_ROUTES,
+};
 pub use capability_host::{
     AgentConnection, CapabilityCall, CapabilityCaller, CapabilityFuture, CapabilityHop,
-    CapabilityProvider, CapabilityResult, DisplayImage, DisplayStream, HostCapabilityProvider,
-    LifecycleAttempt, LifecycleAuthority, LifecycleDriver, LifecycleObservation,
-    LifecycleOperation, LifecyclePower, LifecycleProvider, LifecycleSequence, LifecycleStatus,
-    NetworkEvent, NetworkHandle, NetworkOperation, ProviderBindings, RfbEndpoint, RfbProvider,
-    RfbSocket, SshBinding, SshCredential, SshEndpoint, SshHostKey, SshKey, SshProjectSecret,
-    SshProvider, SshSecretResolver, SshSocket, SshTransports, SshUnresolved, TargetAdvertisement,
-    TargetConnector,
+    CapabilityProvider, CapabilityResult, DisplayImage, DisplayStream, FileTransferRoute,
+    HostCapabilityProvider, LifecycleAttempt, LifecycleAuthority, LifecycleDriver,
+    LifecycleObservation, LifecycleOperation, LifecyclePower, LifecycleProvider, LifecycleSequence,
+    LifecycleStatus, NetworkEvent, NetworkHandle, NetworkOperation, ProviderBindings, RfbEndpoint,
+    RfbProvider, RfbSocket, SshBinding, SshCredential, SshEndpoint, SshHostKey, SshKey,
+    SshProjectSecret, SshProvider, SshSecretResolver, SshSocket, SshTransports, SshUnresolved,
+    TargetAdvertisement, TargetConnector,
 };
 pub use dashboard::embedded_digest;
 pub use diagnostics::Diagnostics;
 pub use host::{initialise, initialise_durable, inventory, Bootstrap, NodeIdentity};
 pub use limits::Limits;
-pub use transport::{serve, serve_with_diagnostics, BoundListener, ListenConfig};
+pub use transport::{
+    serve, serve_with_diagnostics, serve_with_workloads, BoundListener, ListenConfig,
+};
 pub use watch::ChangeSignal;
 
 use axum::{

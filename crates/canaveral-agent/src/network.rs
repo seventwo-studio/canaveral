@@ -507,6 +507,7 @@ mod tcp_tests {
                 version: VERSION,
                 binding,
                 advertisement: Advertisement {
+                    managed_staging: false,
                     version: canaveral_capability::VERSION,
                     operations: vec![Operation::NetworkTunnel],
                     limits: Limits {

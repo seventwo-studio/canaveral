@@ -1,8 +1,9 @@
-use super::{CapabilityFuture, CapabilityResult, DisplayStream};
+use super::{CapabilityFuture, CapabilityResult, DisplayStream, FileTransferRoute};
 use canaveral_capability::{
     Advertisement, Error, Limits, Manifest, Operation, Reply, Request, VERSION,
 };
 use canaveral_domain::{ErrorCode, LeaseTarget};
+use std::num::NonZeroU64;
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 
@@ -10,6 +11,10 @@ use uuid::Uuid;
 /// checks ordered mutation identities before invoking this provider.
 pub trait HostCapabilityProvider: Send + Sync {
     fn advertisement(&self, target: LeaseTarget) -> Advertisement;
+
+    fn file_transfer_route(&self) -> Option<FileTransferRoute> {
+        None
+    }
 
     fn invoke(
         &self,
@@ -152,12 +157,16 @@ impl ProviderBindings {
         limits.network = network;
         Ok(ActiveProviders {
             advertisement: Advertisement {
+                managed_staging: false,
                 version: VERSION,
                 operations,
                 limits,
             },
             providers,
             lifecycle,
+            guest_generation: None,
+            guest_limits: guest.map(|offer| offer.limits.clone()),
+            guest_managed_staging: guest.is_some_and(|offer| offer.managed_staging),
         })
     }
 }
@@ -165,10 +174,27 @@ impl ProviderBindings {
 pub(super) struct ActiveProviders {
     pub(super) advertisement: Advertisement,
     pub(super) lifecycle: bool,
+    pub(super) guest_generation: Option<NonZeroU64>,
+    pub(super) guest_limits: Option<Limits>,
+    guest_managed_staging: bool,
     providers: ProviderBindings,
 }
 
 impl ActiveProviders {
+    pub(super) fn ssh_transfer_route(&self) -> Option<FileTransferRoute> {
+        [Operation::FilesUpload, Operation::FilesDownload]
+            .into_iter()
+            .find_map(|operation| match self.provider(operation) {
+                Some(CapabilityProvider::Host(provider)) => provider.file_transfer_route(),
+                _ => None,
+            })
+    }
+
+    pub(super) fn guest_transfer(&self, operation: Operation) -> bool {
+        matches!(operation, Operation::FilesUpload | Operation::FilesDownload)
+            && self.guest_managed_staging
+            && matches!(self.provider(operation), Some(CapabilityProvider::Guest))
+    }
     pub(super) fn has_host(&self) -> bool {
         self.providers
             .0

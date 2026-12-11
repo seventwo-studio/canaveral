@@ -57,7 +57,7 @@ pub(crate) fn reject_legacy_isolated_attachment(spec: &VmSpec) -> Result<()> {
 /// Route a sandbox with the specified minimum isolation. Only an explicit
 /// `HostCredentials` acceptance permits selection of the QEMU sandbox route.
 pub fn select_engine(spec: &VmSpec, accepted: SandboxBoundary) -> Result<SandboxSelection> {
-    if spec.boot.is_macos() {
+    if spec.boot.is_macos() || spec.boot.is_windows() {
         return Err(DriverError::Refused(ErrorCode::WrongGuestOs));
     }
     reject_legacy_isolated_attachment(spec)?;

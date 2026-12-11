@@ -32,6 +32,7 @@ fn ready() -> Message {
         version: VERSION,
         binding: binding(),
         advertisement: Advertisement {
+            managed_staging: false,
             version: canaveral_capability::VERSION,
             operations: vec![Operation::FilesRead],
             limits: Limits::default(),

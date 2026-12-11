@@ -25,15 +25,18 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 The SQLite application ID identifies Canaveral. Open requires SQLite schema
-36 and Raft format 33 before replay. Both the permanent-model markers 35 and
-32 and the lease-key draft markers 10 and 7 are refused. Recreate
-incompatible stores in a fresh state directory. New stores initialize the
-epoch, snapshot storage, bootstrap flag and snapshot size fields added in
-schemas 3 and 4.
+and state format 38 and Raft format 35 before replay. They build on formats
+37 and 34, which added permanent reconcile records to the lease-key records
+of formats 36 and 33. Schema 38 records whether the database was provisioned
+for standalone or replicated operation. An opener for the other mode is
+refused before Raft starts. Earlier markers are refused. Recreate
+incompatible stores in a fresh state directory. New stores initialize
+the epoch, snapshot storage, bootstrap flag and snapshot size fields added
+in schemas 3 and 4.
 
 | Table | Contents |
 | --- | --- |
-| `identity` | Installation UUID, node UUID, epoch, Raft format and bootstrap flag |
+| `identity` | Installation UUID, node UUID, epoch, Raft format, bootstrap flag and replication mode |
 | `raft_log` | Encoded Raft entries by log position |
 | `raft_state` | Vote, applied log ID, applied membership, published snapshot metadata and size, and purge boundary |
 | `snapshot_chunks` | Published logical snapshot file, split into bounded chunks |
@@ -55,7 +58,8 @@ rejection code is new in outcome version 1. Raft format 6 adds ephemeral
 requests, leases, quotas, policies, the fair queue indexes and the
 replicated logical clock. Raft format 33 combines the permanent model with
 lease-key records bound to the request generation and one-time claim
-receipts. Voter data carries the node ID and an optional address list.
+receipts. Raft format 34 adds permanent reconcile records to that format.
+Voter data carries the node ID and an optional address list.
 
 Exact record lookups and pruning use the complete encoded key. Collection
 queries match the complete encoded scope and page over UUID bytes. Retained
@@ -67,10 +71,11 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-Snapshot install requires the exact marker `CNVSNP28`. It carries the
-permanent resource records, report permits and quota totals of `CNVSNP27`
-and the lease-key records of the `CNVSNP05` draft. Both older markers are
-refused. Each JSON frame has an eight-byte
+Snapshot install requires the exact marker `CNVSNP30` for control replication.
+It retains the permanent reconcile records, including execution runs and
+restart deadlines, added in `CNVSNP29`. That format builds on the lease-key
+records of `CNVSNP28` and the permanent resource records, report permits and
+quota totals of `CNVSNP27`. Older markers are refused. Each JSON frame has an eight-byte
 big-endian length. The header holds the installation ID, epoch, last applied
 log ID, committed membership with its log ID, retained change floor, latest
 cursor and number of record frames. Records follow in encoded-key order and
@@ -248,12 +253,13 @@ encoding; forwarded entries wrap it with the member's identity.
 | `ReportInventory` for itself | The member's own node | The node and incarnation are the member's own | Report its own inventory |
 | `ReportInventory` relayed | A voter, for a node outside the replication membership | The member is a voter; the reported node is no member when the entry applies | Nothing: refused |
 | `ActivateNode`, `ReplaceNodeEnrolmentKey` | A voter acting as its own node | The member is a voter; the domain checks its control role and, for activation, that the issuer is its CA | Nothing: refused |
-| `Assign`, `Unassign`, `SetPlacementHold` | A voter acting as its own node, as the scheduler, for any target node | The member is a voter; the domain checks its active control role and the target's ledger revision | Nothing: refused, because the target may be any node |
+| `Assign`, `AssignPermanent`, `Unassign`, `SetPlacementHold` | A voter acting as its own node, as the scheduler, for any target node | The member is a voter; the domain checks its active control role and the target's ledger revision | Nothing: refused, because the target may be any node |
 | `AdmitEphemeral`, `ExpireEphemeral`, `NoticeEphemeralPreemption`, `CancelEphemeralPreemption`, `FinishEphemeralPreemption` | A voter acting as its own node, as the ephemeral scheduler | The member is a voter; the domain checks its active control role | Nothing: refused, because the lease may be on any node |
 | `ReadyEphemeral`, `FailEphemeral`, `DestroyEphemeral` | The member's own node, as the lease's host | The node and incarnation are the member's own; the domain binds the command to the lease assigned to that node | Act on a lease assigned to its own node |
 | `CreatePermanent`, `EditPermanent`, `DeletePermanent`, `ManagePermanent` | A voter carrying the caller's credential | The member is a voter; the domain checks the credential and project authority | Nothing: refused |
-| `PermitPermanentReport`, `FencePermanentExecution`, `ConfirmPermanentRemoval` | A voter acting as its own node | The member is a voter; the domain checks its active control role | Nothing: refused |
+| `SetPermanentProtection`, `PermitPermanentReport`, `FencePermanentExecution`, `ConfirmPermanentRemoval` | A voter acting as its own node | The member is a voter; the domain checks its active control role | Nothing: refused |
 | `ReportPermanent` | The member's own node, as the replica's host | The node and incarnation are the member's own; the domain checks the report permit | Report through a permit issued to its own node and incarnation |
+| `UpdatePermanentRun` | The member's own node, as the execution's host | The work names the member's node and incarnation; the domain checks the grant | Update a run on its own node and incarnation |
 | `PublishControlCa` | A voter, for its own node | The member is a voter; the domain checks its control role | Nothing: refused, because a CA is a trust anchor for every node |
 | `Initialise` | A member, internal, for its own installation and node | The installation and node are the member's own | Initialise only an empty store as itself |
 | `SignIn` | A voter, internal | The member is a voter; the domain checks the account version the voter verified the password against | Nothing: refused |
@@ -300,6 +306,7 @@ and the union of the voter sets for eligibility.
 | `create_replicated_learner` | Local installer | Transport identity and provisioned marker match, with at least one configured seed and no Raft bootstrap in `start` / `ready` | `replicated_start_checks_provisioning`, `stale_voter_cannot_elect_with_a_wiped_incarnation` |
 | `identity` | Local process, including learners | Reports only the local installation and node from the durable marker | `learner_has_own_node_operations` |
 | `marker` | Local process, including learners | Reports only the durable local marker | `learner_has_own_node_operations` |
+| `is_sole_voter` | Local daemon startup | Both committed and effective Raft membership name only the local voter, with no learner or joint configuration | `provisioned_replica_refuses_to_bootstrap_after_database_loss` |
 | `snapshot_limits` | Local process, including learners | Reads only this receiver's configured limits | `learner_has_own_node_operations` |
 | `set_snapshot_limits` | Local operator, including learners | Updates only this receiver's limits in `Database` | `learner_has_own_node_operations`, `snapshot_install_enforces_configured_receive_limits` |
 | `gate_faulted` | Local process, including learners | Reads only this process's persistence fault flag | `inconsistent_gate_fails_closed_and_recovers_on_restart` |
