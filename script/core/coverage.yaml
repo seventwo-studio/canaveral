@@ -3362,7 +3362,7 @@ coverage:
         tests:
           - canaveral_install::tests::fresh_install
           - canaveral_install::tests::service_definitions_lint_when_available
-          - canaveral_install::tests::systemd_allows_global_drop_ins_and_refuses_unit_drop_ins
+          - canaveral_install::tests::systemd_allows_global_drop_ins_and_refuses_unit_and_alias_drop_ins
       - job: core/installer
         tests:
           - installer::installer_commands_use_the_real_daemon_in_a_fake_root

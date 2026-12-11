@@ -75,8 +75,7 @@ fn inspect_inner(
                     Path::new(path)
                         .parent()
                         .and_then(Path::file_name)
-                        .and_then(|directory| directory.to_str())
-                        .is_some_and(|directory| UNIT_DROP_IN_DIRECTORIES.contains(&directory))
+                        .is_none_or(|directory| directory != "service.d")
                 })
             }) {
                 return Err(foreign());

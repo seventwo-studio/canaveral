@@ -1411,7 +1411,7 @@ fn foreign_account_and_systemd_drop_in_refusal() {
 }
 
 #[test]
-fn systemd_allows_global_drop_ins_and_refuses_unit_drop_ins() {
+fn systemd_allows_global_drop_ins_and_refuses_unit_and_alias_drop_ins() {
     let host = Fake::new(Platform::Linux);
     let global = "/usr/lib/systemd/system/service.d/10-timeout-abort.conf";
     host.state.borrow_mut().systemd_drop_ins = global.into();
@@ -1420,13 +1420,17 @@ fn systemd_allows_global_drop_ins_and_refuses_unit_drop_ins() {
         InstallChange::Installed
     );
     let mutations = host.state.borrow().mutations;
-    for directory in ["canaveral-core.service.d", "canaveral-.service.d"] {
+    for directory in [
+        "canaveral-core.service.d",
+        "canaveral-.service.d",
+        "x.service.d",
+    ] {
         host.state.borrow_mut().systemd_drop_ins =
             format!("{global} /usr/lib/systemd/system/{directory}/20-override.conf");
-        assert!(matches!(
-            host.installer().install("1.0.0"),
-            Err(Error::Foreign(_))
-        ));
+        assert!(
+            matches!(host.installer().install("1.0.0"), Err(Error::Foreign(_))),
+            "{directory}"
+        );
         assert_eq!(host.state.borrow().mutations, mutations);
     }
 }

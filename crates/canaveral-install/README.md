@@ -42,6 +42,8 @@ The installer runs as root. Three invariants govern every change to it.
 
 A retry is the same command again: `install` for an interrupted install, upgrade or rollback, and `uninstall` with the same mode for removal. Boot shows what the machine starts if power returns at that point.
 
+After a state-format upgrade saves its backup, keep-state uninstall refuses while the backup is needed for rollback. This also applies if install repeatedly fails in `Prepare` before the new release starts. Correct the reported failure and rerun install to preserve state. If install cannot proceed, purge is the only supported removal mode and deletes both state and its backup.
+
 | Operation | Interrupted | State left | Boot starts | A retry |
 | --- | --- | --- | --- | --- |
 | Install | Lock, owner marker or first journal written | No installation, or a journal with no operation | Nothing | Recovers scratch files in owned directories and continues |
