@@ -191,6 +191,7 @@ impl HostCapabilityProvider for FilesCommands {
             version: cap::VERSION,
             operations: FILE_COMMAND_OPS.to_vec(),
             limits: Default::default(),
+            managed_staging: false,
         }
     }
 
