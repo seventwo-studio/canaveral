@@ -182,6 +182,7 @@ test("standalone Apple checks and machine operations require the storage helper"
 });
 
 test("local WebSocket revocation closes an idle stream while its adapter is awaiting work", { skip: !process.getuid }, async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
   const f = fixture(t);
   const authorization = f.authorization(["host:read", "host:write", "host:access"]);
   const socketPath = join(f.stateDir, "local-api/api.sock"), id = randomUUID();
@@ -229,11 +230,10 @@ test("local WebSocket revocation closes an idle stream while its adapter is awai
   assert.equal(Buffer.from(ready!.data).toString(), '{"type":"ready"}');
   await entered;
   const closed = once(socket, "close", { signal: timeout });
-  const before = performance.now();
   f.credentials.revoke(f.credentials.authenticate(authorization).id);
+  t.mock.timers.tick(100);
+  assert.ok(adapterSignal?.aborted, "the monitor must run even while the adapter is blocked");
   await closed;
-  assert.ok(performance.now() - before <= 250, "the monitor must run even while the adapter is blocked");
-  assert.ok(adapterSignal?.aborted);
   endAdapter();
 });
 
