@@ -193,6 +193,8 @@ coverage:
   - capabilities:
       - feature:mcp-operation-replay
       - feature:mcp-cancelled-waits
+      - feature:mcp-lease-claim-replay
+      - feature:mcp-stale-lease-claim-eviction
     checks:
       - job: core/mcp
         tests:
@@ -209,6 +211,7 @@ coverage:
       - job: core/mcp
         tests:
           - canaverald-bin::cli::mcp::client::tests::mcp_redacts_credential_shaped_output
+          - canaverald-bin::cli::mcp::client::tests::mcp_redacts_dense_markers_in_one_pass
   - capabilities:
       - api:getInstallation
       - api:editInstallation

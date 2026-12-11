@@ -695,38 +695,22 @@ async fn mcp_project_scope_and_read_only_denials() {
     let workspace = tempfile::tempdir().unwrap();
     let (connector, _) = connector(workspace.path());
     let server = start(f.s.clone(), f.node, connector, ChangeSignal::default()).await;
-    let owner = f
-        .auth("project_owner")
-        .0
-        .as_deref()
-        .unwrap()
-        .strip_prefix("Bearer ")
-        .unwrap();
-    let token = key(
-        &f.s,
-        Actor::Session(verifier(CredentialKind::Session, owner)),
-        f.project,
-        99,
-        vec![KeyAction::ProjectRead],
-    )
-    .await;
-    let auth = Auth::key(&token);
+    let generation = generation_body(&f, request).await;
+    f.s.set_fixture_project_key_actions(f.project, id(70), vec![KeyAction::ProjectRead]);
+    let auth = Auth::key(&f.key);
     let denied = server
         .send_id(
             Method::PUT,
             &format!("{base}/key"),
             &auth,
-            Some(generation_body(&f, request).await),
+            Some(generation),
             None,
             id(4603),
         )
         .await
         .json();
-    assert!(matches!(
-        denied["code"].as_str(),
-        Some("forbidden" | "not_found")
-    ));
-    let mut peer = Peer::new(&server.base, f.project, &token);
+    assert_eq!(denied["code"], "forbidden");
+    let mut peer = Peer::new(&server.base, f.project, &f.key);
     let scope = json!({"requestId":request,"leaseId":lease_id,"channel":id(4602)});
     let capabilities = peer
         .call(
@@ -804,13 +788,15 @@ async fn mcp_project_scope_and_read_only_denials() {
     ] {
         let refusal = peer.call(name, argument).await;
         assert_eq!(refusal["isError"], true, "{name}");
-        assert!(matches!(
-            refusal["structuredContent"]["code"].as_str(),
-            Some("forbidden" | "not_found")
-        ));
+        assert_eq!(refusal["structuredContent"]["code"], "forbidden", "{name}");
     }
-    peer.finish(&[&token, &f.key]).await;
+    peer.finish(&[&f.key]).await;
 
+    f.s.set_fixture_project_key_actions(
+        f.project,
+        id(70),
+        vec![KeyAction::ProjectRead, KeyAction::EphemeralUse],
+    );
     let mut other = Peer::new(&server.base, f.empty_project, &f.key);
     let refusal = other
         .call("environment_status", json!({"requestId":request}))
@@ -835,6 +821,9 @@ async fn mcp_cancellation_and_retry_keep_lease_authority() {
 
     let request = id(4600);
     let operation = id(4601);
+    let lease = id(4603);
+    let (observed_claims, mut claims) = mpsc::unbounded_channel();
+    let claim_attempts = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let upstream = server.base.clone();
@@ -843,16 +832,37 @@ async fn mcp_cancellation_and_retry_keep_lease_authority() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let blocked = Arc::new(tokio::sync::Semaphore::new(0));
     let release = Arc::clone(&blocked);
+    let stall_status = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let stall = Arc::clone(&stall_status);
     let proxy = axum::Router::new().fallback(move |incoming: axum::extract::Request| {
         let client = mut_client.clone();
         let upstream = upstream.clone();
         let observed = observed.clone();
         let attempts = Arc::clone(&attempts);
         let blocked = Arc::clone(&blocked);
+        let observed_claims = observed_claims.clone();
+        let claim_attempts = Arc::clone(&claim_attempts);
+        let stall = Arc::clone(&stall);
         async move {
             use axum::response::IntoResponse;
             let (parts, body) = incoming.into_parts();
             let bytes = axum::body::to_bytes(body, 32 * 1024).await.unwrap();
+            let claim = parts.uri.path().ends_with("/key");
+            if claim {
+                let sent = parts.headers["operation-id"]
+                    .to_str()
+                    .unwrap()
+                    .parse::<Uuid>()
+                    .unwrap();
+                observed_claims.send(sent).unwrap();
+                if claim_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return (
+                        axum::http::StatusCode::REQUEST_TIMEOUT,
+                        axum::Json(json!({"code":"request_timeout"})),
+                    )
+                        .into_response();
+                }
+            }
             let result = client
                 .request(parts.method.clone(), format!("{upstream}{}", parts.uri))
                 .headers(parts.headers.clone())
@@ -862,6 +872,9 @@ async fn mcp_cancellation_and_retry_keep_lease_authority() {
                 .unwrap();
             let status = result.status();
             let body = result.bytes().await.unwrap();
+            if claim || parts.uri.path().contains("/leases/") {
+                return (status, body).into_response();
+            }
             if parts.method == Method::PUT {
                 let sent = parts.headers["operation-id"]
                     .to_str()
@@ -877,7 +890,7 @@ async fn mcp_cancellation_and_retry_keep_lease_authority() {
                     )
                         .into_response();
                 }
-            } else {
+            } else if stall.load(Ordering::SeqCst) {
                 observed.send(None).unwrap();
                 blocked.acquire().await.unwrap().forget();
             }
@@ -927,7 +940,7 @@ async fn mcp_cancellation_and_retry_keep_lease_authority() {
             .is_err(),
         "cancelled wait kept polling"
     );
-    peer.finish(&[&f.key]).await;
+    stall_status.store(false, Ordering::SeqCst);
     let state = server
         .send(
             Method::GET,
@@ -938,6 +951,42 @@ async fn mcp_cancellation_and_retry_keep_lease_authority() {
         )
         .await;
     assert_eq!(state.json()["state"], "waiting");
+    ready_lease(&f, request, lease).await;
+    let scope = json!({"requestId":request,"leaseId":lease});
+    let uncertain = peer.call("capabilities_list", scope.clone()).await;
+    let first = timeout(RPC_WAIT, claims.recv()).await.unwrap().unwrap();
+    assert_eq!(uncertain["structuredContent"]["code"], "outcome_unknown");
+    assert_eq!(uncertain["structuredContent"]["operationId"], json!(first));
+    peer.success("capabilities_list", scope.clone()).await;
+    assert_eq!(timeout(RPC_WAIT, claims.recv()).await.unwrap(), Some(first));
+
+    f.s.set_fixture_project_key_actions(f.project, id(70), vec![KeyAction::ProjectRead]);
+    let revoked = peer.call("capabilities_list", scope.clone()).await;
+    assert_eq!(revoked["structuredContent"]["code"], "not_found");
+    assert!(
+        claims.try_recv().is_err(),
+        "MCP should have used the cached key"
+    );
+
+    f.s.set_fixture_project_key_actions(
+        f.project,
+        id(70),
+        vec![KeyAction::ProjectRead, KeyAction::EphemeralUse],
+    );
+    // The daemon cannot return the issued secret again. After that terminal
+    // refusal MCP must drop the pending claim, including its operation ID.
+    let mut previous = first;
+    for _ in 0..2 {
+        let refused = peer.call("capabilities_list", scope.clone()).await;
+        assert_eq!(
+            refused["structuredContent"]["code"],
+            "lease_key_already_issued"
+        );
+        let attempt = timeout(RPC_WAIT, claims.recv()).await.unwrap().unwrap();
+        assert_ne!(attempt, previous);
+        previous = attempt;
+    }
+    peer.finish(&[&f.key]).await;
     runner.abort();
     assert!(runner.await.unwrap_err().is_cancelled());
     server.stop().await;

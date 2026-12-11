@@ -217,9 +217,7 @@ impl Client {
                     claim.key = Some(token);
                 }
                 Err(problem) => {
-                    if problem.code != "outcome_unknown"
-                        && problem.code != "lease_key_claim_raced"
-                        && problem.code != "lease_key_already_issued"
+                    if problem.code != "outcome_unknown" && problem.code != "lease_key_claim_raced"
                     {
                         leases.remove(&(request, lease));
                     }
@@ -230,6 +228,8 @@ impl Client {
         let key = claim.key.clone().expect("claimed lease");
         Ok(Target {
             client: self,
+            scope: (request, lease),
+            claim_id: claim.operation_id,
             path,
             key,
         })
@@ -240,27 +240,48 @@ impl Client {
 /// and target text. Structured file bytes are checked before base64 encoding.
 pub(super) fn redact(value: &mut Value) {
     match value {
-        Value::String(text) => {
-            for prefix in ["cnv_key_", "cnv_lease_", "cnv_session_"] {
-                while let Some(index) = text.find(prefix) {
-                    let end = text[index + prefix.len()..]
-                        .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
-                        .map_or(text.len(), |tail| index + prefix.len() + tail);
-                    text.replace_range(index..end, "[redacted]");
-                }
-            }
-        }
+        Value::String(text) => *text = redact_text(text),
         Value::Array(values) => values.iter_mut().for_each(redact),
         Value::Object(object) => {
             for (key, mut value) in std::mem::take(object) {
-                let mut key = Value::String(key);
-                redact(&mut key);
                 redact(&mut value);
-                object.insert(key.as_str().expect("redacted key").to_owned(), value);
+                object.insert(redact_text(&key), value);
             }
         }
         _ => {}
     }
+}
+
+fn redact_text(text: &str) -> String {
+    const PREFIXES: [&[u8]; 3] = [b"cnv_key_", b"cnv_lease_", b"cnv_session_"];
+    let mut output = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut priority = PREFIXES.len();
+    for (index, byte) in text.bytes().enumerate() {
+        if !byte.is_ascii_alphanumeric() && !matches!(byte, b'_' | b'-') {
+            if priority < PREFIXES.len() {
+                copied = index;
+                priority = PREFIXES.len();
+            }
+        } else if byte == b'c' {
+            // Preserve prefix precedence within each token: only an
+            // earlier-priority marker starts a new replacement.
+            if let Some(next) = PREFIXES[..priority]
+                .iter()
+                .position(|prefix| text.as_bytes()[index..].starts_with(prefix))
+            {
+                if priority == PREFIXES.len() {
+                    output.push_str(&text[copied..index]);
+                }
+                output.push_str("[redacted]");
+                priority = next;
+            }
+        }
+    }
+    if priority == PREFIXES.len() {
+        output.push_str(&text[copied..]);
+    }
+    output
 }
 
 struct Received {
@@ -326,6 +347,8 @@ async fn read_reply(mut response: Response, id: Option<Uuid>) -> Result<Received
 
 pub(super) struct Target<'a> {
     client: &'a Client,
+    scope: (Uuid, Uuid),
+    claim_id: Uuid,
     path: String,
     key: header::HeaderValue,
 }
@@ -339,13 +362,33 @@ fn call(channel: Uuid, operation: &str, mutation: Option<u64>, arguments: Value)
 }
 
 impl Target<'_> {
+    async fn evict_if_ended<T>(&self, result: Result<T>, lifecycle: bool) -> Result<T> {
+        if result.as_ref().is_err_and(|problem| {
+            // Lifecycle calls also return capability_lease_ended during
+            // preemption notice, while other capabilities still work.
+            problem.code == "not_found" || (!lifecycle && problem.code == "capability_lease_ended")
+        }) {
+            let mut leases = self.client.leases.lock().await;
+            if leases
+                .get(&self.scope)
+                .is_some_and(|claim| claim.operation_id == self.claim_id)
+            {
+                leases.remove(&self.scope);
+            }
+        }
+        result
+    }
+
     pub async fn advertisement(&self) -> Result<Value> {
         let request = self.client.request(
             Method::GET,
             &format!("{}/capabilities", self.path),
             &self.key,
         );
-        Ok(reply(request, None).await?.body)
+        Ok(self
+            .evict_if_ended(reply(request, None).await, false)
+            .await?
+            .body)
     }
 
     pub async fn invoke(
@@ -364,7 +407,8 @@ impl Target<'_> {
                 &self.key,
             )
             .json(&call(channel, operation, mutation, args));
-        let request = if operation.starts_with("lifecycle.") {
+        let lifecycle = operation.starts_with("lifecycle.");
+        let request = if lifecycle {
             request.header(
                 "Operation-Id",
                 id.expect("lifecycle operation ID").to_string(),
@@ -372,7 +416,10 @@ impl Target<'_> {
         } else {
             request
         };
-        Ok(reply(request, id).await?.body)
+        Ok(self
+            .evict_if_ended(reply(request, id).await, lifecycle)
+            .await?
+            .body)
     }
 
     async fn connect(&self, protocol: &'static str) -> Result<Socket> {
@@ -421,7 +468,7 @@ impl Target<'_> {
     }
 
     pub async fn inspect(&self, channel: Uuid, args: Value) -> Result<Value> {
-        tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
             let mut socket = self.connect("canaveral.capability.v1").await?;
             send(&mut socket, call(channel, "commands.inspect", None, args)).await?;
             let frame = event(&mut socket).await?;
@@ -432,11 +479,12 @@ impl Target<'_> {
             }
         })
         .await
-        .map_err(|_| Problem::transport(None))?
+        .map_err(|_| Problem::transport(None))?;
+        self.evict_if_ended(result, false).await
     }
 
     pub async fn screenshot(&self, channel: Uuid, view: u64) -> Result<Vec<u8>> {
-        tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
             let mut socket = self.connect("canaveral.display.v1").await?;
             send(
                 &mut socket,
@@ -516,7 +564,8 @@ impl Target<'_> {
             Err(Problem::transport(None))
         })
         .await
-        .map_err(|_| Problem::transport(None))?
+        .map_err(|_| Problem::transport(None))?;
+        self.evict_if_ended(result, false).await
     }
 }
 
@@ -596,6 +645,19 @@ mod tests {
             json!({"id":"[redacted]","result":{
                 "[redacted]":"before [redacted] after [redacted]"
             }})
+        );
+    }
+
+    #[test]
+    fn mcp_redacts_dense_markers_in_one_pass() {
+        let input = "cnv_key_ ".repeat(MAX_API_BYTES / 9);
+        let start = std::time::Instant::now();
+        assert_eq!(redact_text(&input), "[redacted] ".repeat(MAX_API_BYTES / 9));
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        assert_eq!(
+            redact_text("βcnv_session_a-cnv_lease_b_cnv_key_c-cnv_session_d😃cnv_key_"),
+            "β[redacted][redacted][redacted]😃[redacted]"
         );
     }
 }
