@@ -517,6 +517,29 @@ jobs:
           key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ steps.tlc.outputs.revision }}-${{ hashFiles('models/lease/check.sh') }}
       - run: models/lease/check.sh witnesses
 
+  mcp:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['mcp'] == true
+    name: MCP stdio (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: mcp-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: cargo build -p canaveral-agent --features unverified-workspace --bin canaveral-agent-unverified-test --locked
+      - run: cargo test -p canaverald --locked --bin canaverald --test http mcp_
+
   capability-agent:
     if: inputs.jobs == '' || fromJSON(inputs.jobs)['capability-agent'] == true
     name: Capability agent (${{ matrix.os }})
@@ -590,6 +613,35 @@ jobs:
       - run: cargo clippy -p canaveral-storage --all-targets --locked -- -D warnings
       - run: cargo test -p canaveral-storage --locked
       - run: node script/core/check-coverage.mjs --job core/storage-local
+
+  storage-image:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['storage-image'] == true
+    name: Storage image (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: storage-image-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: cargo fmt -p canaveral-image-cache --check
+      - run: cargo clippy -p canaveral-image-cache --all-targets --all-features --locked -- -D warnings
+      - run: cargo test -p canaveral-image-cache --all-features --locked
+      - run: node script/core/check-coverage.mjs --job core/storage-image
 
   container:
     if: inputs.jobs == '' || fromJSON(inputs.jobs)['container'] == true

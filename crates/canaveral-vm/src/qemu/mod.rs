@@ -67,6 +67,7 @@ const FIRECRACKER_PENDING: &str = ".fc-pending";
 
 const LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 const QMP_TIMEOUT: Duration = Duration::from_millis(125);
+const QMP_SUBMIT_TIMEOUT: Duration = Duration::from_millis(50);
 const INSTALL_EXECUTION_TIMEOUT: Duration = Duration::from_secs(1);
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_BOUND: Duration = Duration::from_secs(2);
@@ -224,6 +225,12 @@ struct Run {
     base_stamp: disk::BaseStamp,
     supervised: bool,
     startup_deadline_ns: u64,
+    #[serde(default)]
+    startup_cont_submitted: bool,
+    // Older records lack confirmation. For a live legacy process, discover
+    // its state before deciding whether the startup window still applies.
+    #[serde(default)]
+    startup_confirmed: Option<bool>,
     #[cfg(feature = "testing")]
     cut: Option<crate::testing::LaunchCut>,
 }
@@ -239,6 +246,15 @@ impl Run {
         self.boot == boot
             && self.identity.is_none()
             && !BootInstant::from_nanos(self.startup_deadline_ns).expired()
+    }
+
+    fn confirm_startup(mut self, dir: &Path) -> Result<Self> {
+        if self.startup_confirmed != Some(true) {
+            self.startup_confirmed = Some(true);
+            write_run(dir, &self)
+                .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::QmpStateChangeUnconfirmed))?;
+        }
+        Ok(self)
     }
 
     fn reference(&self, instance: &InstanceHandle) -> RunRef {
@@ -314,6 +330,24 @@ fn read_run(dir: &Path) -> Result<Option<Run>> {
             (None, None) => Ok(None),
             (Some(fence), None) if fence.windows.is_some() => Ok(Some(fence)),
             (Some(fence), Some(run)) if fence == run && fence.windows.is_some() => Ok(Some(fence)),
+            // Startup markers are published to the fence first, just like
+            // the process identity. Recover an interrupted marker update
+            // only when the rest of the journal still matches the fence.
+            (Some(fence), Some(mut run))
+                if fence.windows.is_some()
+                    && fence.identity.is_some()
+                    && run.identity.is_some()
+                    && (!run.startup_cont_submitted || fence.startup_cont_submitted)
+                    && (fence.startup_confirmed == run.startup_confirmed
+                        || fence.startup_confirmed == Some(true)) =>
+            {
+                run.startup_cont_submitted = fence.startup_cont_submitted;
+                run.startup_confirmed = fence.startup_confirmed;
+                if run == fence {
+                    return Ok(Some(fence));
+                }
+                Err(io::ErrorKind::InvalidData.into())
+            }
             (Some(fence), Some(run))
                 if fence.windows.is_some()
                     && fence.identity.is_some()
@@ -901,6 +935,8 @@ impl QemuDriver {
                 .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::PidNamespaceUnverified))?,
             supervised,
             startup_deadline_ns: deadline.nanos().expect("local timeout is representable"),
+            startup_cont_submitted: false,
+            startup_confirmed: Some(false),
             #[cfg(feature = "testing")]
             cut,
         };
@@ -966,7 +1002,7 @@ impl QemuDriver {
 
     /// Adopt the current run or launch a new one.
     fn start_inner(&self, handle: &InstanceHandle, paused: bool) -> Result<RunRef> {
-        // Bounds this call's waits for a run that another call is launching.
+        // Bounds this call's waits when adopting an existing run.
         let deadline = BootInstant::after(START_TIMEOUT);
         while !deadline.expired() {
             let (lock, dir, mut record) = self.lock_owned_until(handle, lock_deadline(deadline))?;
@@ -985,6 +1021,14 @@ impl QemuDriver {
             let phase = self.recover_windows_phase(&dir, &mut record)?;
             if let Some(run) = read_run(&dir)? {
                 validate_namespace(&run)?;
+                let startup_deadline = BootInstant::from_nanos(run.startup_deadline_ns);
+                let pending = run.boot == self.boot
+                    && (run.startup_confirmed == Some(false) || run.identity.is_none());
+                let adoption_deadline = if pending {
+                    deadline.min(startup_deadline)
+                } else {
+                    deadline
+                };
                 match process_for(&run, self.boot) {
                     Ok(Some(process)) => {
                         if run.windows != phase {
@@ -999,32 +1043,42 @@ impl QemuDriver {
                         if halt_recorded(&dir, &run)? {
                             return Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress));
                         }
-                        let qmp_deadline = BootInstant::after(QMP_TIMEOUT).min(deadline);
-                        if let Ok(mut qmp) = process.qmp(&dir, qmp_deadline) {
-                            let status = match qmp.status(qmp_deadline) {
-                                Ok(Status::Prelaunch) if !paused => Some(
-                                    resume_prelaunch(&mut qmp, qmp_deadline)
-                                        .map(|()| Status::Running),
-                                ),
-                                Ok(Status::Running) if paused => Some(Err(DriverError::Refused(
-                                    ErrorCode::InstanceAlreadyRunning,
-                                ))),
+                        let probe_deadline = BootInstant::after(QMP_TIMEOUT).min(adoption_deadline);
+                        if let Ok(mut qmp) = process.qmp(&dir, probe_deadline) {
+                            match qmp.status(probe_deadline) {
+                                Ok(Status::Prelaunch) if !paused => {
+                                    return self.continue_launch(
+                                        handle,
+                                        run,
+                                        lock,
+                                        qmp,
+                                        deadline.min(startup_deadline),
+                                    );
+                                }
+                                Ok(_) if adoption_deadline.expired() => {}
+                                Ok(Status::Running) if paused => {
+                                    return Err(DriverError::Refused(
+                                        ErrorCode::InstanceAlreadyRunning,
+                                    ));
+                                }
                                 Ok(_) if paused && !run.supervised => {
-                                    Some(Err(DriverError::Refused(ErrorCode::DeadlineRequired)))
+                                    return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
+                                }
+                                Ok(Status::Running) => {
+                                    let _lock = record_install_execution(
+                                        lock,
+                                        &dir,
+                                        &run,
+                                        adoption_deadline,
+                                    )?;
+                                    return Ok(run.confirm_startup(&dir)?.reference(handle));
+                                }
+                                Ok(_) if paused => {
+                                    return Ok(run.confirm_startup(&dir)?.reference(handle));
                                 }
                                 // A start of an existing run returns it as it is.
-                                Ok(status) => Some(Ok(status)),
-                                Err(_) => None,
-                            };
-                            if deadline.expired() {
-                                return Err(unconfirmed_launch());
-                            }
-                            if let Some(status) = status {
-                                let status = status?;
-                                if !paused && status == Status::Running {
-                                    record_install_execution(lock, &dir, &run, deadline)?;
-                                }
-                                return Ok(run.reference(handle));
+                                Ok(_) => return Ok(run.reference(handle)),
+                                Err(_) => {}
                             }
                         }
                     }
@@ -1046,7 +1100,19 @@ impl QemuDriver {
                     },
                     Err(_) => {}
                 }
+                drop(lock);
+                adoption_deadline.sleep_slice();
+                if adoption_deadline.expired() {
+                    return Err(if pending {
+                        unconfirmed_launch()
+                    } else {
+                        DriverError::OutcomeUnknown(ErrorCode::QmpUnavailable)
+                    });
+                }
             } else {
+                if deadline.expired() {
+                    break;
+                }
                 crate::firecracker::reject_legacy_isolated_attachment(&record.spec)?;
                 if !self.software && !kvm_available() {
                     return Err(DriverError::Refused(ErrorCode::KvmIsUnavailable));
@@ -1129,10 +1195,8 @@ impl QemuDriver {
                 drop(lock);
                 return self.await_launch(handle, paused, launch);
             }
-            drop(lock);
-            deadline.sleep_slice();
         }
-        Err(unconfirmed_launch())
+        Err(DriverError::OutcomeUnknown(ErrorCode::QmpUnavailable))
     }
 
     /// Wait for the watchdog this call launched to hand over the instance
@@ -1182,7 +1246,6 @@ impl QemuDriver {
         } = launch;
         self.await_handover(handover, deadline);
         self.start_step(StartStep::AfterHandover, &mut deadline);
-        let mut uncertain_cont = false;
         loop {
             if deadline.expired() {
                 return Err(unconfirmed_launch());
@@ -1210,42 +1273,23 @@ impl QemuDriver {
                     if halt_recorded(&dir, &run)? {
                         return Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress));
                     }
-                    let qmp_deadline = BootInstant::after(QMP_TIMEOUT).min(deadline);
-                    let observed =
-                        process.qmp(&dir, qmp_deadline).ok().and_then(|mut qmp| {
-                            match qmp.status(qmp_deadline) {
-                                Ok(Status::Prelaunch) if !paused && !uncertain_cont => Some(
-                                    resume_prelaunch(&mut qmp, qmp_deadline)
-                                        .map(|()| Status::Running),
-                                ),
-                                Ok(status) => Some(Ok(status)),
-                                Err(_) => None,
-                            }
-                        });
-                    if let Some(observed) = observed {
+                    let probe_deadline = BootInstant::after(QMP_TIMEOUT).min(deadline);
+                    let observed = process
+                        .qmp(&dir, probe_deadline)
+                        .and_then(|mut qmp| qmp.status(probe_deadline).map(|status| (qmp, status)));
+                    if let Ok((qmp, status)) = observed {
+                        if status == Status::Prelaunch && !paused {
+                            return self.continue_launch(handle, run, lock, qmp, deadline);
+                        }
                         self.start_step(StartStep::AfterStatus, &mut deadline);
                         if deadline.expired() {
                             return Err(unconfirmed_launch());
                         }
-                        let status = match observed {
-                            Err(DriverError::OutcomeUnknown(
-                                ErrorCode::QmpStateChangeUnconfirmed,
-                            )) => {
-                                uncertain_cont = true;
-                                drop(lock);
-                                deadline.sleep_slice();
-                                continue;
-                            }
-                            result => result?,
+                        let _lock = if !paused && status == Status::Running {
+                            record_install_execution(lock, &dir, &run, deadline)?
+                        } else {
+                            lock
                         };
-                        if uncertain_cont && status != Status::Running {
-                            return Err(DriverError::OutcomeUnknown(
-                                ErrorCode::QmpStateChangeUnconfirmed,
-                            ));
-                        }
-                        if !paused && status == Status::Running {
-                            record_install_execution(lock, &dir, &run, deadline)?;
-                        }
                         #[cfg(feature = "testing")]
                         if !paused
                             && run.cut == Some(crate::testing::LaunchCut::AfterExecutionBeforeAck)
@@ -1253,7 +1297,9 @@ impl QemuDriver {
                             return Err(DriverError::OutcomeUnknown(ErrorCode::InterruptedLaunch));
                         }
                         return match (paused, status) {
-                            (false, Status::Running) => Ok(run.reference(handle)),
+                            (false, Status::Running) => {
+                                Ok(run.confirm_startup(&dir)?.reference(handle))
+                            }
                             // Paused by another caller, or halted or
                             // suspended by the guest: never a started run.
                             (false, _) => {
@@ -1262,16 +1308,11 @@ impl QemuDriver {
                             (true, Status::Running) => {
                                 Err(DriverError::Refused(ErrorCode::InstanceAlreadyRunning))
                             }
-                            (true, _) => Ok(run.reference(handle)),
+                            (true, _) => Ok(run.confirm_startup(&dir)?.reference(handle)),
                         };
                     }
                 }
                 Ok(None) => {
-                    if uncertain_cont {
-                        return Err(DriverError::OutcomeUnknown(
-                            ErrorCode::QmpStateChangeUnconfirmed,
-                        ));
-                    }
                     #[cfg(feature = "testing")]
                     if run.cut == Some(crate::testing::LaunchCut::AfterSpawnBeforeProcessRecord)
                         && read_optional::<Uuid>(&dir.join("fixture-spawn-cut"))
@@ -1304,6 +1345,72 @@ impl QemuDriver {
             drop(lock);
             deadline.sleep_slice();
         }
+    }
+
+    fn continue_launch(
+        &self,
+        handle: &InstanceHandle,
+        mut run: Run,
+        lock: File,
+        mut qmp: Qmp,
+        mut deadline: BootInstant,
+    ) -> Result<RunRef> {
+        let unconfirmed = || DriverError::OutcomeUnknown(ErrorCode::QmpStateChangeUnconfirmed);
+        if deadline.expired() {
+            return Err(unconfirmed_launch());
+        }
+        // Claim the submission before sending. A lost reply can leave
+        // prelaunch visible, so another start must not submit it again.
+        if run.startup_cont_submitted {
+            return Err(unconfirmed());
+        }
+        run.startup_cont_submitted = true;
+        let generation = run.generation;
+        write_run(&self.instance_directory(handle.id), &run).map_err(|_| unconfirmed())?;
+        // Serialize submission with lifecycle mutations. Waiting for the peer
+        // must not keep force-stop from escalating against the process.
+        qmp.send("cont", BootInstant::after(QMP_SUBMIT_TIMEOUT).min(deadline))
+            .map_err(|_| unconfirmed())?;
+        drop(lock);
+        qmp.reply(deadline).map_err(|_| unconfirmed())?;
+        let status = qmp.status(deadline).map_err(|_| unconfirmed())?;
+        drop(qmp);
+        self.start_step(StartStep::AfterStatus, &mut deadline);
+        if deadline.expired() {
+            return Err(unconfirmed_launch());
+        }
+
+        let owned = self.lock_owned_until(handle, lock_deadline(deadline));
+        if deadline.expired() {
+            return Err(unconfirmed());
+        }
+        let (lock, dir, mut owner) = owned?;
+        authorize_supervisor(owner.supervisor_verifier, self.supervisor)?;
+        let run = read_run(&dir)?
+            .filter(|run| run.generation == generation)
+            .ok_or(DriverError::Failed(ErrorCode::LaunchWasCancelled))?;
+        validate_namespace(&run)?;
+        if halt_recorded(&dir, &run)? || process_for(&run, self.boot)?.is_none() {
+            return Err(DriverError::Failed(ErrorCode::LaunchWasCancelled));
+        }
+        if run.windows != self.recover_windows_phase(&dir, &mut owner)? {
+            return Err(DriverError::OutcomeUnknown(
+                ErrorCode::CannotReadLaunchRecord,
+            ));
+        }
+        require_live_tpm(&run)?;
+        if deadline.expired() {
+            return Err(unconfirmed_launch());
+        }
+        if status != Status::Running {
+            return Err(DriverError::Failed(ErrorCode::HypervisorDidNotChangeState));
+        }
+        let _lock = record_install_execution(lock, &dir, &run, deadline)?;
+        #[cfg(feature = "testing")]
+        if run.cut == Some(crate::testing::LaunchCut::AfterExecutionBeforeAck) {
+            return Err(DriverError::OutcomeUnknown(ErrorCode::InterruptedLaunch));
+        }
+        Ok(run.confirm_startup(&dir)?.reference(handle))
     }
 
     fn stop_inner(&self, reference: &RunRef, deadline: BootInstant) -> Result<StopOutcome> {
@@ -1781,9 +1888,9 @@ fn record_install_execution(
     dir: &Path,
     run: &Run,
     deadline: BootInstant,
-) -> Result<()> {
+) -> Result<File> {
     if run.windows != Some(crate::WindowsPhase::Install) {
-        return Ok(());
+        return Ok(lock);
     }
     let unknown = || DriverError::OutcomeUnknown(ErrorCode::CannotPersistLaunchIntent);
     let (send, receive) = std::sync::mpsc::sync_channel(1);
@@ -1804,8 +1911,9 @@ fn record_install_execution(
                     windows::record_execution(&dir, generation)
                 }
             });
-            drop(lock);
-            let _ = send.send(result);
+            // Return the lock so startup confirmation can follow the receipt
+            // without a stop or replacement in between.
+            let _ = send.send(result.map(|()| lock));
         })
         .map_err(|_| unknown())?;
     receive
@@ -1814,23 +1922,23 @@ fn record_install_execution(
         .map_err(|_| unknown())
 }
 
-/// Starts a machine whose `prelaunch` status this connection just observed.
-/// A failure after the first byte of `cont` is uncertain, and so is any
-/// state other than an observed `Running` afterwards.
-fn resume_prelaunch(qmp: &mut Qmp, deadline: BootInstant) -> Result<()> {
-    let unknown = || DriverError::OutcomeUnknown(ErrorCode::QmpStateChangeUnconfirmed);
-    qmp.command("cont", deadline).map_err(|_| unknown())?;
-    match qmp.status(deadline).map_err(|_| unknown())? {
-        Status::Running => Ok(()),
-        _ => Err(unknown()),
-    }
-}
-
 fn status_change(qmp: &mut Qmp, command: &str, running: bool, deadline: BootInstant) -> Result<()> {
-    let after = || DriverError::OutcomeUnknown(ErrorCode::QmpStateChangeUnconfirmed);
-    if (qmp.status(deadline).map_err(|_| after())? == Status::Running) == running {
+    let status = qmp
+        .status(deadline)
+        .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::QmpStateChangeUnconfirmed))?;
+    if (status == Status::Running) == running {
         return Ok(());
     }
+    confirm_status_change(qmp, command, running, deadline)
+}
+
+fn confirm_status_change(
+    qmp: &mut Qmp,
+    command: &str,
+    running: bool,
+    deadline: BootInstant,
+) -> Result<()> {
+    let after = || DriverError::OutcomeUnknown(ErrorCode::QmpStateChangeUnconfirmed);
     qmp.command(command, deadline).map_err(|_| after())?;
     if (qmp.status(deadline).map_err(|_| after())? == Status::Running) == running {
         Ok(())

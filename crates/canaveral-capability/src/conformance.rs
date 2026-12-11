@@ -572,6 +572,23 @@ pub async fn processes(h: &mut impl Harness, echo: Process, waiting: Process, te
         Err(Error::InvalidRequest)
     );
     let waiting: CommandId = call(h, CommandsRun, Some(101), waiting).await.unwrap();
+    // OpenSSH can acknowledge exec before the child creates its process
+    // group. Output proves the command has started and can receive a signal.
+    let waiting_cursor = Inspect {
+        command: waiting.command,
+        stdout: 0,
+        stderr: 0,
+    };
+    loop {
+        let status: CommandStatus = call(h, CommandsInspect, None, &waiting_cursor)
+            .await
+            .unwrap();
+        assert_eq!(status.state, ProcessState::Running);
+        if !status.stdout.data.as_slice().is_empty() {
+            break;
+        }
+        h.progress().await;
+    }
     let _: Empty = call(h, CommandsCancel, Some(102), &waiting).await.unwrap();
     let cancelled: CommandStatus = call(
         h,

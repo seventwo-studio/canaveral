@@ -1230,6 +1230,47 @@ async fn inflight_revocations(host: bool, ends: &[End]) {
     }
 }
 
+async fn notice_preemption(f: &Fixture, lease: &EphemeralLease) -> u64 {
+    let mut spec = ephemeral_spec();
+    spec.priority = 7;
+    let actor = Actor::ProjectKey(verifier(CredentialKind::ProjectKey, &f.key));
+    proposal(
+        &f.s,
+        actor,
+        Mutation::SubmitEphemeral {
+            project: f.project,
+            request_id: id(952),
+            spec,
+        },
+        None,
+        time(),
+    )
+    .await;
+    let generation = generation_body(f, id(952)).await["generation"]
+        .as_u64()
+        .unwrap();
+    let Applied::EphemeralHold(Some(EphemeralHoldGrant { notices, .. })) = proposal(
+        &f.s,
+        Actor::Node(lease.node),
+        Mutation::NoticeEphemeralPreemption {
+            trigger: EphemeralPreemption::HigherPriority {
+                project: f.project,
+                request_id: id(952),
+                generation,
+            },
+        },
+        None,
+        time(),
+    )
+    .await
+    else {
+        panic!("no preemption notice")
+    };
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].lease_id, lease.id);
+    notices[0].deadline
+}
+
 async fn revoke(
     end: End,
     f: &Fixture,
@@ -1260,44 +1301,8 @@ async fn revoke(
             // Deliberately omit the API change signal.
         }
         End::Preempt => {
-            let mut spec = ephemeral_spec();
-            spec.priority = 7;
-            let actor = Actor::ProjectKey(verifier(CredentialKind::ProjectKey, &f.key));
-            proposal(
-                &f.s,
-                actor,
-                Mutation::SubmitEphemeral {
-                    project: f.project,
-                    request_id: id(952),
-                    spec,
-                },
-                None,
-                time(),
-            )
-            .await;
-            let generation = generation_body(f, id(952)).await["generation"]
-                .as_u64()
-                .unwrap();
-            let Applied::EphemeralHold(Some(EphemeralHoldGrant { notices, .. })) = proposal(
-                &f.s,
-                Actor::Node(lease.node),
-                Mutation::NoticeEphemeralPreemption {
-                    trigger: EphemeralPreemption::HigherPriority {
-                        project: f.project,
-                        request_id: id(952),
-                        generation,
-                    },
-                },
-                None,
-                time(),
-            )
-            .await
-            else {
-                panic!("no preemption notice")
-            };
-            assert_eq!(notices.len(), 1);
-            assert_eq!(notices[0].lease_id, lease.id);
-            canaveral_domain::testing::tick_to(&*f.s, notices[0].deadline).await;
+            let deadline = notice_preemption(f, lease).await;
+            canaveral_domain::testing::tick_to(&*f.s, deadline).await;
             // The elapsed notice alone must invalidate the key.
         }
         End::DisableOrganisation => disable_organisation(f).await,

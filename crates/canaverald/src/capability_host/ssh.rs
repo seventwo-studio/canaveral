@@ -88,7 +88,17 @@ pub struct SshProvider {
     session: Mutex<Option<Session>>,
     /// A shared lock on the execution's state for as long as this provider
     /// exists, so removal cannot run while it is bound.
-    _bound: std::fs::File,
+    _bound: ExecutionLock,
+}
+
+struct ExecutionLock(std::fs::File);
+
+impl Drop for ExecutionLock {
+    fn drop(&mut self) {
+        // A concurrent spawn can inherit the open file description before
+        // exec closes its CLOEXEC descriptor. Release this guard's lock now.
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
 }
 
 fn lock_name(execution: Uuid) -> String {
@@ -99,7 +109,7 @@ fn execution_lock(
     directory: &std::fs::File,
     execution: Uuid,
     operation: rustix::fs::FlockOperation,
-) -> io::Result<std::fs::File> {
+) -> io::Result<ExecutionLock> {
     use rustix::fs::{Mode, OFlags};
     let fd = rustix::fs::openat(
         directory,
@@ -108,7 +118,7 @@ fn execution_lock(
         Mode::RUSR | Mode::WUSR,
     )?;
     rustix::fs::flock(&fd, operation)?;
-    Ok(std::fs::File::from(fd))
+    Ok(ExecutionLock(std::fs::File::from(fd)))
 }
 
 impl SshProvider {
@@ -425,5 +435,42 @@ impl HostCapabilityProvider for SshProvider {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::fs::FlockOperation;
+
+    #[test]
+    fn dropping_the_execution_guard_releases_an_inherited_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = std::fs::File::open(temp.path()).unwrap();
+        let execution = Uuid::from_u128(1);
+        let bound =
+            execution_lock(&directory, execution, FlockOperation::NonBlockingLockShared).unwrap();
+        // Like a fork before exec, a duplicate keeps the same open file
+        // description alive even after the provider's descriptor is closed.
+        let inherited = bound.0.try_clone().unwrap();
+        assert_eq!(
+            execution_lock(
+                &directory,
+                execution,
+                FlockOperation::NonBlockingLockExclusive
+            )
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(bound);
+        let _exclusive = execution_lock(
+            &directory,
+            execution,
+            FlockOperation::NonBlockingLockExclusive,
+        )
+        .unwrap();
+        drop(inherited);
     }
 }

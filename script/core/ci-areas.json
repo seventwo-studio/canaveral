@@ -116,6 +116,7 @@
       "script/core/container-fixture.sh",
       "crates/host-installer/src/pins.json"
     ],
+    "image-cache": [],
     "project-network": []
   },
   "cargo": {
@@ -214,6 +215,11 @@
         "canaveral-container"
       ]
     },
+    "image-cache": {
+      "packages": [
+        "canaveral-image-cache"
+      ]
+    },
     "project-network": {
       "packages": [
         "canaveral-network"
@@ -302,6 +308,10 @@
     "core/lease-witnesses": [
       "lease-model"
     ],
+    "core/mcp": [
+      "foundation",
+      "capability"
+    ],
     "core/capability-agent": [
       "capability"
     ],
@@ -368,6 +378,9 @@
     ],
     "core/container-native": [
       "container"
+    ],
+    "core/storage-image": [
+      "image-cache"
     ],
     "core/project-network": [
       "project-network"
