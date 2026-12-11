@@ -46,6 +46,9 @@ fn req(operation: u64, epoch: u64) -> Request {
 }
 
 fn fixture() -> (tempfile::TempDir, PathBuf, LocalVolumes) {
+    #[cfg(target_os = "linux")]
+    let dir = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+    #[cfg(target_os = "macos")]
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();

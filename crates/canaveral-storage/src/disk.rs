@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 pub(super) const JOURNAL: &str = ".volumes";
 pub(super) const LOCK: &str = ".volumes.lock";
+pub(super) const RESERVE: &str = ".volumes.reserve";
 /// Ownership and fencing record on each data file.
 pub(super) const MARKER: &str = "user.canaveral.volume-v3";
 /// Journal watermark on the private root directory.
@@ -99,7 +100,7 @@ pub(super) enum FsEvent {
     Export,
 }
 
-/// Test interception points. Production builds only name `StageMarker`.
+/// Test interception points.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Hook {
@@ -108,6 +109,13 @@ pub(super) enum Hook {
     BeforeUnlink,
     /// Before the staging marker write, which a queued fault fails.
     StageMarker,
+    JournalWrite,
+    VolumeMarker,
+    ReserveAllocate,
+}
+
+pub(super) fn no_space(error: &Error) -> bool {
+    matches!(error, Error::Io(error) if error.raw_os_error() == Some(Errno::NOSPC.raw_os_error()))
 }
 
 /// Linux filesystems with local `flock` on open file descriptions, durable
@@ -283,22 +291,26 @@ impl Root {
         if components.next() != Some(Component::RootDir) {
             return Err(Error::PrivateRoot);
         }
-        let mut directory = fs::open("/", flags, Mode::empty())?;
+        let mut directory = File::from(fs::open("/", flags, Mode::empty())?);
         let mut path = PathBuf::from("/");
         for component in components {
+            let ancestor = directory.metadata()?;
+            if (ancestor.uid() != 0 && ancestor.uid() != rustix::process::geteuid().as_raw())
+                || ancestor.mode() & 0o022 != 0
+            {
+                return Err(Error::PrivateRoot);
+            }
             let Component::Normal(name) = component else {
                 return Err(Error::PrivateRoot);
             };
-            directory =
-                fs::openat(&directory, name, flags, Mode::empty()).map_err(
-                    |error| match error {
-                        Errno::LOOP | Errno::NOTDIR => Error::PrivateRoot,
-                        _ => error.into(),
-                    },
-                )?;
+            directory = File::from(fs::openat(&directory, name, flags, Mode::empty()).map_err(
+                |error| match error {
+                    Errno::LOOP | Errno::NOTDIR => Error::PrivateRoot,
+                    _ => error.into(),
+                },
+            )?);
             path.push(name);
         }
-        let directory = File::from(directory);
         if !supported_filesystem(&directory) {
             return Err(Error::UnsupportedFilesystem);
         }
@@ -390,13 +402,21 @@ impl Root {
     /// Take the root transaction lock. The lock file must be the one this
     /// root pinned when it was initialised, under its name, with one link.
     pub(super) fn lock(&self) -> Result<RootLock, Error> {
+        self.lock_root(true)
+    }
+
+    pub(super) fn lock_existing(&self) -> Result<RootLock, Error> {
+        self.lock_root(false)
+    }
+
+    fn lock_root(&self, initialize: bool) -> Result<RootLock, Error> {
         if Self::open(&self.path)?.id != self.id {
             return Err(Error::PrivateRoot);
         }
         let file = match self.open_file(LOCK, OFlags::RDWR) {
             Ok(file) => file,
             // Only a root that has never published may create its lock.
-            Err(Errno::NOENT) if self.watermark()?.is_none() => {
+            Err(Errno::NOENT) if initialize && self.watermark()?.is_none() => {
                 match self.open_file(LOCK, OFlags::RDWR | OFlags::CREATE | OFlags::EXCL) {
                     Ok(file) => {
                         fs::fchmod(&file, Mode::RUSR | Mode::WUSR)?;
@@ -474,6 +494,16 @@ impl Root {
         name: &str,
         binding: Binding,
     ) -> Result<Result<(File, MarkerState), Refusal>, Error> {
+        self.marked_data(name, binding.nonce, Some(binding.file))
+            .map(|result| result.map(|(file, _, marker)| (file, marker)))
+    }
+
+    pub(super) fn marked_data(
+        &self,
+        name: &str,
+        nonce: Uuid,
+        expected: Option<FileId>,
+    ) -> Result<Result<(File, Binding, MarkerState), Refusal>, Error> {
         // Inspect the directory entry without opening devices or FIFOs. The
         // subsequent descriptor checks also cover replacement after this read.
         match fs::statat(&self.directory, name, fs::AtFlags::SYMLINK_NOFOLLOW) {
@@ -491,11 +521,14 @@ impl Root {
             Err(error) => return Err(error.into()),
         };
         let metadata = file.metadata()?;
-        if !valid_file(&file, &metadata)? || FileId::from(&metadata) != binding.file {
+        let id = FileId::from(&metadata);
+        if !valid_file(&file, &metadata)? || expected.is_some_and(|expected| id != expected) {
             return Ok(Err(Refusal::Ownership));
         }
         match read_attribute::<VolumeMarker>(&file, MARKER) {
-            Ok(Some(marker)) if marker.nonce == binding.nonce => Ok(Ok((file, marker.state))),
+            Ok(Some(marker)) if marker.nonce == nonce => {
+                Ok(Ok((file, Binding { file: id, nonce }, marker.state)))
+            }
             Ok(_) | Err(Error::Journal) => Ok(Err(Refusal::Ownership)),
             Err(error) => Err(error),
         }
@@ -518,24 +551,67 @@ impl Root {
         self.sync_data(file)
     }
 
-    pub(super) fn create_volume(&self, name: &str, state: MarkerState) -> Result<Binding, Error> {
-        let file = self.open_file(name, OFlags::RDWR | OFlags::CREATE | OFlags::EXCL)?;
-        fs::fchmod(&file, Mode::RUSR | Mode::WUSR)?;
-        let metadata = file.metadata()?;
-        let nonce = Uuid::new_v4();
-        write_attribute(
-            &file,
-            MARKER,
-            &VolumeMarker { nonce, state },
-            XattrFlags::CREATE,
+    /// Keep a file with no durable volume marker away from the copy's name.
+    pub(super) fn create_volume(
+        &self,
+        name: &str,
+        nonce: Uuid,
+        state: MarkerState,
+    ) -> Result<Binding, Error> {
+        let staging = staging_name(nonce);
+        let root = self.watermark()?.ok_or(Error::JournalBehind)?.root;
+        let file = self.create_private(&staging, |file, id| {
+            write_attribute(
+                file,
+                STAGE_MARKER,
+                &StageOwner { root, file: id },
+                XattrFlags::CREATE,
+            )?;
+            self.fault(Hook::VolumeMarker)?;
+            write_attribute(
+                file,
+                MARKER,
+                &VolumeMarker { nonce, state },
+                XattrFlags::CREATE,
+            )?;
+            self.record(FsEvent::VolumeCreate);
+            self.sync_data(file)?;
+            self.rename_new(&staging, name)?;
+            if let Err(error) = self.sync_names() {
+                self.discard(name, id);
+                return Err(error);
+            }
+            Ok(())
+        })?;
+        Ok(Binding { file, nonce })
+    }
+
+    fn create_private(
+        &self,
+        name: &str,
+        prepare: impl FnOnce(&mut File, FileId) -> Result<(), Error>,
+    ) -> Result<FileId, Error> {
+        let mut file = self.open_file(name, OFlags::RDWR | OFlags::CREATE | OFlags::EXCL)?;
+        let id = FileId::of(&fs::fstat(&file)?);
+        if let Err(error) = fs::fchmod(&file, Mode::RUSR | Mode::WUSR)
+            .map_err(Error::from)
+            .and_then(|()| prepare(&mut file, id))
+        {
+            self.discard(name, id);
+            return Err(error);
+        }
+        Ok(id)
+    }
+
+    fn rename_new(&self, from: &str, to: &str) -> Result<(), Error> {
+        fs::renameat_with(
+            &self.directory,
+            from,
+            &self.directory,
+            to,
+            fs::RenameFlags::NOREPLACE,
         )?;
-        self.record(FsEvent::VolumeCreate);
-        self.sync_data(&file)?;
-        self.sync_directory(FsEvent::DataDirectorySync)?;
-        Ok(Binding {
-            file: FileId::from(&metadata),
-            nonce,
-        })
+        Ok(())
     }
 
     pub(super) fn set_len(&self, file: &File, size: u64) -> Result<(), Error> {
@@ -549,10 +625,13 @@ impl Root {
     pub(super) fn remove(&self, name: &str, verified: &File) -> Result<bool, Error> {
         #[cfg(test)]
         self.hook(Hook::BeforeUnlink);
-        fs::unlinkat(&self.directory, name, fs::AtFlags::empty())?;
+        self.retry_with_reserve(true, || {
+            fs::unlinkat(&self.directory, name, fs::AtFlags::empty())?;
+            Ok(())
+        })?;
         self.record(FsEvent::Unlink);
         let unlinked = verified.metadata()?.nlink() == 0;
-        self.sync_directory(FsEvent::DataDirectorySync)?;
+        self.retry_with_reserve(true, || self.sync_names())?;
         Ok(unlinked)
     }
 
@@ -575,6 +654,95 @@ impl Root {
 
     fn watermark(&self) -> Result<Option<Watermark>, Error> {
         read_attribute(&self.directory, ROOT_MARKER)
+    }
+
+    /// Keep a full replacement checkpoint plus room for filesystem metadata.
+    /// Publish the reserve only after the allocation and its owner are durable.
+    pub(super) fn ensure_reserve(&self, cap: usize) -> Result<(), Error> {
+        let size = cap as u64 + 64 * 1024;
+        let root = self.watermark()?.ok_or(Error::JournalBehind)?.root;
+        let replace = match fs::statat(&self.directory, RESERVE, fs::AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if self.owns_stage(RESERVE.as_bytes(), root)? => {
+                if stat.st_size as u64 >= size && stat.st_blocks as u64 * 512 >= size {
+                    return Ok(());
+                }
+                true
+            }
+            Ok(_) => return Err(Error::PrivateRoot),
+            Err(Errno::NOENT) => false,
+            Err(error) => return Err(error.into()),
+        };
+        let staging = staging_name(Uuid::new_v4());
+        self.create_private(&staging, |file, id| {
+            write_attribute(
+                file,
+                STAGE_MARKER,
+                &StageOwner { root, file: id },
+                XattrFlags::CREATE,
+            )?;
+            self.fault(Hook::ReserveAllocate)?;
+            match fs::fallocate(&*file, fs::FallocateFlags::empty(), 0, size) {
+                Ok(()) => {}
+                #[cfg(target_os = "linux")]
+                Err(Errno::OPNOTSUPP | Errno::NOSYS) => {
+                    // Some local filesystems lack fallocate. Write the
+                    // blocks instead and verify the allocation below.
+                    std::io::copy(&mut std::io::repeat(0).take(size), file)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            full_sync(file)?;
+            if file.metadata()?.blocks() * 512 < size {
+                return Err(Error::UnsupportedFilesystem);
+            }
+            if replace {
+                fs::renameat(&self.directory, &staging, &self.directory, RESERVE)?;
+            } else {
+                self.rename_new(&staging, RESERVE)?;
+            }
+            full_sync(&self.directory)
+        })?;
+        Ok(())
+    }
+
+    /// Retry an individual, repeatable filesystem step. In particular, once
+    /// a watermark may have been pinned, keep its staging file and continue
+    /// that same publication.
+    pub(super) fn retry_with_reserve<T>(
+        &self,
+        enabled: bool,
+        mut step: impl FnMut() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let result = step();
+        if enabled && result.as_ref().is_err_and(no_space) {
+            if let Some(watermark) = self.watermark()? {
+                if self.owns_stage(RESERVE.as_bytes(), watermark.root)? {
+                    fs::unlinkat(&self.directory, RESERVE, fs::AtFlags::empty())?;
+                    return step();
+                }
+            }
+        }
+        result
+    }
+
+    /// Read only the published checkpoint. Repairing a pinned stage requires
+    /// a recovery call under the same root lock.
+    pub(super) fn read_current(&self, cap: usize) -> Result<Vec<u8>, Error> {
+        let watermark = self.watermark()?.ok_or(Error::JournalBehind)?;
+        if let Some(bytes) = self.read_checkpoint(JOURNAL, cap)? {
+            if digest(&bytes) == watermark.checkpoint {
+                return Ok(bytes);
+            }
+        }
+        let stage = staging_name(watermark.stage);
+        if self.owns_stage(stage.as_bytes(), watermark.root)? {
+            if let Some(bytes) = self.read_checkpoint(&stage, cap)? {
+                if digest(&bytes) == watermark.checkpoint {
+                    return Err(Error::Busy);
+                }
+            }
+        }
+        Err(Error::JournalBehind)
     }
 
     /// Return the newest committed checkpoint. A new root is initialised
@@ -600,7 +768,7 @@ impl Root {
             if self.holds_volume_records(&names)? {
                 return Err(Error::JournalBehind);
             }
-            self.publish_checkpoint(empty, lock.id, None, |_| Ok(()))?;
+            self.publish_checkpoint(empty, lock.id, None, false, |_| Ok(()))?;
             return Ok(empty.to_vec());
         };
         let bytes = match current {
@@ -616,12 +784,12 @@ impl Root {
                 if digest(&bytes) != watermark.checkpoint {
                     return Err(Error::JournalBehind);
                 }
-                self.rename_checkpoint(&name)?;
+                self.retry_with_reserve(true, || self.rename_checkpoint(&name))?;
                 bytes
             }
         };
         // Make the selected checkpoint durable before acting on it.
-        self.sync_directory(FsEvent::RecoverySync)?;
+        self.retry_with_reserve(true, || self.sync_directory(FsEvent::RecoverySync))?;
         self.clean_stages(max_entries, watermark.root)?;
         Ok(bytes)
     }
@@ -629,10 +797,17 @@ impl Root {
     pub(super) fn publish(
         &self,
         bytes: &[u8],
+        use_reserve: bool,
         boundary: impl FnMut(Boundary) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let watermark = self.watermark()?.ok_or(Error::JournalBehind)?;
-        self.publish_checkpoint(bytes, watermark.lock, Some(watermark.root), boundary)
+        self.publish_checkpoint(
+            bytes,
+            watermark.lock,
+            Some(watermark.root),
+            use_reserve,
+            boundary,
+        )
     }
 
     fn publish_checkpoint(
@@ -640,29 +815,27 @@ impl Root {
         bytes: &[u8],
         lock: FileId,
         root: Option<Uuid>,
+        use_reserve: bool,
         mut boundary: impl FnMut(Boundary) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let root = root.unwrap_or_else(Uuid::new_v4);
         let stage = Uuid::new_v4();
         let staging = staging_name(stage);
-        let mut file = self.open_file(&staging, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)?;
-        let owner = StageOwner {
-            root,
-            file: FileId::from(&file.metadata()?),
-        };
-        // Cleanup recognises a staging file only by its marker. Until the
-        // marker exists, a failure removes the file this descriptor created.
-        let marked = fs::fchmod(&file, Mode::RUSR | Mode::WUSR)
-            .map_err(Error::from)
-            .and_then(|()| self.fault(Hook::StageMarker))
-            .and_then(|()| write_attribute(&file, STAGE_MARKER, &owner, XattrFlags::CREATE));
-        if let Err(error) = marked {
-            self.discard(&staging, owner.file);
-            return Err(error);
-        }
-        file.write_all(bytes)?;
-        self.sync_file(&file, FsEvent::JournalSync)?;
-        self.sync_directory(FsEvent::StageDirectorySync)?;
+        self.retry_with_reserve(use_reserve, || {
+            self.create_private(&staging, |file, id| {
+                self.fault(Hook::StageMarker)?;
+                write_attribute(
+                    file,
+                    STAGE_MARKER,
+                    &StageOwner { root, file: id },
+                    XattrFlags::CREATE,
+                )?;
+                self.fault(Hook::JournalWrite)?;
+                file.write_all(bytes)?;
+                self.sync_file(file, FsEvent::JournalSync)?;
+                self.sync_directory(FsEvent::StageDirectorySync)
+            })
+        })?;
         boundary(Boundary::JournalStaged)?;
         // Pin the successor before renaming it. From here recovery can only
         // complete this publication; it can never select the former journal.
@@ -672,17 +845,21 @@ impl Root {
             checkpoint: digest(bytes),
             stage,
         };
-        write_attribute(
-            &self.directory,
-            ROOT_MARKER,
-            &watermark,
-            XattrFlags::empty(),
-        )?;
-        self.sync_directory(FsEvent::WatermarkSync)?;
+        self.retry_with_reserve(use_reserve, || {
+            write_attribute(
+                &self.directory,
+                ROOT_MARKER,
+                &watermark,
+                XattrFlags::empty(),
+            )
+        })?;
+        self.retry_with_reserve(use_reserve, || self.sync_directory(FsEvent::WatermarkSync))?;
         boundary(Boundary::JournalPinned)?;
-        self.rename_checkpoint(&staging)?;
+        self.retry_with_reserve(use_reserve, || self.rename_checkpoint(&staging))?;
         boundary(Boundary::JournalRenamed)?;
-        self.sync_directory(FsEvent::JournalDirectorySync)?;
+        self.retry_with_reserve(use_reserve, || {
+            self.sync_directory(FsEvent::JournalDirectorySync)
+        })?;
         boundary(Boundary::JournalDurable)
     }
 
@@ -733,17 +910,20 @@ impl Root {
         let mut removed = false;
         for name in self.scan(max_entries + 1)? {
             if name.starts_with(STAGE_PREFIX.as_bytes()) && self.owns_stage(&name, root)? {
-                fs::unlinkat(
-                    &self.directory,
-                    OsStr::from_bytes(&name),
-                    fs::AtFlags::empty(),
-                )?;
+                self.retry_with_reserve(true, || {
+                    fs::unlinkat(
+                        &self.directory,
+                        OsStr::from_bytes(&name),
+                        fs::AtFlags::empty(),
+                    )?;
+                    Ok(())
+                })?;
                 self.record(FsEvent::StageRemove);
                 removed = true;
             }
         }
         if removed {
-            self.sync_directory(FsEvent::StageCleanupSync)?;
+            self.retry_with_reserve(true, || self.sync_directory(FsEvent::StageCleanupSync))?;
         }
         self.scan(max_entries)?;
         Ok(())
@@ -758,6 +938,7 @@ impl Root {
                 || name == b".."
                 || name == JOURNAL.as_bytes()
                 || name == LOCK.as_bytes()
+                || name == RESERVE.as_bytes()
             {
                 continue;
             }

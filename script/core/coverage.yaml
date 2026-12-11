@@ -5419,6 +5419,31 @@ coverage:
       - job: core/storage-local
         tests: [canaveral_storage::local::tests::every_operation_flushes_before_its_effect]
   - capabilities:
+      - feature:local-volume-disk-full-headroom
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::disk_full_allows_detach_and_delete_and_restores_headroom]
+  - capabilities:
+      - feature:local-volume-read-only-observe
+    checks:
+      - job: core/storage-local
+        tests:
+          - canaveral_storage::local::tests::every_operation_flushes_before_its_effect
+          - canaveral_storage::local::tests::observe_leaves_pending_journal_for_recovery
+  - capabilities:
+      - feature:local-volume-provision-nonce-recovery
+    checks:
+      - job: core/storage-local
+        tests:
+          - canaveral_storage::local::tests::crash_at_each_publication_boundary
+          - canaveral_storage::local::tests::failed_provision_cleans_up_only_the_inode_it_created
+          - canaveral_storage::local::tests::provision_recovery_refuses_a_replacement_without_the_intent_nonce
+  - capabilities:
+      - feature:local-volume-trusted-ancestors
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::rejects_writable_ancestors_on_open_and_on_existing_engine]
+  - capabilities:
       - volume-error:JournalBehind
       - feature:local-volume-journal-watermark
     checks:
