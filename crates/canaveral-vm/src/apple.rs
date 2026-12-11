@@ -14,7 +14,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -62,6 +62,9 @@ pub trait Backend: Send + Sync + 'static {
         Ok(())
     }
     fn probe(&self) -> Result<Probe>;
+    fn validate_macos_restore(&self, _spec: &VmSpec) -> Result<()> {
+        Err(DriverError::Refused(ErrorCode::MacOsRestoreUnsupported))
+    }
     fn now(&self) -> Result<ContinuousInstant>;
     /// Return `DriverError::Failed` only when no helper process for this
     /// generation can have started, or a child exited before any request
@@ -79,6 +82,17 @@ pub trait Backend: Send + Sync + 'static {
     ) -> Result<Recovery>;
     fn stopped_proof(&self, _run: &RunRef, _directory: &Path) -> Result<bool> {
         Ok(false)
+    }
+    fn recover_unstarted_macos(
+        &self,
+        _run: &RunRef,
+        _directory: &Path,
+        _deadline: Instant,
+    ) -> Result<()> {
+        Err(unknown())
+    }
+    fn reconcile_macos_slot(&self, _run: &RunRef, _directory: &Path) -> Result<()> {
+        Ok(())
     }
     /// True when stop evidence in a format this build no longer accepts
     /// names the run. It is never stop proof; `upgrade_preflight` reports it.
@@ -175,12 +189,39 @@ pub enum EvidenceFault {
     NotPrivate,
 }
 
-#[derive(Serialize, Deserialize)]
+/// Durable result of an explicit install request, independent of VM power state.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MacOsInstallation {
+    pub generation: Uuid,
+    pub state: VmState,
+    pub reason: Option<ErrorCode>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     supervisor_verifier: Option<[u8; 32]>,
     instance: InstanceHandle,
     spec: VmSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    macos_generation: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    macos_session: Option<MacOsBootSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    macos_launch: Option<MacOsLaunch>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct MacOsLaunch {
+    previous_generation: Option<Uuid>,
+    #[serde(default)]
+    committed: bool,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct MacOsBootSession {
+    host: Uuid,
+    boot: Uuid,
 }
 
 impl Record {
@@ -208,18 +249,118 @@ struct Run {
     /// configuring it.
     #[serde(default)]
     never_launched: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    macos: bool,
 }
 
 impl Run {
-    fn unconfigured(reference: &RunRef, supervised: bool) -> Self {
+    fn recorded_stop(&self) -> bool {
+        self.state == VmState::Stopped && (self.framework_stop_confirmed || self.never_launched)
+    }
+
+    fn incomplete_launch(&self) -> bool {
+        !self.framework_stop_confirmed
+            && ((!self.never_launched && self.state == VmState::LaunchUnknown)
+                || (self.never_launched && self.state == VmState::Stopped))
+    }
+
+    fn unconfigured(reference: &RunRef, supervised: bool, macos: bool) -> Self {
         Self {
             reference: reference.clone(),
             supervised,
             state: VmState::Stopped,
             framework_stop_confirmed: false,
             never_launched: true,
+            macos,
         }
     }
+}
+
+fn load_run(directory: &Path, owner: &Record) -> Result<Option<Run>> {
+    let path = directory.join("run.json");
+    let run = load::<Run>(&path)?;
+    if !owner.spec.boot.is_macos() {
+        return Ok(run);
+    }
+    if owner.supervisor_verifier.is_none()
+        || run.as_ref().is_some_and(|run| {
+            !run.macos || !run.supervised || run.reference.instance != owner.instance
+        })
+    {
+        return Err(unknown());
+    }
+    let run_generation = run.as_ref().map(|run| run.reference.generation);
+    let matching = owner.macos_generation == run_generation;
+    if let Some(launch) = owner
+        .macos_launch
+        .as_ref()
+        .filter(|launch| !launch.committed)
+    {
+        // The helper cannot launch until both records are committed. If the
+        // predecessor is still present, its stop must already be recorded.
+        let generation = owner.macos_generation.ok_or_else(unknown)?;
+        let safe = if matching {
+            run.as_ref().is_some_and(Run::incomplete_launch)
+        } else {
+            launch.previous_generation == run_generation
+                && run.as_ref().is_none_or(Run::recorded_stop)
+        };
+        if owner.macos_session.is_some() || !safe {
+            return Err(unknown());
+        }
+        let reference = RunRef {
+            instance: owner.instance.clone(),
+            generation,
+        };
+        let settled = Run::unconfigured(&reference, true, true);
+        save(&path, &settled)?;
+        return Ok(Some(settled));
+    }
+    if matching {
+        return Ok(run);
+    }
+
+    // Older drivers advanced run.json first, after admitting the launch
+    // and before starting any helper. The stopped shape also covers a
+    // second interruption during this repair, before the owner is saved.
+    if owner.macos_launch.is_some() {
+        return Err(unknown());
+    }
+    let run = run.filter(Run::incomplete_launch).ok_or_else(unknown)?;
+    let settled = Run::unconfigured(&run.reference, true, true);
+    save(&path, &settled)?;
+    let mut repaired = owner.clone();
+    repaired.macos_generation = Some(run.reference.generation);
+    repaired.macos_session = None;
+    save(
+        &directory.join("owner.json"),
+        &OwnerFile::new(&repaired, true),
+    )?;
+    Ok(Some(settled))
+}
+
+fn verify_restore_media(restore: &crate::MacOsRestoreImage) -> Result<()> {
+    let refuse = || DriverError::Refused(ErrorCode::MacOsRestoreUnverified);
+    if !restore.path.is_absolute() {
+        return Err(refuse());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(&restore.path).map_err(|_| refuse())?;
+    if !file.metadata().map_err(|_| refuse())?.is_file() {
+        return Err(refuse());
+    }
+    let expected: String = restore
+        .sha256
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    crate::engine_store::verify_digest(file, &expected).map_err(|_| refuse())
 }
 
 struct Session {
@@ -278,6 +419,8 @@ impl Session {
             ));
         }
         self.sequence = self.sequence.checked_add(1).ok_or_else(unknown)?;
+        let macos_configure =
+            matches!(&message, Request::Configure { spec, .. } if spec.boot.is_macos());
         let frame = self
             .channel
             .exchange(
@@ -289,7 +432,13 @@ impl Session {
                 },
                 bound,
             )
-            .map_err(|_| unknown())?;
+            .map_err(|error| {
+                if macos_configure && error.kind() == io::ErrorKind::TimedOut {
+                    DriverError::OutcomeUnknown(ErrorCode::MacOsRestoreTimedOut)
+                } else {
+                    unknown()
+                }
+            })?;
         if frame.id != self.sequence {
             return Err(unknown());
         }
@@ -309,6 +458,17 @@ enum Attached<'a> {
     /// The helper speaks only v1 to a protected run, which the driver never
     /// configures; the run is now durably stopped.
     NeverConfigured,
+}
+
+/// A held namespace or instance lock, released on drop.
+struct FileLock(File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // A helper spawn holds a copy of the open file description between fork and
+        // exec. Closing only this descriptor would leave the flock held.
+        let _ = self.0.unlock();
+    }
 }
 
 pub struct AppleDriver<B> {
@@ -359,7 +519,11 @@ fn json_fault(error: serde_json::Error) -> EvidenceFault {
 }
 
 fn load_owner(directory: &Path) -> Result<Option<Record>> {
-    read_owner(directory).map_err(|_| unknown())
+    let owner = read_owner(directory).map_err(|_| unknown())?;
+    if owner.is_none() && load::<Run>(&directory.join("run.json"))?.is_some_and(|run| run.macos) {
+        return Err(unknown());
+    }
+    Ok(owner)
 }
 
 fn read_owner(directory: &Path) -> std::result::Result<Option<Record>, EvidenceFault> {
@@ -388,7 +552,97 @@ fn sync_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn install_outcome_unavailable() -> DriverError {
+    DriverError::OutcomeUnknown(ErrorCode::MacOsInstallOutcomeUnavailable)
+}
+
+fn read_install_outcome(
+    directory: &Path,
+    generation: Uuid,
+    flush: impl FnOnce(&File, &Path) -> Result<()>,
+) -> Result<Option<MacOsInstallation>> {
+    let path = directory.join(format!("mac-install-{generation}.json"));
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(install_outcome_unavailable()),
+    };
+    let result: MacOsInstallation =
+        serde_json::from_reader(&file).map_err(|_| install_outcome_unavailable())?;
+    if result.generation != generation
+        || !matches!(
+            (result.state, result.reason),
+            (
+                VmState::Installing | VmState::Installed | VmState::InstallCancelled,
+                None
+            ) | (VmState::InstallFailed, Some(_))
+        )
+    {
+        return Err(install_outcome_unavailable());
+    }
+    if result.state != VmState::Installing {
+        // A rename can become visible before its publisher can fsync the
+        // directory. Complete both flushes before delivering a terminal reply.
+        flush(&file, directory).map_err(|_| install_outcome_unavailable())?;
+    }
+    Ok(Some(result))
+}
+
 impl<B: Backend> AppleDriver<B> {
+    pub fn observe_macos_install(
+        &self,
+        run: &RunRef,
+        token: &SupervisorToken,
+    ) -> Result<Option<MacOsInstallation>> {
+        let (_lock, directory, owner) = self.lock_owned(&run.instance)?;
+        authorize_supervisor(owner.supervisor_verifier, Some(*token))?;
+        if !owner.spec.boot.is_macos() {
+            return Err(DriverError::Refused(ErrorCode::WrongGuestOs));
+        }
+        let read = || {
+            read_install_outcome(&directory, run.generation, |file, parent| {
+                file.sync_all().map_err(|_| install_outcome_unavailable())?;
+                sync_directory(parent)
+            })
+        };
+        let result = read()?;
+        if result
+            .as_ref()
+            .is_some_and(|value| value.state == VmState::Installing)
+        {
+            let current = load_run(&directory, &owner)?.filter(|current| current.reference == *run);
+            let Some(current) = current else {
+                return Err(install_outcome_unavailable());
+            };
+            let mut scoped = self.clone();
+            scoped.supervisor = Some(*token);
+            let cache = scoped.instance_sessions(run.instance.id)?;
+            let mut sessions = cache.lock().map_err(|_| unknown())?;
+            if scoped.observe_run(&mut sessions, &directory, &current)? != VmState::Installing {
+                // A terminal receipt may have arrived while the IPC was in flight.
+                return read()?
+                    .filter(|value| value.state != VmState::Installing)
+                    .map(Some)
+                    .ok_or_else(install_outcome_unavailable);
+            }
+        }
+        Ok(result)
+    }
+    /// Begin or replay installation for this armed, supervisor-owned run.
+    /// A successful call schedules installation. Observe `Installing` and
+    /// wait for `Installed` before requesting the first boot with `resume`.
+    pub fn install_macos(&self, run: &RunRef, owner: &SupervisorToken) -> Result<()> {
+        let mut scoped = self.clone();
+        scoped.supervisor = Some(*owner);
+        scoped.mutate(run, Request::Install { run: run.clone() })
+    }
     pub fn new(root: PathBuf, installation: Uuid, backend: B) -> Result<Self> {
         if !root.is_absolute() || !root.is_dir() {
             return Err(DriverError::Refused(ErrorCode::InvalidHostPath));
@@ -422,12 +676,12 @@ impl<B: Backend> AppleDriver<B> {
             .map_err(|_| unknown())
     }
 
-    fn lock_namespace(&self, limit: std::time::Instant) -> Result<File> {
+    fn lock_namespace(&self, limit: std::time::Instant) -> Result<FileLock> {
         let lock = Self::open_lock(&self.root.join(".instance-namespace.lock"))?;
         while !Self::try_lock_file(&lock)? {
             Self::wait_for_lock(limit)?;
         }
-        Ok(lock)
+        Ok(FileLock(lock))
     }
 
     fn try_lock_file(lock: &File) -> Result<bool> {
@@ -449,7 +703,7 @@ impl<B: Backend> AppleDriver<B> {
         Ok(())
     }
 
-    fn lock_owned(&self, instance: &InstanceHandle) -> Result<(File, PathBuf, Record)> {
+    fn lock_owned(&self, instance: &InstanceHandle) -> Result<(FileLock, PathBuf, Record)> {
         if instance.installation != self.installation
             || !self
                 .directory(instance.id)
@@ -462,9 +716,13 @@ impl<B: Backend> AppleDriver<B> {
         loop {
             {
                 let _namespace = self.lock_namespace(limit)?;
-                let (directory, owner) = self.owned(instance)?;
+                let (directory, _) = self.owned(instance)?;
                 let lock = Self::open_lock(&directory.join("instance.lock"))?;
                 if Self::try_lock_file(&lock)? {
+                    let lock = FileLock(lock);
+                    // The lock holder can replace owner.json between the
+                    // initial ownership check and acquiring the instance lock.
+                    let (_, owner) = self.owned(instance)?;
                     return Ok((lock, directory, owner));
                 }
                 // Close failed contenders before releasing the namespace lock.
@@ -478,8 +736,8 @@ impl<B: Backend> AppleDriver<B> {
         Ok(instances.entry(id).or_default().clone())
     }
 
-    fn helper_exit(&self) -> Result<StopOutcome> {
-        if self.backend.helper_exit_proves_containment() {
+    fn helper_exit(&self, run: &Run) -> Result<StopOutcome> {
+        if !run.macos && self.backend.helper_exit_proves_containment() {
             Ok(StopOutcome::ExitedUnverified)
         } else {
             Err(DriverError::OutcomeUnknown(
@@ -498,10 +756,10 @@ impl<B: Backend> AppleDriver<B> {
     /// The run record alone establishes the stop.
     fn recorded_stop(&self, run: &Run) -> bool {
         // Legacy records used Stopped for both confirmed and acknowledged exits.
-        run.state == VmState::Stopped
-            && (run.framework_stop_confirmed
-                || run.never_launched
-                || self.backend.helper_exit_proves_containment())
+        run.recorded_stop()
+            || (run.state == VmState::Stopped
+                && !run.macos
+                && self.backend.helper_exit_proves_containment())
     }
 
     /// Every exit between persisting a launch intent and sending
@@ -511,7 +769,7 @@ impl<B: Backend> AppleDriver<B> {
     fn settle_unconfigured(&self, directory: &Path, run: &Run) -> Result<()> {
         let saved = save(
             &directory.join("run.json"),
-            &Run::unconfigured(&run.reference, run.supervised),
+            &Run::unconfigured(&run.reference, run.supervised, run.macos),
         );
         self.backend.discard(&run.reference);
         saved
@@ -531,10 +789,10 @@ impl<B: Backend> AppleDriver<B> {
         Ok((directory, record))
     }
 
-    fn lock_matching(&self, reference: &RunRef) -> Result<(File, PathBuf, Run)> {
+    fn lock_matching(&self, reference: &RunRef) -> Result<(FileLock, PathBuf, Run)> {
         let (lock, directory, owner) = self.lock_owned(&reference.instance)?;
         authorize_supervisor(owner.supervisor_verifier, self.supervisor)?;
-        let run = load::<Run>(&directory.join("run.json"))?
+        let run = load_run(&directory, &owner)?
             .filter(|run| run.reference == *reference)
             .ok_or(DriverError::Refused(ErrorCode::StaleRun))?;
         Ok((lock, directory, run))
@@ -587,50 +845,83 @@ impl<B: Backend> AppleDriver<B> {
             self.backend.release(&run.reference);
             return Ok(VmState::Stopped);
         }
-        if run.state == VmState::ExitedUnverified {
-            return self.helper_exit().map(|_| VmState::ExitedUnverified);
-        }
-        let session = match self.session(sessions, directory, run)? {
-            Attached::Live(session) => session,
-            Attached::Reaped => {
-                self.backend.release(&run.reference);
-                return self.helper_exit().map(|_| VmState::ExitedUnverified);
+        let observed = (|| {
+            if run.state == VmState::ExitedUnverified {
+                return self.helper_exit(run).map(|_| VmState::ExitedUnverified);
             }
-            Attached::NeverConfigured => return Ok(VmState::Stopped),
-        };
-        if session.channel.reaped().map_err(|_| unknown())? {
+            let session = match self.session(sessions, directory, run)? {
+                Attached::Live(session) => session,
+                Attached::Reaped => {
+                    self.backend.release(&run.reference);
+                    return self.helper_exit(run).map(|_| VmState::ExitedUnverified);
+                }
+                Attached::NeverConfigured => return Ok(VmState::Stopped),
+            };
+            if session.channel.reaped().map_err(|_| unknown())? {
+                sessions.remove(&run.reference.generation);
+                self.backend.release(&run.reference);
+                return self.helper_exit(run).map(|_| VmState::ExitedUnverified);
+            }
+            match session.call(Request::Observe {
+                run: run.reference.clone(),
+            })? {
+                Reply::Observed(state)
+                    if state.generation == Some(run.reference.generation)
+                        && state.state != VmState::Unknown =>
+                {
+                    if state.state == VmState::ExitedUnverified {
+                        self.helper_exit(run)?;
+                    }
+                    Ok(state.state)
+                }
+                _ => Err(unknown()),
+            }
+        })();
+        if observed.is_err() && self.has_stop_proof(directory, run)? {
             sessions.remove(&run.reference.generation);
             self.backend.release(&run.reference);
-            return self.helper_exit().map(|_| VmState::ExitedUnverified);
+            return Ok(VmState::Stopped);
         }
-        match session.call(Request::Observe {
-            run: run.reference.clone(),
-        })? {
-            Reply::Observed(state)
-                if state.generation == Some(run.reference.generation)
-                    && state.state != VmState::Unknown =>
-            {
-                if state.state == VmState::ExitedUnverified {
-                    self.helper_exit()?;
-                }
-                Ok(state.state)
-            }
-            _ => Err(unknown()),
+        if run.macos && observed.is_err() {
+            return Ok(VmState::Unknown);
         }
+        observed
     }
 
     fn start_inner(&self, instance: &InstanceHandle, supervised: bool) -> Result<RunRef> {
-        let (_lock, directory, owner) = self.lock_owned(instance)?;
+        let (_lock, directory, mut owner) = self.lock_owned(instance)?;
         authorize_supervisor(owner.supervisor_verifier, self.supervisor)?;
+        if owner.spec.boot == Boot::MacOs {
+            return Err(DriverError::Refused(ErrorCode::MacOsRestoreRequired));
+        }
+        if owner.spec.boot.is_macos() && owner.supervisor_verifier.is_none() {
+            return Err(DriverError::Refused(ErrorCode::SupervisorTokenRequired));
+        }
         // A protected instance runs only through paused start, arm and resume.
         if owner.supervisor_verifier.is_some() && !supervised {
             return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
         }
         let cache = self.instance_sessions(instance.id)?;
         let mut sessions = cache.lock().map_err(|_| unknown())?;
-        if let Some(run) = load::<Run>(&directory.join("run.json"))? {
+        let prior = load_run(&directory, &owner)?;
+        if let Some(mut run) = prior {
             match self.observe_run(&mut sessions, &directory, &run)? {
                 VmState::Stopped => {
+                    if run.macos {
+                        self.backend
+                            .reconcile_macos_slot(&run.reference, &directory)?;
+                        if !run.recorded_stop() {
+                            // Preserve the confirmed stop before the owner
+                            // advances, even if it came from external proof.
+                            run.state = VmState::Stopped;
+                            run.framework_stop_confirmed = true;
+                            save(&directory.join("run.json"), &run)?;
+                        }
+                        owner.macos_launch = Some(MacOsLaunch {
+                            previous_generation: Some(run.reference.generation),
+                            committed: false,
+                        });
+                    }
                     sessions.remove(&run.reference.generation);
                     self.backend.release(&run.reference);
                     // The stop proof stands; only the relaunch waits.
@@ -641,7 +932,9 @@ impl<B: Backend> AppleDriver<B> {
                         ErrorCode::ProcessExitedWithoutConfirmedVcpuHalt,
                     ))
                 }
-                VmState::Running | VmState::Paused if run.supervised != supervised => {
+                VmState::Running | VmState::Paused | VmState::Installing | VmState::Installed
+                    if run.supervised != supervised =>
+                {
                     return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
                 }
                 VmState::Paused if !supervised => {
@@ -652,7 +945,9 @@ impl<B: Backend> AppleDriver<B> {
                     session.start(&run.reference)?;
                     return Ok(run.reference);
                 }
-                VmState::Running | VmState::Paused => return Ok(run.reference),
+                VmState::Running | VmState::Paused | VmState::Installing | VmState::Installed => {
+                    return Ok(run.reference)
+                }
                 _ => return Err(unknown()),
             }
         }
@@ -666,15 +961,34 @@ impl<B: Backend> AppleDriver<B> {
             state: VmState::LaunchUnknown,
             framework_stop_confirmed: false,
             never_launched: false,
+            macos: owner.spec.boot.is_macos(),
         };
+        if run.macos {
+            owner.macos_launch.get_or_insert(MacOsLaunch {
+                previous_generation: None,
+                committed: false,
+            });
+            owner.macos_generation = Some(reference.generation);
+            owner.macos_session = None;
+            save(&directory.join("owner.json"), &OwnerFile::new(&owner, true))?;
+        }
         save(&directory.join("run.json"), &run)?;
+        if let Some(launch) = owner.macos_launch.as_mut().filter(|_| run.macos) {
+            // From here on, losing a record is missing evidence, not an
+            // interrupted write. Publish that distinction before spawning.
+            launch.committed = true;
+            save(&directory.join("owner.json"), &OwnerFile::new(&owner, true))?;
+        }
         let channel = match self.backend.launch(&reference, &directory) {
-            Err(error @ DriverError::Failed(_)) => {
+            Err(
+                error @ (DriverError::Failed(_)
+                | DriverError::Refused(ErrorCode::MacOsRestoreCloneUnavailable)),
+            ) => {
                 // Backend contract: Failed means no helper ran for this
                 // generation, so retry and destroy need no helper identity.
                 save(
                     &directory.join("run.json"),
-                    &Run::unconfigured(&reference, supervised),
+                    &Run::unconfigured(&reference, supervised, run.macos),
                 )?;
                 return Err(error);
             }
@@ -729,7 +1043,7 @@ impl<B: Backend> AppleDriver<B> {
         result
     }
 
-    fn stop_inner(&self, reference: &RunRef) -> Result<StopOutcome> {
+    fn stop_inner(&self, reference: &RunRef, deadline: Instant) -> Result<StopOutcome> {
         let (_lock, directory, mut run) = self.lock_matching(reference)?;
         let cache = self.instance_sessions(reference.instance.id)?;
         let mut sessions = cache.lock().map_err(|_| unknown())?;
@@ -739,52 +1053,72 @@ impl<B: Backend> AppleDriver<B> {
             return Ok(StopOutcome::Stopped);
         }
         if run.state == VmState::ExitedUnverified {
-            return self.helper_exit();
+            return self.helper_exit(&run);
         }
-        let attached = self.session(&mut sessions, &directory, &run)?;
-        if matches!(attached, Attached::NeverConfigured) {
-            return Ok(StopOutcome::Stopped);
-        }
-        let result = if let Attached::Live(session) = attached {
+        let result = (|| {
+            let session = match self.session(&mut sessions, &directory, &run)? {
+                Attached::Live(session) => session,
+                Attached::NeverConfigured => return Ok(StopOutcome::Stopped),
+                Attached::Reaped => return self.helper_exit(&run),
+            };
             if session.channel.reaped().map_err(|_| unknown())? {
-                self.helper_exit()
-            } else {
-                match session.call_with_bound(
-                    Request::Stop {
-                        run: reference.clone(),
-                    },
-                    RPC_BOUND,
-                    self.supervisor,
-                ) {
-                    Ok(Reply::Stopped {
-                        generation,
-                        outcome: StopOutcome::Stopped,
-                    }) if generation == reference.generation => Ok(StopOutcome::Stopped),
-                    Ok(Reply::Stopped {
-                        generation,
-                        outcome: StopOutcome::ExitedUnverified,
-                    }) if generation == reference.generation
-                        && session.channel.reaped().map_err(|_| unknown())? =>
-                    {
-                        self.helper_exit()
-                    }
-                    Err(error @ DriverError::Refused(ErrorCode::InstanceNotOwned)) => {
-                        sessions.remove(&reference.generation);
-                        return Err(error);
-                    }
-                    _ => {
-                        return Err(DriverError::OutcomeUnknown(
-                            ErrorCode::CannotVerifyWorkloadStop,
-                        ))
-                    }
-                }
+                return self.helper_exit(&run);
             }
-        } else {
-            self.helper_exit()
-        };
+            match session.call_with_bound(
+                Request::Stop {
+                    run: reference.clone(),
+                },
+                RPC_BOUND.min(deadline.saturating_duration_since(Instant::now())),
+                self.supervisor,
+            ) {
+                Ok(Reply::Stopped {
+                    generation,
+                    outcome: StopOutcome::Stopped,
+                }) if generation == reference.generation => Ok(StopOutcome::Stopped),
+                Ok(Reply::Stopped {
+                    generation,
+                    outcome: StopOutcome::ExitedUnverified,
+                }) if generation == reference.generation
+                    && session.channel.reaped().map_err(|_| unknown())? =>
+                {
+                    self.helper_exit(&run)
+                }
+                Err(error @ DriverError::Refused(ErrorCode::InstanceNotOwned)) => {
+                    sessions.remove(&reference.generation);
+                    Err(error)
+                }
+                _ => Err(DriverError::OutcomeUnknown(
+                    ErrorCode::CannotVerifyWorkloadStop,
+                )),
+            }
+        })();
+        let mut result = result;
+        if result.is_err() && self.has_stop_proof(&directory, &run)? {
+            result = Ok(StopOutcome::Stopped);
+        }
+        if run.macos && result.is_err() {
+            if Instant::now() < deadline {
+                // Try recovery after giving the live helper its stop RPC.
+                // Recovery itself requires an exclusive helper lease.
+                let _ = self
+                    .backend
+                    .recover_unstarted_macos(reference, &directory, deadline);
+            }
+            loop {
+                if self.has_stop_proof(&directory, &run)? {
+                    result = Ok(StopOutcome::Stopped);
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+        }
+        let result = result?;
         sessions.remove(&reference.generation);
         self.backend.release(reference);
-        let result = result?;
         run.framework_stop_confirmed = result == StopOutcome::Stopped;
         run.state = if result == StopOutcome::Stopped {
             VmState::Stopped
@@ -918,11 +1252,17 @@ impl<B: Backend> Driver for AppleDriver<B> {
         Ok(owned)
     }
     fn prepare(&self, id: Uuid, spec: &VmSpec) -> Result<Prepared> {
+        if spec.boot.is_windows() {
+            return Err(DriverError::Refused(ErrorCode::WrongGuestOs));
+        }
         if spec.network == crate::Network::Isolated || !spec.additional_devices.is_empty() {
             return Err(DriverError::Refused(ErrorCode::UnsupportedOrInvalidVmSpec));
         }
         let directory = self.directory(id);
-        let existing = {
+        let existing = if spec.boot.is_macos() {
+            // Read only until the media and host have passed preflight.
+            load_owner(&directory)?
+        } else {
             let _namespace = self.lock_namespace(std::time::Instant::now() + LOCK_BOUND)?;
             load_owner(&directory)?
         };
@@ -936,8 +1276,24 @@ impl<B: Backend> Driver for AppleDriver<B> {
                 ErrorCode::InstanceOwnershipOrSpecDiffers,
             ));
         }
-        if spec.boot == Boot::MacOs {
-            return Err(DriverError::Refused(ErrorCode::UnsupportedBoot));
+        if spec.boot.is_macos() {
+            let Boot::MacOsRestore { restore } = &spec.boot else {
+                return Err(DriverError::Refused(ErrorCode::MacOsRestoreRequired));
+            };
+            if spec.architecture != crate::Architecture::Aarch64 {
+                return Err(DriverError::Refused(ErrorCode::WrongGuestOs));
+            }
+            if spec.network != crate::Network::None
+                || spec.serial_log
+                || !spec.disk.base.is_absolute()
+            {
+                return Err(DriverError::Refused(ErrorCode::UnsupportedOrInvalidVmSpec));
+            }
+            if self.supervisor.is_none() {
+                return Err(DriverError::Refused(ErrorCode::SupervisorTokenRequired));
+            }
+            verify_restore_media(restore)?;
+            self.backend.validate_macos_restore(spec)?;
         }
         let probe = self.probe()?;
         if !probe.architectures.contains(&spec.architecture)
@@ -960,6 +1316,9 @@ impl<B: Backend> Driver for AppleDriver<B> {
             supervisor_verifier: self.supervisor.as_ref().map(SupervisorToken::verifier),
             instance: InstanceHandle::issue(self.installation, id),
             spec: spec.clone(),
+            macos_generation: None,
+            macos_session: None,
+            macos_launch: None,
         };
         save(
             &stage.path().join("owner.json"),
@@ -1012,17 +1371,17 @@ impl<B: Backend> Driver for AppleDriver<B> {
         self.mutate(run, Request::Resume { run: run.clone() })
     }
     fn force_stop(&self, reference: &RunRef) -> Result<StopOutcome> {
-        let start = std::time::Instant::now();
+        let deadline = Instant::now() + STOP_BOUND;
         let driver = self.clone();
         let reference = reference.clone();
         let (send, receive) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .spawn(move || {
-                let _ = send.send(driver.stop_inner(&reference));
+                let _ = send.send(driver.stop_inner(&reference, deadline));
             })
             .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::StopTimedOut))?;
         receive
-            .recv_timeout(STOP_BOUND.saturating_sub(start.elapsed()))
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::StopTimedOut))?
     }
 
@@ -1034,7 +1393,13 @@ impl<B: Backend> Driver for AppleDriver<B> {
             }
             Err(error) => return Err(error),
         };
-        match load::<Run>(&directory.join("run.json"))? {
+        let run = match load_run(&directory, &owner) {
+            Err(_) if owner.spec.boot.is_macos() => {
+                return Ok(Observation::new(VmState::Unknown, owner.macos_generation))
+            }
+            result => result?,
+        };
+        match run {
             Some(run) => {
                 // Reattaching revokes the helper's current controller, so an
                 // ordinary handle reads only durable stop proof of a
@@ -1087,7 +1452,7 @@ impl<B: Backend> Driver for AppleDriver<B> {
         authorize_supervisor(owner.supervisor_verifier, self.supervisor)?;
         let cache = self.instance_sessions(instance.id)?;
         let mut sessions = cache.lock().map_err(|_| unknown())?;
-        if let Some(run) = load::<Run>(&directory.join("run.json"))? {
+        if let Some(run) = load_run(&directory, &owner)? {
             if !matches!(
                 self.observe_run(&mut sessions, &directory, &run)?,
                 VmState::Stopped | VmState::ExitedUnverified
@@ -1095,6 +1460,10 @@ impl<B: Backend> Driver for AppleDriver<B> {
                 return Err(DriverError::Refused(
                     ErrorCode::InstanceStillHasALiveProcess,
                 ));
+            }
+            if run.macos {
+                self.backend
+                    .reconcile_macos_slot(&run.reference, &directory)?;
             }
             sessions.remove(&run.reference.generation);
             self.backend.release(&run.reference);
@@ -1130,6 +1499,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn terminal_install_outcome_requires_a_durable_rename() {
+        let directory = tempfile::tempdir().unwrap();
+        let generation = Uuid::new_v4();
+        let path = directory
+            .path()
+            .join(format!("mac-install-{generation}.json"));
+        let installed = MacOsInstallation {
+            generation,
+            state: VmState::Installed,
+            reason: None,
+        };
+        // Model the state after rename with both file data and name visible.
+        fs::write(&path, serde_json::to_vec(&installed).unwrap()).unwrap();
+        assert_eq!(
+            read_install_outcome(directory.path(), generation, |file, _| {
+                file.sync_all().unwrap();
+                // Inject a failure after the file flush but before directory sync.
+                Err(unknown())
+            }),
+            Err(install_outcome_unavailable())
+        );
+        assert_eq!(
+            read_install_outcome(directory.path(), generation, |file, parent| {
+                file.sync_all().map_err(|_| unknown())?;
+                sync_directory(parent)
+            })
+            .unwrap(),
+            Some(installed)
+        );
+    }
+
+    #[test]
     fn apple_owner_record_roundtrips_with_legacy_compatibility() {
         crate::testing::assert_owner_golden::<Record>("apple", |record| {
             record.supervisor_verifier.is_some()
@@ -1151,6 +1552,28 @@ mod tests {
         fn recover(&self, _: &RunRef, _: &Path, _: Option<SupervisorToken>) -> Result<Recovery> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn dropping_a_lock_releases_an_inherited_description() {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("apple-lock-test-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let root = builder.tempdir().unwrap();
+        let driver = AppleDriver::new(root.path().to_owned(), Uuid::new_v4(), NoHelper).unwrap();
+        let now = std::time::Instant::now;
+        let namespace = driver.lock_namespace(now()).unwrap();
+        assert!(driver.lock_namespace(now()).is_err());
+        // Like a helper spawn before exec, a duplicate keeps the same open file
+        // description alive after the driver's descriptor is closed.
+        let inherited = namespace.0.try_clone().unwrap();
+        drop(namespace);
+        driver.lock_namespace(now()).unwrap();
+        drop(inherited);
     }
 
     #[test]

@@ -1,0 +1,293 @@
+use crate::{Deadline, Egress, Endpoint, EndpointState, Subnet};
+use std::fmt::Write as _;
+use std::net::Ipv4Addr;
+
+const INTERNAL: &str = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3";
+
+// Matching the endpoint address and its Ethernet address covers IPv4 and
+// both representations of an ARP sender. IPv6 and all other L2 types drop.
+pub(crate) fn source(mac: &str, address: Ipv4Addr) -> [String; 2] {
+    [
+        format!("ether type ip ether saddr {mac} ip saddr {address}"),
+        format!("ether type arp ether saddr {mac} arp saddr ether {mac} arp saddr ip {address}"),
+    ]
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+pub(crate) struct Port {
+    pub endpoint: Endpoint,
+    pub name: String,
+    pub mac: String,
+}
+
+pub(crate) struct Filter<'a> {
+    pub name: &'a str,
+    pub owner: &'a str,
+    pub subnet: Subnet,
+    pub uplink: &'a str,
+    pub denied: &'a [Ipv4Addr],
+    pub dns_port: u16,
+    pub ports: &'a [Port],
+    pub now: Deadline,
+    pub wall: u64,
+}
+
+fn elements(values: &str) -> String {
+    if values.is_empty() {
+        String::new()
+    } else {
+        format!(" elements = {{ {values} }};")
+    }
+}
+
+impl Filter<'_> {
+    pub(crate) fn render(&self, replace: bool) -> String {
+        let b = self.name;
+        let gateway = self.subnet.gateway();
+        let uplink = self.uplink;
+        let mut rules = String::new();
+        if replace {
+            writeln!(rules, "delete table bridge {b}\ndelete table inet {b}")
+                .expect("String writes");
+        }
+        let mut ports = Vec::new();
+        for port in self.ports {
+            let (time, until) = match port.endpoint.spec.deadline {
+                Some(deadline) if !deadline.valid_at(self.now) => continue,
+                Some(deadline) => {
+                    // Reserve the entire tool dispatch budget before converting
+                    // the caller's deadline to a kernel timeout.
+                    let time = deadline.millis.get() - self.now.millis.get();
+                    let Some(seconds) = time
+                        .checked_sub(2_000)
+                        .map(|time| time / 1_000)
+                        .filter(|time| *time > 0)
+                    else {
+                        continue;
+                    };
+                    (
+                        format!(" timeout {seconds}s"),
+                        format!(" meta time < {}", self.wall.saturating_add(time / 1_000)),
+                    )
+                }
+                None => (String::new(), String::new()),
+            };
+            if port.endpoint.state != EndpointState::Fenced {
+                ports.push((port, time, until));
+            }
+        }
+        let names = ports
+            .iter()
+            .map(|(port, time, _)| format!("\"{}\"{time}", port.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            rules,
+            "table bridge {b} {{\n comment \"{}\"\n set live {{ type ifname; flags timeout;{} }}",
+            self.owner,
+            elements(&names)
+        )
+        .expect("String writes");
+        for (hook, match_bridge) in [
+            ("prerouting", "ibrname"),
+            ("input", "ibrname"),
+            ("forward", "ibrname"),
+            ("output", "obrname"),
+        ] {
+            writeln!(rules, " chain {hook}_guard {{ type filter hook {hook} priority -300; policy accept;\n  meta {match_bridge} \"{b}\" jump {hook}_ports\n }}\n chain {hook}_ports {{").expect("String writes");
+            for (port, _, until) in &ports {
+                let name = &port.name;
+                let address = port.endpoint.address;
+                let mac = &port.mac;
+                let [ip, arp] = source(mac, address);
+                match hook {
+                    "prerouting" => {
+                        writeln!(rules, "  iifname \"{name}\" iifname @live{until} {arp} accept\n  iifname \"{name}\" iifname @live{until} {ip} accept").expect("String writes");
+                    }
+                    "input" => {
+                        writeln!(rules, "  iifname \"{name}\" iifname @live{until} {arp} arp daddr ip {gateway} accept\n  iifname \"{name}\" iifname @live{until} {ip} accept").expect("String writes");
+                    }
+                    "forward" => {
+                        for (destination, _, destination_until) in &ports {
+                            let out = &destination.name;
+                            let target = destination.endpoint.address;
+                            writeln!(rules, "  iifname \"{name}\" oifname \"{out}\" iifname @live oifname @live{until}{destination_until} {arp} arp daddr ip {target} accept").expect("String writes");
+                            let target_mac = &destination.mac;
+                            writeln!(rules, "  iifname \"{name}\" oifname \"{out}\" iifname @live oifname @live{until}{destination_until} {ip} ether daddr {target_mac} ip daddr {target} accept").expect("String writes");
+                        }
+                    }
+                    _ => {
+                        writeln!(rules, "  oifname \"{name}\" oifname @live{until} ether type arp arp saddr ip {gateway} arp daddr ip {address} accept\n  oifname \"{name}\" oifname @live{until} ether type ip ether daddr {mac} ip daddr {address} accept").expect("String writes");
+                    }
+                }
+            }
+            writeln!(rules, "  drop\n }}").expect("String writes");
+        }
+        writeln!(rules, "}}\ntable inet {b} {{\n comment \"{}\"", self.owner)
+            .expect("String writes");
+        let denied = self
+            .denied
+            .iter()
+            .map(|address| format!(", {address}"))
+            .collect::<String>();
+        writeln!(rules, " set denied {{ type ipv4_addr; flags interval; auto-merge; elements = {{ {INTERNAL}{denied} }}; }}").expect("String writes");
+        let addresses = ports
+            .iter()
+            .filter(|(port, _, _)| port.endpoint.spec.egress == Egress::Outbound)
+            .map(|(port, time, _)| format!("{}{time}", port.endpoint.address))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            rules,
+            " set outbound {{ type ipv4_addr; flags timeout;{} }}",
+            elements(&addresses)
+        )
+        .expect("String writes");
+        let subnet = format!("{}/{}", self.subnet.base, self.subnet.prefix);
+        writeln!(rules, " chain address_guard {{ type filter hook prerouting priority raw; policy accept;\n  iifname != \"{b}\" ip saddr {subnet} drop\n  iifname != \"{b}\" ip daddr {subnet} drop\n }}").expect("String writes");
+        let dns = self.dns_port;
+        writeln!(rules, " chain input_guard {{ type filter hook input priority -100; policy accept;\n  iifname != \"{b}\" ip daddr {gateway} udp dport {dns} drop\n  iifname \"{b}\" ip daddr {gateway} udp dport {dns} accept\n  iifname \"{b}\" drop\n }}").expect("String writes");
+        writeln!(rules, " chain forward_guard {{ type filter hook forward priority -100; policy accept;\n  iifname \"{b}\" ip daddr @denied drop\n  iifname \"{b}\" oifname \"{uplink}\" ip saddr @outbound ct state new,established,related accept\n  oifname \"{b}\" iifname \"{uplink}\" ip daddr @outbound ip saddr != @denied ct state established,related accept\n  iifname \"{b}\" drop\n  oifname \"{b}\" drop\n }}").expect("String writes");
+        writeln!(rules, " chain snat_egress {{ type nat hook postrouting priority srcnat; policy accept;\n  iifname \"{b}\" oifname \"{uplink}\" ip saddr @outbound ip daddr != @denied masquerade\n }}\n}}").expect("String writes");
+        rules
+    }
+}
+
+pub(crate) fn public(address: Ipv4Addr) -> bool {
+    !INTERNAL.split(", ").any(|entry| {
+        let (network, prefix) = entry.split_once('/').expect("CIDR");
+        let network = u32::from(network.parse::<Ipv4Addr>().expect("IPv4"));
+        let prefix: u32 = prefix.parse().expect("prefix length");
+        (u32::from(address) ^ network) >> (32 - prefix) == 0
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AttachmentHandle, AttachmentSpec, Network};
+    use std::num::NonZeroU64;
+    use uuid::Uuid;
+
+    fn port(number: u8, egress: Egress, deadline: Option<Deadline>) -> Port {
+        let n = u128::from(number);
+        let id = Uuid::from_u128(n);
+        let network = Network {
+            project: Uuid::from_u128(1).try_into().unwrap(),
+            generation: NonZeroU64::MIN,
+        };
+        let spec = AttachmentSpec {
+            network,
+            attachment: id.try_into().unwrap(),
+            assignment: id.try_into().unwrap(),
+            service: "web".to_owned().try_into().unwrap(),
+            replica: format!("web-{number}").try_into().unwrap(),
+            egress,
+            deadline,
+        };
+        Port {
+            endpoint: Endpoint {
+                address: Ipv4Addr::new(10, 161, 0, number),
+                state: EndpointState::Ready,
+                handle: AttachmentHandle {
+                    network,
+                    attachment: spec.attachment,
+                    assignment: spec.assignment,
+                    token: id,
+                },
+                spec,
+            },
+            name: format!("cv{number}"),
+            mac: format!("02:00:00:00:00:{number:02x}"),
+        }
+    }
+
+    fn clock(ms: u64) -> Deadline {
+        Deadline {
+            clock: Uuid::from_u128(19),
+            millis: NonZeroU64::new(ms).unwrap(),
+        }
+    }
+
+    fn render(ports: &[Port]) -> String {
+        Filter {
+            name: "cbtest",
+            owner: "fixture",
+            subnet: Subnet {
+                base: Ipv4Addr::new(10, 161, 0, 0),
+                prefix: 24,
+            },
+            uplink: "fixturewan",
+            denied: &[Ipv4Addr::new(93, 184, 216, 36)],
+            dns_port: 5353,
+            ports,
+            now: clock(1000),
+            wall: 1_800_000_000,
+        }
+        .render(true)
+    }
+
+    #[test]
+    fn bridge_guards_bind_ingress_source_and_forward_destination() {
+        let text = render(&[port(2, Egress::None, None), port(3, Egress::None, None)]);
+        assert!(text.starts_with("delete table bridge cbtest\ndelete table inet cbtest\n"));
+        assert!(text.contains("iifname \"cv2\" iifname @live ether type ip ether saddr 02:00:00:00:00:02 ip saddr 10.161.0.2 accept"));
+        assert!(text.contains("iifname \"cv2\" iifname @live ether type arp ether saddr 02:00:00:00:00:02 arp saddr ether 02:00:00:00:00:02 arp saddr ip 10.161.0.2 accept"));
+        assert!(text.contains("iifname \"cv2\" oifname \"cv3\" iifname @live oifname @live ether type ip ether saddr 02:00:00:00:00:02 ip saddr 10.161.0.2 ether daddr 02:00:00:00:00:03 ip daddr 10.161.0.3 accept"));
+        assert!(text.contains("iifname \"cv2\" oifname \"cv3\" iifname @live oifname @live ether type arp ether saddr 02:00:00:00:00:02 arp saddr ether 02:00:00:00:00:02 arp saddr ip 10.161.0.2 arp daddr ip 10.161.0.3 accept"));
+        assert!(text.contains("arp saddr ip 10.161.0.2 arp daddr ip 10.161.0.1 accept"));
+        assert!(text.contains("oifname \"cv3\" oifname @live ether type arp arp saddr ip 10.161.0.1 arp daddr ip 10.161.0.3 accept"));
+        assert!(text.contains("oifname \"cv3\" oifname @live ether type ip ether daddr 02:00:00:00:00:03 ip daddr 10.161.0.3 accept"));
+        assert!(!text.contains("ether type ip6"));
+        assert_eq!(text.matches("\n  drop\n").count(), 4);
+    }
+
+    #[test]
+    fn routed_guards_allow_only_dns_and_explicit_public_egress() {
+        let text = render(&[port(2, Egress::None, None), port(3, Egress::Outbound, None)]);
+        assert!(text.contains("iifname != \"cbtest\" ip daddr 10.161.0.1 udp dport 5353 drop"));
+        assert!(text.contains("iifname \"cbtest\" ip daddr 10.161.0.1 udp dport 5353 accept\n  iifname \"cbtest\" drop"));
+        assert!(text.contains("elements = { 10.161.0.3 }; }"));
+        assert!(text.contains(", 93.184.216.36 }"));
+        assert!(text.contains("iifname \"cbtest\" ip daddr @denied drop"));
+        assert!(text.contains("iifname \"cbtest\" oifname \"fixturewan\" ip saddr @outbound ct state new,established,related accept"));
+        assert!(text.contains("oifname \"cbtest\" iifname \"fixturewan\" ip daddr @outbound ip saddr != @denied ct state established,related accept"));
+        assert!(text.contains("iifname \"cbtest\" drop\n  oifname \"cbtest\" drop"));
+        assert!(text.contains("ip saddr @outbound ip daddr != @denied masquerade"));
+        for address in [
+            "10.1.1.1",
+            "127.0.1.1",
+            "169.254.1.1",
+            "100.72.1.1",
+            "172.20.1.1",
+            "192.168.1.1",
+        ] {
+            assert!(!public(address.parse().unwrap()), "{address}");
+        }
+        assert!(public("93.184.216.34".parse().unwrap()));
+        let empty = render(&[]);
+        assert!(empty.contains("set live { type ifname; flags timeout; }"));
+        assert!(empty.contains("set outbound { type ipv4_addr; flags timeout; }"));
+        assert!(empty.contains("chain snat_egress { type nat hook postrouting"));
+    }
+
+    #[test]
+    fn kernel_deadlines_reserve_dispatch_time_and_drop_fenced_ports() {
+        let mut fenced = port(5, Egress::Outbound, Some(clock(7000)));
+        fenced.endpoint.state = EndpointState::Fenced;
+        let mut wrong_clock = clock(7000);
+        wrong_clock.clock = Uuid::from_u128(20);
+        let text = render(&[
+            port(2, Egress::Outbound, Some(clock(8500))),
+            port(3, Egress::None, Some(clock(3900))),
+            port(4, Egress::None, Some(wrong_clock)),
+            fenced,
+        ]);
+        assert!(text.contains("\"cv2\" timeout 5s"));
+        assert!(text.contains("10.161.0.2 timeout 5s"));
+        assert!(text.contains("meta time < 1800000007"));
+        for denied in ["cv3", "cv4", "cv5", "10.161.0.5"] {
+            assert!(!text.contains(denied));
+        }
+    }
+}

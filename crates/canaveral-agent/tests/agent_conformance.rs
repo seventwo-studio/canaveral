@@ -185,7 +185,16 @@ async fn memory(
     agent: Shared<Agent>,
     binding: Binding,
 ) -> (MemoryClient, JoinHandle<Shared<Agent>>) {
-    let (a, b) = tokio::io::duplex(8192);
+    memory_with_buffer(agent, binding, 8192, Fault::Disconnected).await
+}
+
+async fn memory_with_buffer(
+    agent: Shared<Agent>,
+    binding: Binding,
+    buffer: usize,
+    expected: Fault,
+) -> (MemoryClient, JoinHandle<Shared<Agent>>) {
+    let (a, b) = tokio::io::duplex(buffer);
     let (a_read, a_write) = tokio::io::split(a);
     let (b_read, b_write) = tokio::io::split(b);
     let agent_binding = binding.clone();
@@ -199,7 +208,7 @@ async fn memory(
                 Duration::from_millis(1)
             )
             .await,
-            Err(Fault::Disconnected),
+            Err(expected),
         );
         agent
     });
@@ -237,9 +246,17 @@ fn process(program: &str, args: &[&str]) -> Process {
     }
 }
 
-async fn suite(client: &mut impl Harness, root: &OsPath) {
+async fn suite(
+    client: &mut Client<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>,
+    root: &OsPath,
+) {
     let mut hostile = Hostile::new(root);
     conformance::unsupported(client).await;
+    network::conformance(client).await;
+
+    // The shared files suite skips its directory checks for adapters without
+    // mkdir, so the agent must keep advertising it.
+    assert!(client.advertisement().supports(Operation::FilesMkdir));
     conformance::files(client).await;
     conformance::processes(
         client,
@@ -264,15 +281,33 @@ async fn in_process_conformance() {
     task.await.unwrap();
 }
 
-#[tokio::test]
-async fn child_process_conformance() {
-    let root = workspace();
+type ChildClient = Client<tokio::process::ChildStdout, tokio::process::ChildStdin>;
+
+async fn launch_child(
+    root: &OsPath,
+    staging: Option<&OsPath>,
+    transfer_bytes: Option<u64>,
+    work_gate: Option<&OsPath>,
+) -> (ChildClient, tokio::process::Child) {
     let (uid, gid) = identity();
     use tokio::io::AsyncReadExt;
     let mut binding = binding();
-    let mut child = tokio::process::Command::new(UNVERIFIED_AGENT)
-        .arg(root.path())
-        .args([uid.to_string(), gid.to_string(), binding.target.to_string()])
+    let mut command = tokio::process::Command::new(UNVERIFIED_AGENT);
+    command
+        .arg(root)
+        .args([uid.to_string(), gid.to_string(), binding.target.to_string()]);
+    if let Some(parent) = staging {
+        let mut argument = std::ffi::OsString::from("managed-stage-parent:");
+        argument.push(parent.as_os_str());
+        command.arg(argument);
+    }
+    if let Some(limit) = transfer_bytes {
+        command.arg(format!("managed-transfer-bytes:{limit}"));
+    }
+    if let Some(gate) = work_gate {
+        command.env("CANAVERAL_TEST_FILE_WORK_GATE", gate);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -284,10 +319,11 @@ async fn child_process_conformance() {
         .await
         .unwrap()
         .unwrap();
-    let mut client = Client::connect(stdout, child.stdin.take().unwrap(), binding).await;
-    tokio::time::timeout(OBSERVE, suite(&mut client, root.path()))
-        .await
-        .unwrap();
+    let client = Client::connect(stdout, child.stdin.take().unwrap(), binding).await;
+    (client, child)
+}
+
+async fn stop_child(mut client: ChildClient, child: tokio::process::Child) {
     client.writer.shutdown().await.unwrap();
     drop(client);
     let output = tokio::time::timeout(OBSERVE, child.wait_with_output())
@@ -298,6 +334,219 @@ async fn child_process_conformance() {
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn child_process_conformance() {
+    let root = workspace();
+    let (mut client, child) = launch_child(root.path(), None, None, None).await;
+    tokio::time::timeout(OBSERVE, suite(&mut client, root.path()))
+        .await
+        .unwrap();
+    stop_child(client, child).await;
+}
+
+#[tokio::test]
+async fn managed_child_snapshots_default_ceiling_within_the_relay_deadline() {
+    let root = workspace();
+    let private = workspace();
+    std::fs::File::create(root.path().join("source"))
+        .unwrap()
+        .set_len(DEFAULT_MANAGED_TRANSFER_BYTES)
+        .unwrap();
+    let (mut client, child) = launch_child(root.path(), Some(private.path()), None, None).await;
+    assert!(client.advertisement().managed_staging);
+    let request = Request::new(
+        Operation::FilesDownload,
+        Some(1),
+        Download::Open(DownloadOpen {
+            path: "source".into(),
+        }),
+    )
+    .unwrap();
+    client.last = 1;
+    client.send(Message::Request { id: 1, request }).await;
+    let Message::Reply { id: 1, reply } = read_managed_reply(&mut client).await else {
+        panic!("expected a snapshot reply within the managed relay deadline");
+    };
+    let ready: DownloadReady = reply.decode().unwrap();
+    assert_eq!(ready.manifest.bytes, DEFAULT_MANAGED_TRANSFER_BYTES);
+    let bytes: ByteRange = invoke(
+        &mut client,
+        Operation::FilesDownload,
+        None,
+        Download::Read(DownloadRead {
+            transfer: ready.transfer,
+            offset: DEFAULT_MANAGED_TRANSFER_BYTES - 1,
+            limit: 1,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bytes.data.as_slice(), &[0]);
+    assert!(bytes.eof);
+    client.progress().await;
+    stop_child(client, child).await;
+}
+
+async fn read_managed_reply(client: &mut ChildClient) -> Message {
+    let mut heartbeat = tokio::time::interval(wire::KEEPALIVE_INTERVAL);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut nonce = 1u64;
+    let mut ping_pending = false;
+    let mut reply = None;
+    let exchange = async {
+        loop {
+            let frame = {
+                let read = wire::receive(&mut client.reader, wire::MANAGED_FILE_WORK_TIMEOUT);
+                tokio::pin!(read);
+                loop {
+                    tokio::select! {
+                        result = &mut read => break result.unwrap(),
+                        _ = heartbeat.tick(), if !ping_pending && reply.is_none() => {
+                            nonce += 1;
+                            let ping = Message::Ping { nonce };
+                            client.session.outgoing(&ping).unwrap();
+                            wire::send(&mut client.writer, &ping, OBSERVE).await.unwrap();
+                            ping_pending = true;
+                        }
+                    }
+                }
+            };
+            client.session.incoming(&frame).unwrap();
+            // Drain the pending heartbeat before handing the session back.
+            match frame {
+                Message::Pong { .. } => {
+                    ping_pending = false;
+                    if let Some(reply) = reply.take() {
+                        return reply;
+                    }
+                }
+                frame if !ping_pending => return frame,
+                frame => {
+                    assert!(reply.replace(frame).is_none());
+                }
+            }
+        }
+    };
+    tokio::time::timeout(wire::MANAGED_FILE_WORK_TIMEOUT, exchange)
+        .await
+        .unwrap()
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn managed_child_heartbeats_continue_during_slow_copy_and_verify() {
+    const BYTES: u64 = 128 * 1024 * 1024;
+    let private = workspace();
+    let gate = private.path().join("release-file-work");
+    let source = workspace();
+    let sink = workspace();
+    let upload_stage = workspace();
+    let download_stage = workspace();
+    std::fs::File::create(source.path().join("source"))
+        .unwrap()
+        .set_len(BYTES)
+        .unwrap();
+    let (mut downloader, download_child) = launch_child(
+        source.path(),
+        Some(download_stage.path()),
+        Some(BYTES),
+        Some(&gate),
+    )
+    .await;
+    let (mut uploader, upload_child) = launch_child(
+        sink.path(),
+        Some(upload_stage.path()),
+        Some(BYTES),
+        Some(&gate),
+    )
+    .await;
+
+    let begin = Upload::Begin(UploadBegin {
+        path: "published".into(),
+        manifest: Manifest::of(b"verify this"),
+        replace: false,
+        mode: 0o600,
+    });
+    let started: TransferPosition = invoke(&mut uploader, Operation::FilesUpload, Some(1), begin)
+        .await
+        .unwrap();
+    let _: TransferPosition = invoke(
+        &mut uploader,
+        Operation::FilesUpload,
+        Some(2),
+        Upload::Chunk(UploadChunk {
+            transfer: started.transfer,
+            offset: 0,
+            data: Bytes::new(b"verify this".to_vec()).unwrap(),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let download = Request::new(
+        Operation::FilesDownload,
+        Some(1),
+        Download::Open(DownloadOpen {
+            path: "source".into(),
+        }),
+    )
+    .unwrap();
+    let publish = Request::new(
+        Operation::FilesUpload,
+        Some(3),
+        Upload::Finish(TransferId {
+            transfer: started.transfer,
+        }),
+    )
+    .unwrap();
+    let started = tokio::time::Instant::now();
+    tokio::join!(
+        downloader.send(Message::Request {
+            id: 1,
+            request: download
+        }),
+        uploader.send(Message::Request {
+            id: 3,
+            request: publish
+        }),
+    );
+    tokio::join!(downloader.progress(), uploader.progress());
+    // Hold both workers beyond the old relay deadline, then prove they
+    // are still answering rather than relying on eventual completion.
+    tokio::time::sleep_until(started + Duration::from_secs(16)).await;
+    tokio::join!(downloader.progress(), uploader.progress());
+    assert!(!sink.path().join("published").exists());
+    std::fs::write(&gate, []).unwrap();
+
+    let (download, publish) = tokio::join!(
+        async {
+            let reply = read_managed_reply(&mut downloader).await;
+            stop_child(downloader, download_child).await;
+            reply
+        },
+        async {
+            let reply = read_managed_reply(&mut uploader).await;
+            stop_child(uploader, upload_child).await;
+            reply
+        },
+    );
+    let Message::Reply { id: 1, reply } = download else {
+        panic!("expected snapshot")
+    };
+    assert_eq!(
+        reply.decode::<DownloadReady>().unwrap().manifest.bytes,
+        BYTES
+    );
+    let Message::Reply { id: 3, reply } = publish else {
+        panic!("expected publication")
+    };
+    assert_eq!(reply.decode::<TransferPosition>().unwrap().offset, 11);
+    assert_eq!(
+        std::fs::read(sink.path().join("published")).unwrap(),
+        b"verify this"
     );
 }
 
@@ -1162,7 +1411,7 @@ async fn broker_reconnect_preserves_terminals_transfers_and_receipts() {
     wire::send(
         &mut node,
         &Message::Hello {
-            versions: vec![1],
+            versions: vec![wire::VERSION],
             contract_versions: vec![1],
             binding: stale,
         },
@@ -1267,9 +1516,16 @@ async fn shared_backpressure_and_timeout_contracts() {
     let (mut client, task) = memory(agent(root.path(), Limits::default()), binding()).await;
     let mut blocking = process("/bin/cat", &["/dev/zero"]);
     blocking.timeout_ms = 25;
-    tokio::time::timeout(OBSERVE, conformance::process_timeout(&mut client, blocking))
-        .await
-        .unwrap();
+    tokio::time::timeout(
+        OBSERVE,
+        conformance::process_timeout(
+            &mut client,
+            blocking,
+            canaveral_capability::ProcessState::TimedOut,
+        ),
+    )
+    .await
+    .unwrap();
     drop(client);
     task.await.unwrap();
 }
@@ -1544,6 +1800,9 @@ async fn live_agent_expires_idle_and_absolute_transfers_and_terminals() {
     }
 }
 
+#[path = "agent_conformance/network.rs"]
+mod network;
+
 /// The agent's own aborts must be acknowledged within the documented 10 s,
 /// even while the node keeps the channel alive with Ping.
 #[tokio::test(start_paused = true)]
@@ -1628,7 +1887,10 @@ async fn unacknowledged_agent_abort_closes_the_channel() {
 /// The abort deadline holds while the agent is blocked writing: a node that
 /// stops reading after the agent's abort, while still sending Pings, fills
 /// the pipe with Pongs. The agent must close with the abort-acknowledgement
-/// fault within 10 s of the abort, not wait out the 30 s frame timeout.
+/// fault within 10 s of the abort, not wait out the 30 s frame timeout. The
+/// node sends fewer Pings than the agent's input queue holds, so the
+/// agent's input-stall bound, which would close a node that keeps flooding
+/// earlier, does not decide the outcome.
 #[tokio::test(start_paused = true)]
 async fn abort_deadline_caps_a_blocked_write() {
     let root = workspace();
@@ -1665,21 +1927,20 @@ async fn abort_deadline_caps_a_blocked_write() {
     ));
     let aborted = tokio::time::Instant::now();
     // Each Ping is valid once the agent has answered the previous one; the
-    // node never reads the answers, so the agent's Pong write blocks.
-    let mut sent = 0;
-    for nonce in 1..=2_000 {
+    // node never reads the answers, so the agent's Pong write blocks once
+    // the Pongs fill the pipe.
+    let queue = wire::MAX_PENDING + wire::MAX_STREAMS * 3;
+    let pong = wire::encode(&Message::Pong { nonce: 99 }).unwrap().len();
+    let pings = 1024 / pong + 8;
+    assert!(pings < queue, "{pings} Pings fit the input queue");
+    for nonce in 1..=pings as u64 {
         let ping = Message::Ping { nonce };
-        match tokio::time::timeout(
-            Duration::from_millis(10),
-            wire::send(&mut client.writer, &ping, OBSERVE),
-        )
-        .await
-        {
-            Ok(Ok(())) => sent += 1,
-            _ => break,
-        }
+        wire::send(&mut client.writer, &ping, OBSERVE)
+            .await
+            .unwrap();
     }
-    assert!(sent > 40, "the pipe fills before the Pings stop: {sent}");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!task.is_finished(), "the blocked write holds the channel");
     assert_eq!(
         task.await.unwrap(),
         Err(Fault::PeerDeadline(wire::DeadlineKind::AbortAck))
@@ -1739,6 +2000,7 @@ async fn abort_deadline_holds_while_a_target_call_blocks() {
     let disconnected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let target = Shared::new(Stalling {
         advertisement: Advertisement {
+            managed_staging: false,
             version: canaveral_capability::VERSION,
             operations: Vec::new(),
             limits: Limits::default(),
@@ -2069,6 +2331,7 @@ async fn queued_call_never_runs_after_close() {
     let (release, stalled) = std::sync::mpsc::channel();
     let shared = std::sync::Arc::new(Shared::new(Recording {
         advertisement: Advertisement {
+            managed_staging: false,
             version: canaveral_capability::VERSION,
             operations: Vec::new(),
             limits: Limits::default(),
@@ -2193,6 +2456,7 @@ async fn aborted_serve_never_runs_a_queued_call() {
     let (release, stalled) = std::sync::mpsc::channel();
     let shared = std::sync::Arc::new(Shared::new(Recording {
         advertisement: Advertisement {
+            managed_staging: false,
             version: canaveral_capability::VERSION,
             operations: Vec::new(),
             limits: Limits::default(),
@@ -2315,6 +2579,7 @@ async fn a_panicking_call_still_disconnects_once() {
     let log = Log::default();
     let shared = std::sync::Arc::new(Shared::new(Panicking {
         advertisement: Advertisement {
+            managed_staging: false,
             version: canaveral_capability::VERSION,
             operations: Vec::new(),
             limits: Limits::default(),

@@ -24,6 +24,8 @@ impl Resource {
             }
             Self::NodeDefaults(value) => serde_json::to_value(value),
             Self::JoinToken(value) => serde_json::to_value(value),
+            Self::Permanent(value) => serde_json::to_value(value),
+            Self::Volume(value) => serde_json::to_value(value),
             Self::Ephemeral(value) => {
                 let mut body = serde_json::to_value(value)?;
                 let object = body.as_object_mut().expect("ephemeral request object");
@@ -183,9 +185,26 @@ impl From<Object> for WireSubject {
         let kind = match object.collection {
             Collection::Nodes => "node",
             Collection::JoinTokens => "join_token",
+            Collection::Volumes { .. } => "volume",
+            Collection::Permanent {
+                resource_kind: kind,
+                ..
+            } => match kind {
+                PermanentKind::Vm => "vm",
+                PermanentKind::Service => "service",
+                PermanentKind::Route => "route",
+            },
             Collection::Ephemeral { .. } => "ephemeral",
-            Collection::EphemeralWaiting
-            | Collection::EphemeralHoldDeadline
+            Collection::LiveVolumes { .. }
+            | Collection::VolumeReferences { .. }
+            | Collection::VolumeEngineFloors { .. }
+            | Collection::PermanentLive { .. }
+            | Collection::PermanentRuns { .. }
+            | Collection::PermanentReconcile
+            | Collection::EphemeralWaiting => {
+                unreachable!("internal row has no watch subject")
+            }
+            Collection::EphemeralHoldDeadline
             | Collection::EphemeralTerminal
             | Collection::EphemeralRank { .. }
             | Collection::EphemeralShapes { .. }

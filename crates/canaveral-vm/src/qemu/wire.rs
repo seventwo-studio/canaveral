@@ -196,10 +196,18 @@ impl Qmp {
     }
 
     pub(super) fn command(&mut self, command: &str, deadline: BootInstant) -> io::Result<Value> {
+        self.send(command, deadline)?;
+        self.reply(deadline)
+    }
+
+    pub(super) fn send(&mut self, command: &str, deadline: BootInstant) -> io::Result<()> {
         self.request += 1;
         let mut message = serde_json::to_vec(&json!({"execute": command, "id": self.request}))?;
         message.push(b'\n');
-        write_all(self.reader.get_mut(), &message, deadline)?;
+        write_all(self.reader.get_mut(), &message, deadline)
+    }
+
+    pub(super) fn reply(&mut self, deadline: BootInstant) -> io::Result<Value> {
         loop {
             let response = self.read(deadline)?;
             // Async events can precede a greeting-complete command reply.

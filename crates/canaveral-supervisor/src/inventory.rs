@@ -1,4 +1,4 @@
-use crate::{Deadline, Instant};
+use crate::{ClockOrigin, Deadline, Instant, Request};
 use canaveral_vm::{Observation, VmState};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
@@ -17,6 +17,13 @@ pub enum Dispatched {
 pub struct Arm {
     pub deadline: Deadline,
     pub epoch: u64,
+    /// The supervisor process that set this arm. An expiry occurrence names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ClockOrigin>,
+    /// The request whose send stamp anchors this deadline. An admission-only
+    /// update keeps it so that only a renewal can move the arm forward.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Request>,
 }
 
 /// Everything the supervisor knows about one physical run.
@@ -274,6 +281,18 @@ impl Inventory {
         self.0.armed = self.0.arming.take().or(self.0.armed);
     }
 
+    /// Arms recorded before the arming process was stored name the process
+    /// whose report carried them.
+    pub(crate) fn with_arm_origin(mut self, origin: ClockOrigin) -> Self {
+        for arm in [&mut self.0.armed, &mut self.0.arming]
+            .into_iter()
+            .flatten()
+        {
+            arm.origin.get_or_insert(origin);
+        }
+        self
+    }
+
     /// Reject records that claim proof or a timer without a matching run, or
     /// date evidence inconsistently with the samples that produced it.
     pub(crate) fn valid(&self) -> bool {
@@ -321,7 +340,13 @@ impl Inventory {
             && [self.0.armed, self.0.arming]
                 .into_iter()
                 .flatten()
-                .all(|arm| arm.deadline.valid() && Some(arm.deadline.sent) <= self.0.dispatched_at)
+                .all(|arm| {
+                    arm.deadline.valid()
+                        && Some(arm.deadline.sent) <= self.0.dispatched_at
+                        && arm
+                            .request
+                            .is_none_or(|request| request.sent == arm.deadline.sent)
+                })
     }
 
     /// Compare two reports' values without their sample times.

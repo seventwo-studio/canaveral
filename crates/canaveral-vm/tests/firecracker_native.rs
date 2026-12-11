@@ -744,29 +744,27 @@ mod native {
                 .spawn()
                 .unwrap(),
         );
-        let mut ready = String::new();
-        let output = canary.0.stdout.take().unwrap();
-        let mut event = [PollFd::new(&output, PollFlags::IN)];
-        let timeout = Timespec {
-            tv_sec: 5,
-            tv_nsec: 0,
+        let mut output = canary.0.stdout.take().unwrap();
+        let mut expect_canary = |expected: u8, seconds, message: &str| {
+            let mut event = [PollFd::new(&output, PollFlags::IN)];
+            let timeout = Timespec {
+                tv_sec: seconds,
+                tv_nsec: 0,
+            };
+            assert_eq!(poll(&mut event, Some(&timeout)).unwrap(), 1, "{message}");
+            let mut reply = [0];
+            output.read_exact(&mut reply).expect(message);
+            assert_eq!(reply, [expected], "{message}");
         };
-        assert_eq!(
-            poll(&mut event, Some(&timeout)).unwrap(),
-            1,
-            "TAP canary did not report readiness"
-        );
-        BufReader::new(output).read_line(&mut ready).unwrap();
-        assert_eq!(ready, "ready\n");
+        expect_canary(b'R', 5, "TAP canary did not report readiness");
         arm(&*scoped, &run, LIMIT, 1);
         resume(&*scoped, &run);
-        let serial = prepared.serial_log.unwrap();
-        await_condition(
+        // PID 1 exits after a successful probe, so the kernel panic can
+        // interrupt its serial diagnostic. Read the TCP confirmation here.
+        expect_canary(
+            b'!',
+            LIMIT.as_secs() as i64,
             "guest failed to reach the deliberately exposed TAP canary",
-            || {
-                let log = fs::read_to_string(&serial).ok()?;
-                log.contains("host TCP was reachable").then_some(())
-            },
         );
         drop(canary);
         scoped.force_stop(&run).unwrap();
@@ -1301,8 +1299,15 @@ mod native {
         }
         if args.first().is_some_and(|value| value == "fixture-canary") {
             let server = TcpListener::bind("192.0.2.1:1024").unwrap();
-            println!("ready");
-            server.accept().unwrap();
+            let mut output = io::stdout().lock();
+            output.write_all(b"R").unwrap();
+            output.flush().unwrap();
+            let (mut client, _) = server.accept().unwrap();
+            let mut confirmation = [0];
+            client.read_exact(&mut confirmation).unwrap();
+            assert_eq!(&confirmation, b"!");
+            output.write_all(&confirmation).unwrap();
+            output.flush().unwrap();
             return;
         }
         if args.first().is_some_and(|value| value == "--list") {

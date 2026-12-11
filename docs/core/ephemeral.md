@@ -124,9 +124,12 @@ guarantees.
 A host may report a failed, already-gone environment as destroyed with
 `lease.endedAs = failed`. The same command releases the ledger and quota.
 Admitted leases can end before readiness. Fencing can go straight to
-destroyed. A premature destruction rejection is receipted. Once the lease
-has ended, the host uses a new operation ID and should reuse that ID if it
-retries the same successful report.
+destroyed. Destroy and fail are terminal commands: a rejected or redundant
+one writes no receipt, and the first completion records a fixed-size
+outcome (see
+[Permanent resources](permanent.md#execution-and-receipt-invariants)).
+Once the lease has ended, the host uses a new operation ID and should
+reuse that ID if it retries the same successful report.
 
 The queue compares an unsatisfiable request against the configured nodes at
 submission. A refusal keeps that ID refused while the record is retained.
@@ -388,15 +391,19 @@ Organisation and project owners read and write their respective
 `ephemeral-policy` resource. Operators read and write each organisation's
 `ephemeral-ceiling`.
 
-A lease key remains deferred. It needs a distinct credential bound to the
-lease ID with a non-reusable lease identity, its own verifier and target-capability grants, checked against
-the live lease on every use. The key must become invalid at the lease
-deadline or terminal transition, including fencing. The capability service
-must settle one-time secret delivery and recovery before issuing it.
-A project key may manage leases through its grant and cannot serve as the
-credential for an individual environment.
+The submitter can claim a lease key when its request is admitted. Capability
+access uses that key after the environment is ready. The key expires with
+the committed deadline or when the lease ends. [Lease capability routes](capabilities.md#lease-capability-routes)
 
-This package uses SQLite schema and state format 9, Raft format 6 and
-snapshot format `CNVSNP04`.
-Earlier prototype stores are refused before replay. The command envelope
-stays at 2 and the outcome envelope at 1.
+The ephemeral queue first used SQLite schema and state format 9, Raft
+format 6 and snapshot format `CNVSNP04`. Schema and state format 36, Raft
+format 33 and snapshot format `CNVSNP28` combined the permanent resource
+model with lease-key records and one-time claim receipts. Schema and state
+format 37, Raft format 34 and snapshot format `CNVSNP29` add permanent
+reconcile records. Schema and state format 38, Raft format 35 and snapshot
+format `CNVSNP30` carry these records forward for control replication. Volume
+records extend the formats to schema and state 39, Raft 36 and `CNVSNP31`.
+Schema and state 40, Raft 37 and `CNVSNP32` add control membership intents,
+effects, receipts and trust evidence.
+Earlier markers are refused. The command envelope stays
+at 2 and the outcome envelope at 1.

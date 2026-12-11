@@ -60,7 +60,7 @@ pub(super) fn command(
     })
 }
 
-fn initialise(identity: Identity) -> Command {
+pub(super) fn initialise(identity: Identity) -> Command {
     command(
         Actor::Internal,
         0,
@@ -90,6 +90,29 @@ fn initialise(identity: Identity) -> Command {
             },
         },
     )
+}
+
+/// Runs the domain's ephemeral invariant check over every record in `tx`.
+pub(crate) fn assert_ephemeral_invariants(
+    tx: &rusqlite::Transaction<'_>,
+    after: &canaveral_domain::Outcome,
+) {
+    use canaveral_domain::{Record, RecordKey};
+    let mut statement = tx.prepare("SELECT key, data FROM records").unwrap();
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .unwrap()
+        .map(|row| {
+            let (key, data) = row.unwrap();
+            (
+                database::decode::<RecordKey>(&key).unwrap(),
+                database::decode::<Record>(&data).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    canaveral_domain::testing::assert_ephemeral_invariants(rows, after);
 }
 
 async fn seed_clock(store: &SqliteStore, at: u64) {
@@ -156,7 +179,25 @@ async fn sign_in(store: &SqliteStore, account_id: Uuid, session: Verifier) {
     assert!(matches!(result, Ok(Outcome::V1(Applied::Session(_)))));
 }
 
-fn edit(seq: u64) -> Command {
+/// A sign-in for the operator account with a fresh session.
+pub(super) fn sign_in_command(seq: u64) -> Command {
+    let session: Verifier =
+        serde_json::from_value(serde_json::to_value([seq as u8; 32]).unwrap()).unwrap();
+    command(
+        Actor::Internal,
+        seq,
+        None,
+        Mutation::SignIn {
+            account_id: operator_id(),
+            checked_version: 1,
+            session_id: Uuid::from_u128(seq.into()),
+            verifier: session,
+            expires_at: AT + 100,
+        },
+    )
+}
+
+pub(super) fn edit(seq: u64) -> Command {
     command(
         operator(),
         seq,
@@ -178,7 +219,7 @@ fn installed(outcome: Outcome) -> Installation {
     value
 }
 
-async fn read_installation(store: &SqliteStore) -> Versioned<View> {
+pub(super) async fn read_installation(store: &SqliteStore) -> Versioned<View> {
     store
         .read(Query {
             actor: operator(),
@@ -421,7 +462,30 @@ async fn foreign_or_newer_store_refused() {
         (6, 3),
         (7, 4),
         (8, 5),
+        (9, 6),
+        (10, 7),
+        (35, 32),
+        (36, 33),
+        (37, 34),
+        (38, 35),
+        (38, 36),
+        (39, 35),
+        (39, 36),
+        (39, database::RAFT_FORMAT),
+        (database::SCHEMA_VERSION, 36),
+        (38, database::RAFT_FORMAT),
+        (database::SCHEMA_VERSION, 35),
+        (database::SCHEMA_VERSION, 34),
+        (18, 15),
+        (36, database::RAFT_FORMAT),
+        (35, database::RAFT_FORMAT),
+        (database::SCHEMA_VERSION, 32),
+        (database::SCHEMA_VERSION, 33),
+        (37, database::RAFT_FORMAT),
+        (database::SCHEMA_VERSION, 7),
+        (database::SCHEMA_VERSION, 6),
         (database::SCHEMA_VERSION, 5),
+        (11, 8),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
         (database::SCHEMA_VERSION, 3),
@@ -442,13 +506,13 @@ async fn foreign_or_newer_store_refused() {
             error,
             OpenError::UnsupportedRaftFormat {
                 found_schema: schema,
-                expected_schema: 9,
+                expected_schema: database::SCHEMA_VERSION,
                 found_format: found,
-                expected_format: 6,
+                expected_format: database::RAFT_FORMAT,
             }
         );
         assert_eq!(error.to_string(), format!(
-            "store has schema {schema} and Raft format {found}, expected schema 9 and Raft format 6. Recreate the store in a fresh state directory."
+            "store has schema {schema} and Raft format {found}, expected schema 40 and Raft format 37. Recreate the store in a fresh state directory."
         ));
         assert!(before == fs::read(&path).unwrap());
     }
@@ -570,6 +634,11 @@ pub(crate) enum Point {
     AfterAppend,
     MidApply,
     AfterApply,
+    BeforeMembershipAppend,
+    AfterJointFlush,
+    AfterJointCommit,
+    BeforeFinalCommit,
+    AfterFinalCommit,
     SnapshotBuild,
     SnapshotPublish,
     SnapshotInstall,
@@ -582,7 +651,8 @@ pub(crate) enum Point {
 pub(crate) enum Fault {
     Park(Point),
     SnapshotError(Point, Arc<std::sync::atomic::AtomicUsize>),
-    PauseSnapshot {
+    Pause {
+        point: Point,
         entered: Arc<tokio::sync::Notify>,
         release: Arc<std::sync::Mutex<Option<mpsc::Receiver<()>>>>,
     },
@@ -622,7 +692,11 @@ impl Fault {
             Self::ScanWal { directory, needles } if point == Point::MidApply => {
                 scan_credentials(directory, needles, true);
             }
-            Self::PauseSnapshot { entered, release } if point == Point::SnapshotBuild => {
+            Self::Pause {
+                point: target,
+                entered,
+                release,
+            } if point == *target => {
                 let receiver = release.lock().unwrap().take();
                 if let Some(receiver) = receiver {
                     entered.notify_one();
@@ -1432,9 +1506,10 @@ async fn ephemeral_queue_and_lease_survive_sqlite_restart() {
             .await
             .unwrap();
         assert!(
+            // Destroy is terminal, so it replies with the version it wrote.
             matches!(
                 outcome,
-                Outcome::V1(Applied::Resource(Resource::Ephemeral(_)))
+                Outcome::V1(Applied::Resource(Resource::Ephemeral(_)) | Applied::Recorded { .. })
             ),
             "{outcome:?}"
         );
@@ -1635,7 +1710,7 @@ async fn snapshots_round_trip_conformance() {
         for boundary in (65_536..length).step_by(65_536) {
             snapshot.snapshot.rewind().unwrap();
             let mut prefix = tempfile::tempfile().unwrap();
-            std::io::copy(&mut (&mut snapshot.snapshot).take(boundary), &mut prefix).unwrap();
+            std::io::copy(&mut (&mut *snapshot.snapshot).take(boundary), &mut prefix).unwrap();
             assert!(
                 snapshot::install(&receiver.database, snapshot.meta.clone(), prefix)
                     .await
@@ -2005,7 +2080,7 @@ async fn current_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 9 is newer than supported schema 2"
+        "store schema 40 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();
@@ -2526,7 +2601,7 @@ async fn create_resumes_only_pending_bootstrap() {
         installation_id: Some(Uuid::new_v4()),
         node_id: Some(Uuid::new_v4()),
     };
-    let pending = Database::open(path.clone(), OpenMode::Bootstrap(options)).unwrap();
+    let pending = Database::open(path.clone(), OpenMode::Bootstrap(options), false).unwrap();
     let marker = pending.marker();
     pending.close().await.unwrap();
 
@@ -2578,7 +2653,7 @@ async fn create_resumes_only_pending_bootstrap() {
     drop(original);
     let interrupted = tempdir().unwrap();
     let path = interrupted.path().join("store.db");
-    let pending = Database::open(path.clone(), OpenMode::Bootstrap(options)).unwrap();
+    let pending = Database::open(path.clone(), OpenMode::Bootstrap(options), false).unwrap();
     pending
         .run(move |handle| {
             handle
@@ -2689,7 +2764,8 @@ async fn log_byte_probe_does_not_take_writer() {
 async fn pause_snapshot_build(store: &SqliteStore) -> (Arc<tokio::sync::Notify>, mpsc::Sender<()>) {
     let entered = Arc::new(tokio::sync::Notify::new());
     let (release, receiver) = mpsc::channel();
-    let fault = Fault::PauseSnapshot {
+    let fault = Fault::Pause {
+        point: Point::SnapshotBuild,
         entered: entered.clone(),
         release: Arc::new(std::sync::Mutex::new(Some(receiver))),
     };
@@ -2798,7 +2874,7 @@ async fn independently_applied_log_produces_identical_snapshot() {
         node_id: Uuid::new_v4(),
         ..source.marker()
     };
-    let mirror = Database::open(mirror_path.clone(), OpenMode::EmptyMember(marker)).unwrap();
+    let mirror = Database::open(mirror_path.clone(), OpenMode::EmptyMember(marker), false).unwrap();
     mirror.run(|handle| {
         handle.connection.execute_batch(
             "PRAGMA foreign_keys=ON;
@@ -3121,8 +3197,8 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!((version, database::SCHEMA_VERSION), (9, 9));
-    // Schema 3 epoch, schema 4 bootstrap flag, then the ephemeral queue's Raft format.
+    assert_eq!((version, database::SCHEMA_VERSION), (40, 40));
+    // Schema 3 adds the epoch and schema 4 the bootstrap flag.
     let (epoch, bootstrap_pending, raft_format): (i64, bool, u32) = db
         .query_row(
             "SELECT epoch, bootstrap_pending, raft_format FROM identity WHERE singleton = 1",
@@ -3132,7 +3208,7 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
         .unwrap();
     assert_eq!(
         (epoch, bootstrap_pending, raft_format),
-        (database::sql_index(marker.epoch).unwrap(), false, 6)
+        (database::sql_index(marker.epoch).unwrap(), false, 37)
     );
     for table in [
         "identity",
@@ -3175,43 +3251,60 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
 }
 
 #[tokio::test]
-async fn format_six_refuses_the_format_five_store_before_replay() {
+async fn current_format_refuses_earlier_stores_before_replay() {
     use rusqlite::params;
 
-    let directory = tempdir().unwrap();
-    let path = directory.path().join("store.db");
-    let id = Uuid::new_v4();
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(include_str!("schema_v1.sql")).unwrap();
-    db.execute_batch("ALTER TABLE identity ADD COLUMN raft_format INTEGER NOT NULL DEFAULT 5;")
+    // Include the ephemeral queue, lease-key draft and permanent model.
+    for (schema, format) in [
+        (8u32, 5u32),
+        (9, 6),
+        (10, 7),
+        (21, 18),
+        (35, 32),
+        (37, 34),
+        (38, 35),
+        (37, 36),
+        (39, 34),
+        (38, 36),
+        (39, 35),
+    ] {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("store.db");
+        let id = Uuid::new_v4();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(include_str!("schema_v1.sql")).unwrap();
+        db.execute_batch(&format!(
+            "ALTER TABLE identity ADD COLUMN raft_format INTEGER NOT NULL DEFAULT {format};"
+        ))
         .unwrap();
-    db.execute(
-        "INSERT INTO identity VALUES (1, ?1, ?1, 5)",
-        params![id.as_bytes().as_slice()],
-    )
-    .unwrap();
-    db.execute_batch(include_str!("schema_v3.sql")).unwrap();
-    db.execute_batch(
-        "ALTER TABLE identity ADD COLUMN bootstrap_pending INTEGER NOT NULL DEFAULT 0;",
-    )
-    .unwrap();
-    db.pragma_update(None, "application_id", 0x434e5653)
+        db.execute(
+            "INSERT INTO identity VALUES (1, ?1, ?1, ?2)",
+            params![id.as_bytes().as_slice(), format],
+        )
         .unwrap();
-    db.pragma_update(None, "user_version", 8).unwrap();
-    db.execute("INSERT INTO raft_log VALUES (0, x'00')", [])
+        db.execute_batch(include_str!("schema_v3.sql")).unwrap();
+        db.execute_batch(
+            "ALTER TABLE identity ADD COLUMN bootstrap_pending INTEGER NOT NULL DEFAULT 0;",
+        )
         .unwrap();
-    drop(db);
-    let before = fs::read(&path).unwrap();
-    assert_eq!(
-        SqliteStore::open(&path, OpenOptions::default()).await.err(),
-        Some(OpenError::UnsupportedRaftFormat {
-            found_schema: 8,
-            expected_schema: 9,
-            found_format: 5,
-            expected_format: 6,
-        })
-    );
-    assert!(fs::read(&path).unwrap() == before);
+        db.pragma_update(None, "application_id", 0x434e5653)
+            .unwrap();
+        db.pragma_update(None, "user_version", schema).unwrap();
+        db.execute("INSERT INTO raft_log VALUES (0, x'00')", [])
+            .unwrap();
+        drop(db);
+        let before = fs::read(&path).unwrap();
+        assert_eq!(
+            SqliteStore::open(&path, OpenOptions::default()).await.err(),
+            Some(OpenError::UnsupportedRaftFormat {
+                found_schema: schema,
+                expected_schema: database::SCHEMA_VERSION,
+                found_format: format,
+                expected_format: database::RAFT_FORMAT,
+            })
+        );
+        assert!(fs::read(&path).unwrap() == before);
+    }
 }
 
 #[tokio::test]

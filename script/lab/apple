@@ -1,0 +1,699 @@
+#!/usr/bin/env bash
+# Run in the operator's approved macOS login session.
+set +x
+set -euo pipefail
+
+usage() {
+  printf '%s\n' 'Usage: script/lab/apple WORKTREE REF EVIDENCE_DIRECTORY [exchange|half-close|late-close|control|all]' \
+    '       script/lab/apple WORKTREE REF EVIDENCE_DIRECTORY macos RESTORE_IPSW SHA256' \
+    '       script/lab/apple macos-fetch EVIDENCE_DIRECTORY' \
+    '       script/lab/apple macos-plan FREE_KIB IPSW_BYTES' \
+    '       script/lab/apple macos-split-plan INTERNAL_FREE_KIB EXTERNAL_FREE_KIB IPSW_BYTES' \
+    '       script/lab/apple macos-slot-roots ROOTS_JSON RUN_ROOT' \
+    'Runs an unprivileged Apple VM rehearsal. Set CNV_APPLE_SIGN_IDENTITY in the calling session.' \
+    'Optionally set CNV_APPLE_SIGN_KEYCHAIN to the operator-selected keychain.'
+}
+fail() { printf 'apple lab: %s\n' "$*" >&2; exit 1; }
+
+slot_roots() {
+  jq -ecs --arg run "$2" '
+    def absolute: type == "string" and startswith("/") and (contains("\u0000") | not);
+    if length == 1 and (.[0].roots | type == "array") and
+       (.[0].roots | all(absolute)) and ($run | absolute)
+    then {roots: (.[0].roots + [$run] | unique)}
+    else error("expected one object containing a roots array of absolute paths")
+    end' "$1"
+}
+archive_legacy_slots() {
+  local directory="$HOME/.canaveral-macos-slots" ownership="$HOME/.canaveral-macos-slots.ownership"
+  local journal="$directory/slots.json" backup mode writers
+  [[ -d $directory && ! -L $directory && -O $directory && -f $journal && ! -L $journal && -O $journal &&
+    ! -L $ownership ]] || fail 'legacy migration requires private journal paths'
+  mode=$(stat -f %Lp "$directory")
+  (( (8#$mode & 0077) == 0 )) || fail 'legacy journal directory must be owner-only'
+  mode=$(stat -f %Lp "$journal")
+  (( (8#$mode & 0077) == 0 )) || fail 'legacy journal must be owner-only'
+  if [[ -d $ownership ]]; then
+    [[ -O $ownership && -f $ownership/owners.json && ! -L $ownership/owners.json &&
+      -O $ownership/owners.json ]] || fail 'cannot verify the existing ownership inventory'
+    for location in "$ownership" "$ownership/owners.json"; do
+      mode=$(stat -f %Lp "$location")
+      (( (8#$mode & 0077) == 0 )) || fail 'ownership inventory must be owner-only'
+    done
+    jq -es 'length == 2 and .[0] == .[1] and (.[0] | type == "object" and
+      (keys | sort) == ["host", "reservations", "roots", "sequence"] and
+      (.host | type == "string" and length > 0) and (.roots | type == "array") and
+      (.sequence | type == "number" and . > 0) and .reservations == [])' \
+      "$journal" "$ownership/owners.json" >/dev/null ||
+      fail 'upgrade requires matching empty journals from before the boot-bound watermark'
+  else
+    [[ ! -e $ownership ]] || fail 'unexpected ownership inventory path'
+    jq -e 'type == "object" and (keys | sort) == ["host", "reservations"] and
+      (.host | type == "string" and length > 0) and .reservations == []' "$journal" >/dev/null ||
+      fail 'legacy migration requires an empty, readable pre-inventory journal'
+  fi
+  writers=$(ps -axo uid=,comm=) || fail 'cannot census account VM writers before moving the legacy journal'
+  if awk -v owner="$(id -u)" '$1 == owner && /CanaveralVMHelper|CanaveralVMRunner|com.apple.Virtualization|\/VirtualMachine$/ { found=1 } END { exit !found }' <<< "$writers"; then
+    fail 'account VM writers must drain before moving the legacy journal'
+  fi
+  backup=$(mktemp -d "$directory/legacy.XXXXXXXX")
+  mv -- "$journal" "$backup/slots.json"
+  printf 'Archived the empty legacy journal at %s.\n' "$backup/slots.json" >> "$evidence/slots.log"
+}
+if [[ $# == 3 && $1 == macos-slot-roots ]]; then
+  slot_roots "$2" "$3"
+  exit
+fi
+
+macos_disk_gib=40
+macos_work_gib=1
+macos_floor_gib=25
+macos_required_kib() {
+  local restore_bytes=$1
+  printf '%s\n' "$(( (macos_floor_gib + macos_disk_gib + macos_work_gib) * 1024 * 1024 + (restore_bytes + 1023) / 1024 ))"
+}
+macos_external_required_kib() {
+  # Reserve room for the proved-stopped disk retained after the run.
+  printf '%s\n' "$(( (100 + macos_disk_gib + macos_work_gib) * 1024 * 1024 ))"
+}
+
+if [[ $# == 4 && $1 == macos-split-plan ]]; then
+  for number in "$2" "$3" "$4"; do
+    [[ $number =~ ^[0-9]{1,14}$ ]] || fail 'split plan expects internal and external free KiB and IPSW bytes'
+  done
+  internal=$(macos_required_kib "$((10#$4))")
+  external=$(macos_external_required_kib)
+  printf 'Internal: %s KiB available, %s required. External: %s KiB available, %s required.\n' "$2" "$internal" "$3" "$external"
+  (( 10#$2 >= internal && 10#$3 >= external )) || fail 'macOS rehearsal does not fit the split disk budget'
+  exit 0
+fi
+
+if [[ $# == 3 && $1 == macos-plan ]]; then
+  [[ $2 =~ ^[0-9]{1,14}$ && $3 =~ ^[0-9]{1,14}$ ]] || fail 'plan expects free KiB and IPSW bytes'
+  required=$(macos_required_kib "$((10#$3))")
+  printf 'Available KiB: %s; required KiB: %s (%s GiB disk, IPSW and %s GiB free floor plus %s GiB working files).\n' \
+    "$2" "$required" "$macos_disk_gib" "$macos_floor_gib" "$macos_work_gib"
+  [[ $((10#$2)) -ge $required ]] || fail 'macOS rehearsal does not fit the disk budget'
+  exit 0
+fi
+
+if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
+fetch_restore=false
+if [[ $# == 2 && $1 == macos-fetch ]]; then
+  fetch_restore=true
+  modes=(macos)
+  evidence_arg=$2
+else
+  if [[ $# -lt 3 || -z $1 || -z $2 || -z $3 ]]; then usage >&2; exit 2; fi
+  if [[ ${4:-exchange} == macos ]]; then
+    if [[ $# != 6 || ! $6 =~ ^[a-fA-F0-9]{64}$ ]]; then usage >&2; exit 2; fi
+  else
+    if [[ $# -gt 4 ]]; then usage >&2; exit 2; fi
+  fi
+  case "${4:-exchange}" in
+    all) modes=(exchange half-close late-close control) ;;
+    exchange|half-close|late-close|control|macos) modes=("${4:-exchange}") ;;
+    *) usage >&2; exit 2 ;;
+  esac
+  evidence_arg=$3
+fi
+identity=${CNV_APPLE_SIGN_IDENTITY:-}
+sign_keychain=${CNV_APPLE_SIGN_KEYCHAIN:-}
+unset CNV_APPLE_SIGN_IDENTITY CNV_APPLE_SIGN_KEYCHAIN
+[[ -n $identity ]] || fail 'CNV_APPLE_SIGN_IDENTITY is required for development signing'
+[[ $identity != - && $identity != adhoc ]] || fail 'a development signing identity is required'
+[[ $(uname -s) == Darwin && $(uname -m) == arm64 && $(id -u) != 0 ]] \
+  || fail 'run as a non-root user on an Apple silicon Mac'
+ref=''
+if ! $fetch_restore; then
+  command -v jq >/dev/null || fail 'jq is required to capture sanitized fence events'
+  source_tree=$(cd "$1" && pwd -P)
+  ref=$(git -C "$source_tree" rev-parse --verify --end-of-options "$2^{commit}")
+  # Check that the ref has the driver types these examples build against
+  # before anything is built, signed or written. Main does not yet have the
+  # macOS types.
+  required=(SupervisorToken)
+  if [[ ${modes[0]} == macos ]]; then required+=(MacOsInstallation MacOsRestoreImage MacOsRestoreStaging); fi
+  missing=()
+  git -C "$source_tree" cat-file -e "$ref:crates/canaveral-vm/Cargo.toml" 2>/dev/null ||
+    missing+=(crates/canaveral-vm/Cargo.toml)
+  for type in "${required[@]}"; do
+    git -C "$source_tree" grep -qw -e "$type" "$ref" -- crates/canaveral-vm/src 2>/dev/null ||
+      missing+=("$type in crates/canaveral-vm/src")
+  done
+  (( ${#missing[@]} == 0 )) ||
+    fail "REF $2 lacks: ${missing[*]}. These examples need a compatible ref; main does not yet provide the macOS types."
+fi
+[[ -d $evidence_arg && ! -L $evidence_arg ]] || fail 'create a private evidence directory outside the repository'
+evidence=$(cd "$evidence_arg" && pwd -P)
+if git -C "$evidence" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  fail 'evidence directory must be outside any Git worktree'
+fi
+if [[ ${modes[0]} == macos ]]; then
+  evidence_mode=$(stat -f %Lp "$evidence")
+  if [[ ! -O $evidence ]] || (( (8#$evidence_mode & 0077) != 0 )); then
+    fail 'macOS evidence directory must be owner-only'
+  fi
+fi
+[[ -z $(find "$evidence" -mindepth 1 -maxdepth 1 -print -quit) ]] || fail 'evidence directory must be empty'
+
+umask 077
+ulimit -c 0
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+restore=''
+external=''
+external_build=''
+local_stage_ready=false
+runtime_dir=/private/tmp
+provision_slots=false
+external_copy_kib=0
+if $fetch_restore && [[ -n ${CNV_APPLE_MACOS_WORK_ROOT:-} ]]; then
+  external=$(cd "$CNV_APPLE_MACOS_WORK_ROOT" && pwd -P)
+  runtime_device=$(stat -f %d "$runtime_dir")
+  [[ $(stat -f %d "$external") != "$runtime_device" && $(stat -f %d "$evidence") == "$runtime_device" ]] ||
+    fail 'split restore fetch requires external restore storage and internal evidence'
+  if git -C "$external" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    fail 'external restore storage must be outside any Git worktree'
+  fi
+fi
+if [[ ${modes[0]} == macos ]] && ! $fetch_restore; then
+  if [[ ${CNV_APPLE_INIT_MACOS_SLOTS:-} == 1 ]]; then
+    provision_slots=true
+    roots_file=${CNV_APPLE_MACOS_ROOTS_FILE:-}
+    [[ -f $roots_file && ! -L $roots_file ]] ||
+      fail 'set CNV_APPLE_MACOS_ROOTS_FILE to the complete account driver-root inventory'
+    roots_mode=$(stat -f %Lp "$roots_file")
+    if [[ ! -O $roots_file || $(stat -f %d "$roots_file") != "$(stat -f %d "$runtime_dir")" ]] ||
+      (( (8#$roots_mode & 0077) != 0 )); then
+      fail 'account driver-root inventory must be owner-only on the internal volume'
+    fi
+    slot_roots "$roots_file" / >/dev/null || fail 'invalid account driver-root inventory'
+  fi
+  [[ -f $5 && ! -L $5 ]] || fail 'supply a regular local IPSW'
+  restore="$(cd "$(dirname "$5")" && pwd -P)/$(basename "$5")"
+  restore_bytes=$(stat -f %z "$restore")
+  if [[ -n ${CNV_APPLE_MACOS_WORK_ROOT:-} ]]; then
+    external=$(cd "$CNV_APPLE_MACOS_WORK_ROOT" && pwd -P)
+    external_build=$(cd "${CNV_APPLE_MACOS_BUILD_ROOT:-$external}" && pwd -P)
+    runtime_device=$(stat -f %d "$runtime_dir")
+    external_device=$(stat -f %d "$external")
+    [[ $external_device != "$runtime_device" && $(stat -f %d "$external_build") == "$external_device" &&
+      $(stat -f %d "$restore") == "$external_device" && $(stat -f %d "$evidence") == "$runtime_device" &&
+      $(stat -f %d "$HOME") == "$runtime_device" ]] || fail 'split macOS rehearsal needs external restore/build and internal evidence/account'
+    for location in "$external" "$external_build"; do
+      if git -C "$location" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        fail 'external scratch must be outside any Git worktree'
+      fi
+    done
+  fi
+fi
+minimum_kib=$(macos_required_kib 0)
+if [[ -n $external ]] && ! $fetch_restore; then minimum_kib=$(macos_required_kib "$restore_bytes"); fi
+preflight() {
+  date -u '+%FT%TZ'
+  memory_pressure -Q
+  uptime
+  if [[ ${modes[0]} == macos ]]; then LC_ALL=C df -Pk "$evidence"; else df -h /; fi
+  if $fetch_restore; then
+    printf 'macOS download budget: %s KiB plus the restore image.\n' "$minimum_kib"
+    if [[ -n $external ]]; then LC_ALL=C df -Pk "$external"; fi
+  elif [[ -n $restore ]]; then
+    printf 'macOS launch budget: %s KiB free required with the restore image already on disk.\n' "$minimum_kib"
+    if [[ -n $external ]]; then
+      LC_ALL=C df -Pk "$external"
+      printf 'External launch budget: %s KiB free required.\n' "$(macos_external_required_kib)"
+      if $local_stage_ready; then
+        printf '%s\n' 'The verified internal IPSW copy is already on disk.'
+      else
+        printf '%s\n' 'Internal budget includes one full IPSW copy.'
+      fi
+    fi
+  else
+    printf '%s\n' 'Budget: 6 GiB build, about 640 MiB downloads, up to 7 GiB for raw image and clone.'
+  fi
+  if [[ -n $ref ]]; then printf 'Source commit: %s\n' "$ref"; fi
+  if [[ -n ${CNV_APPLE_RUN_LABEL:-} ]]; then printf 'Run label: %s\n' "$CNV_APPLE_RUN_LABEL"; fi
+}
+check_capacity() {
+  local available pressure
+  if [[ ${modes[0]} == macos ]]; then
+    available=$(LC_ALL=C df -Pk "$evidence" | awk 'NR == 2 { print $4 }')
+    [[ $available =~ ^[0-9]+$ && $available -ge $minimum_kib ]] || fail 'macOS rehearsal does not fit the disk budget'
+    if [[ -n $external ]]; then
+      available=$(LC_ALL=C df -Pk "$external" | awk 'NR == 2 { print $4 }')
+      [[ $available =~ ^[0-9]+$ && $available -ge $(( $(macos_external_required_kib) + external_copy_kib )) ]] ||
+        fail 'macOS rehearsal does not fit the external disk budget'
+    fi
+    if $fetch_restore; then
+      local memory
+      memory=$(memory_pressure -Q | awk '/System-wide memory free percentage:/ { sub(/%$/, "", $NF); print $NF }')
+      [[ $memory =~ ^[0-9]+$ && $memory -ge 60 ]] || fail 'restore fetch requires at least 60% free memory'
+    fi
+  else
+    available=$(df -Pk / | awk 'NR == 2 { print $4 }')
+    [[ $available =~ ^[0-9]+$ && $available -ge $((40 * 1024 * 1024)) ]] || fail 'need 40 GiB free'
+  fi
+  pressure=$(sysctl -n kern.memorystatus_vm_pressure_level)
+  [[ $pressure == 1 ]] || fail 'macOS memory pressure is not normal'
+}
+macos_wait_budget=900
+check_macos_host() {
+  local log=$1 deadline=$((SECONDS + macos_wait_budget)) status delay
+  while true; do
+    date -u '+%FT%TZ' >> "$log"
+    "$script_dir/apple-host" inventory >> "$log" 2>&1 || fail 'another macOS guest or an unidentified VM is active, or host inventory failed'
+    status=0
+    "$script_dir/apple-host" sample 2 >> "$log" 2>&1 || status=$?
+    if [[ $status == 0 ]]; then
+      macos_wait_budget=$((deadline > SECONDS ? deadline - SECONDS : 0))
+      return
+    fi
+    [[ $status == 1 ]] || fail 'cannot read host memory or load'
+    delay=$((deadline - SECONDS))
+    (( delay > 0 )) || fail 'macOS memory or load gate did not pass within 15 minutes'
+    if (( delay > 60 )); then delay=60; fi
+    sleep "$delay"
+  done
+}
+preflight | tee "$evidence/preflight.log"
+if [[ -n $restore || -n $external ]]; then check_macos_host "$evidence/preflight.log"; fi
+check_capacity
+
+if [[ -n $external ]]; then
+  work=$(mktemp -d "$runtime_dir/cnv-apple-build.XXXXXXXX")
+else
+  work=$(mktemp -d "${TMPDIR:-/tmp}/cnv-apple-build.XXXXXXXX")
+fi
+build_work=''
+state=''
+partial=''
+transfer=''
+download=''
+retained=''
+# shellcheck disable=SC2329 # Invoked by the EXIT trap.
+cleanup() {
+  if [[ -n $download ]]; then
+    kill "$download" 2>/dev/null || true
+    wait "$download" 2>/dev/null || true
+  fi
+  if [[ -n $partial ]]; then rm -f -- "$partial"; fi
+  if [[ -n $transfer ]]; then rmdir "$transfer"; fi
+  if [[ -n $retained ]]; then rm -rf -- "$retained"; fi
+  if [[ -n $state ]]; then
+    if [[ -n $(find "$state" \( -type s -o -type p -o -name disk.raw -o -name run.json \) -print -quit) ]]; then
+      printf 'Runtime cleanup could not be confirmed. Runtime state retained in %s\n' "$state" | tee -a "$evidence/cleanup.log" >&2
+      printf 'Private helper, media and build artifacts retained in %s\n' "$work" >> "$evidence/cleanup.log"
+      if [[ -n $build_work && $build_work != "$work" ]]; then rm -rf -- "$build_work"; fi
+      return
+    else
+      rm -rf -- "$state"
+      printf '%s\n' 'Removed private runtime directory.' >> "$evidence/cleanup.log"
+    fi
+  fi
+  rm -rf -- "$work"
+  if [[ -n $build_work && $build_work != "$work" ]]; then rm -rf -- "$build_work"; fi
+  printf '%s\n' 'Removed private build and boot artifacts.' >> "$evidence/cleanup.log"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+work=$(cd "$work" && pwd -P)
+build_work=$work
+if [[ -n $external_build ]]; then build_work=$(mktemp -d "$external_build/cnv-apple-build.XXXXXXXX"); fi
+export CLANG_MODULE_CACHE_PATH="$build_work/clang-cache" SWIFTPM_MODULECACHE_OVERRIDE="$build_work/clang-cache"
+
+sign_development() {
+  local binary=$1 entitlements=$2 signature
+  local keychain=()
+  if [[ -n $sign_keychain ]]; then keychain=(--keychain "$sign_keychain"); fi
+  # Discard codesign output, which can include identity data.
+  if ! /usr/bin/perl -e 'alarm shift; exec @ARGV or die "exec failed"' 20 \
+    /usr/bin/codesign --force --sign "$identity" ${keychain[@]+"${keychain[@]}"} \
+    --entitlements "$entitlements" "$binary" >/dev/null 2>&1; then
+    fail 'development signing failed or timed out. Check the operator session for a prompt'
+  fi
+  unset identity sign_keychain
+  /usr/bin/codesign --verify --strict "$binary" >/dev/null 2>&1 || fail 'signature verification failed'
+  signature=$(/usr/bin/codesign -dvv "$binary" 2>&1)
+  [[ $signature == *'Authority=Apple Development:'* ]] || fail 'helper lacks a development signature'
+  /usr/bin/codesign -dv --xml --entitlements - "$binary" > "$work/entitlements.plist" 2>/dev/null
+  [[ $(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.virtualization' "$work/entitlements.plist") == true ]] \
+    || fail 'helper is missing the virtualization entitlement'
+}
+
+build_restore_tool() {
+  swiftc -parse-as-library -module-cache-path "$work/clang-cache" \
+    "$script_dir/apple-restore.swift" -o "$work/apple-restore" > "$evidence/restore-build.log" 2>&1
+}
+
+if $fetch_restore; then
+  build_restore_tool
+  sign_development "$work/apple-restore" "$script_dir/../../VirtualMachines/Virtualization.entitlements"
+  /usr/bin/perl -e 'alarm shift; exec @ARGV or die "exec failed"' 60 \
+    "$work/apple-restore" latest > "$work/latest"
+  IFS= read -r url < "$work/latest"
+  sed '1d' "$work/latest" > "$evidence/framework.log"
+  # Follow only the framework-selected HTTPS URL. Discard curl diagnostics
+  # because they can include the URL.
+  curl_apple() { /usr/bin/curl -q --proto '=https' --fail --silent --connect-timeout 15 "$@" "$url" 2>/dev/null; }
+  if ! status=$(curl_apple --head --max-time 60 --output "$work/headers" --write-out '%{http_code}') ||
+    [[ $status != 200 ]]; then
+    fail 'Apple restore length lookup failed'
+  fi
+  restore_bytes=$(awk 'tolower($1) == "content-length:" { sub(/\r$/, "", $2); length_bytes = $2 } END { print length_bytes }' "$work/headers")
+  [[ $restore_bytes =~ ^[1-9][0-9]{0,13}$ ]] || fail 'Apple restore content length is missing'
+  minimum_kib=$(macos_required_kib "$restore_bytes")
+  if [[ -n $external ]]; then external_copy_kib=$(((restore_bytes + 1023) / 1024)); fi
+  printf 'Apple restore bytes: %s\nRequired available KiB: %s\n' "$restore_bytes" "$minimum_kib" >> "$evidence/preflight.log"
+  LC_ALL=C df -Pk "$evidence" | tee -a "$evidence/preflight.log"
+  check_capacity
+  destination="$evidence/restore.ipsw"
+  guard=(watch)
+  if [[ -n $external ]]; then
+    destination="$external/restore.ipsw"
+    [[ ! -e $destination && ! -L $destination ]] || fail 'external restore destination already exists'
+    transfer=$(mktemp -d "$external/.cnv-fetch.XXXXXXXX")
+    guard=(watch-pair "$external")
+  fi
+  partial="${transfer:-$evidence}/restore.partial.ipsw"
+  "$script_dir/apple-disk" "${guard[@]}" "$evidence" "$evidence/download-disk.log" \
+    /usr/bin/curl -q --proto '=https' --fail --silent --connect-timeout 15 \
+    --speed-limit 1024 --speed-time 60 --max-filesize "$restore_bytes" --output "$partial" "$url" 2>/dev/null &
+  download=$!
+  wait "$download" || fail 'Apple restore transfer failed or the disk guard stopped it'
+  download=''
+  [[ $(stat -f %z "$partial") == "$restore_bytes" ]] || fail 'downloaded restore size differs from Apple content length'
+  /usr/bin/perl -e 'alarm shift; exec @ARGV or die "exec failed"' 60 \
+    "$work/apple-restore" local "$partial" > "$work/local"
+  cmp -s "$work/local" "$evidence/framework.log" || fail 'downloaded restore metadata differs from Apple framework metadata'
+  recorded=$(shasum -a 256 "$partial")
+  chmod 0444 "$partial"
+  mv -n "$partial" "$destination"
+  [[ ! -e $partial ]] || fail 'restore destination was created by another process'
+  partial=''
+  printf 'Verified read-only IPSW of %s bytes, SHA-256 %s.\n' "$restore_bytes" "${recorded%% *}" | tee "$evidence/image.log"
+  exit 0
+fi
+
+mkdir "$work/source"
+git -C "$source_tree" archive "$ref" | tar -xf - -C "$work/source"
+
+prepare_macos_media() {
+  local expected=$1 media=$restore
+  runtime_device=$(stat -f %d /private/tmp)
+  [[ $(stat -f %d "$work") == "$runtime_device" && $(stat -f %d "$evidence") == "$runtime_device" ]] ||
+    fail 'macOS build, runtime, and evidence must use the same filesystem'
+  flags=$(stat -f %Lp "$restore")
+  (( (8#$flags & 0222) == 0 )) || fail 'restore IPSW must be read-only'
+  if [[ -n $external ]]; then
+    printf '%s\n' "$external" > "$work/external-path"
+    printf '%s\n' 'Public restore and build output external; working media, control state and journal internal.' >> "$evidence/storage.log"
+    if [[ ${CNV_APPLE_STAGE_RESTORE_INTERNAL:-} == 1 ]]; then
+      media="$work/staged.ipsw"
+      "$script_dir/apple-disk" watch-pair "$external" "$work" "$evidence/restore-copy-disk.log" \
+        /bin/cp -p "$restore" "$media" || fail 'guarded internal restore copy failed'
+      [[ $(stat -f %z "$media") == "$restore_bytes" ]] || fail 'staged IPSW size differs from the verified source'
+      local_stage_ready=true
+      minimum_kib=$(macos_required_kib 0)
+      staging_policy=clone-only
+      build_restore_tool
+      "$work/apple-restore" clone "$media" "$work/staged-probe.ipsw" | tee "$evidence/restore-clone.log"
+      rm -- "$work/staged-probe.ipsw"
+      printf '%s\n' 'Restore staging policy: clone-only from the budgeted internal IPSW copy.' >> "$evidence/storage.log"
+    else
+      staging_policy=copy-fallback
+      printf '%s\n' 'Restore staging policy: copy-fallback. The source and helper staging are on separate volumes and the internal budget includes one full copy.' >> "$evidence/storage.log"
+    fi
+  else
+    staging_policy=clone-only
+    build_restore_tool
+    "$work/apple-restore" clone "$restore" "$work/staged.ipsw" | tee "$evidence/restore-clone.log"
+    media="$work/staged.ipsw"
+    printf '%s\n' 'Restore staging policy: clone-only. The same-volume rehearsal clone succeeded.' >> "$evidence/storage.log"
+  fi
+  recorded=$(shasum -a 256 "$media")
+  [[ ${recorded%% *} == "$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')" ]] || fail 'restore SHA-256 mismatch'
+  printf '%s\n' "$media" > "$work/restore-path"
+  printf '%s\n' "$staging_policy" > "$work/restore-policy"
+  printf '%s\n' "${recorded%% *}" > "$work/restore.sha256"
+  truncate -s "${macos_disk_gib}G" "$work/base.raw"
+  chmod 0444 "$work/base.raw"
+  shasum -a 256 "$work/base.raw" > "$work/raw.sha256"
+  truncate -s 64M "$work/slot.raw"
+  chmod 0444 "$work/slot.raw"
+  shasum -a 256 "$work/slot.raw" > "$work/slot.sha256"
+  printf 'Verified read-only IPSW of %s bytes, SHA-256 %s.\n' "$restore_bytes" "${recorded%% *}" > "$evidence/image.log"
+}
+
+if [[ -z $restore ]]; then
+base=https://cloud-images.ubuntu.com/releases/noble/release-20261017
+fetch() { curl -fsSL --retry 2 --connect-timeout 15 --max-time 600 -o "$1" "$base/$2"; }
+(
+  set -e
+  cd "$work"
+  date -u '+start %FT%TZ'
+  fetch base.qcow2 ubuntu-24.04-server-cloudimg-arm64.img
+  fetch vmlinuz unpacked/ubuntu-24.04-server-cloudimg-arm64-vmlinuz-generic
+  fetch initrd unpacked/ubuntu-24.04-server-cloudimg-arm64-initrd-generic
+  shasum -a 256 -c <<'CHECKSUM'
+50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e  base.qcow2
+353bab8eeaad9caf931dd85fd7a7bf8800d2669d759c0369ffaba7abc03a7aff  vmlinuz
+86e1b682fc0655e7b6d455c44f8ea2d7f0d35a8ff097e292da6ee46a206041fd  initrd
+CHECKSUM
+  "${CNV_APPLE_QEMU_IMG:-qemu-img}" convert -f qcow2 -O raw base.qcow2 base.raw
+  gzip -dc vmlinuz > kernel
+  chmod 0444 base.raw kernel
+  shasum -a 256 "$work/base.raw" > raw.sha256
+  cat raw.sha256
+  date -u '+end %FT%TZ'
+) > "$evidence/image.log" 2>&1
+
+fi
+
+export CARGO_TARGET_DIR="$build_work/target" CARGO_BUILD_JOBS=2
+cargo_profile=dev
+runner_profile=debug
+if [[ -n $restore ]]; then
+  # The native driver rehashes the full IPSW for each admission.
+  cargo_profile=release
+  runner_profile=release
+fi
+(
+  set -e
+  cd "$work/source"
+  date -u '+start %FT%TZ'
+  rustc --version
+  swift --version
+  swift build --package-path VirtualMachines --scratch-path "$build_work/swift-build" \
+    --cache-path "$work/swift-cache" --config-path "$work/swift-config" \
+    --security-path "$work/swift-security" --disable-sandbox --jobs 2 --product CanaveralVMHelper
+  swift build --package-path VirtualMachines --scratch-path "$build_work/swift-build" \
+    --cache-path "$work/swift-cache" --config-path "$work/swift-config" \
+    --security-path "$work/swift-security" --disable-sandbox --show-bin-path > "$work/swift-bin"
+  if [[ -n $restore ]]; then
+    cp "$script_dir/apple-macos.rs" crates/canaveral-vm/examples/lab_apple_rehearsal.rs
+  else
+    cp "$script_dir/apple-rehearsal.rs" crates/canaveral-vm/examples/lab_apple_rehearsal.rs
+  fi
+  cargo build --locked --profile "$cargo_profile" -p canaveral-vm --example lab_apple_rehearsal
+  date -u '+end %FT%TZ'
+) > "$evidence/build.log" 2>&1
+
+helper="$(cat "$work/swift-bin")/CanaveralVMHelper"
+if [[ -n $external ]]; then
+  cp "$helper" "$work/CanaveralVMHelper"
+  helper="$work/CanaveralVMHelper"
+fi
+sign_development "$helper" "$work/source/VirtualMachines/Virtualization.entitlements"
+if [[ -n $restore ]]; then
+  /usr/bin/perl -e 'alarm shift; exec @ARGV or die "exec failed"' 20 \
+    "$helper" --restore-staging-policy clone-only >/dev/null 2>&1 ||
+    fail 'signed helper does not support the clone-only restore policy'
+  printf '%s\n' 'Signed helper passed the clone-only capability probe.' >> "$evidence/storage.log"
+  if [[ $(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.app-sandbox' "$work/entitlements.plist" 2>/dev/null || true) == true ]]; then
+    printf '%s\n' 'Signed helper App Sandbox entitlement is enabled; POSIX shared memory is checked by provisioning.' >> "$evidence/signing.log"
+  else
+    printf '%s\n' 'Signed helper has no enabled App Sandbox entitlement; POSIX shared memory is checked by provisioning.' >> "$evidence/signing.log"
+  fi
+fi
+printf '%s\n' 'Verified development signature and virtualization entitlement.' >> "$evidence/signing.log"
+
+if [[ ${modes[0]} != control && -z $restore ]]; then
+# Add a tiny throwaway guest-side echo server after the root mount. Keep the
+# verified upstream initrd as the first member and record the result digest.
+(
+  set -e
+  mkdir -p "$work/overlay/scripts/local-bottom"
+  cd "$work/source"
+  sysroot=$(rustc --print sysroot)
+  clang --target=aarch64-linux-gnu -c "$script_dir/apple-echo.S" -o "$work/echo.o"
+  "$sysroot/lib/rustlib/aarch64-apple-darwin/bin/rust-lld" -flavor gnu -o "$work/overlay/cnv-lab-echo" "$work/echo.o"
+  cat > "$work/overlay/cnv-lab-init" <<'GUEST'
+#!/bin/sh
+# Ubuntu's initramfs can ship a precomputed hook order.
+if [ -f /scripts/local-bottom/ORDER ]; then
+    printf '\n/scripts/local-bottom/cnv-lab-vsock\n' >> /scripts/local-bottom/ORDER
+fi
+exec /init "$@"
+GUEST
+  cat > "$work/overlay/scripts/local-bottom/cnv-lab-vsock" <<'GUEST'
+#!/bin/sh
+[ "$1" = prereqs ] && exit 0
+printf '%s\n' 'Canaveral lab: starting the guest vsock probe.' > /dev/console
+chroot "${rootmnt:-/root}" /sbin/modprobe vmw_vsock_virtio_transport > /dev/console 2>&1 || true
+/cnv-lab-echo </dev/null >/dev/console 2>&1 &
+GUEST
+  chmod 0755 "$work/overlay/cnv-lab-init" "$work/overlay/scripts/local-bottom/cnv-lab-vsock"
+  cp "$work/initrd" "$work/rehearsal-initrd"
+  size=$(wc -c < "$work/initrd")
+  dd if=/dev/zero bs=1 count=$(( (4 - size % 4) % 4 )) >> "$work/rehearsal-initrd" 2>/dev/null
+  cd "$work/overlay"
+  find . -print | LC_ALL=C sort | cpio -o -H newc >> "$work/rehearsal-initrd"
+  shasum -a 256 "$work/rehearsal-initrd"
+) > "$evidence/vsock-image.log" 2>&1
+fi
+
+runner="$CARGO_TARGET_DIR/$runner_profile/examples/lab_apple_rehearsal"
+if [[ -n $external ]]; then
+  cp "$runner" "$work/lab_apple_rehearsal"
+  runner="$work/lab_apple_rehearsal"
+fi
+capture_events() {
+  local pid=$1 start=$2 end=$3 category=$4
+  # Only allowlisted messages and numeric framework fields enter evidence.
+  /usr/bin/log show --info --start "$start" --end "$end" --timezone UTC --style ndjson \
+    --process "$pid" --predicate "subsystem == \"studio.seventwo.canaveral.vmhelper\" AND category == \"$category\"" 2>/dev/null |
+    jq -c --argjson pid "$pid" --arg category "$category" -f "$script_dir/apple-events.jq"
+}
+
+capture_crash() {
+  local pid=$1 marker=$2 target=$3 report
+  for report in "$HOME"/Library/Logs/DiagnosticReports/CanaveralVMHelper-*.ips; do
+    [[ -f $report && $report -nt $marker ]] || continue
+    # Crash reports can contain machine IDs, home paths and other local metadata.
+    if tail -n +2 "$report" | jq -e --argjson pid "$pid" '
+      select(.pid == $pid and .procName == "CanaveralVMHelper")
+      | {pid, procName, captureTime, faultingThread,
+         exception: (.exception | {type, signal, codes}),
+         termination: (.termination | {namespace, code}),
+         frames: [.threads[(.faultingThread // 0)].frames[]? | {symbol, symbolLocation, imageOffset}]}
+    ' > "$target"; then
+      return 0
+    fi
+    rm -f -- "$target"
+  done
+}
+
+capture_retained_receipts() {
+  local root=$1 receipt directory modified
+  while IFS= read -r -d '' receipt; do
+    directory=$(dirname "$receipt")
+    [[ -f $directory/run.json && -f $directory/helper-process.json ]] || continue
+    modified=$(stat -f %Fm "$receipt")
+    jq -nc --slurpfile run "$directory/run.json" --slurpfile proof "$receipt" \
+      --slurpfile helper "$directory/helper-process.json" --arg modified "$modified" '
+      def generation: select(type == "string") | ascii_downcase;
+      ($run[0].reference.generation | generation) as $generation |
+      select(($proof[0] | generation) == $generation and ($helper[0][0] | generation) == $generation) |
+      {generation: $generation, helperPID: $helper[0][1].pid,
+       event: {kind: "framework-stop-receipt", modifiedUnixSeconds: $modified}}'
+  done < <(find "$root" -mindepth 2 -maxdepth 3 -type f -name framework-stopped.json -print0)
+}
+
+result=0
+for mode in "${modes[@]}"; do
+  probe="$script_dir/apple-ready.awk"
+  if [[ $mode == macos ]]; then probe="$script_dir/apple-disk"; fi
+  case_evidence="$evidence/$mode"
+  mkdir "$case_evidence"
+  preflight > "$case_evidence/launch-preflight.log"
+  if [[ $mode == macos ]]; then check_macos_host "$case_evidence/launch-preflight.log"; fi
+  check_capacity
+  state=$(mktemp -d /tmp/cnv-apple.XXXXXXXX)
+  state=$(cd "$state" && pwd -P)
+  if $provision_slots; then
+    slot_roots "$roots_file" "$state" > "$work/slot-roots.json" || fail 'invalid account driver-root inventory'
+    if [[ ${CNV_APPLE_MIGRATE_LEGACY_SLOTS:-} == 1 ]]; then archive_legacy_slots; fi
+    "$helper" --macos-init-empty-slots < "$work/slot-roots.json" >> "$evidence/slots.log" 2>&1 ||
+      fail 'slot journal provisioning refused. See slots.log in the private evidence directory'
+    printf '%s\n' 'Provisioned the empty account slot journal with the signed helper and the supplied root inventory.' >> "$evidence/slots.log"
+    if jq -es 'length == 2 and .[0] == .[1] and (.[0] | .boot != null and .journalID != null and .reservations == [])' \
+      "$HOME/.canaveral-macos-slots/slots.json" "$HOME/.canaveral-macos-slots.ownership/owners.json" >/dev/null; then
+      printf '%s\n' 'The signed helper used POSIX shared memory to provision a boot- and journal-bound watermark.' >> "$evidence/slots.log"
+    fi
+  fi
+  if [[ $mode == macos ]]; then
+    prepare_macos_media "$6"
+    preflight > "$case_evidence/media-preflight.log"
+    check_macos_host "$case_evidence/media-preflight.log"
+    check_capacity
+  fi
+  case_result=0
+  start=$(date -u '+%Y-%m-%d %H:%M:%S+0000')
+  touch "$case_evidence/window-start"
+  {
+    printf 'Case %s, UTC start %s\n' "$mode" "$start"
+    "$runner" "$work" "$state" "$helper" "$case_evidence" "$probe" "$mode" || case_result=$?
+    printf 'Rehearsal exit %d\n' "$case_result"
+    date -u '+end %FT%TZ'
+  } > "$case_evidence/run.log" 2>&1
+  end=$(date -u -v+1S '+%Y-%m-%d %H:%M:%S+0000')
+  cat "$case_evidence/run.log"
+  shasum -a 256 -c "$work/raw.sha256" >> "$case_evidence/cleanup.log"
+  if [[ $mode == macos && $case_result != 0 ]]; then
+    capture_retained_receipts "$state" > "$case_evidence/retained-stop.ndjson"
+  fi
+  if [[ -s $case_evidence/helper.pid ]]; then
+    refused_pid=''
+    if [[ -s $case_evidence/refused-helper.pid ]]; then
+      read -r refused_pid < "$case_evidence/refused-helper.pid"
+    fi
+    while IFS= read -r pid; do
+      suffix=''
+      if [[ $mode == macos ]]; then suffix="-$pid"; fi
+      fence_file="$case_evidence/fence$suffix.ndjson"
+      if ! capture_events "$pid" "$start" "$end" fence > "$fence_file" ||
+        [[ ! -s $fence_file ]]; then
+        if [[ $pid != "$refused_pid" ]]; then
+          printf '%s\n' 'No fence events captured for this helper in its run window.' >&2
+          case_result=1
+        fi
+      fi
+      if [[ $mode == macos ]]; then
+        capture_events "$pid" "$start" "$end" install > "$case_evidence/install$suffix.ndjson" ||
+          printf 'Install log query failed for helper PID %s.\n' "$pid" >> "$case_evidence/cleanup.log"
+      fi
+      if [[ $case_result == 0 && $mode != macos ]] && ! grep -Fq 'framework stop proof persisted' "$fence_file"; then
+        printf '%s\n' 'The successful VM run is missing its Unified Log proof event.' >&2
+        case_result=1
+      fi
+      capture_crash "$pid" "$case_evidence/window-start" "$case_evidence/helper-crash$suffix.ips"
+    done < "$case_evidence/helper.pid"
+  fi
+  if [[ $case_result != 0 ]]; then result=$case_result; fi
+  if pgrep -f "^($helper|$runner)([[:space:]]|$)" >/dev/null; then fail 'trial process still live'; fi
+  printf '%s\n' 'No private helper or runner process remains.' >> "$case_evidence/cleanup.log"
+  if [[ -n $(find "$state" \( -type s -o -type p -o -name disk.raw -o -name run.json \) -print -quit) ]]; then
+    fail 'stop proof or runtime cleanup is incomplete; further cases withheld'
+  fi
+  rm -rf -- "$state"
+  state=''
+  printf '%s\n' 'Removed private runtime directory.' >> "$case_evidence/cleanup.log"
+  if [[ -n $external && -f $case_evidence/installed.raw ]]; then
+    free=$(LC_ALL=C df -Pk "$external" | awk 'NR == 2 { print $4 }')
+    [[ $free =~ ^[0-9]+$ && $free -ge $(macos_external_required_kib) ]] ||
+      fail 'external budget does not allow exporting the stopped disk. It remains in private evidence'
+    retained=$(mktemp -d "$external/cnv-apple-installed.XXXXXXXX")
+    "$script_dir/apple-disk" watch-pair "$external" "$case_evidence" "$case_evidence/export-disk.log" \
+      /bin/cp "$case_evidence/installed.raw" "$retained/installed.raw" ||
+      fail 'export of the stopped disk failed. It remains in private evidence'
+    before=$(shasum -a 256 "$case_evidence/installed.raw")
+    after=$(shasum -a 256 "$retained/installed.raw")
+    [[ ${before%% *} == "${after%% *}" ]] || fail 'exported disk digest mismatch'
+    printf 'Retained stopped disk: %s (%s bytes, SHA-256 %s).\n' "$retained/installed.raw" \
+      "$(stat -f %z "$retained/installed.raw")" "${after%% *}" >> "$case_evidence/cleanup.log"
+    retained=''
+    rm -- "$case_evidence/installed.raw"
+  fi
+done
+exit "$result"

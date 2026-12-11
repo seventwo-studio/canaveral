@@ -1,7 +1,7 @@
 use crate::{
     apply, read_view, scan_changes, Actor, Applied, Collection, Command, ErrorCode, Object,
     Organisation, Outcome, PasswordHash, ProjectScope, Reader, Record, RecordKey, Resource,
-    Session, Timestamp,
+    Session, Timestamp, Version,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -98,6 +98,22 @@ pub struct Query {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QueryKind {
+    PlanVolume {
+        object: Object,
+    },
+    VolumeRecovery {
+        object: Object,
+    },
+    VolumeCopy {
+        object: Object,
+    },
+    VolumeEngineFloor {
+        volume_id: Uuid,
+    },
+    VolumeEngineFloors {
+        after: Option<Uuid>,
+        limit: u16,
+    },
     Get(Subject),
     List {
         collection: Collection,
@@ -117,7 +133,47 @@ pub enum QueryKind {
         node_id: Uuid,
     },
     LocalCluster,
+    NodeUsage {
+        node_id: Uuid,
+    },
+    JoinMaterial,
+    PermanentReconcile {
+        after: Option<Uuid>,
+        limit: u16,
+    },
+    PermanentRunScan {
+        after: Option<Uuid>,
+    },
+    PermanentScanAfter {
+        after: Option<Uuid>,
+        runs: bool,
+    },
+    PermanentExecution {
+        object: Object,
+        replica: u16,
+    },
+    PermanentCleanupRun {
+        work: crate::PermanentWork,
+    },
     Clock,
+    LeaseKeyPrevious {
+        scope: crate::LeaseScope,
+    },
+    LeaseTarget {
+        scope: crate::LeaseScope,
+        verifier: crate::Verifier,
+    },
+    /// Validate a bulk capability hop against the current committed lease.
+    BulkLease {
+        control: crate::NodeActor,
+        target: crate::LeaseTarget,
+        verifier: crate::Verifier,
+    },
+    /// A live lease with no outstanding termination notice.
+    LifecycleLeaseTarget {
+        scope: crate::LeaseScope,
+        verifier: crate::Verifier,
+    },
     EphemeralPolicy(crate::EphemeralScope),
     EphemeralCeiling {
         organisation_id: Uuid,
@@ -177,14 +233,42 @@ pub struct GrantCandidatePage {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum View {
+    VolumeAllocation(Option<crate::VolumeAllocation>),
+    VolumeRecovery(crate::VolumeRecovery),
+    VolumeEngineFloor(Option<crate::VolumeEngineFloor>),
+    VolumeEngineFloors(crate::VolumeEngineFloorPage),
+    VolumeCopy {
+        volume: Box<crate::Volume>,
+        copy: Option<Box<crate::VolumeCopy>>,
+    },
     Resource(Resource),
     Me(Me),
     SetupUsable,
+    PermanentReconcile {
+        items: Vec<crate::PermanentReconcileItem>,
+        next_after: Option<Uuid>,
+    },
+    PermanentExecution(Box<crate::PermanentExecution>),
+    PermanentCleanupRun {
+        run: crate::PermanentRun,
+        revision: Version,
+        reported: bool,
+    },
+    PermanentScanAfter(Option<Uuid>),
+    PermanentRunScan {
+        work: Option<crate::PermanentWork>,
+        next_after: Option<Uuid>,
+    },
     Clock(Timestamp),
+    LeaseKeyPrevious(Option<crate::Fingerprint>),
+    LeaseTarget(crate::LeaseTarget),
+    BulkLease(Result<Timestamp, crate::BulkLeaseRefusal>),
     LocalCluster {
         installation_id: Uuid,
         nodes: Vec<crate::Node>,
     },
+    NodeUsage(crate::NodeUsage),
+    JoinMaterial(crate::JoinMaterial),
     CapacityLedger(crate::CapacityLedger),
     EphemeralPolicy(crate::EphemeralPolicy),
     EphemeralQueue(crate::EphemeralQueueSummary),
@@ -275,6 +359,13 @@ impl MemoryTransaction {
     pub(crate) fn rows(&self) -> &BTreeMap<RecordKey, Record> {
         &self.rows
     }
+
+    pub(crate) fn from_rows(rows: impl IntoIterator<Item = (RecordKey, Record)>) -> Self {
+        Self {
+            rows: rows.into_iter().collect(),
+            ..Self::default()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -288,7 +379,8 @@ impl MemoryTransaction {
                 !matches!(
                     key,
                     RecordKey::Receipt(_)
-                        | RecordKey::ReceiptCount(_)
+                        | RecordKey::ReceiptQueue(_)
+                        | RecordKey::BudgetReceipt(..)
                         | RecordKey::Maintenance
                         | RecordKey::PruneQueue(_)
                         | RecordKey::SchedulerMaintenance
@@ -364,6 +456,26 @@ impl crate::Transaction for MemoryTransaction {
 
 #[cfg(any(test, feature = "testing"))]
 impl MemoryStore {
+    /// Change the grants of a fixture key without changing its identity.
+    pub fn set_fixture_project_key_actions(
+        &self,
+        project: ProjectScope,
+        id: Uuid,
+        actions: Vec<crate::KeyAction>,
+    ) {
+        let subject = crate::Subject::Object(Object {
+            collection: Collection::ProjectKeys { project },
+            id,
+        });
+        let mut state = self.state.lock().expect("fixture store");
+        let Some(Record::Resource(Resource::ProjectKey(key))) =
+            state.rows.get_mut(&RecordKey::Subject(subject))
+        else {
+            panic!("missing fixture project key");
+        };
+        key.actions = actions;
+    }
+
     pub(crate) fn advance_fixture_clock(&self, at: Timestamp) -> StorageResult<()> {
         let mut state = self
             .state
@@ -371,7 +483,7 @@ impl MemoryStore {
             .map_err(|_| crate::StoreError::Unavailable)?;
         let mut tx = state.clone();
         crate::apply::advance_fixture_clock(&mut tx, at)?;
-        crate::apply::assert_ephemeral_invariants(&tx, &"a fixture clock step");
+        crate::apply::assert_invariants(&tx, &"a fixture clock step");
         *state = tx;
         Ok(())
     }
@@ -387,9 +499,10 @@ impl Store for MemoryStore {
         let mut candidate = tx.clone();
         let outcome = apply(&mut candidate, command)?;
         // Every test and fixture proposal is checked against the whole
-        // ephemeral state, as the domain tests check each applied command.
+        // ephemeral and permanent state, as the domain tests check each
+        // applied command.
         #[cfg(any(test, feature = "testing"))]
-        crate::apply::assert_ephemeral_invariants(&candidate, &outcome);
+        crate::apply::assert_invariants(&candidate, &outcome);
         *tx = candidate;
         Ok(outcome)
     }

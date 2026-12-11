@@ -1,6 +1,7 @@
 //! Platform-neutral peer admission, path selection and opaque relay forwarding.
 #![deny(unsafe_code)]
 
+mod file_lock;
 mod journal;
 #[cfg(any(target_os = "linux", test))]
 pub mod linux;

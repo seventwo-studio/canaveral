@@ -9,7 +9,8 @@ use canaveral_domain::{
 };
 use canaveral_store::{OpenError, OpenOptions, SnapshotLimits, SqliteStore, StoreMarker};
 use canaverald::{
-    initialise_durable, serve_with_diagnostics, BoundListener, Diagnostics, Limits, ListenConfig,
+    initialise_durable, serve_with_diagnostics, Bootstrap, BoundListener, Diagnostics, Limits,
+    ListenConfig,
 };
 use clap::Args;
 use serde::Deserialize;
@@ -30,6 +31,8 @@ pub struct Settings {
     pub bind: Option<SocketAddr>,
     #[arg(long, env = "CANAVERAL_CORE_ENROLMENT_BIND")]
     pub enrolment_bind: Option<SocketAddr>,
+    #[arg(long, env = "CANAVERAL_CORE_REPLICATION_BIND")]
+    pub replication_bind: Option<SocketAddr>,
     #[arg(long, env = "CANAVERAL_CORE_NODE_CERTIFICATE_SECONDS")]
     pub node_certificate_seconds: Option<u64>,
     #[arg(long, env = "CANAVERAL_CORE_NODE_RENEW_BEFORE_SECONDS")]
@@ -201,8 +204,8 @@ impl Serve {
         if let Some(member) = node_enrolment::MemberState::read(&state)? {
             return node_enrolment::run_member(member, &state, renewal, signals.wait()).await;
         }
-        if !control && !host {
-            return Err(local("enable at least one role"));
+        if !control {
+            return Err(local("a host-only daemon must enrol before starting"));
         }
         let defaults = Limits::default();
         let listen = ListenConfig {
@@ -271,11 +274,26 @@ impl Serve {
         private_file::private_dir(&runtime)
             .map_err(|_| local("could not create runtime directory"))?;
         let monitor = Monitor::start(&state, &runtime)?;
-        let store = open_store(&state, snapshot_limits).await?;
+        let replication_bind = flags.replication_bind.or(file.replication_bind);
+        let database = local_status::store_path(&state)?;
+        let mut replica =
+            node_enrolment::BootstrapReplica::prepare(&state, &database, replication_bind)?;
+        let store = match &replica {
+            Some(replica) => {
+                replica
+                    .open(&state, &database, snapshot_limits, certificate_seconds)
+                    .await?
+            }
+            None => open_store(&state, snapshot_limits).await?,
+        };
         let store = Arc::new(store);
         let result = async {
             let path = state.join("operator-setup.token");
-            let bootstrap = initialise_durable(
+            let reopened = replica.as_ref().and_then(node_enrolment::BootstrapReplica::reopened_identity);
+            let bootstrap = if let Some(node) = reopened {
+                Bootstrap { node, setup_credential: None }
+            } else {
+            initialise_durable(
                 &store,
                 &state,
                 flags
@@ -297,7 +315,11 @@ impl Serve {
                 },
             )
             .await
-            .map_err(Failure::Api)?;
+            .map_err(Failure::Api)?
+            };
+            if let Some(replica) = &mut replica {
+                replica.publish(&state, &store, change_signal.as_ref()).await?;
+            }
             let mut enrolment = node_enrolment::Listener::new(enrolment_address);
             enrolment.bind().await;
             let (stop_enrolment, stop_receiver) = tokio::sync::watch::channel(());
@@ -325,7 +347,7 @@ impl Serve {
                         .local_addr()
                         .map_err(|_| local("could not read listener address"))?;
                     tracing::info!(%address, "control role listening");
-                    let diagnostics = Diagnostics::sqlite(&store, host, started);
+                    let diagnostics = Diagnostics::sqlite(&store, host, started, bootstrap.node.actor().incarnation);
                     serve_with_diagnostics(
                         listener,
                         Arc::clone(&store),
@@ -344,7 +366,7 @@ impl Serve {
                     _ = monitor.run(&store, Some(path.as_path())) => Err(local("local status monitor stopped")),
                     result = control_plane => result,
                     _ = inventory => Err(local("host role stopped")),
-                    () = drive_clock(&*store, change_signal.as_ref()), if control => Err(local("clock driver stopped")),
+                    () = drive_clock(&*store, change_signal.as_ref()), if replica.is_none() => Err(local("clock driver stopped")),
                 };
                 let _ = stop_enrolment.send(());
                 result
@@ -364,8 +386,7 @@ impl Serve {
 }
 
 async fn drive_clock(store: &impl Store, signal: Option<&canaverald::ChangeSignal>) {
-    // The durable store in this branch has one voter. A future multi-voter
-    // driver must start this interval only after acquiring leadership.
+    // Standalone stores can advance the clock without term-bound leader evidence.
     let mut previous = tokio::time::Instant::now();
     loop {
         tokio::time::sleep_until(previous + std::time::Duration::from_secs(1)).await;
@@ -483,6 +504,11 @@ async fn open_store_with_identity(state: &Path) -> Result<SqliteStore, Failure> 
         Ok(contents) => {
             let identity: StoreMarker = serde_json::from_str(&contents)
                 .map_err(|_| local("invalid store identity marker"))?;
+            if identity.epoch != 1 {
+                return Err(local(
+                    "the daemon cannot recover into a different control epoch",
+                ));
+            }
             return match SqliteStore::open(&path, identity).await {
                 Err(OpenError::BootstrapPending) if identity.epoch == 1 => {
                     SqliteStore::create(

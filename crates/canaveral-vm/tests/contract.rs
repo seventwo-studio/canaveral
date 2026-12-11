@@ -47,15 +47,15 @@ fn future_wire_values_stay_unknown() {
 
 #[test]
 fn apple_protocol_v1_frames() {
-    verify_apple_protocol(include_str!("apple-protocol-v1.json"));
+    verify_apple_protocol(include_str!("apple-protocol-v1.json"), false);
 }
 
 #[test]
 fn apple_protocol_v2_frames() {
-    verify_apple_protocol(include_str!("apple-protocol-v2.json"));
+    verify_apple_protocol(include_str!("apple-protocol-v2.json"), true);
 }
 
-fn verify_apple_protocol(fixture: &str) {
+fn verify_apple_protocol(fixture: &str, install: bool) {
     use canaveral_vm::apple_protocol::{self, Frame, Message, Reply, Request, MAX_FRAME};
     let cases: Value = serde_json::from_str(fixture).unwrap();
     fn verify<T: Message + Serialize>(
@@ -85,7 +85,8 @@ fn verify_apple_protocol(fixture: &str) {
     }
     macro_rules! verify_variants {
         ($kind:ty, $group:literal, { $($pattern:pat => $tag:literal),+ $(,)? }) => {
-            verify::<$kind>(&cases[$group], &[$($tag),+], |value| match value {
+            let kinds: Vec<_> = [$($tag),+].into_iter().filter(|tag| install || *tag != "install").collect();
+            verify::<$kind>(&cases[$group], &kinds, |value| match value {
                 $($pattern => $tag),+
             })
         }
@@ -94,6 +95,7 @@ fn verify_apple_protocol(fixture: &str) {
             Request::Hello { .. } => "hello",
             Request::Attach { .. } => "attach",
             Request::Configure { .. } => "configure",
+            Request::Install { .. } => "install",
             Request::Arm { .. } => "arm",
             Request::Start { .. } => "start",
             Request::Pause { .. } => "pause",
@@ -288,5 +290,118 @@ fn complete_wire_vocabulary_roundtrips() {
     let golden = serde_json::from_str(include_str!("contract-v1.json")).unwrap();
     check::<VmState>(&golden, "vm_states");
     check::<StopOutcome>(&golden, "stop_outcomes");
+    check::<canaveral_vm::WindowsPhase>(&golden, "windows_phases");
     check::<ErrorCode>(&golden, "error_codes");
+}
+
+#[test]
+fn macos_restore_spec_roundtrips_with_legacy_boot_and_refuses_linux_routing() {
+    use canaveral_vm::{firecracker, Boot, DriverError, ErrorCode, VmSpec};
+    let fixture: Value = serde_json::from_str(include_str!("macos-restore-spec.json")).unwrap();
+    let spec: VmSpec = serde_json::from_value(fixture.clone()).unwrap();
+    let Boot::MacOsRestore { restore } = &spec.boot else {
+        panic!("restore boot variant missing")
+    };
+    assert_eq!(restore.path, std::path::Path::new("/fixture/operator.ipsw"));
+    assert_eq!(restore.sha256, [42; 32]);
+    assert_eq!(serde_json::to_value(&spec).unwrap(), fixture);
+    assert_eq!(
+        firecracker::select_engine(&spec, firecracker::SandboxBoundary::HostCredentials),
+        Err(DriverError::Refused(ErrorCode::WrongGuestOs))
+    );
+    assert_eq!(
+        restore.staging_policy,
+        canaveral_vm::MacOsRestoreStaging::CopyFallback
+    );
+    let mut clone_only = fixture.clone();
+    clone_only["boot"]["MacOsRestore"]["restore"]["staging_policy"] = json!("clone-only");
+    let explicit: VmSpec = serde_json::from_value(clone_only.clone()).unwrap();
+    let Boot::MacOsRestore { restore } = &explicit.boot else {
+        panic!("restore boot variant missing")
+    };
+    assert_eq!(
+        restore.staging_policy,
+        canaveral_vm::MacOsRestoreStaging::CloneOnly
+    );
+    assert_eq!(serde_json::to_value(explicit).unwrap(), clone_only);
+    let mut legacy = fixture;
+    legacy["boot"] = json!("MacOs");
+    let restored: VmSpec = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(restored.boot, Boot::MacOs);
+    assert_eq!(serde_json::to_value(restored).unwrap(), legacy);
+    legacy["boot"] =
+        json!({"MacOsRestore":{"restore":{"path":"/fixture/operator.ipsw","sha256":[42]}}});
+    assert!(serde_json::from_value::<VmSpec>(legacy).is_err());
+}
+
+#[test]
+fn windows_spec_roundtrips_and_rejects_unsupported_inputs() {
+    use canaveral_vm::{Architecture, Boot, DriverError, ErrorCode, Network, VmSpec, WindowsPhase};
+    let fixture: Value = serde_json::from_str(include_str!("windows-boot-spec.json")).unwrap();
+    let spec: VmSpec = serde_json::from_value(fixture.clone()).unwrap();
+    assert_eq!(spec.validate_windows(), Ok(()));
+    assert_eq!(serde_json::to_value(&spec).unwrap(), fixture);
+    let mut defaults = fixture.clone();
+    defaults["boot"]["Windows"]["firmware"]
+        .as_object_mut()
+        .unwrap()
+        .remove("secure_boot");
+    let defaults: VmSpec = serde_json::from_value(defaults).unwrap();
+    let Boot::Windows(boot) = defaults.boot else {
+        panic!("Windows boot expected")
+    };
+    assert!(boot.firmware.secure_boot);
+    assert_eq!(
+        serde_json::to_value(WindowsPhase::Install).unwrap(),
+        json!("install")
+    );
+    assert_eq!(
+        serde_json::from_value::<WindowsPhase>(json!("run")).unwrap(),
+        WindowsPhase::Run
+    );
+
+    let mut invalid = spec.clone();
+    invalid.architecture = Architecture::Aarch64;
+    assert_eq!(
+        invalid.validate_windows(),
+        Err(DriverError::Refused(ErrorCode::WrongGuestOs))
+    );
+    for changed in [
+        VmSpec {
+            vcpus: 1,
+            ..spec.clone()
+        },
+        VmSpec {
+            memory_mib: 4095,
+            ..spec.clone()
+        },
+        VmSpec {
+            agent_channel: true,
+            ..spec.clone()
+        },
+        VmSpec {
+            serial_log: true,
+            ..spec.clone()
+        },
+        VmSpec {
+            network: Network::Isolated,
+            ..spec.clone()
+        },
+        VmSpec {
+            additional_devices: vec![canaveral_vm::AdditionalDevice::UsbController],
+            ..spec.clone()
+        },
+    ] {
+        assert_eq!(
+            changed.validate_windows(),
+            Err(DriverError::Refused(ErrorCode::UnsupportedOrInvalidVmSpec))
+        );
+    }
+    assert_eq!(
+        canaveral_vm::firecracker::select_engine(
+            &spec,
+            canaveral_vm::firecracker::SandboxBoundary::HostCredentials
+        ),
+        Err(DriverError::Refused(ErrorCode::WrongGuestOs))
+    );
 }

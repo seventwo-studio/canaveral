@@ -31,7 +31,7 @@ pub fn main(start: Start) -> ExitCode {
         return ExitCode::FAILURE;
     }
     run(start).unwrap_or_else(|| {
-        eprintln!("agent requires ROOT UID GID TARGET and an optional broker:FD");
+        eprintln!("agent requires ROOT UID GID TARGET with optional broker:FD, managed-stage-parent:PATH and managed-transfer-bytes:BYTES");
         ExitCode::FAILURE
     })
 }
@@ -42,26 +42,35 @@ fn run(start: Start) -> Option<ExitCode> {
     let uid: u32 = args.next()?.to_str()?.parse().ok()?;
     let gid: u32 = args.next()?.to_str()?.parse().ok()?;
     let target: Uuid = args.next()?.to_str()?.parse().ok()?;
-    let channel = args.next();
-    if args.next().is_some() {
+    let mut broker = None;
+    let mut staging = None;
+    let mut transfer_bytes = None;
+    for arg in args {
+        let arg = arg.to_str()?;
+        if let Some(fd) = arg.strip_prefix("broker:") {
+            if broker.replace(fd.parse::<i32>().ok()?).is_some() {
+                return None;
+            }
+        } else if let Some(path) = arg.strip_prefix("managed-stage-parent:") {
+            if path.is_empty() || staging.replace(std::path::PathBuf::from(path)).is_some() {
+                return None;
+            }
+        } else {
+            let bytes = arg.strip_prefix("managed-transfer-bytes:")?;
+            if transfer_bytes.replace(bytes.parse::<u64>().ok()?).is_some() {
+                return None;
+            }
+        }
+    }
+    if transfer_bytes.is_some() && staging.is_none() {
         return None;
     }
-    let broker = match &channel {
-        Some(channel) => Some(
-            channel
-                .to_str()?
-                .strip_prefix("broker:")?
-                .parse::<i32>()
-                .ok()?,
-        ),
-        None => None,
-    };
     #[cfg(not(unix))]
     {
         // Stdio mode needs writes that stop at the abort-acknowledgement
         // deadline, and the broker needs Unix descriptors. Neither exists
         // here, so the executable serves no transport.
-        let _ = (root, uid, gid, target, broker, start);
+        let _ = (root, uid, gid, target, broker, staging, start);
         eprintln!("this platform offers no transport with cancellable writes");
         Some(ExitCode::FAILURE)
     }
@@ -76,6 +85,23 @@ fn run(start: Start) -> Option<ExitCode> {
                 return Some(ExitCode::FAILURE);
             }
         };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let agent = {
+            let mut agent = agent;
+            if let Some(staging) = staging {
+                let bytes =
+                    transfer_bytes.unwrap_or(canaveral_capability::DEFAULT_MANAGED_TRANSFER_BYTES);
+                if let Err(error) = agent.enable_managed_transfers(&root, &staging, bytes) {
+                    eprintln!("could not enable managed file transfers: {error:?}");
+                    return Some(ExitCode::FAILURE);
+                }
+            }
+            agent
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        if staging.is_some() {
+            return Some(ExitCode::FAILURE);
+        }
         let agent = Shared::new(agent);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
