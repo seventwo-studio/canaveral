@@ -943,6 +943,10 @@ fn ephemeral_generation(actor: &str) -> u64 {
 }
 
 async fn seed_ephemeral_matrix(f: &Fixture, operation: &str) {
+    seed_ephemeral_matrix_with_cpu_budget(f, operation, 10).await;
+}
+
+async fn seed_ephemeral_matrix_with_cpu_budget(f: &Fixture, operation: &str, cpu_millicores: u64) {
     if !matches!(
         operation,
         "submitEphemeral"
@@ -984,7 +988,7 @@ async fn seed_ephemeral_matrix(f: &Fixture, operation: &str) {
             }),
             budgets: Some(NodeBudgets {
                 ephemeral: Resources {
-                    cpu_millicores: 10,
+                    cpu_millicores,
                     ..Default::default()
                 },
                 ..Default::default()

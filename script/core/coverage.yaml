@@ -1,5 +1,11 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
+  - capabilities:
+      - feature:mcp-ssh-reduced-operations
+    checks:
+      - job: core/mcp
+        tests:
+          - http::capability_routes::ssh::mcp_ssh_discovers_and_enforces_reduced_operations
   # Lab harness tests drive script/lab/lab against a stubbed limactl. They
   # prove the harness checks and the commands it dispatches, not Lima or a guest.
   - capabilities:
@@ -131,6 +137,89 @@ coverage:
       - job: core/lab-linux
         tests:
           - "lab::macOS restore rehearsal is refused off macOS before host operations"
+  - capabilities:
+      - mcp-tool:environment_request
+      - mcp-tool:environment_status
+      - mcp-tool:environment_wait
+      - mcp-tool:environment_renew
+      - mcp-tool:environment_release
+      - mcp-tool:environment_cancel
+      - mcp-tool:environment_list
+      - mcp-tool:capabilities_list
+      - mcp-tool:files_list
+      - mcp-tool:files_stat
+      - mcp-tool:files_read
+      - mcp-tool:files_write
+      - mcp-tool:files_delete
+      - mcp-tool:commands_run
+      - mcp-tool:commands_inspect
+      - mcp-tool:commands_cancel
+      - mcp-tool:display_screenshot
+      - mcp-tool:input_pointer
+      - mcp-tool:input_keys
+      - mcp-tool:input_text
+      - mcp-tool:lifecycle_start
+      - mcp-tool:lifecycle_stop
+      - mcp-tool:lifecycle_restart
+    checks:
+      - job: core/mcp
+        tests:
+          - http::capability_routes::rfb::mcp::mcp_tool_success_and_target_output
+  - capabilities:
+      - cli:mcp
+      - feature:mcp-stdio-framing
+      - feature:mcp-version-negotiation
+      - feature:mcp-tool-schema
+    checks:
+      - job: core/mcp
+        tests:
+          - http::capability_routes::rfb::mcp::mcp_protocol_negotiation_and_framing
+  - capabilities:
+      - feature:mcp-target-output-bounds
+      - feature:mcp-target-output-labels
+      - feature:mcp-lease-key-memory
+      - feature:mcp-explicit-renew-and-release
+    checks:
+      - job: core/mcp
+        tests:
+          - http::capability_routes::rfb::mcp::mcp_tool_success_and_target_output
+  - capabilities:
+      - feature:mcp-project-credential-scope
+      - feature:mcp-write-denials
+    checks:
+      - job: core/mcp
+        tests:
+          - http::capability_routes::rfb::mcp::mcp_project_scope_and_read_only_denials
+  - capabilities:
+      - feature:mcp-operation-replay
+      - feature:mcp-cancelled-waits
+      - feature:mcp-lease-claim-replay
+    checks:
+      - job: core/mcp
+        tests:
+          - http::capability_routes::rfb::mcp::mcp_cancellation_and_retry_keep_lease_authority
+  - capabilities:
+      - feature:mcp-stale-lease-claim-eviction
+    checks:
+      - job: core/mcp
+        tests:
+          - http::capability_routes::rfb::mcp::mcp_cancellation_and_retry_keep_lease_authority
+          - http::capability_routes::rfb::mcp::mcp_claim_sweeps_expired_leases_at_capacity
+          - http::capability_routes::rfb::mcp::mcp_lifecycle_preemption_notice_keeps_cached_key
+          - canaverald-bin::cli::mcp::client::tests::mcp_capability_lease_ended_evicts_except_during_lifecycle_notice
+  - capabilities:
+      - feature:mcp-safe-api-errors
+    checks:
+      - job: core/mcp
+        tests:
+          - canaverald-bin::cli::mcp::client::tests::mcp_preserves_stable_api_errors
+  - capabilities:
+      - feature:mcp-credential-redaction
+    checks:
+      - job: core/mcp
+        tests:
+          - canaverald-bin::cli::mcp::client::tests::mcp_redacts_credential_shaped_output
+          - canaverald-bin::cli::mcp::client::tests::mcp_redacts_dense_markers_in_one_pass
   - capabilities:
       - api:getInstallation
       - api:editInstallation

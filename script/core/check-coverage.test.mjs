@@ -50,6 +50,13 @@ test('privileged inventory selects only its explicitly launched ignored cases', 
   assert.throws(() => selectRustTests(all, ignored, ['portable']), /Missing explicit ignored test/);
 });
 
+import { mcpTools } from './mcp.coverage.mjs';
+
+test('MCP tool inventory derives both plain and scoped tool definitions', () => {
+  const sources = ['        tool("environment_status",', '        target_tool(', '            "files_read",'].join('\n');
+  assert.deepEqual(mcpTools(() => sources), ['environment_status', 'files_read']);
+});
+
 function fixture() {
   const command = 'cargo test --locked';
   return {

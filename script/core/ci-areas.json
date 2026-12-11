@@ -296,6 +296,10 @@
     "core/lease-witnesses": [
       "lease-model"
     ],
+    "core/mcp": [
+      "foundation",
+      "capability"
+    ],
     "core/capability-agent": [
       "capability"
     ],

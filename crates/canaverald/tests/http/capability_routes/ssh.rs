@@ -79,6 +79,21 @@ impl Routes {
         host_key: Option<SshHostKey>,
         transports: SshTransports,
     ) -> Self {
+        Self::build(
+            sftp, endpoint, account, credential, host_key, transports, true,
+        )
+        .await
+    }
+
+    async fn build(
+        sftp: bool,
+        endpoint: Arc<dyn canaverald::SshEndpoint>,
+        account: &str,
+        credential: impl FnOnce(ProjectScope) -> SshCredential,
+        host_key: Option<SshHostKey>,
+        transports: SshTransports,
+        claim_lease: bool,
+    ) -> Self {
         let fixture = Fixture::build().await;
         seed_ephemeral_matrix(&fixture, "submitEphemeral").await;
         let (base, lease) = reserve(&fixture, 2700, 2701, 1).await;
@@ -113,7 +128,11 @@ impl Routes {
             ChangeSignal::default(),
         )
         .await;
-        let key = claim(&server, &fixture, &base).await;
+        let key = if claim_lease {
+            claim(&server, &fixture, &base).await
+        } else {
+            Auth::default()
+        };
         Self {
             server,
             fixture,
@@ -2404,5 +2423,132 @@ async fn ssh_passes_the_shared_file_checks() {
     timeout(WAIT, conformance::files(&mut h)).await.unwrap();
     assert!(!rig.root.join("contract-directory").exists());
     assert_eq!(std::fs::read_dir(&rig.root).unwrap().count(), 0);
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn mcp_ssh_discovers_and_enforces_reduced_operations() {
+    use super::rfb::mcp::Peer;
+
+    let (source, credential) = key(38);
+    let rig = FixtureSsh::new(source.public_key().clone(), false).await;
+    let host =
+        SshHostKey::from_openssh(&private(40, "").public_key().to_openssh().unwrap()).unwrap();
+    let routes = Routes::build(
+        false,
+        rig.endpoint.clone(),
+        "fixture",
+        |_| credential,
+        Some(host),
+        SshTransports::default(),
+        false,
+    )
+    .await;
+    let f = &routes.fixture;
+    let mut peer = Peer::new(&routes.server.base, f.project, &f.key);
+    let lease = json!({"requestId":id(2700),"leaseId":routes.lease.id});
+    let capabilities = peer.success("capabilities_list", lease).await;
+    let target = &capabilities["structuredContent"]["value"];
+    let operations = target["advertisement"]["operations"].as_array().unwrap();
+    assert!(operations.contains(&json!("commands.run")));
+    for omitted in [
+        "files.stat",
+        "display.open",
+        "input.text",
+        "lifecycle.start",
+    ] {
+        assert!(!operations.contains(&json!(omitted)), "{omitted}");
+    }
+
+    let channel = &target["channel"];
+    for (name, arguments) in [
+        ("files_stat", json!({"path":"fixture"})),
+        (
+            "display_screenshot",
+            json!({"operationId":id(2710),"mutation":1}),
+        ),
+        (
+            "input_text",
+            json!({"operationId":id(2711),"mutation":2,"text":"fixture"}),
+        ),
+        ("lifecycle_start", json!({"operationId":id(2712)})),
+    ] {
+        let mut arguments = arguments;
+        arguments["requestId"] = json!(id(2700));
+        arguments["leaseId"] = json!(routes.lease.id);
+        arguments["channel"] = channel.clone();
+        let reply = peer.call(name, arguments).await;
+        assert_eq!(reply["isError"], true, "{name}");
+        assert_eq!(
+            reply["structuredContent"]["code"], "capability_unsupported",
+            "{name}"
+        );
+    }
+    let failed = peer
+        .call(
+            "commands_run",
+            json!({
+                "requestId":id(2700),"leaseId":routes.lease.id,"channel":channel,
+                "operationId":id(2713),"mutation":3,
+                "program":"/bin/echo","args":[],"env":{},"cwd":"","stdin":"","timeout_ms":1000
+            }),
+        )
+        .await;
+    assert_eq!(failed["isError"], true);
+    assert_eq!(failed["structuredContent"]["code"], "ssh_host_key_changed");
+    assert_eq!(failed["structuredContent"]["status"], 502);
+    assert_eq!(rig.counts.auth.load(Ordering::SeqCst), 0);
+    peer.finish(&[&f.key]).await;
+    routes.server.stop().await;
+
+    let routes = Routes::build(
+        false,
+        rig.endpoint.clone(),
+        "fixture",
+        |_| key(38).1,
+        None,
+        SshTransports::default(),
+        false,
+    )
+    .await;
+    let f = &routes.fixture;
+    let mut peer = Peer::new(&routes.server.base, f.project, &f.key);
+    let channel = peer
+        .success(
+            "capabilities_list",
+            json!({
+                "requestId":id(2700),"leaseId":routes.lease.id
+            }),
+        )
+        .await["structuredContent"]["value"]["channel"]
+        .clone();
+    let command = peer.success("commands_run", json!({
+        "requestId":id(2700),"leaseId":routes.lease.id,"channel":channel,
+        "operationId":id(2714),"mutation":1,
+        "program":"/bin/echo","args":["literal ; $(still literal)"],"env":{},"cwd":"","stdin":"","timeout_ms":1000
+    })).await["structuredContent"]["value"]["command"].clone();
+    let receipt = timeout(WAIT, async {
+        loop {
+            let inspection = peer
+                .success(
+                    "commands_inspect",
+                    json!({
+                        "requestId":id(2700),"leaseId":routes.lease.id,"channel":channel,
+                        "command":command,"stdout":0,"stderr":0
+                    }),
+                )
+                .await;
+            if inspection["structuredContent"]["value"]["state"] != "running" {
+                break inspection;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let result = &receipt["structuredContent"]["value"];
+    assert_eq!(result["state"], "exited");
+    assert_eq!(result["code"], 17);
+    assert_eq!(result["stdout"]["data"], "literal ; $(still literal)\n");
+    peer.finish(&[&f.key]).await;
     routes.server.stop().await;
 }
