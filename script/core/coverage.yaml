@@ -5462,6 +5462,12 @@ coverage:
       - job: core/container-native
         tests: [containerd_native::pinned_containerd_replica_lifecycle]
   - capabilities:
+      - container-outcome:PruneFailed
+      - feature:container-prune-releases-reservation-after-confirmed-engine-reference
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::prune_failure_after_supervisor_exclusion_releases_creates_and_sealing]
+  - capabilities:
       - feature:container-organisation-binding
       - feature:container-spec-input-guards
       - feature:container-portable-oci-spec
@@ -5514,6 +5520,20 @@ coverage:
           - canaveral_container::runtime::tests::conflicting_destroy_floor_and_unacknowledged_seal_fail_closed
           - canaveral_container::runtime::tests::committed_slot_floor_compacts_tombstones_and_rejects_retired_permits
           - canaveral_container::runtime::tests::seal_refuses_to_retire_an_id_beyond_committed_authority
+  - capabilities:
+      - feature:container-start-retries-after-empty-cgroup-preparation
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::interrupted_start_retries_with_the_prepared_replica_cgroup]
+      - job: core/container-native
+        tests: [canaveral_container::native::cgroup::prepare_reuses_only_an_empty_replica_directory]
+  - capabilities:
+      - feature:container-transient-predecessor-errors-hold-dispatch
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::transient_start_predecessor_lookup_keeps_receipt_retryable]
+      - job: core/container-native
+        tests: [canaveral_container::native::predecessor_lookup_preserves_transient_errors]
   - capabilities:
       - container-operation:exclusion_challenge
       - container-refusal:ExclusionVisible

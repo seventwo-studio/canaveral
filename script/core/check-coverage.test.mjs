@@ -365,7 +365,8 @@ test('container registration derives its contract and requires a real native fix
   assert.ok(sources['container-operation'].includes('container-operation:seal_operations_through'));
   assert.ok(sources['container-lifecycle'].includes('container-lifecycle:Unknown'));
   assert.ok(sources['container-limit'].includes('container-limit:processes'));
-  const native = containerRuns.find(run => run.job === 'core/container-native');
+  const native = containerRuns.find(run =>
+    run.job === 'core/container-native' && run.targets.includes('containerd_native'));
   assert.deepEqual(native.requiredSetup, { containerd_native: ['CNV_CONTAINER_FIXTURE'] });
   const data = fixture();
   data.sources = { ...data.sources, ...sources };
