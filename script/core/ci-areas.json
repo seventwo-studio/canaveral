@@ -111,6 +111,7 @@
       "script/verify_linux_boot_inputs.mjs",
       "script/verify_linux_boot_inputs.test.mjs"
     ],
+    "storage": [],
     "container": [
       "script/core/container-fixture.sh",
       "crates/host-installer/src/pins.json"
@@ -200,6 +201,11 @@
         "canaveral-domain",
         "canaveral-store",
         "canaverald"
+      ]
+    },
+    "storage": {
+      "packages": [
+        "canaveral-storage"
       ]
     },
     "container": {
@@ -347,6 +353,9 @@
     ],
     "browser-vm-image": [
       "browser"
+    ],
+    "core/storage-local": [
+      "storage"
     ],
     "core/container": [
       "container"
