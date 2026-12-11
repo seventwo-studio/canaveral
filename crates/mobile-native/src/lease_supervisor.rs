@@ -2102,9 +2102,13 @@ mod tests {
         }
     }
     fn storage(name: &str) -> PathBuf {
+        // The clock alone can repeat between parallel tests (microsecond
+        // resolution on macOS), so a per-process counter keeps names unique.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "lease-supervisor-{name}-{}-{}",
+            "lease-supervisor-{name}-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
