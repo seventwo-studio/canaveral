@@ -1039,6 +1039,7 @@ coverage:
         tests:
           - canaveral_store::replication::tests::tls_processes::trust_bundle_replacement_disconnects_removed_authority
           - canaveral_store::replication::tests::tls_processes::stalled_tls_handshake_leaves_capacity_for_a_valid_peer
+          - canaveral_store::replication::tests::tls_processes::tls_accept_times_out_a_silent_socket_after_waiting_idle
   - capabilities:
       - feature:replication-failover
       - feature:replication-seeded-faults
@@ -3560,11 +3561,15 @@ coverage:
           - ci-scoping::only a pull request draft gate writes its checkpoint
   - capabilities:
       - feature:ci-current-base-gate
+      - feature:ci-merge-queue-base-freshness
     checks:
       - job: validate
         tests:
           - "ci-scoping::gate freshness: fresh merge commit"
           - "ci-scoping::gate freshness: base moved"
+          - "ci-scoping::gate freshness with a moved base: queue present"
+          - "ci-scoping::gate freshness with a moved base: queue absent"
+          - "ci-scoping::gate freshness with a moved base: queue lookup failed"
           - "ci-scoping::gate freshness: head moved"
           - "ci-scoping::gate freshness: base retargeted"
           - "ci-scoping::gate freshness: tested commit is not a merge"
