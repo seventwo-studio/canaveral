@@ -403,10 +403,11 @@ test('the actual gate re-reads the pull request base on ready pull requests', as
   const tested = { merge: '3'.repeat(40), base: '1'.repeat(40), head: '2'.repeat(40) };
   const live = { base: tested.base, head: tested.head, ref: 'main', status: 200 };
   const server = createServer((request, response) => {
-    const path = request.url.replace('/repos/owner/repo/', '');
+    const path = request.url.split('?')[0].replace('/repos/owner/repo/', '');
     const body = path === `commits/${tested.merge}` ? { parents: [{ sha: tested.base }, { sha: tested.head }] }
       : path === 'pulls/7' ? { base: { ref: live.ref }, head: { sha: live.head } }
-        : path === `git/ref/heads/${live.ref}` ? { object: { sha: live.base } } : undefined;
+        : path === `git/ref/heads/${live.ref}` ? { object: { sha: live.base } }
+          : path === 'rules/branches/main' ? live.rules ?? [] : undefined;
     response.writeHead(body ? live.status : 404, { 'content-type': 'application/json' });
     response.end(JSON.stringify(body ?? {}));
   });
@@ -436,6 +437,10 @@ test('the actual gate re-reads the pull request base on ready pull requests', as
   assert.equal(moved.status, 1);
   assert.match(moved.output, /Base branch main moved/);
   assert.doesNotMatch(moved.output, /fixture|127\.0\.0\.1/);
+  live.rules = [{ type: 'merge_queue' }];
+  const queued = await runGate(env);
+  assert.equal(queued.status, 0);
+  assert.match(queued.output, /merge queue revalidates against the current base/);
   assert.equal((await runGate({ ...env, BASE_CHECK: 'false' })).status, 0);
   live.base = tested.base;
   live.status = 500;

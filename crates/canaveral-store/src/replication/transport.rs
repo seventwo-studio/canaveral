@@ -68,6 +68,8 @@ pub struct Channel {
 
 /// Channel peers must be verified by the transport before either method
 /// returns. The lane independently checks the active Raft membership.
+/// An accept can wait indefinitely for an incoming connection, but the
+/// transport must bound authentication after accepting it.
 pub trait Transport: Send + Sync {
     fn identity(&self) -> PeerIdentity;
     fn open<'a>(&'a self, peer: &'a Peer) -> Task<'a, io::Result<Channel>>;
