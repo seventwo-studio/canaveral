@@ -4,6 +4,7 @@ use base64::{
     Engine,
 };
 use canaveral_domain::*;
+use canaveral_store::replication::PeerIdentity;
 use rcgen::{CertificateParams, DnType, KeyPair, PublicKeyData, SigningKey};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -20,6 +21,7 @@ use uuid::Uuid;
 
 mod control;
 mod member;
+pub(crate) use control::replica::BootstrapReplica;
 pub(crate) use control::{listen, Listener};
 #[cfg(test)]
 use member::recover_fixture;
@@ -34,6 +36,8 @@ const DEADLINE: Duration = Duration::from_secs(8);
 const REPORT_INTERVAL: Duration = Duration::from_secs(15);
 const MIN_HEARTBEAT: Duration = Duration::from_secs(5);
 const CLOCK_SKEW_SECONDS: u64 = 60;
+// This package has no epoch-changing recovery operation.
+const EPOCH: u64 = 1;
 pub(crate) const CERTIFICATE_SECONDS: u64 = 12 * 3600;
 pub(crate) const RENEW_BEFORE_SECONDS: u64 = 2 * 3600;
 
@@ -84,7 +88,25 @@ impl Offer {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg(test)]
+#[test]
+fn join_string_matches_shared_wire_golden() {
+    #[derive(Deserialize)]
+    struct Fixture {
+        offer: Offer,
+        encoded: String,
+    }
+
+    let fixture: Fixture =
+        serde_json::from_str(include_str!("../../../api/fixtures/join-string-v1.json")).unwrap();
+    assert_eq!(fixture.offer.encode().unwrap(), fixture.encoded);
+    assert_eq!(
+        Offer::decode(&fixture.encoded).unwrap().encode().unwrap(),
+        fixture.encoded
+    );
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SubjectId {
     installation_id: Uuid,
@@ -105,6 +127,15 @@ impl SubjectId {
             "urn:canaveral:node:{}:{}:{}",
             self.installation_id, self.node_id, self.incarnation
         )
+    }
+
+    fn replication_identity(self) -> PeerIdentity {
+        PeerIdentity {
+            installation_id: self.installation_id,
+            node_id: self.node_id,
+            incarnation: self.incarnation,
+            epoch: EPOCH,
+        }
     }
 }
 
@@ -260,7 +291,7 @@ fn decode_claim(cert: &CertificateDer<'_>) -> Result<(SubjectId, String, u64), F
         .subject_alternative_name()
         .map_err(|_| crypto_error())?
         .ok_or_else(crypto_error)?;
-    let [GeneralName::URI(uri)] = field.value.general_names.as_slice() else {
+    let [GeneralName::URI(uri), other @ ..] = field.value.general_names.as_slice() else {
         return Err(crypto_error());
     };
     let mut fields = uri
@@ -275,6 +306,15 @@ fn decode_claim(cert: &CertificateDer<'_>) -> Result<(SubjectId, String, u64), F
     };
     if !tail.is_empty() || fields.next().is_some() || cert.is_ca() || subject.incarnation == 0 {
         return Err(crypto_error());
+    }
+    let replication = subject.replication_identity();
+    match other {
+        // Previously issued leaves can authenticate enrolment and renew.
+        [] => {}
+        [GeneralName::URI(uri), GeneralName::DNSName(name)]
+            if *uri == replication.certificate_uri()
+                && *name == replication.certificate_dns_name() => {}
+        _ => return Err(crypto_error()),
     }
     Ok((
         subject,

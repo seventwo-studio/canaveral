@@ -1,6 +1,8 @@
 //! Versioned framing shared by the Apple adapter and portable fixtures.
 
-use crate::{ContinuousInstant, DriverError, Observation, RunRef, StopOutcome, VmSpec};
+use crate::{
+    ContinuousInstant, DriverError, Observation, RunRef, StopOutcome, SupervisorToken, VmSpec,
+};
 use serde::{
     de::{DeserializeOwned, Error as _},
     Deserialize, Deserializer, Serialize,
@@ -8,7 +10,11 @@ use serde::{
 use serde_json::Value;
 use std::io::{self, Read, Write};
 
-pub const VERSION: u16 = 1;
+/// Version 2 adds supervisor ownership: the `owner` frame field and the
+/// configured `supervisor_verifier`. A protected run requires it.
+pub const VERSION: u16 = 2;
+/// Ordinary runs still accept a helper that offers only version 1.
+pub const LEGACY_VERSION: u16 = 1;
 pub const MAX_FRAME: usize = 1024 * 1024;
 /// Largest whole frame on the attach FIFOs, the four-byte length prefix
 /// included. It is `PIPE_BUF` on macOS: a write of at most this many bytes to
@@ -25,6 +31,10 @@ pub struct Frame<T> {
     /// refuses any other, so an accepted attach revokes the previous channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<uuid::Uuid>,
+    /// The supervisor token on a request for a protected run, version 2 only.
+    /// The helper compares its digest with the verifier set at configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<SupervisorToken>,
     #[serde(deserialize_with = "decode_message")]
     pub message: T,
 }
@@ -42,8 +52,11 @@ pub enum Request {
     },
     Configure {
         run: RunRef,
-        spec: VmSpec,
+        spec: Box<VmSpec>,
         supervised: bool,
+        /// SHA-256 of the supervisor token. Present only for a protected run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_verifier: Option<[u8; 32]>,
     },
     Arm {
         run: RunRef,
@@ -51,6 +64,9 @@ pub enum Request {
         epoch: u64,
     },
     Start {
+        run: RunRef,
+    },
+    Install {
         run: RunRef,
     },
     Pause {

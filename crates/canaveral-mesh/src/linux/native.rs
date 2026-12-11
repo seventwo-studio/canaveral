@@ -2,6 +2,7 @@
 
 use super::gate::KernelGate;
 use super::{context, netlink, program, wire};
+use crate::file_lock::FileLock;
 use crate::{
     Adapter, AdapterCapabilities, AppliedRevision, ContinuousClock, Enforcement, Gate,
     InterfaceConfig, NodeId, Pair, Path, PeerIdentity, PeerStats, PublicKey, RelayDatagram, Scope,
@@ -94,7 +95,7 @@ struct RelaySocket {
 pub struct LinuxAdapter {
     config: LinuxConfig,
     owner: String,
-    _lock: File,
+    _lock: FileLock,
     gate: KernelGate,
     wireguard: Option<u32>,
     family: u16,
@@ -967,7 +968,7 @@ fn check_owner(link: wire::Link, owner: &str, kind: &str) -> io::Result<wire::Li
     Ok(link)
 }
 
-fn lock_runtime(config: &LinuxConfig) -> io::Result<File> {
+fn lock_runtime(config: &LinuxConfig) -> io::Result<FileLock> {
     let lock_path = config.runtime.join(config.owner_directory());
     let lock = context(
         OpenOptions::new()
@@ -981,10 +982,9 @@ fn lock_runtime(config: &LinuxConfig) -> io::Result<File> {
         format_args!("open Linux mesh lock {}", lock_path.display()),
     )?;
     context(
-        lock.try_lock().map_err(io::Error::from),
+        FileLock::try_lock(lock),
         format_args!("acquire Linux mesh lock {}", lock_path.display()),
-    )?;
-    Ok(lock)
+    )
 }
 
 fn intent_path(config: &LinuxConfig) -> PathBuf {

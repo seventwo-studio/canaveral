@@ -1,10 +1,13 @@
+use crate::renewal::{ConfigurationInput, Heartbeat, VerifiedEnvelope};
 use crate::{
     Command, Completion, Config, Decision, EmergencyStopResult, Event, Instant, Machine, Outcome,
-    Report, Request, Store,
+    ProtectedLeaseExpired, Record, RecordError, Report, Request, Store,
 };
 use canaveral_vm::{
-    ContinuousInstant, Driver, DriverError, ErrorCode, InstanceHandle, RunRef, StopOutcome, VmState,
+    ContinuousInstant, Driver, DriverError, ErrorCode, InstanceHandle, Observation, RunRef,
+    StopOutcome, SupervisorToken, VmState,
 };
+use std::collections::VecDeque;
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::Duration;
 use uuid::Uuid;
@@ -17,9 +20,22 @@ pub struct Dispatch {
 
 type StopResult = (Option<Uuid>, EmergencyStopResult);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StorageStopAttempt {
+    pub generation: Uuid,
+    pub started: Instant,
+    pub result: Result<StopOutcome, DriverError>,
+}
+
+const STORAGE_STOP_HISTORY: usize = 16;
+
 /// Controls the wait budget independently of the VM's authority clock.
 pub trait DriverWaitClock: Send + Sync {
     fn wait(&self, completed: &mpsc::Receiver<()>, budget: Duration) -> bool;
+
+    fn wait_for_save(&self, completed: &mpsc::Receiver<()>, budget: Duration) -> bool {
+        SystemWaitClock.wait(completed, budget)
+    }
 }
 
 struct SystemWaitClock;
@@ -64,6 +80,13 @@ pub struct DriverBinding<'a, D, S> {
     driver: Arc<D>,
     store: &'a mut S,
     instance: InstanceHandle,
+    /// The token from the recovered authority record. Start, arm and resume
+    /// require it.
+    owner: Option<SupervisorToken>,
+    /// The token for observe, pause and stop. It falls back to a record that
+    /// decodes for this target but failed recovery checks. Without any token,
+    /// only an instance without a verifier accepts those calls.
+    containment: Option<SupervisorToken>,
     machine: Machine,
     timeout: Duration,
     offline: Option<Outcome>,
@@ -72,9 +95,36 @@ pub struct DriverBinding<'a, D, S> {
     pending_mutation: Option<Worker<Completion>>,
     late_generation: Option<Uuid>,
     escalation: Option<(Worker<StopResult>, bool)>,
+    storage_stops: VecDeque<StorageStopAttempt>,
+    storage_stop_count: u64,
+}
+
+/// The transport holds this loan for a renewal operation. Configuration,
+/// placement, wake, start and stop remain on the supervisory binding.
+///
+/// ```compile_fail
+/// # use canaveral_supervisor::{RenewalClient, Store};
+/// # use canaveral_vm::Driver;
+/// # fn attempt<D: Driver + 'static, S: Store>(mut client: RenewalClient<'_, '_, D, S>) {
+/// client.apply_renewal_configuration(None);
+/// # }
+/// ```
+pub struct RenewalClient<'binding, 'store, D, S>(&'binding mut DriverBinding<'store, D, S>);
+
+impl<D: Driver + 'static, S: Store> RenewalClient<'_, '_, D, S> {
+    pub fn record_request(&mut self, retry: Option<u64>) -> Result<Heartbeat, Outcome> {
+        self.0.record_request(retry)
+    }
+
+    pub fn deliver(&mut self, reply: &VerifiedEnvelope) -> Dispatch {
+        self.0.dispatch(Event::Renewal(reply))
+    }
 }
 
 impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
+    pub fn renewal_client(&mut self) -> RenewalClient<'_, 'a, D, S> {
+        RenewalClient(self)
+    }
     /// Recover existing placement state. Every load failure leaves the VM
     /// fenced. First placement is a separate store operation.
     pub fn recover(
@@ -108,16 +158,24 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
             return Err(Outcome::WrongTarget);
         }
         let lease = claim(&instance)?;
-        let record = if config.protected && config.has_other_node {
-            store.load().ok()
-        } else {
-            None
-        };
+        let managed = config.protected && config.has_other_node;
+        let record = if managed { store.load().ok() } else { None };
+        let target = config.target;
         let machine = Machine::recover(config, Instant(0), record.as_ref());
+        let owner = machine.durable().map(|record| record.supervisor_token);
+        let containment = owner.or_else(|| {
+            managed
+                .then(|| store.containment().ok())
+                .flatten()
+                .filter(|record| record.target == target)
+                .map(|record| record.supervisor_token)
+        });
         let mut binding = Self {
             driver,
             store,
             instance,
+            owner,
+            containment,
             machine,
             timeout,
             offline: None,
@@ -126,12 +184,14 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
             pending_mutation: None,
             late_generation: None,
             escalation: None,
+            storage_stops: VecDeque::new(),
+            storage_stop_count: 0,
         };
         if !binding.machine.managed() {
             return Ok(binding);
         }
         if let Some(record) = binding.machine.startup_record() {
-            if binding.store.save(&record).is_ok() {
+            if binding.save(&record).is_ok() {
                 binding.machine.startup_committed();
             }
         }
@@ -144,6 +204,11 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
             }
             Err(_) => {
                 binding.disable(Outcome::DriverTimedOut);
+            }
+        }
+        if let Ok(evidence) = binding.expiry_evidence() {
+            if let Some(latest) = evidence.last() {
+                binding.machine.expiry_saved(*latest);
             }
         }
         Ok(binding)
@@ -168,7 +233,65 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         })
     }
 
-    pub fn record_request(&mut self) -> Result<Request, Outcome> {
+    /// Register a new heartbeat before exposing it, or recover the original
+    /// bytes' inputs for a retry of the same outstanding challenge.
+    fn record_request(&mut self, retry: Option<u64>) -> Result<Heartbeat, Outcome> {
+        if let Some(outcome) = self.offline {
+            return Err(outcome);
+        }
+        if !self.machine.managed() {
+            return Err(Outcome::Unmanaged);
+        }
+        let now = self.clock().inspect_err(|&outcome| {
+            self.disable(outcome);
+        })?;
+        let (heartbeat, record) =
+            self.machine
+                .prepare_heartbeat(now, retry)
+                .inspect_err(|&outcome| {
+                    if outcome == Outcome::ClockUncertain {
+                        self.disable(outcome);
+                    }
+                })?;
+        if let Some(record) = record {
+            if self.save_renewal_state(record).is_err() {
+                return Err(Outcome::DurableStateUnavailable);
+            }
+        }
+        Ok(heartbeat)
+    }
+
+    /// Feed authenticated applied configuration from the control client.
+    /// Verification of an individual reply cannot set this input.
+    pub fn apply_renewal_configuration(
+        &mut self,
+        config: Option<ConfigurationInput<'_>>,
+    ) -> Result<(), Outcome> {
+        if let Some(outcome) = self.offline {
+            return Err(outcome);
+        }
+        let trust = config
+            .map(ConfigurationInput::verify)
+            .transpose()
+            .map_err(|_| Outcome::WrongRenewalPolicy)?;
+        if let Some(record) = self.machine.apply_renewal_trust(trust)? {
+            self.save_renewal_state(record)?;
+        }
+        Ok(())
+    }
+
+    fn save_renewal_state(&mut self, record: Record) -> Result<(), Outcome> {
+        if self.save(&record).is_err() {
+            let decision = self.machine.persistence_failed();
+            self.drive(decision);
+            self.flush_expiry();
+            return Err(Outcome::DurableStateUnavailable);
+        }
+        self.machine.renewal_state_committed(record);
+        Ok(())
+    }
+
+    pub fn record_placement_request(&mut self) -> Result<Request, Outcome> {
         if let Some(outcome) = self.offline {
             return Err(outcome);
         }
@@ -185,7 +308,7 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
             }
             result => result?,
         };
-        if self.store.save(&record).is_err() {
+        if self.save(&record).is_err() {
             let decision = self.machine.persistence_failed();
             self.drive(decision);
             return Err(Outcome::DurableStateUnavailable);
@@ -194,9 +317,20 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
     }
 
     pub fn dispatch(&mut self, event: Event<'_>) -> Dispatch {
+        if matches!(event, Event::Renewal(_)) && self.report().inventory.state() == VmState::Running
+        {
+            let checked = self.dispatch(Event::Tick);
+            if checked.outcome.is_some() {
+                return checked;
+            }
+            if checked.report.inventory.state() != VmState::Running {
+                return self.result(Some(Outcome::WrongExecution));
+            }
+        }
         if let Some(outcome) = self.offline {
             if event == Event::Tick {
                 self.escalate(self.machine.report().inventory.generation(), outcome);
+                self.flush_expiry();
             }
             return self.result(Some(outcome));
         }
@@ -209,15 +343,50 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         };
         let decision = self.machine.step(now, event);
         let mut result = self.drive(decision);
+        self.flush_expiry();
         if let Some(record) = self.machine.report_to_persist() {
-            if self.store.save(&record).is_err() {
+            if self.save(&record).is_err() {
                 let decision = self.machine.persistence_failed();
                 result = self.drive(decision);
             } else {
                 self.machine.report_saved(record);
             }
         }
-        result
+        self.result(result.outcome)
+    }
+
+    fn flush_expiry(&mut self) {
+        if let Some(expiry) = self.machine.pending_expiry() {
+            if self
+                .guard_storage(|store| store.save_expiry(expiry))
+                .is_ok()
+            {
+                self.machine.expiry_saved(expiry);
+            }
+        }
+    }
+
+    /// Read the oldest batch of unacknowledged durable occurrences.
+    pub fn expiry_evidence(&self) -> Result<Vec<ProtectedLeaseExpired>, RecordError> {
+        self.store.load_expiries()
+    }
+
+    /// Acknowledge the processed prefix of the last batch, through this occurrence.
+    pub fn acknowledge_expiries(
+        &mut self,
+        through: ProtectedLeaseExpired,
+    ) -> Result<(), RecordError> {
+        self.guard_storage(|store| store.acknowledge_expiries(through))
+    }
+
+    /// Call before ordinary reconciliation requests a driver start. Protected
+    /// starts require separate placement authority through this supervisor.
+    pub fn allow_reconciler_start(&self) -> Result<(), Outcome> {
+        if self.machine.managed() {
+            Err(Outcome::StartRefused)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn report(&self) -> Report {
@@ -251,7 +420,7 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
             // durable first, so no saved report predates this dispatch.
             if Machine::report_precedes(command) {
                 if let Some(record) = self.machine.report_to_persist() {
-                    if self.store.save(&record).is_err() {
+                    if self.save(&record).is_err() {
                         decision = self.machine.dispatch_unrecorded();
                         outcome = decision.outcome.or(outcome);
                         continue;
@@ -334,6 +503,7 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         if self.escalation.is_none() {
             let quiesced = self.pending_mutation.is_none();
             let displaced = report.superseded;
+            let owner = self.containment;
             let worker = self.worker(move |driver, instance| {
                 let stop = |generation| {
                     if displaced
@@ -342,9 +512,11 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
                     {
                         return EmergencyStopResult::GenerationUnknown;
                     }
-                    match driver.force_stop(&RunRef {
-                        instance: instance.clone(),
-                        generation,
+                    match contain(&*driver, owner, |driver| {
+                        driver.force_stop(&RunRef {
+                            instance: instance.clone(),
+                            generation,
+                        })
                     }) {
                         Ok(stop) => EmergencyStopResult::Driver(stop),
                         Err(error) => EmergencyStopResult::DriverError(error),
@@ -352,7 +524,7 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
                 };
                 let generation = if quiesced {
                     // Even a known prior handle can refer to an older generation.
-                    match driver.observe(&instance) {
+                    match observe(&*driver, owner, &instance) {
                         Ok(obs)
                             if obs.state == VmState::Stopped
                                 && obs.generation.is_some()
@@ -437,16 +609,103 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         // A grant write could have committed immediately before a clock failure.
         // Read the latest disk record so reporting cannot roll its floors back.
         let report = self.report();
+        let pending_expiry = self.machine.pending_expiry();
         if let Ok(mut record) = self.store.load() {
             if record.target == report.target
                 && record.process_counter == report.origin.supervisor
-                && record.last_report.as_ref() != Some(&report)
+                && (record.last_report.as_ref() != Some(&report)
+                    || record.pending_expiry != pending_expiry)
             {
                 record.last_report = Some(report);
                 record.outstanding = None;
+                record.pending_expiry = pending_expiry;
                 let _ = self.store.save(&record);
             }
         }
+    }
+
+    fn save(&mut self, record: &Record) -> Result<(), RecordError> {
+        self.guard_storage(|store| store.save(record))
+    }
+
+    fn guard_storage(
+        &mut self,
+        write: impl FnOnce(&mut S) -> Result<(), RecordError>,
+    ) -> Result<(), RecordError> {
+        let report = self.machine.report();
+        let (Some(generation), Some(deadline), Some(owner)) = (
+            report.inventory.generation(),
+            report.inventory.armed().map(|arm| arm.deadline),
+            self.owner,
+        ) else {
+            return write(self.store);
+        };
+        let interval = self.timeout.min(self.machine.storage_poll_interval());
+        let instance = self.instance.clone();
+        let driver = &self.driver;
+        let wait_clock = &self.wait_clock;
+        // The worker shares neither the store nor the runner. The existing
+        // arm is stable until the write finishes and the worker joins.
+        std::thread::scope(|scope| {
+            let (done, completed) = mpsc::channel();
+            let guard =
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let run = RunRef {
+                        instance,
+                        generation,
+                    };
+                    let mut attempts = VecDeque::new();
+                    let mut count = 0_u64;
+                    loop {
+                        if wait_clock.wait_for_save(&completed, interval) {
+                            break;
+                        }
+                        let Some(now) = driver.continuous_now().ok().and_then(|now| {
+                            u64::try_from(now.elapsed().as_nanos()).ok().map(Instant)
+                        }) else {
+                            // The native watchdog retains the arm if this clock
+                            // read fails. Never infer expiry from a failed read.
+                            continue;
+                        };
+                        if now < deadline.due {
+                            continue;
+                        }
+                        let result = driver.for_supervisor(&owner).force_stop(&run);
+                        count = count.saturating_add(1);
+                        push_storage_stop(
+                            &mut attempts,
+                            StorageStopAttempt {
+                                generation,
+                                started: now,
+                                result,
+                            },
+                        );
+                        if result == Ok(StopOutcome::Stopped) {
+                            break;
+                        }
+                    }
+                    (count, attempts)
+                })?;
+            let saved = write(self.store);
+            let _ = done.send(());
+            let (count, attempts) = guard
+                .join()
+                .map_err(|_| std::io::Error::other("storage stop worker failed"))?;
+            self.storage_stop_count = self.storage_stop_count.saturating_add(count);
+            for attempt in attempts {
+                push_storage_stop(&mut self.storage_stops, attempt);
+            }
+            if count > 0 {
+                Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+            } else {
+                saved
+            }
+        })
+    }
+
+    /// Total attempts and the most recent results, oldest first.
+    pub fn storage_stop_attempts(&self) -> (u64, &VecDeque<StorageStopAttempt>) {
+        (self.storage_stop_count, &self.storage_stops)
     }
 
     fn worker<T: Send + 'static>(
@@ -485,7 +744,7 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
     fn execute(&mut self, command: Command) -> Result<Completion, Outcome> {
         if command == Command::Persist {
             let record = self.machine.record_to_commit().expect("pending record");
-            return Ok(match self.store.save(&record) {
+            return Ok(match self.save(&record) {
                 Ok(()) => Completion::Persisted,
                 Err(_) => Completion::Failed,
             });
@@ -495,21 +754,23 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         } else {
             self.timeout
         };
+        let (owner, containment) = (self.owner, self.containment);
         let worker = self
             .worker(move |driver, instance| {
+                let driver = &*driver;
                 let run = |generation| RunRef {
                     instance: instance.clone(),
                     generation,
                 };
                 match command {
-                    Command::Observe => driver
-                        .observe(&instance)
+                    Command::Observe => observe(driver, containment, &instance)
                         .map(Completion::Observed)
                         .unwrap_or(Completion::Failed),
-                    Command::StartPaused => driver
-                        .start_paused(&instance)
-                        .map(|run| Completion::Started(run.generation))
-                        .unwrap_or(Completion::Failed),
+                    Command::StartPaused => {
+                        scoped(driver, owner, |driver| driver.start_paused(&instance))
+                            .map(|run| Completion::Started(run.generation))
+                            .unwrap_or(Completion::Failed)
+                    }
                     Command::Arm {
                         generation,
                         epoch,
@@ -518,13 +779,24 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
                     } => {
                         let instant =
                             ContinuousInstant::from_elapsed(Duration::from_nanos(deadline.due.0));
-                        acknowledge(driver.arm_deadline(&run(generation), instant, epoch))
+                        acknowledge(scoped(driver, owner, |driver| {
+                            driver.arm_deadline(&run(generation), instant, epoch)
+                        }))
                     }
-                    Command::Pause(generation) => acknowledge(driver.pause(&run(generation))),
-                    Command::Resume(generation) => acknowledge(driver.resume(&run(generation))),
-                    Command::ForceStop(generation) => {
-                        settle(driver.force_stop(&run(generation)), Completion::Stopped)
+                    Command::Pause(generation) => {
+                        acknowledge(contain(driver, containment, |driver| {
+                            driver.pause(&run(generation))
+                        }))
                     }
+                    Command::Resume(generation) => acknowledge(scoped(driver, owner, |driver| {
+                        driver.resume(&run(generation))
+                    })),
+                    Command::ForceStop(generation) => settle(
+                        contain(driver, containment, |driver| {
+                            driver.force_stop(&run(generation))
+                        }),
+                        Completion::Stopped,
+                    ),
                     Command::Persist | Command::EmergencyStop(_) => {
                         unreachable!("command is handled outside the driver worker")
                     }
@@ -541,6 +813,59 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
             }
         }
     }
+}
+
+/// Calls that can grant execution (start, arm and resume) require the
+/// supervisor token.
+fn scoped<D: Driver, T>(
+    driver: &D,
+    owner: Option<SupervisorToken>,
+    call: impl FnOnce(&dyn Driver) -> canaveral_vm::Result<T>,
+) -> canaveral_vm::Result<T> {
+    match owner {
+        Some(owner) => call(&*driver.for_supervisor(&owner)),
+        None => Err(DriverError::Refused(ErrorCode::SupervisorTokenRequired)),
+    }
+}
+
+/// Containment calls (pause and stop) use the token-scoped handle. Without a
+/// token, or when the driver reports that the instance has no matching
+/// verifier, they use an ordinary handle. The driver accepts that only for
+/// an instance prepared before ownership enforcement, so a surviving legacy
+/// run is stopped rather than left to the watchdog. A protected instance
+/// refuses it, which keeps the stop uncertain.
+fn contain<D: Driver, T>(
+    driver: &D,
+    owner: Option<SupervisorToken>,
+    call: impl Fn(&dyn Driver) -> canaveral_vm::Result<T>,
+) -> canaveral_vm::Result<T> {
+    let Some(owner) = owner else {
+        return call(driver);
+    };
+    match call(&*driver.for_supervisor(&owner)) {
+        Err(DriverError::Refused(ErrorCode::SupervisorTokenMismatch)) => call(driver),
+        result => result,
+    }
+}
+
+/// Observation changes no execution authority. The scoped handle sees a
+/// protected run's live state; an ordinary handle sees it as unknown.
+fn observe<D: Driver>(
+    driver: &D,
+    owner: Option<SupervisorToken>,
+    instance: &InstanceHandle,
+) -> canaveral_vm::Result<Observation> {
+    match owner {
+        Some(owner) => driver.for_supervisor(&owner).observe(instance),
+        None => driver.observe(instance),
+    }
+}
+
+fn push_storage_stop(attempts: &mut VecDeque<StorageStopAttempt>, attempt: StorageStopAttempt) {
+    if attempts.len() == STORAGE_STOP_HISTORY {
+        attempts.pop_front();
+    }
+    attempts.push_back(attempt);
 }
 
 fn acknowledge(result: canaveral_vm::Result<()>) -> Completion {

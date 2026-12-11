@@ -93,6 +93,13 @@ const entries = Object.entries(contract.paths).flatMap(([path, item]) =>
 
 export const operationIds = entries.map(({ operation }) => operation.operationId);
 
+// Operations the client does not wrap yet. The core coverage map records each one under
+// `uncovered` as `sdk-method:<operationId>` until a method and its test land.
+const coverage: { uncovered?: { capability?: string }[] } =
+  parse(readFileSync(new FileURL("../../../script/core/coverage.yaml", import.meta.url), "utf8"));
+export const unwrappedOperationIds = (coverage.uncovered ?? [])
+  .flatMap(({ capability }) => capability?.startsWith("sdk-method:") ? [capability.slice("sdk-method:".length)] : []);
+
 function dereference<T>(item: T & { $ref?: string }, values: Record<string, T>): T {
   return item.$ref ? values[item.$ref.split("/").at(-1)!]! : item;
 }

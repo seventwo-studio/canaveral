@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 8;
-const RAFT_FORMAT: u32 = 5;
+pub(crate) const SCHEMA_VERSION: u32 = 40;
+pub(crate) const RAFT_FORMAT: u32 = 37;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -38,10 +38,21 @@ struct Connections {
     writer: Mutex<Option<Handle>>,
     snapshot_limits: Mutex<SnapshotLimits>,
     snapshot_build: snapshot::BuildQueue,
+    gate: std::sync::OnceLock<(
+        crate::replication::PeerIdentity,
+        Arc<dyn crate::replication::ConsensusGate>,
+    )>,
+    vote_context:
+        Mutex<std::collections::VecDeque<(crate::raft::Vote, Option<crate::raft::LogId>)>>,
+    gate_fault: std::sync::atomic::AtomicBool,
+    append_flushed: tokio::sync::watch::Sender<Option<crate::raft::LogId>>,
     #[cfg(test)]
     size_probe_failures: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     size_probe_held: std::sync::atomic::AtomicBool,
+    /// Milliseconds by which apply holds the replies of membership entries.
+    #[cfg(test)]
+    membership_reply_delay: std::sync::atomic::AtomicU64,
 }
 
 pub(crate) struct Handle {
@@ -99,7 +110,7 @@ pub(crate) fn decode<T: DeserializeOwned>(data: &[u8]) -> StorageResult<T> {
 }
 
 impl Database {
-    pub(crate) fn open(path: PathBuf, mode: OpenMode) -> Result<Self, OpenError> {
+    pub(crate) fn open(path: PathBuf, mode: OpenMode, replicated: bool) -> Result<Self, OpenError> {
         let path = match fs::canonicalize(&path) {
             Ok(path) => path,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -206,6 +217,7 @@ impl Database {
             match mode {
                 OpenMode::Existing(expected) => {
                     let found = inspect_existing(&connection, expected)?;
+                    require_store_mode(&connection, replicated)?;
                     if bootstrap_pending(&connection, found.0)? {
                         return Err(OpenError::BootstrapPending);
                     }
@@ -216,7 +228,9 @@ impl Database {
                     if !bootstrap_pending(&connection, version)? {
                         return Err(OpenError::DatabaseExists);
                     }
-                    inspect_existing(&connection, OpenIdentity::InitialEpoch(options))?
+                    let found = inspect_existing(&connection, OpenIdentity::InitialEpoch(options))?;
+                    require_store_mode(&connection, replicated)?;
+                    found
                 }
                 OpenMode::EmptyMember(_) => unreachable!("checked as fresh"),
             }
@@ -234,7 +248,20 @@ impl Database {
                 version,
                 identity,
                 matches!(mode, OpenMode::Bootstrap(_)),
+                replicated,
             )?;
+        }
+        let directory = path.parent().ok_or_else(unavailable)?;
+        for entry in fs::read_dir(directory).map_err(|_| unavailable())? {
+            let entry = entry.map_err(|_| unavailable())?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(".snapshot-receive-"))
+                && entry.file_type().map_err(|_| unavailable())?.is_file()
+            {
+                fs::remove_file(entry.path()).map_err(|_| unavailable())?;
+            }
         }
         let reader = || {
             Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -258,16 +285,41 @@ impl Database {
                 writer: Mutex::new(Some(handle)),
                 snapshot_limits: Mutex::default(),
                 snapshot_build: snapshot::BuildQueue::default(),
+                gate: Default::default(),
+                vote_context: Default::default(),
+                gate_fault: Default::default(),
+                append_flushed: tokio::sync::watch::Sender::new(None),
                 #[cfg(test)]
                 size_probe_failures: Default::default(),
                 #[cfg(test)]
                 size_probe_held: Default::default(),
+                #[cfg(test)]
+                membership_reply_delay: Default::default(),
             }),
         })
     }
 
     pub(crate) fn marker(&self) -> StoreMarker {
         self.identity
+    }
+
+    /// Holds the apply replies of membership entries for `delay`, after
+    /// they commit and apply, so a caller's deadline can pass first.
+    #[cfg(test)]
+    pub(crate) fn delay_membership_replies(&self, delay: std::time::Duration) {
+        self.connections.membership_reply_delay.store(
+            u64::try_from(delay.as_millis()).unwrap(),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn membership_reply_delay(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.connections
+                .membership_reply_delay
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
     }
 
     pub(crate) fn snapshot_limits(&self) -> SnapshotLimits {
@@ -364,6 +416,79 @@ impl Database {
         })
         .await
         .map_err(|_| StoreError::Unavailable)?
+    }
+
+    pub(crate) fn set_gate(
+        &self,
+        local: crate::replication::PeerIdentity,
+        gate: Arc<dyn crate::replication::ConsensusGate>,
+    ) {
+        let _ = self.connections.gate.set((local, gate));
+    }
+
+    pub(crate) fn gate_faulted(&self) -> bool {
+        self.connections
+            .gate_fault
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_gate_fault(&self) {
+        if !self
+            .connections
+            .gate_fault
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            eprintln!("consensus gate refused at persistence; Raft is stopping");
+        }
+    }
+
+    pub(crate) fn flushed_appends(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<crate::raft::LogId>> {
+        self.connections.append_flushed.subscribe()
+    }
+
+    pub(crate) fn append_flushed(&self, id: crate::raft::LogId) {
+        self.connections.append_flushed.send_replace(Some(id));
+    }
+
+    pub(crate) fn gate(
+        &self,
+    ) -> Option<&(
+        crate::replication::PeerIdentity,
+        Arc<dyn crate::replication::ConsensusGate>,
+    )> {
+        self.connections.gate.get()
+    }
+
+    pub(crate) fn remember_candidate(
+        &self,
+        vote: crate::raft::Vote,
+        position: Option<crate::raft::LogId>,
+    ) {
+        let mut recent = self.connections.vote_context.lock().unwrap();
+        recent.retain(|(candidate, _)| *candidate != vote);
+        if recent.len() >= 64 {
+            recent.pop_front();
+        }
+        recent.push_back((vote, position));
+    }
+
+    pub(crate) fn candidate_last(
+        &self,
+        vote: crate::raft::Vote,
+    ) -> Option<Option<crate::raft::LogId>> {
+        self.connections
+            .vote_context
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(candidate, _)| *candidate == vote)
+            .map(|(_, position)| *position)
+    }
+
+    pub(crate) fn directory(&self) -> PathBuf {
+        self.path.parent().expect("store directory").to_owned()
     }
 
     pub(crate) async fn snapshot_io<T: Send + 'static>(
@@ -664,16 +789,33 @@ fn bootstrap_pending(db: &Connection, version: u32) -> Result<bool, OpenError> {
     .map_err(open_sql)
 }
 
+fn require_store_mode(db: &Connection, replicated: bool) -> Result<(), OpenError> {
+    let recorded: bool = db
+        .query_row(
+            "SELECT replicated FROM identity WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(open_sql)?;
+    if recorded != replicated {
+        return Err(OpenError::StoreModeMismatch);
+    }
+    Ok(())
+}
+
 fn migrate(
     db: &mut Connection,
     version: u32,
     identity: StoreMarker,
     bootstrap: bool,
+    replicated: bool,
 ) -> Result<(), OpenError> {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Exclusive)
         .map_err(open_sql)?;
-    for next in version + 1..=SCHEMA_VERSION {
+    // Schema IDs 10 through 37 belong to other drafts.
+    // Existing stores must pass the format check before this initializer runs.
+    for next in (version + 1..=9).chain([38, 39, SCHEMA_VERSION]) {
         match next {
             1 => {
                 tx.execute_batch(include_str!("schema_v1.sql"))
@@ -710,6 +852,31 @@ fn migrate(
             }
             // The ordinary reservation limit and stored failover provenance
             // change how a committed assignment applies: Raft format 5.
+            8 => {
+                tx.execute("UPDATE identity SET raft_format = 5", [])
+                    .map_err(open_sql)?;
+            }
+            // Ephemeral requests, leases, quotas and the replicated clock change
+            // the replicated values: Raft format 6.
+            9 => {
+                tx.execute("UPDATE identity SET raft_format = 6", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 38 / Raft 35 records the standalone or replicated store mode.
+            38 => {
+                tx.execute_batch("ALTER TABLE identity ADD COLUMN replicated INTEGER NOT NULL DEFAULT 0 CHECK (replicated IN (0,1));")
+                    .map_err(open_sql)?;
+                tx.execute("UPDATE identity SET replicated = ?1", [replicated])
+                    .map_err(open_sql)?;
+                tx.execute("UPDATE identity SET raft_format = 35", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 39 adds durable volume records in the existing records table.
+            39 => {
+                tx.execute("UPDATE identity SET raft_format = 36", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 40 adds control membership intents, effects, receipts and evidence.
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;

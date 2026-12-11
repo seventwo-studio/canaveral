@@ -77,8 +77,8 @@ Use `serve --config PATH` or `CANAVERAL_CORE_CONFIG` to select the file.
 
 Both roles default to enabled. The host collects inventory without starting
 workloads and reports it using the local node identity. The control role
-serves the API. With the control role disabled there is no listener. This
-phase provides local role supervision on a single node.
+serves the API. A host-only daemon must enrol before starting. An enrolled
+host runs without a local control store or tenant API listener.
 
 The default listener is `http://127.0.0.1:8080`. Set both PEM paths for TLS.
 A non-loopback listener requires TLS. Set `--origin` to the exact address
@@ -131,12 +131,42 @@ scripts, fonts, images and connections from its configured origin,
 including the WebSocket. It permits inline style elements for the dashboard's
 dialog scroll locking and disallows inline style attributes.
 
-The integration build with the `installer` feature exposes
-`install [--allow-state-format-change]` and
-`uninstall [--purge | --purge-all-state-without-confirmation]`.
-Uninstall keeps state by default. `--purge` prompts for the installation
-name. Installation reports the location of the protected setup credential
-file when one is pending.
+## Install and remove the system service
+
+The default build includes the installer. On Apple silicon macOS or Linux
+with systemd, run the verified release executable from a directory outside
+the service installation.
+
+```sh
+sudo ./canaverald install
+```
+
+The installer creates the service account, starts the service on
+`127.0.0.1:8080` and reports the protected setup file's path when it is
+pending. Run the same command to verify or repair the installed version.
+To upgrade, run `sudo ./canaverald-next install` with the newer release.
+The installer checks the state formats and restores the previous binary and
+service definition if activation fails. Use `--allow-state-format-change`
+for a deliberate format change. The installer then copies the stopped state
+first and restores the copy if the upgrade rolls back.
+
+Choose one removal mode and run it from the external release executable.
+
+```sh
+sudo ./canaverald uninstall
+sudo ./canaverald uninstall --purge
+sudo ./canaverald uninstall --purge-all-state-without-confirmation
+```
+
+Ordinary uninstall keeps state and the service account. Interactive purge
+requires the current installation name from a healthy, installed daemon.
+The last command purges without prompting.
+
+The fixture tests generate both service definitions, run the installed daemon
+on ephemeral loopback ports, and verify health, restart and removal against a
+fake system root. Native account provisioning, launchd and systemd behavior,
+permissions under the dedicated account, and cold-boot recovery require the
+[hardware trial](../canaveral-install/TRIAL.md).
 
 ## Paths
 
@@ -171,8 +201,9 @@ is removed durably once the credential is redeemed or expires. The state
 owner can explicitly read a pending credential with `setup-credential`.
 Pass `--state-dir` when the daemon uses a custom directory.
 
-`canaverald --state-format-version` prints the state's format version
-without accessing state or configuration.
+`canaverald --state-format-version` prints the state's SQLite schema, Raft
+log format and snapshot format as `schema=N raft=N snapshot=TAG`, without
+accessing state or configuration.
 
 `status` gets installation, node and local control diagnostics through the API.
 `status --local` uses filesystem permissions and works without a session or
@@ -199,13 +230,33 @@ Apache-2.0).
 To measure sequential read and write round trips on a warm connection, run
 `cargo test -p canaverald --release --test durable durable_request_latency -- --ignored --nocapture`.
 
+## Start a one-voter control replica
+
+A fresh control daemon uses a standalone store and advances the logical
+clock by default. To provision a one-voter replica, set
+`serve --replication-bind ADDRESS:PORT` (or `replication_bind` in the
+configuration file) on a fresh state directory. Use a specific IP address
+and a nonzero port. The daemon writes its replication identity and keys
+before creating the store and seals provisioning before serving.
+
+The bind is fixed at creation. On restart, omit it or repeat the saved
+address. Startup refuses missing replica provisioning, a missing provisioned
+database, and requests to open a standalone store with a replication bind.
+
+Replicated mode freezes the logical clock until same-term leader commands
+land ([#206](https://github.com/seventwo-studio/canaveral/issues/206)).
+Credentials, leases and holds do not expire, and clock-driven ephemeral
+maintenance pauses.
+
 ## Enrol an inventory-only member
+
 
 Start the control daemon with `serve --enrolment-bind ADDRESS:PORT` to
 enable the dedicated TLS listener. The tenant API still uses its own
 listener and authentication. Choose an address the member can reach.
 For a control node with a usable join listener, the operator runs
-`canaverald join-token create --endpoint ADDRESS:PORT`. The output contains
+`canaverald join-token create`. Use `join-token material` to inspect the public
+endpoints and CAs, and `node usage NODE_ID` for current bucket totals. The join offer contains
 metadata and the complete join string. Protect that string like a setup
 credential. The list returns metadata without the secret.
 
@@ -256,6 +307,17 @@ Set `--node-certificate-seconds` on the control daemon and
 Set the renewal window below the configured lifetime for normal operation.
 Keep clocks synchronised within 60 seconds. A certificate outside its
 validity interval produces a clock-synchronisation diagnostic.
+
+The logical clock driver requires a standalone Raft voter. On a replicated store, even with one voter,
+the clock stands still until the store can prove the issuing node
+led the term that committed the tick. Leases, sessions, setup credentials,
+join tokens, preemption holds and notices do not expire while it stands
+still. Refusal windows do not reopen. The daemon refuses new ephemeral
+submissions, renewals and placement explanations with
+`ephemeral_clock_unavailable` (503) when the store cannot advance time. A
+retried submission or renewal whose operation already committed still
+returns its recorded outcome: the receipt is looked up before the clock
+check.
 
 The listener permits up to 32 simultaneous TLS handshakes, four per IPv4
 /24 or IPv6 /64, with a two-second deadline. It then allows up to six

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, CanaveralClient, generateCredential, UncertainMutationError } from "../src/index.js";
 import { validatedFetch } from "./contract.js";
+import { retryAfterDelay } from "../src/backoff.js";
 import { issue, project, scope } from "./fixtures.js";
 
 beforeEach(() => {
@@ -42,9 +43,8 @@ it("waits for exponential backoff and honors both Retry-After formats", async ()
     switch (++tries) {
       case 1: return issue(503, "unavailable");
       case 2: return { ...issue(503, "unavailable"), headers: { "Retry-After": "2" } };
-      case 3: return { ...issue(503, "unavailable"), headers: {
-        "Retry-After": new Date(now.getTime() + 5000).toUTCString(),
-      } };
+      // The daemon sends seconds; a proxy may send an HTTP date (checked below).
+      case 3: return { ...issue(503, "unavailable"), headers: { "Retry-After": "3" } };
       default: return { status: 201, data: project };
     }
   });
@@ -58,12 +58,15 @@ it("waits for exponential backoff and honors both Retry-After formats", async ()
   expect(tries).toBe(2);
   await vi.advanceTimersByTimeAsync(1);
   expect(tries).toBe(3);
-  await vi.advanceTimersByTimeAsync(2749);
+  await vi.advanceTimersByTimeAsync(2999);
   expect(tries).toBe(3);
   await vi.advanceTimersByTimeAsync(1);
   await expect(request).resolves.toMatchObject({ data: project });
   expect(tries).toBe(4);
   fake.assertValid();
+  vi.setSystemTime(now);
+  expect(retryAfterDelay(new Date(now.getTime() + 5000).toUTCString())).toBe(5000);
+  expect(retryAfterDelay(new Date(now.getTime() - 5000).toUTCString())).toBe(0);
 });
 
 it("blocks manual replay for sign-in and after the receipt deadline", async () => {

@@ -1,0 +1,154 @@
+# Project networks
+
+Each project has one implicit private network. The Linux adapter gives members
+of that project a private IPv4 subnet and resolves ready services and replicas
+inside the project. Local operation needs a trusted caller on the node. Cluster
+placement and cross-node forwarding require separate wiring.
+
+| Operation | Local contract |
+| --- | --- |
+| Ensure | Install the project generation on a subnet selected deterministically from the configured private range. Probe other subnets in a deterministic order when a live project already holds the first choice. |
+| Attach | Reserve an address and return a handle bound to the project, assignment and attachment. The Linux consumer supplies an open descriptor for a network namespace that contains only loopback. Outbound attachments need an uplink and timed attachments need at least four seconds remaining at admission. |
+| Ready | Add or withdraw the service and replica name from the project's `cnv` DNS zone. |
+| Fence | Withdraw all endpoints of the assignment and block their traffic. An optional deadline also fences the endpoints in the kernel. |
+| Detach | Require retirement proof for the exact handle, withdraw its rules and verify its veth and tracked flows are absent before releasing the address. The workload namespace may already be gone. |
+| Remove | Remove an empty network, verify its subnet has no tracked flows and retain the retired generation. |
+| Observe and recover | Report current inventory or hold uncertain effects. Opening and recovery read back interrupted effects and retry owned operations when sufficient evidence is available. |
+| Seal | Retire an acknowledged prefix after the caller commits the prefix independently. |
+
+Use monotonic operation IDs within one journal. An exact replay returns its
+recorded result. An Attach receipt returns `Retired` after the exact handle
+is gone. An ID with a different command or namespace identity returns
+a conflict. Use a fresh observe or recover ID for current inventory. A held
+operation reserves its address and holds its project. A fence can tighten a
+held project and never grants network access to a pending attachment.
+Recovery can finish a confirmed attachment, or remove its owned partial
+objects and verify the prior inventory. In the latter case the old operation
+ID returns `InvalidTarget` and the caller can retry with a fresh ID and live
+namespace descriptor. A known peer port can disappear while Ready or Attach
+completes. Ready checks the installed policy. Attach also verifies every
+remaining port and requires the new port to be present. The departed port’s
+address stays reserved until Detach completes. Reopening checks engine inventory before restoring
+names from a ready checkpoint. Recovery retires a missing generation only
+after the engine proves its ports and routes are gone and clears any owned
+rules and tracked flows. A boot change also retires lost pending generations
+before new grants. Unconfirmed objects remain held. An installer starts a
+retired project with a newer generation.
+
+## Authority and recovery
+
+The controller persists intent before dispatch and records positive completion
+before acknowledging it. The `CNVNET03` checkpoint and its independent SQLite
+watermark use rollback journals with `synchronous=EXTRA` and full sync enabled.
+A save commits the candidate, commits its digest to the watermark, then
+promotes the candidate. The format stores pending intents by project and
+rejects older checkpoints. A restart can promote only the candidate named by the
+watermark. An initialized lock file prevents reopening an empty pair of
+databases. Keep the root private and local to the node. An operator resetting a
+root must first remove or contain every workload and owned network object.
+
+Supply a current `AuthorityFloors` from trusted state independent of the runtime
+root on every call and at open. Commit a prefix of at least N before sealing N.
+Keep each project's generation floor until an older configuration can no longer
+be recovered. Keep exact retired networks and attachments and the node-wide
+`fenced_assignments` set until stale requests that use those identities can
+no longer arrive. A committed newer generation floor allows the journal to
+prune a removed project. Committed exact attachment and assignment
+exclusions allow local copies of those exclusions to be pruned.
+Each call can supply up to 64 project floors and up to 4,096 entries in each
+exact-ID set. Restore of a matching old checkpoint and watermark is outside
+their local integrity boundary. Independently committed floors protect retired
+IDs on that path.
+
+The configured address range is RFC 1918 IPv4. The parent prefix is /16 through
+/28, the project prefix is /24 through /30, and the difference is at most 10.
+One root holds up to 64 live or pending projects and 64 live or pending
+attachments. The first usable address of a project subnet is its gateway.
+Local retention is bounded independently at 4,096 project identities and
+4,096 fenced assignments. Live, pending and retained retired attachment IDs
+share a 4,096-entry budget so detaching a live attachment can always record
+its retirement. The 256
+normal receipts have 32 additional refusal slots. The journal caps a checkpoint
+at 32 MiB.
+
+## Linux data path
+
+The adapter uses pinned `ip`, `nsenter`, `nft` and `conntrack` executables with absolute
+paths, explicit argument vectors, and an empty tool environment. The
+installation supplies digests from its trusted artifact inventory. The adapter
+sets and reads back link aliases before allowing traffic. Recovery uses the
+journaled name and creation MAC to identify a down, unlabelled bridge or
+host veth whose creation was interrupted. Subsequent changes require the
+ownership label, and teardown requires read-back. Use a dedicated managed
+network namespace and keep host-level
+network administration with trusted processes. The range must avoid configured
+denied addresses, existing nondefault routes and interface prefixes. The
+adapter allows only the expected kernel routes and addresses for its own
+verified bridges. Before releasing an address or subnet, the adapter checks all
+four IPv4 tuple addresses in the conntrack listing. It deletes matching flows
+with exact address filters in batches of at most 16. A fresh listing must
+show zero matches before reuse.
+
+| Traffic | Decision |
+| --- | --- |
+| Between members | Allow IPv4 and ARP between owned ports of the same bridge. The source must match the port's assigned IPv4 and MAC. ARP must carry the same sender IPv4 and MAC. Forwarded IPv4 must also match the destination port's IPv4 and MAC. |
+| To the node | Permit UDP DNS to the assigned project gateway port. Drop other local traffic, including control listeners. |
+| Between projects | Drop routed and bridged traffic across project boundaries. |
+| External egress | Default to `Egress::None`. `Egress::Outbound` can use the configured uplink with NAT. It excludes private, loopback, link-local, carrier NAT, benchmark, multicast and configured node, mesh and control addresses. Return traffic must be tracked and use the same uplink. The product default belongs to the owner. |
+| IPv6 and other Ethernet types | Drop at the bridge guard. This adapter assigns IPv4 addresses. |
+
+Configure the denied list with all additional node, mesh and control-plane
+destinations reachable through the uplink. The threat model includes malformed
+DNS and forged Ethernet, IPv4 and ARP source addresses from a workload.
+A privileged host process can change its kernel, firewall or persistent state
+and is part of the trusted host boundary.
+
+Each resolver listens on its project gateway and the firewall admits queries
+only through the matching project bridge. It serves ready service and
+replica names with TTL zero, including multi-replica A records. It handles one
+IN question per UDP packet, up to 512 bytes, and accepts a single EDNS(0)
+OPT record. It ignores query AD and CD flags and returns FORMERR on invalid
+queries with a readable header. It admits up to 32 queries per project per
+one-second window. With configured outbound access, A and AAAA
+questions outside the project zone can go to one configured public upstream.
+The resolver worker calls `poll_dns` to service local and upstream queries.
+Upstream sockets are nonblocking. Up to 64 requests are in flight across
+projects for up to 300 ms each. A reply is delivered only while its exact
+client attachment still has outbound authority.
+
+A deadline uses the Linux boot identity and `CLOCK_BOOTTIME`. The bridge
+uses a kernel set timeout and an absolute wall-clock cutoff for both directions.
+Rule preparation reserves the two-second tool budget and rounds down to whole
+seconds. An attachment needs at least four seconds of remaining time at
+preflight. The controller withdraws expired DNS records independently of the
+resolver polling cadence. Installing or tightening a deadline requires an
+admitted local operation. The kernel applies installed deadlines with the
+controller idle.
+
+## Integration seams
+
+- The container integration needs to supply an owned, empty Linux network
+  namespace descriptor before releasing tasks and retain the returned
+  attachment handle. The current containerd adapter creates an isolated OCI
+  network namespace per member and exposes a network placeholder. Wiring must
+  bind the namespace descriptor and attachment handle to the member and exact
+  execution in its organisation-scoped runtime. Configure the workload resolver
+  with `nameserver <gateway>` and `search cnv`, and the engine with DNS port
+  53 for ordinary stub resolvers. The local zone resolves only qualified
+  `name.cnv` names. Supply each controller's committed
+  authority floors independently, use explicit readiness for DNS, and
+  prove retirement of the exact handle before detach. A `Degraded` replica
+  observation supplies neither readiness nor retirement proof.
+- `canaveral-vm` needs a driver-owned namespace or a future TAP adapter that
+  binds the virtual NIC to the attachment. Keep the identity with the VM
+  generation and drain the attachment before releasing the driver resource.
+- `canaveral-mesh` supplies the `MeshHop` implementation for authenticated
+  cross-node endpoint publication and assignment withdrawal. Remote routes
+  require placement and local lease fencing.
+
+This package covers the single-node contract and Linux IPv4 data path.
+Cross-node forwarding, ingress and route publication are separate packages.
+macOS needs an execution-VM or native attachment engine. Windows needs an
+equivalent host-owned attachment and filtering engine. The contract, journal
+and resolver tests run on all three platforms. The Ubuntu packet fixture
+uses separate network and mount namespaces and a synthetic uplink.

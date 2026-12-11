@@ -21,15 +21,6 @@ const operations = Object.fromEntries(
   ),
 );
 
-// Codes that establish a mutation's outcome when they answer a same-ID retry. The daemon's
-// receipt_codes test checks this list against every check that runs before the receipt lookup.
-const errorCode = document.components.schemas.ErrorCode;
-const establishing = errorCode["x-canaveral-establishes-outcome"];
-if (!Array.isArray(establishing) || establishing.some(code => !errorCode.enum.includes(code))
-    || new Set(establishing).size !== establishing.length) {
-  throw new Error("x-canaveral-establishes-outcome must list distinct ErrorCode values.");
-}
-
 const outputs = {
   "schema.ts": [
     "// Generated from api/openapi.yaml by openapi-typescript. Do not edit.",
@@ -38,10 +29,6 @@ const outputs = {
   "routes.ts": [
     "// Generated from api/openapi.yaml. Do not edit.",
     `export const routes = ${JSON.stringify(operations, null, 2)} as const;\n`,
-  ].join("\n"),
-  "outcomes.ts": [
-    "// Generated from api/openapi.yaml (x-canaveral-establishes-outcome). Do not edit.",
-    `export const establishingCodes = ${JSON.stringify(establishing, null, 2)} as const;\n`,
   ].join("\n"),
 };
 

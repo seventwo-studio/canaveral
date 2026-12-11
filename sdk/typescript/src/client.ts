@@ -17,7 +17,7 @@
  * The daemon checks authentication, authorization and the cluster guards before it looks up
  * an operation's receipt, so such a refusal of a same-ID retry says nothing about the
  * earlier dispatch. `establishesOutcome` decides which responses establish it; a code is
- * non-establishing unless it is listed. An abort before the first dispatch leaves the state
+ * non-establishing unless `establishingCodes` lists it, and that list is empty for now. An abort before the first dispatch leaves the state
  * "not-sent" and rejects with the signal's reason. A replay that cannot be prepared, for
  * example with a malformed replacement token, rejects with `UncertainMutationError` for the
  * same operation and outcome, with the preparation error as its cause.
@@ -109,8 +109,7 @@ export class TransportError extends Error {
  * Every other code, including any code added later, does not: the daemon or a proxy can
  * return it before the receipt lookup (authentication, authorization, the cluster guards
  * such as `stale_incarnation`, request parsing, rate and quota limits, timeouts and store
- * failures). The list is generated from OpenAPI, and the daemon's `receipt_codes` test fails
- * if a listed code becomes reachable before the receipt lookup.
+ * failures). See `establishingCodes` for why the list is empty for now.
  */
 const establishing: ReadonlySet<string> = new Set(establishingCodes);
 

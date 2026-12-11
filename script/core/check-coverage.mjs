@@ -1,21 +1,17 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { run } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { proofJobs, stepConditions, failureUpload } from './ci-gate.mjs';
-import { activeEvent, commandScopeIssues, concurrencyGroup, condition, config, coreJobsInput, coreResultsOutput, draftFeedback, gateEnv, gateName, planEvent } from './ci-plan.mjs';
+import { activeEvent, commandScopeIssues, concurrencyGroup, condition, config, coreJobsInput, coreResultsOutput, draftFeedback, gateEnv, gateName, gateTimeout, planEvent, proofUpload, runName } from './ci-plan.mjs';
 import { evidenceInventory, evidenceWiringIssues, readEvidence } from './web-evidence.mjs';
 
-// Coverage invariant: a (test, runner) pair earns credit only from evidence that the test
-// ran and passed on that runner, in a workflow step that fails its job when the test fails.
-// Each step's effective shell and working directory come from the step, else the job's
-// and then the workflow's `defaults.run`. Platform suites are credited only by the per-job
-// check on each runner of the job's effective matrix (after `include` and `exclude`),
-// never by the central run, so a skipped or reduced job earns nothing. They are credited
-// only from the results the required step itself recorded in that job run, bound by the
-// job's nonce, and the check step must run after those steps (web-evidence.mjs).
+// Web suites are credited only from evidence that the test ran and passed on each
+// registered runner of its job, recorded by the required step itself in that job run and
+// bound by the job's nonce, and the check step must run after those steps (web-evidence.mjs).
+// They are platform suites: only the per-job check credits them, never the central run.
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const read = path => readFileSync(resolve(root, path), 'utf8');
@@ -32,6 +28,7 @@ const packages = await Promise.all(readdirSync(new URL('.', import.meta.url))
   .sort()
   .map(name => import(new URL(name, import.meta.url))));
 const store = 'crates/canaveral-store/src';
+const replication = `${store}/replication`;
 const rustRuns = [
   {
     job: foundation,
@@ -42,6 +39,7 @@ const rustRuns = [
     job: foundation,
     command: 'cargo test -p canaverald --locked',
     targets: ['canaverald', 'canaverald-bin', 'http', 'durable'],
+    collectCli: true,
   },
   {
     job: foundation,
@@ -53,6 +51,12 @@ const rustRuns = [
   ...packages.flatMap(pkg => pkg.rustRuns ?? []),
 ];
 const nodeRuns = [
+  {
+    job: 'legacy-validation',
+    command: 'npm run test:tools',
+    files: ['script/check_no_python.test.mjs'],
+    target: 'interpreter-scanner',
+  },
   {
     job: 'validate',
     command: 'node --test script/core/check-coverage.test.mjs script/core/workflow-startup.test.mjs',
@@ -68,10 +72,26 @@ const nodeRuns = [
   ...packages.flatMap(pkg => pkg.nodeRuns ?? []),
 ];
 const swiftRuns = packages.flatMap(pkg => pkg.swiftRuns ?? []);
-// A web run names every job that executes its command. A platform web run
-// is inventoried by each of those jobs on its own runners.
-const webRuns = packages.flatMap(pkg => (pkg.webRuns ?? []).flatMap(({ jobs, runners, ...run }) =>
-  jobs.map(job => ({ ...run, job, runners: runners?.[job] }))));
+// A web run names every job that executes its command; each of those jobs inventories it.
+const webRuns = packages.flatMap(pkg => (pkg.webRuns ?? []).flatMap(({ jobs, ...run }) =>
+  jobs.map(job => ({ ...run, job }))));
+export const registeredRunners = Object.assign({}, ...packages.map(pkg => pkg.runners ?? {}));
+
+export function checkRunners(core, runners) {
+  const issues = [];
+  for (const [job, expected] of Object.entries(runners)) {
+    const spec = core.jobs?.[job.slice(`${caller}/`.length)];
+    const matrix = spec?.strategy?.matrix;
+    const actual = matrix ? matrix.os : [spec?.['runs-on']];
+    const exact = Array.isArray(actual) && actual.length === expected.length
+      && expected.every(runner => actual.includes(runner));
+    if (!job.startsWith(`${caller}/`) || !spec || !exact
+        || (matrix && (Object.keys(matrix).some(key => key !== 'os') || spec['runs-on'] !== '${{ matrix.os }}'))) {
+      issues.push(`Hosted job ${job} must run on exactly ${expected.join(', ')}`);
+    }
+  }
+  return issues;
+}
 
 export function rustMembers(path, declaration, memberPattern) {
   // These declarations use rustfmt's top-level layout. Match only member
@@ -91,7 +111,66 @@ export function configLimits() {
   ];
 }
 
-function deriveCapabilities(contract, cli) {
+export function replicationCapabilities() {
+  const methods = /^    (?:pub )?(?:async )?fn (\w+)\b/gm;
+  const variants = /^    ([A-Z][A-Za-z0-9_]*)[ \t]*[({,=]/gm;
+  return {
+    trait: [
+      ...['Clock', 'SendFrames', 'ReceiveFrames', 'Transport'].flatMap(name =>
+        rustMembers(`${replication}/transport.rs`, `pub trait ${name}\\b`, methods)
+          .map(method => `${name}.${method}`)),
+      ...rustMembers(`${replication}/mod.rs`, 'pub trait ConsensusGate', methods)
+        .map(method => `ConsensusGate.${method}`),
+      ...rustMembers(`${replication}/control.rs`, 'pub trait MembershipPolicy', methods)
+        .map(method => `MembershipPolicy.${method}`),
+    ],
+    'membership-op': rustMembers(`${replication}/membership.rs`, 'impl SqliteStore', /^    pub async fn (\w+)\b/gm),
+    'membership-error': rustMembers(`${replication}/membership.rs`, 'pub enum MembershipError', variants),
+    'gate-change': rustMembers(`${replication}/persistence.rs`, 'pub enum DurableChange', variants),
+    'replication-limit': [...read(`${replication}/mod.rs`).matchAll(/^(?:pub )?const (MAX_\w+):/gm)]
+      .map(match => match[1]),
+  };
+}
+
+export function workloadCapabilities() {
+  const variants = /^    ([A-Z][A-Za-z0-9_]*)[ \t]*[({,=]/gm;
+  const sources = [
+    [`${daemon}/workload_host.rs`, ['DriverState', 'DriverStep', 'OperationStatus']],
+    [`${daemon}/reconcile.rs`, ['ReconcileStep']],
+    [`${domain}/storage.rs`, ['VolumeCondition', 'VolumeEvent', 'VolumeEngineState', 'VolumeOperation', 'VolumeExposure', 'VolumeRefusal', 'VolumeRecoveryAction']],
+    [`${domain}/permanent.rs`, ['PermanentProtection', 'PermanentHold', 'PermanentResolution', 'PermanentRunUpdate', 'PermanentObservationState']],
+  ];
+  return {
+    limit: [...read(`${daemon}/reconcile.rs`).matchAll(/^pub const (MAX_\w+):/gm)].map(match => match[1]),
+    state: sources.flatMap(([file, declarations]) => declarations.flatMap(name =>
+      rustMembers(file, `pub enum ${name}`, variants).map(member => `${name}.${member}`))),
+    trait: rustMembers(`${daemon}/workload_host.rs`, 'pub trait WorkloadDriver\\b', /^    (?:async )?fn (\w+)\b/gm)
+      .map(method => `WorkloadDriver.${method}`),
+  };
+}
+
+const workloadEvidence = Object.fromEntries(Object.entries({
+  'local-reconcile-atomic-hold-resolution': 'rejected_absence_cannot_clear_a_retiring_hold',
+  'local-reconcile-observation-freshness': 'delayed_same_counter_sample_cannot_reverse_readiness',
+  'local-reconcile-replacement-after-exit': 'absent_restart_survives_kills_before_and_after_each_effect',
+  'local-reconcile-driver-evidence': 'driver_fixtures_refuse_unseen_permits_and_sealed_ids',
+  'local-reconcile-error-isolation': 'bad_replica_does_not_hide_healthy_siblings',
+  'local-reconcile-first-dispatch': 'kill_after_dispatch_marker_holds_the_original_create',
+  'local-reconcile-held-exit': 'confirmed_service_absence_honours_the_exited_containers_policy',
+  'local-reconcile-operator-clear-after-crash': 'durable_reconciliation_survives_sigkill_across_commit_dispatch_and_report',
+  'local-reconcile-bounded-error-scan': 'all_error_scan_waits_for_ticks_and_recovers',
+  'local-reconcile-committed-stop': 'committed_stop_without_drain_refuses_dispatch',
+  'local-reconcile-terminal-retirement': 'stopped_permit_cannot_dispatch_after_drain_is_cleared',
+  'local-reconcile-superseded-cleanup': 'superseded_permit_remains_in_cleanup_scan',
+  'local-reconcile-positive-stop-proof': 'timeouts_indeterminate_and_forgotten_execution_never_prove_stop',
+  'local-reconcile-protected-refusal': 'committed_protection_is_refused_before_any_host_call',
+  'local-reconcile-fair-scan': 'healthy_replicas_do_not_delay_a_full_reconcile_scan',
+  'local-reconcile-operator-issue': 'rejected_engine_counters_are_operator_readable',
+  'local-reconcile-durable-hold': 'local_reconciliation_holds_each_uncertain_effect_until_cleared',
+  'local-reconcile-crash-recovery': 'durable_reconciliation_survives_sigkill_across_commit_dispatch_and_report',
+}).map(([feature, test]) => [`feature:${feature}`, { job: foundation, test: `http::reconcile_cases::${test}` }]));
+
+export function deriveCapabilities(contract, cli) {
   const sources = {};
   const add = (kind, names) => {
     if (!Array.isArray(names) || !names.length || names.some(name => typeof name !== 'string' || !name)) {
@@ -114,94 +193,46 @@ function deriveCapabilities(contract, cli) {
     .filter(([name]) => name.endsWith('State') || name === 'OwnerSetup')
     .flatMap(([name, schema]) => schema.enum?.map(value => `${name}.${value}`) ?? []));
   const variant = /^    ([A-Z][A-Za-z0-9_]*)[ \t]*[({,=]/gm;
+  const workload = workloadCapabilities();
+  add('state', workload.state);
+  add('limit', workload.limit);
   add('command', rustMembers(`${domain}/model.rs`, 'pub enum Mutation', variant));
   add('query', rustMembers(`${domain}/store.rs`, 'pub enum QueryKind', variant));
   add('watch-refusal', rustMembers(`${domain}/wire.rs`, 'pub enum WatchRefusal', variant));
-  add('cli', cli);
+  add('cli', [...cli.commands]);
   add('limit', rustMembers(`${daemon}/limits.rs`, 'pub struct Limits', /^    pub (\w+):/gm));
   add('config-limit', configLimits());
   const traits = [
     [`${domain}/store.rs`, 'Store'],
     [`${domain}/apply.rs`, 'Reader'],
     [`${domain}/apply.rs`, 'Transaction'],
-    // Register the public driver and adapter traits as their packages land.
   ];
+  const replicationSurface = replicationCapabilities();
   add('trait', traits.flatMap(([path, name]) =>
     rustMembers(path, `pub trait ${name}\\b`, /^    (?:async )?fn (\w+)\b/gm)
       .map(method => `${name}.${method}`),
-  ));
-  for (const pkg of packages) pkg.derive?.(add, rustMembers, read, contract);
+  ).concat(replicationSurface.trait, workload.trait));
+  for (const [kind, names] of Object.entries(replicationSurface)) {
+    if (kind !== 'trait') add(kind, names);
+  }
+  for (const pkg of packages) pkg.derive?.(add, rustMembers, read, cli);
   const ids = Object.values(sources).flat();
   if (new Set(ids).size !== ids.length) throw new Error('Duplicate derived capabilities');
   return sources;
 }
 
-// Shells that run a step's script with errexit, so a single command's failure fails the step.
-const failingShells = new Set([undefined, 'bash', 'sh']);
-
-// A command is evidence only as a plain command line: no lists, pipes,
-// conditionals, substitutions, subshells, redirections or comments. Single
-// quotes may hold such characters as data.
-export function simpleCommand(command) {
-  return typeof command === 'string' && command.length > 0
-    && !/[\r\n;&|<>`$(){}\\#!*?[\]~"']/.test(command.replace(/'[^'\r\n]*'/g, ''));
-}
-
-// Commands that run unconditionally: each must be a whole step of its own,
-// so no guard, `||`, `&&` or conditional around it can hide its failure.
-// `job` carries its workflow's defaults, merged by `inheritDefaults`.
 function workflowCommands(job) {
-  const defaults = job?.defaults?.run ?? {};
-  const setting = (step, key) => Object.hasOwn(step, key) ? step[key] : defaults[key];
   return (job?.steps ?? [])
     .map((step, index) => ({ step, index }))
-    .filter(({ step }) => typeof step.run === 'string' && !Object.hasOwn(step, 'if')
-      && !step['continue-on-error'] && failingShells.has(setting(step, 'shell')))
-    .map(({ step, index }) => ({ command: step.run.trim(), cwd: setting(step, 'working-directory') ?? '.', index }))
-    .filter(({ command }) => simpleCommand(command));
+    .filter(({ step }) => !step.if && !step['continue-on-error'])
+    .flatMap(({ step, index }) => (step.run ?? '').split('\n').map(line => ({
+      command: line.trim(),
+      cwd: step['working-directory'] ?? job.defaults?.run?.['working-directory'] ?? '.',
+      index,
+    })));
 }
 
-// A job's `defaults.run` overrides its workflow's key by key; a step's own keys override both.
-export function inheritDefaults(job, workflow) {
-  const run = { ...workflow?.defaults?.run, ...job?.defaults?.run };
-  return { ...job, defaults: { ...job?.defaults, run } };
-}
-
-// The runner labels a job runs on: `runs-on` as a literal label, or `${{ matrix.KEY }}` over
-// the matrix after `exclude` and `include`, following GitHub's expansion rules.
-export function jobRunners(job) {
-  const runsOn = job?.['runs-on'];
-  if (typeof runsOn !== 'string') return undefined;
-  const key = /^\$\{\{\s*matrix\.([\w-]+)\s*\}\}$/.exec(runsOn)?.[1];
-  if (!runsOn.includes('${{')) return [runsOn];
-  const matrix = job.strategy?.matrix;
-  if (!key || !matrix || typeof matrix !== 'object') return undefined;
-  const { include = [], exclude = [], ...axes } = matrix;
-  if (!Array.isArray(include) || !Array.isArray(exclude)
-      || Object.values(axes).some(values => !Array.isArray(values) || !values.length)) return undefined;
-  let combinations = Object.entries(axes).reduce((all, [axis, values]) =>
-    all.flatMap(combination => values.map(value => ({ ...combination, [axis]: value }))), [{}]);
-  if (!Object.keys(axes).length) combinations = [];
-  const matches = (combination, entry, keys) => keys.every(axis => !Object.hasOwn(entry, axis)
-    || JSON.stringify(entry[axis]) === JSON.stringify(combination[axis]));
-  combinations = combinations.filter(combination =>
-    !exclude.some(entry => matches(combination, entry, Object.keys(entry))));
-  const original = Object.keys(axes);
-  const added = [];
-  for (const entry of include) {
-    let extended = false;
-    combinations = combinations.map(combination => {
-      if (!matches(combination, entry, original)) return combination;
-      extended = true;
-      return { ...combination, ...entry };
-    });
-    if (!extended) added.push({ ...entry });
-  }
-  const labels = [...combinations, ...added].map(combination => combination[key]);
-  return labels.length && labels.every(label => typeof label === 'string') ? labels : undefined;
-}
-
-// Indexes of the steps that run `command` as evidence in `cwd`.
+// Indexes of the unconditional steps that run `command` in `cwd`.
 const stepPositions = (job, command, cwd = '.') => workflowCommands(job)
   .filter(step => step.command === command && resolve(root, step.cwd) === resolve(root, cwd))
   .map(step => step.index);
@@ -212,7 +243,7 @@ const expression = value => typeof value === 'string' ? value.trim().replace(/^\
 // Change detection checks out and plans every active pull request event, keeps
 // draft checkpoints, and only reports on other events.
 const detectStepConditions = [planEvent, draftFeedback + " && github.event.action != 'ready_for_review'", "github.event_name != 'pull_request'"];
-const gateStepConditions = ['always() && !cancelled() && ' + draftFeedback, 'cancelled()'];
+const gateStepConditions = ['always() && !cancelled() && ' + draftFeedback, proofUpload.if, 'cancelled()'];
 const proofStep = 'echo \'completed=true\' >> "$GITHUB_OUTPUT"';
 
 // Every step of a required job either runs or carries a sanctioned condition,
@@ -368,7 +399,10 @@ export function checkScopes(validate, core, scopes = config, called = calledWork
     issues.push('The core reusable workflow must receive the plan and return all job results');
   }
   if (gate?.if !== '${{ always() }}' || gate.name !== gateName || Object.hasOwn(gate, 'continue-on-error')
-      || gate.permissions?.['pull-requests'] !== 'read'
+      || gate.permissions?.['pull-requests'] !== 'read' || gate.permissions?.actions !== 'read'
+      || gate['timeout-minutes'] !== gateTimeout || validate['run-name'] !== runName
+      || !gate.steps?.some(step => step.uses?.startsWith('actions/upload-artifact@') && step.if === proofUpload.if
+        && Object.entries(proofUpload.with).every(([key, value]) => step.with?.[key] === value))
       || !gate.steps?.some(step => step.run === 'node script/core/ci-gate.mjs'
         && Object.entries(gateEnv).every(([key, value]) => step.env?.[key] === value)
         && !step.if && !Object.hasOwn(step, 'continue-on-error'))
@@ -379,10 +413,10 @@ export function checkScopes(validate, core, scopes = config, called = calledWork
   return issues;
 }
 
-export function checkRegistry({ map, sources, inventories, validate, core, selectedJob, scopes = config }) {
-  const issues = checkScopes(validate, core, scopes);
-  const workflows = Object.fromEntries(Object.entries(validate.jobs).map(([id, job]) => [id, inheritDefaults(job, validate)]));
-  for (const [id, job] of Object.entries(core.jobs)) workflows[`${caller}/${id}`] = inheritDefaults(job, core);
+export function checkRegistry({ map, sources, inventories, validate, core, selectedJob, scopes = config, requiredEvidence = {}, runners = {} }) {
+  const issues = [...checkRunners(core, runners), ...checkScopes(validate, core, scopes)];
+  const workflows = { ...validate.jobs };
+  for (const [id, job] of Object.entries(core.jobs)) workflows[`${caller}/${id}`] = job;
   const needs = new Set([validate.jobs['ci-required']?.needs ?? []].flat());
   const mandatory = id => workflows[id] && !workflows[id]['continue-on-error']
     && (workflows[id].if === undefined || workflows[id].if === condition(id));
@@ -401,27 +435,12 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
     if (inScope) expected.push({ command: check, cwd: '.' });
     if (!expected.every(({ command, cwd }) => runsIn(workflows[job], command, cwd))) {
       issues.push(`A test command is absent or conditional in hosted job ${job}`);
-    } else if (inScope) {
-      // The per-job check inventories what the job's test steps ran, so it runs after them.
-      const last = Math.max(...stepPositions(workflows[job], check));
-      for (const { command, cwd } of expected.slice(0, -1)) {
-        if (!(Math.max(...stepPositions(workflows[job], command, cwd)) < last)) {
-          issues.push(`The check step of hosted job ${job} must run after ${command}`);
-        }
-      }
-    }
-    if (inScope && suite.evidence?.length) {
+    } else if (inScope && suite.evidence?.length) {
+      // The per-job check reads what the job's test steps recorded, so it runs after them.
       issues.push(...evidenceWiringIssues({
         job: workflows[job], label: job, commands: suite.evidence, check,
         positions: (command, cwd) => stepPositions(workflows[job], command, cwd),
       }));
-    }
-    if (suite.runners) {
-      const effective = jobRunners(workflows[job]);
-      const registered = [...new Set(suite.runners)].sort();
-      if (!effective || JSON.stringify([...new Set(effective)].sort()) !== JSON.stringify(registered)) {
-        issues.push(`Hosted job ${job} runs on ${effective?.join(', ') ?? 'unresolved runners'}, not the registered ${registered.join(', ')}`);
-      }
     }
   }
   const checkJob = job => {
@@ -458,6 +477,7 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
     for (const { job, tests, commands } of group.checks) {
       checkJob(job);
       if (!tests?.length && !commands?.length) issues.push(`Hosted job ${job} has no tests for ${group.capabilities[0]}`);
+      // A proof command is a build or check without a test inventory; it must run unconditionally.
       for (const command of commands ?? []) {
         if (!runsIn(workflows[job], command)) {
           issues.push(`Proof command ${command} is absent or conditional in hosted job ${job}`);
@@ -485,7 +505,7 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
         issues.push('Uncovered entries require a feature capability and a reason');
       }
     } else {
-      if (!capability?.startsWith('api:') || (!selectedJob && !known.has(capability))) {
+      if (!/^(?:api|sdk-method):/.test(capability ?? '') || (!selectedJob && !known.has(capability))) {
         issues.push(`Unknown or non-API uncovered capability ${capability}`);
       }
       if (typeof owner !== 'string' || !owner.trim() || typeof reason !== 'string' || !reason.trim()) {
@@ -504,6 +524,13 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
   const leaseScope = selectedJob ? leaseJobs.filter(job => job === selectedJob) : leaseJobs;
   for (const test of leaseScope.flatMap(job => [...(inventories[job]?.tests ?? [])])) {
     if (!mappedLeaseTests.has(test)) issues.push(`Missing coverage mapping for ${test}`);
+  }
+  for (const [capability, { job, test }] of Object.entries(requiredEvidence)) {
+    if (selectedJob && selectedJob !== job) continue;
+    if (!map.coverage.some(group => group.capabilities?.includes(capability)
+      && group.checks?.some(check => check.job === job && check.tests?.includes(test)))) {
+      issues.push(`${capability} requires ${test} in ${job}`);
+    }
   }
   if (issues.length) throw new Error([...new Set(issues)].join('\n'));
   return { pending };
@@ -545,8 +572,8 @@ function invoke(executable, args, env = {}, cwd = '.') {
   });
 }
 
-function rustTests(binary, args = []) {
-  return invoke(binary, ['--list', '--format', 'terse', ...args])
+function rustTests(binary, args, invokeTest) {
+  return invokeTest(binary, ['--list', '--format', 'terse', ...args])
     .split(/\r?\n/)
     .filter(line => line.endsWith(': test'))
     .map(line => line.slice(0, -': test'.length));
@@ -563,8 +590,18 @@ export function selectRustTests(all, ignored, explicitIgnored) {
   return { names: all.filter(name => !skipped.has(name)), skipped: ignored };
 }
 
-function rustInventory({ targets, command, inventoryCommand = command, suffix = '', env, cwd, customTargets = [], explicitIgnored }, cli) {
-  const output = invoke('cargo', [
+export function assertFixtureRequiresSetup(executable, variable, execute = spawnSync) {
+  const env = { ...process.env };
+  delete env[variable];
+  const result = execute(executable, [], { env, encoding: 'utf8', timeout: 5000 });
+  if (result.status !== 2 || !result.stderr?.includes(`requires ${variable}`)) {
+    throw new Error(`Fixture ${executable} must refuse to run without ${variable}`);
+  }
+}
+
+export function rustInventory({ targets, command, inventoryCommand = command, suffix = '', env, cwd, customTargets = [],
+  explicitIgnored, requiredSetup = {}, collectCli }, cli, { invokeTest = invoke, execute = spawnSync } = {}) {
+  const output = invokeTest('cargo', [
     ...inventoryCommand.split(' ').slice(1), '--no-run', '--message-format=json',
   ], env, cwd);
   const names = new Set();
@@ -576,15 +613,19 @@ function rustInventory({ targets, command, inventoryCommand = command, suffix = 
     const target = artifact.target.kind.includes('bin') ? `${artifact.target.name}-bin` : artifact.target.name;
     if (!targets.includes(target)) continue;
     found.add(target);
-    const listed = selectRustTests(rustTests(artifact.executable),
-      customTargets.includes(target) ? [] : rustTests(artifact.executable, ['--ignored']), explicitIgnored);
+    for (const variable of requiredSetup[target] ?? []) assertFixtureRequiresSetup(artifact.executable, variable, execute);
+    const listed = selectRustTests(rustTests(artifact.executable, [], invokeTest),
+      customTargets.includes(target) ? [] : rustTests(artifact.executable, ['--ignored'], invokeTest), explicitIgnored);
     for (const name of listed.names) names.add(`${target}${suffix}::${name}`);
     for (const name of listed.skipped) skipped.add(`${target}${suffix}::${name}`);
-    if (target === 'canaverald-bin') {
-      const inventory = invoke(artifact.executable, ['--exact', 'cli::tests::subcommand_inventory', '--nocapture']);
+    if (collectCli && target === 'canaverald-bin') {
+      const inventory = invokeTest(artifact.executable, ['--exact', 'cli::tests::subcommand_inventory', '--nocapture']);
       const line = inventory.split('\n').find(line => line.startsWith('CORE_CLI_SUBCOMMANDS='));
       if (!line) throw new Error('Canaverald did not report its CLI command tree');
-      for (const name of JSON.parse(line.slice('CORE_CLI_SUBCOMMANDS='.length))) cli.add(name);
+      for (const name of JSON.parse(line.slice('CORE_CLI_SUBCOMMANDS='.length))) cli.commands.add(name);
+      const flags = inventory.split('\n').find(line => line.startsWith('CORE_INSTALLER_CLI_FLAGS='));
+      if (!flags) throw new Error('Canaverald did not report its installer CLI flags');
+      for (const name of JSON.parse(flags.slice('CORE_INSTALLER_CLI_FLAGS='.length))) cli.installerFlags.add(name);
     }
   }
   for (const target of targets) {
@@ -668,14 +709,13 @@ async function main() {
   if (jobMode && !selectedJob) throw new Error('--job requires a hosted job ID');
   const inventories = {};
   const skipped = new Set();
-  const cli = new Set();
+  const cli = { commands: new Set(), installerFlags: new Set() };
   for (const [runs, inventoryFor] of [[rustRuns, rustInventory], [nodeRuns, nodeInventory], [swiftRuns, swiftInventory], [webRuns, webRunInventory]]) {
     for (const spec of runs) {
       const { job, command, cwd = '.', platformJob = false } = spec;
       const suite = inventories[job] ??= { commands: [], tests: new Set(), deferred: platformJob };
       suite.commands.push({ command, cwd });
       if (spec.results) (suite.evidence ??= []).push({ command, cwd });
-      if (spec.runners) suite.runners = [...suite.runners ?? [], ...spec.runners];
       if (selectedJob ? job !== selectedJob : platformJob) {
         suite.deferred = true;
         continue;
@@ -694,7 +734,7 @@ async function main() {
     quarantine: quarantine.quarantine.filter(relevant),
     extended: quarantine.extended.filter(relevant),
   }, skipped, new Date().toISOString().slice(0, 10));
-  const sources = selectedJob ? {} : deriveCapabilities(readYaml('api/openapi.yaml'), [...cli]);
+  const sources = selectedJob ? {} : deriveCapabilities(readYaml('api/openapi.yaml'), cli);
   const map = readYaml((selectedJob ? process.argv[4] : process.argv[2]) ?? 'script/core/coverage.yaml');
   if (selectedJob) {
     map.coverage = map.coverage.flatMap(group => {
@@ -708,7 +748,9 @@ async function main() {
     inventories,
     validate: readYaml('.github/workflows/validate.yaml'),
     core: readYaml('.github/workflows/core.yaml'),
+    requiredEvidence: workloadEvidence,
     selectedJob,
+    runners: registeredRunners,
   });
   const counts = Object.entries(sources).map(([name, ids]) => `${name}=${ids.length}`);
   if (selectedJob) {

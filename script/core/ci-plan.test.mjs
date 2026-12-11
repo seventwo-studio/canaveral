@@ -101,14 +101,16 @@ test('checker helpers and tests select inventory jobs and no product-only jobs',
   assert.equal(combined.validate.rust, true);
 });
 
-test('lease models select their own core jobs', () => {
+test('lease models and lab harness select their own core jobs when present', () => {
   const validate = { jobs: { validate: {}, 'model-conformance': {}, rust: {} } };
   const core = { jobs: {
     'lease-proofs': {}, 'lease-projection': {}, 'lease-mutations': {},
-    'lease-witnesses': {}, foundation: {},
+    'lease-witnesses': {}, 'lab-linux': {}, 'lab-macos': {}, foundation: {},
   } };
   for (const [path, enabled] of [
     ['models/lease/proof.cfg', ['lease-proofs', 'lease-projection', 'lease-mutations', 'lease-witnesses']],
+    ['script/lab/apple', ['lab-linux', 'lab-macos']],
+    ['script/lab/README.md', ['lab-linux', 'lab-macos']],
   ]) {
     const scope = classify([path], cargo);
     assert.equal(scope.full, false, path);

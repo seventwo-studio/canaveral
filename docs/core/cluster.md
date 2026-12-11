@@ -179,19 +179,26 @@ confirms storage and network exclusion before requesting failover.
 A dedicated node admits only workloads naming its organisation. A shared
 node accepts general workloads. iOS simulators require a Mac dedicated to
 their organisation, and macOS guests require a Mac with fewer than two
-macOS guest reservations. The container driver remains responsible for
-running containers inside their organisation's VM on shared nodes.
+macOS guest reservations. A shared node never holds a direct container
+reservation: the scheduler refuses one, and a dedicated node becomes shared
+only after its direct reservations are gone, or the change is refused with
+`node_has_direct_reservations`. The container driver remains responsible
+for running containers inside their organisation's VM on shared nodes.
 
 Operators can use `GET /placement` to preview a hypothetical request. The
 response contains the placement decision and each node's result in UUID
 order. It contains no workload IDs, tenant names or existing reservations.
 
-Assignment and release receipts share a namespace per active control
-incarnation, across all targets. Each namespace retains up to 60,000
-receipts for five minutes of committed time. An authorised retry replays the
-original outcome while its receipt remains. A separate FIFO prunes up to 32
-expired scheduler receipts per apply,
-independently of the 24-hour ordinary queue. An expired receipt may still
+Assignment and release receipts share an operation namespace per active
+control incarnation, across all targets. Assignment receipts count against
+that incarnation's scheduler budget of 60,000 receipts for five minutes of
+committed time. An authorised retry replays the
+original outcome while its receipt remains. Each budget keeps its own
+receipt queue: a full budget first prunes its own oldest expired receipt,
+and each new receipt prunes up to two, independently of every other
+budget. Releases and other capacity returns use a
+separate unmetered terminal budget with the same window and record a
+receipt only the first time they change state. An expired receipt may still
 replay until pruned. After the window, an active control node can use
 `AssignmentNode` to look up a workload's current node and incarnation before
 using a fresh operation ID. Pruning leaves reservations intact. A previously
@@ -273,25 +280,40 @@ issuance before custody was transferred.
 This slice covers identity, roles, budgets, placement and reservation accounting.
 Liveness, leases, promises, loss, fencing, failover execution, recovery,
 maintenance, mesh behavior, certificate signing and private material are
-outside this contract. Project quotas, queuing and preemption
-remain separate.
+outside this contract. [The ephemeral queue](ephemeral.md) uses the same
+placement and capacity ledger.
 
 Inventory reports can show separate GPU and host memory figures. The hardware
 package must settle how shared physical memory is reported on unified-memory
 hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
-The scheduler prototype writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format are both 8. Raft format 5 identifies
-the scheduler's persisted values with the ordinary reservation limit and
-the failover provenance stored on each reservation. Snapshot images use
-format `CNVSNP03`. The store rejects older prototypes at open, so a log written
-before the limit is never replayed under it.
-For development, use a fresh state directory.
+The scheduler writes command envelope version 2 and outcome envelope
+version 1. SQLite schema and state format 38, Raft format 35 and snapshot
+`CNVSNP30` carry the scheduler, ephemeral and permanent records forward for
+control replication. Volume records extend those formats to schema and state
+39, Raft 36 and `CNVSNP31`. Schema and state 40, Raft 37 and `CNVSNP32`
+add control membership intents, effects, receipts and trust evidence. The
+store exposes applied trust evidence for the last 16 membership positions.
+`CNVSNP29` added permanent reconcile records to `CNVSNP28`. Open checks the
+exact SQLite schema and Raft markers before
+replay, and snapshot install checks the exact image marker.
+For development, use a fresh state directory. A fresh control daemon
+provisions one replicated voter. SQLite records the store mode before
+Raft starts and refuses to open a replica in standalone mode.
+
+Operators can read `GET /nodes/{nodeId}/usage` for configured, reserved,
+and free capacity in both buckets at one ledger revision. Borrowed
+permanent capacity is charged to the ephemeral bucket.
+`GET /installation/join-material` returns the installation ID, advertised
+enrolment addresses and public control CA certificates. The
+[join-string fixture](../../api/fixtures/join-string-v1.json)
+pins the version-one encoding.
 
 Members cannot yet verify that a trust bundle or endpoint change was
 committed, so a member keeps the authorities and endpoints from its join
 string and refuses every change (fail closed). A member therefore keeps a
 removed control's CA until re-enrolment and cannot learn a new control. The
-form of a verifiable commit proof, such as a quorum of control CA signatures
-over the bundle, is an open question for the owner.
+checkpoint verifier checks a signed chain against a supplied trust anchor,
+including both majorities across a joint configuration. The member protocol
+does not fetch or apply those proofs.

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/boot-bundle", "crates/guest-protocol", "crates/guest-agent", "crates/execution-core", "crates/runner-client", "crates/model-execution", "crates/apple-satellite", "crates/mobile-native", "crates/apple-native", "crates/host-installer", "crates/libvirt-native", "crates/canaveral-domain", "crates/canaveral-store", "crates/canaverald", "crates/canaveral-vm", "crates/canaveral-mesh", "crates/canaveral-supervisor"]
+members = ["crates/boot-bundle", "crates/guest-protocol", "crates/guest-agent", "crates/execution-core", "crates/runner-client", "crates/model-execution", "crates/apple-satellite", "crates/mobile-native", "crates/apple-native", "crates/host-installer", "crates/libvirt-native", "crates/canaveral-domain", "crates/canaveral-store", "crates/canaverald", "crates/canaveral-vm", "crates/canaveral-mesh", "crates/canaveral-supervisor", "crates/canaveral-capability", "crates/canaveral-agent-protocol", "crates/canaveral-agent", "crates/canaveral-container", "crates/canaveral-install", "crates/canaveral-storage", "crates/canaveral-image-cache", "crates/canaveral-network"]
 resolver = "2"
 
 [workspace.package]

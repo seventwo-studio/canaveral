@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { CanaveralClient, collectPages, generateCredential, paginate, setupAccountId } from "../src/index.js";
+import { CanaveralClient, collectPages, generateCredential, paginate, setupAccountId, UncertainMutationError } from "../src/index.js";
 import type { Operation } from "../src/index.js";
-import { operationIds, validatedFetch } from "./contract.js";
+import { operationIds, unwrappedOperationIds, validatedFetch } from "./contract.js";
 import type { FakeReply } from "./contract.js";
 import { account, audit, budgets, candidate, diagnostics, grant, id, identity, installation, issue, joinToken, key, listedOrganisation, me, node, nodeDefaults, now, organisation, orgMember, page, placement, project, roles, scope, session } from "./fixtures.js";
 
@@ -13,10 +13,13 @@ const member = { ...org, organisationMemberId: orgMember.id };
 const projectMember = { ...scope, projectMemberId: grant.id };
 const projectKey = { ...scope, keyId: key.id };
 const setupAudit = { ...org, setupId: audit.id };
-const setup = { id: audit.id, token: generateCredential("setup"), expiresAt: now + 60 };
+const setup = { id: audit.id, token: generateCredential("setup"), ttlSeconds: 60 };
 const ok = (data: unknown): FakeReply => ({ status: 200, data });
 const created = (data: unknown): FakeReply => ({ status: 201, data });
 const empty: FakeReply = { status: 204 };
+
+// The HTTP operations the client wraps as methods.
+type Wrapped = Exclude<Extract<keyof CanaveralClient, Operation>, "watchResources">;
 
 const cases = {
   getInstallation: [c => c.getInstallation(), ok(installation)],
@@ -50,10 +53,10 @@ const cases = {
   listSetupAudit: [c => c.listSetupAudit(org), ok(page([audit]))],
   getSetupAudit: [c => c.getSetupAudit(setupAudit), ok(audit)],
   issueSetupCredential: [c => c.issueSetupCredential({ ...org, body: {
-    memberId: orgMember.id, token: setup.token, expiresAt: setup.expiresAt,
+    memberId: orgMember.id, token: setup.token, ttlSeconds: setup.ttlSeconds,
   } }), empty],
   issueFirstOwnerSetup: [c => c.issueFirstOwnerSetup({ ...org, body: {
-    token: setup.token, expiresAt: setup.expiresAt, note: "For the first owner",
+    token: setup.token, ttlSeconds: setup.ttlSeconds, note: "For the first owner",
   } }), empty],
   listProjects: [c => c.listProjects(org), ok(page([project]))],
   getProject: [c => c.getProject(scope), ok(project)],
@@ -81,11 +84,16 @@ const cases = {
     ...created({ session, delivery: "cookie" }), headers: { "Cache-Control": "no-store" },
   }],
   signOut: [c => c.signOut(), empty],
-} satisfies Record<Exclude<Operation, "watchResources">, [(client: CanaveralClient) => Promise<{ data: unknown; version?: number }>, FakeReply]>;
+} satisfies Record<Wrapped, [(client: CanaveralClient) => Promise<{ data: unknown; version?: number }>, FakeReply]>;
 
 describe("contract methods", () => {
-  it("covers the hand-written methods for every OpenAPI HTTP operation", () => {
-    expect(Object.keys(cases).sort()).toEqual(operationIds.filter(id => id !== "watchResources").sort());
+  it("covers the hand-written methods for every OpenAPI HTTP operation it does not list as unwrapped", () => {
+    const unwrapped = new Set(unwrappedOperationIds);
+    expect(unwrappedOperationIds.every(id => operationIds.includes(id))).toBe(true);
+    expect(Object.keys(cases).sort())
+      .toEqual(operationIds.filter(id => id !== "watchResources" && !unwrapped.has(id)).sort());
+    const client = new CanaveralClient({ baseUrl, fetch: () => Promise.reject(new Error("unused")) });
+    for (const id of unwrapped) expect(id in client, id).toBe(false);
   });
   for (const [operation, [run, reply]] of Object.entries(cases)) {
     it(operation, async () => {
@@ -115,7 +123,7 @@ it("resends the same generated IDs, operation ID and body after a lost response"
   expect(fixture.calls[1]).toEqual(fixture.calls[0]);
 });
 
-it("replays a first-owner replacement and surfaces its completed-setup conflict", async () => {
+it("replays a first-owner replacement and keeps its outcome unknown after a completed-setup conflict", async () => {
   const replacement = { ...setup, id: id(1234) };
   const fixture = validatedFetch(call => {
     expect(call.operation).toBe("issueFirstOwnerSetup");
@@ -124,8 +132,10 @@ it("replays a first-owner replacement and surfaces its completed-setup conflict"
     return { ...issue(409, "first_owner_setup_complete"), drop: fixture.calls.length === 1 };
   });
   const client = new CanaveralClient({ baseUrl, fetch: fixture.fetch });
-  await expect(client.issueFirstOwnerSetup({ ...org, body: replacement }))
-    .rejects.toMatchObject({ status: 409, code: "first_owner_setup_complete" });
+  const error = await client.issueFirstOwnerSetup({ ...org, body: replacement }).catch((error: unknown) => error);
+  // The lost reply may have committed this replacement, so the later conflict cannot settle it.
+  expect(error).toBeInstanceOf(UncertainMutationError);
+  expect(error).toMatchObject({ reason: "refused", status: 409, apiError: { code: "first_owner_setup_complete" }, canRetry: true });
   fixture.assertValid();
   expect(fixture.calls).toHaveLength(2);
   expect(fixture.calls[1]).toEqual(fixture.calls[0]);

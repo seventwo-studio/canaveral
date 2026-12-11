@@ -80,11 +80,14 @@ describe("a refused same-ID retry", () => {
   });
 
   it.each([
-    [409, "operation_conflict", true],
-    [409, "already_exists", true],
-    [412, "version_conflict", true],
-    [428, "precondition_required", true],
-    [409, "last_owner", true],
+    // The API does not yet publish which codes come only from the receipt lookup, and the
+    // daemon can answer operation_conflict for a replay whose node changed after the commit.
+    // No refusal establishes the outcome until it does.
+    [409, "operation_conflict", false],
+    [409, "already_exists", false],
+    [412, "version_conflict", false],
+    [428, "precondition_required", false],
+    [409, "last_owner", false],
     // A cluster guard rejects a stale incarnation before the receipt lookup.
     [409, "stale_incarnation", false],
     [409, "untrusted_certificate_issuer", false],

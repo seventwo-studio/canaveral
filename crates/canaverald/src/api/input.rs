@@ -42,7 +42,7 @@ enum SetupInput {
 input!(Grant {
     id: Uuid,
     token: String,
-    expires_at: u64
+    ttl_seconds: Option<u32>
 });
 input!(OrgPut {
     name: String,
@@ -56,13 +56,13 @@ input!(OrgMemberPut {
 input!(SetupPut {
     member_id: Uuid,
     token: String,
-    expires_at: u64,
+    ttl_seconds: Option<u32>,
     note: Option<String>
 });
 input!(FirstOwnerSetupPut {
     id: Uuid,
     token: String,
-    expires_at: u64,
+    ttl_seconds: Option<u32>,
     note: Option<String>
 });
 input!(ProjectPut {
@@ -72,6 +72,33 @@ input!(ProjectPut {
 input!(ProjectMemberPut {
     organisation_member_id: Uuid,
     role: ProjectRole
+});
+input!(EphemeralRenew {
+    ttl_seconds: u32,
+    generation: u64
+});
+input!(EphemeralGeneration { generation: u64 });
+input!(EphemeralSubmit {
+    kind: EphemeralKind,
+    image: String,
+    image_source: ImageSource,
+    architecture: String,
+    workload_kind: WorkloadKind,
+    resources: Resources,
+    duration_seconds: u32,
+    access: std::collections::BTreeSet<NetworkAccess>,
+    priority: u8,
+    preemptible: bool,
+    queue_ttl_seconds: Option<u32>,
+});
+input!(VolumeGrow { size_bytes: u64 });
+input!(VolumeRecoveryInput {
+    copy_id: Uuid,
+    epoch: u64
+});
+input!(PermanentWrite { spec: serde_json::Value, manager: Option<PermanentManager> });
+input!(PermanentManagementPut {
+    manager: PermanentManager
 });
 input!(KeyPut { name: String, actions: Vec<KeyAction>, token: String });
 input!(NodePatch {
@@ -102,7 +129,7 @@ impl Grant {
                 &self.token,
                 ErrorCode::InvalidRequest,
             )?,
-            expires_at: self.expires_at,
+            expires_at: 0,
         })
     }
 }
@@ -175,56 +202,10 @@ pub(super) fn fingerprint(
         Mutation::RedeemSetup { display_name, .. } => {
             serde_json::to_vec(&(version, actor, display_name))
         }
-        _ => serde_json::to_vec(&(version, client_intent(mutation))),
+        _ => serde_json::to_vec(&(version, mutation)),
     }
     .map_err(|_| ErrorCode::Internal)?;
     Ok(Fingerprint::of(&canonical))
-}
-
-/// The fingerprint that daemons before `client_intent` stored for the same request: the
-/// whole mutation, including the values the adapter read from the snapshot. Only the node
-/// routes that `client_intent` normalizes differ, so every other mutation has none. Apply
-/// accepts it only as a match for an existing receipt, so a replay of a request that such a
-/// daemon committed still returns its recorded outcome after an upgrade. It matches only
-/// while those snapshot values are unchanged, as it did before.
-pub(super) fn legacy_fingerprint(
-    mutation: &Mutation,
-    version: Option<u64>,
-) -> ApiResult<Option<Fingerprint>> {
-    if !matches!(
-        mutation,
-        Mutation::EditNode { .. }
-            | Mutation::ConfigureNode { .. }
-            | Mutation::RemoveNode { .. }
-            | Mutation::RotateNodeIdentity { .. }
-    ) {
-        return Ok(None);
-    }
-    let canonical = serde_json::to_vec(&(version, mutation)).map_err(|_| ErrorCode::Internal)?;
-    Ok(Some(Fingerprint::of(&canonical)))
-}
-
-/// The mutation as the client sent it. Node routes also carry values the adapter reads
-/// from the current snapshot: the node's incarnation and, for an identity rotation, the
-/// certificate and enrolment identity it keeps. Those can change between a lost reply and
-/// its replay, so the fingerprint leaves them out and the same request still matches its
-/// receipt. Apply checks them separately before the receipt lookup.
-fn client_intent(mutation: &Mutation) -> Mutation {
-    let mut intent = mutation.clone();
-    match &mut intent {
-        Mutation::EditNode { incarnation, .. } => *incarnation = 0,
-        Mutation::ConfigureNode { node, .. } | Mutation::RemoveNode { node, .. } => {
-            node.incarnation = 0;
-        }
-        Mutation::RotateNodeIdentity { node, identity } => {
-            node.incarnation = 0;
-            identity.certificate_fingerprint = None;
-            identity.certificate_issuer = None;
-            identity.enrolment_public_key = None;
-        }
-        _ => {}
-    }
-    intent
 }
 
 fn name(value: String) -> ApiResult<String> {
@@ -232,6 +213,13 @@ fn name(value: String) -> ApiResult<String> {
         return Err(ErrorCode::InvalidRequest.into());
     }
     Ok(value)
+}
+
+pub(crate) fn timed(seconds: Option<u32>, mutation: Mutation) -> Mutation {
+    Mutation::RelativeTime {
+        seconds,
+        mutation: Box::new(mutation),
+    }
 }
 
 pub(super) async fn mutation(
@@ -251,7 +239,119 @@ pub(super) async fn mutation(
             .ok_or(ErrorCode::Internal)
     };
     Ok(match (endpoint, method) {
+        (ClearVolumeHold, &Method::PUT) | (DiscardVolumeCopy, &Method::PUT) => {
+            let input: VolumeRecoveryInput = body(request).await?;
+            let object = endpoint.object(&ids)?;
+            if matches!(endpoint, ClearVolumeHold) {
+                Mutation::ClearVolumeHold {
+                    object,
+                    copy_id: input.copy_id,
+                    epoch: input.epoch,
+                }
+            } else {
+                Mutation::DiscardVolumeCopy {
+                    object,
+                    copy_id: input.copy_id,
+                    epoch: input.epoch,
+                }
+            }
+        }
+        (Volume, &Method::PUT) => Mutation::CreateVolume {
+            object: endpoint.object(&ids)?,
+            spec: body::<VolumeSpec>(request).await?,
+        },
+        (Volume, &Method::PATCH) => Mutation::GrowVolume {
+            object: endpoint.object(&ids)?,
+            size_bytes: body::<VolumeGrow>(request).await?.size_bytes,
+        },
+        (Volume, &Method::DELETE) => Mutation::DeleteVolume {
+            object: endpoint.object(&ids)?,
+        },
+        (PermanentItem(_), &Method::PUT) => {
+            let input: PermanentWrite = body(request).await?;
+            Mutation::CreatePermanent {
+                object: endpoint.object(&ids)?,
+                spec: Box::new(PermanentSpec::decode_write(input.spec)?),
+                manager: input.manager.unwrap_or_default(),
+            }
+        }
+        (PermanentItem(_), &Method::PATCH) => {
+            let input: PermanentWrite = body(request).await?;
+            Mutation::EditPermanent {
+                object: endpoint.object(&ids)?,
+                patch: input.spec,
+                manager: input.manager.unwrap_or_default(),
+            }
+        }
+        (PermanentItem(_), &Method::DELETE) => Mutation::DeletePermanent {
+            object: endpoint.object(&ids)?,
+        },
+        (PermanentManagement(_), &Method::PUT) => Mutation::ManagePermanent {
+            object: endpoint.object(&ids)?,
+            manager: body::<PermanentManagementPut>(request).await?.manager,
+        },
         (Logout, &Method::DELETE) => Mutation::SignOut,
+        (EphemeralRequest, &Method::PUT) => {
+            let input: EphemeralSubmit = body(request).await?;
+            timed(
+                input.queue_ttl_seconds,
+                Mutation::SubmitEphemeral {
+                    project: ids.project()?,
+                    request_id: required(ids.request_id)?,
+                    spec: EphemeralSpec {
+                        kind: input.kind,
+                        image: input.image,
+                        image_source: input.image_source,
+                        architecture: input.architecture,
+                        workload_kind: input.workload_kind,
+                        resources: input.resources,
+                        duration_seconds: input.duration_seconds,
+                        access: input.access,
+                        priority: input.priority,
+                        preemptible: input.preemptible,
+                        queue_deadline: 0,
+                    },
+                },
+            )
+        }
+        (CancelEphemeral, &Method::PUT) => Mutation::CancelEphemeral {
+            project: ids.project()?,
+            request_id: required(ids.request_id)?,
+            generation: body::<EphemeralGeneration>(request).await?.generation,
+        },
+        (RenewEphemeral, &Method::PUT) => {
+            let input: EphemeralRenew = body(request).await?;
+            timed(
+                Some(input.ttl_seconds),
+                Mutation::RenewEphemeral {
+                    project: ids.project()?,
+                    request_id: required(ids.request_id)?,
+                    generation: input.generation,
+                    deadline: 0,
+                },
+            )
+        }
+        (ReleaseEphemeral, &Method::PUT) => Mutation::ReleaseEphemeral {
+            project: ids.project()?,
+            request_id: required(ids.request_id)?,
+            generation: body::<EphemeralGeneration>(request).await?.generation,
+        },
+        (OrganisationEphemeralCeiling, &Method::PUT) => Mutation::SetEphemeralCeiling {
+            organisation_id: ids.organisation()?,
+            policy: body(request).await?,
+        },
+        (OrganisationEphemeralPolicy, &Method::PUT) => Mutation::SetEphemeralPolicy {
+            scope: EphemeralScope::Organisation {
+                organisation_id: ids.organisation()?,
+            },
+            policy: body(request).await?,
+        },
+        (ProjectEphemeralPolicy, &Method::PUT) => Mutation::SetEphemeralPolicy {
+            scope: EphemeralScope::Project {
+                project: ids.project()?,
+            },
+            policy: body(request).await?,
+        },
         (RemoveNode, &Method::DELETE) => {
             let RemoveQuery { force } =
                 serde_urlencoded::from_str(request.uri().query().unwrap_or_default())
@@ -333,11 +433,16 @@ pub(super) async fn mutation(
                 first_owner_id,
                 setup,
             } = body(request).await?;
-            Mutation::CreateOrganisation {
+            let duration = setup.as_ref().map(|grant| grant.ttl_seconds);
+            let mutation = Mutation::CreateOrganisation {
                 organisation_id: ids.organisation()?,
                 name: name(value)?,
                 first_owner_id,
                 setup: setup.map(Grant::prepare).transpose()?,
+            };
+            match duration {
+                Some(seconds) => timed(seconds, mutation),
+                None => mutation,
             }
         }
         (Organisation, &Method::PATCH) => Mutation::EditOrganisation {
@@ -346,12 +451,15 @@ pub(super) async fn mutation(
         },
         (OrganisationMember, &Method::PUT) => {
             let OrgMemberPut { role, setup } = body(request).await?;
-            Mutation::CreateOrganisationMember {
-                organisation_id: ids.organisation()?,
-                member_id: required(ids.organisation_member_id)?,
-                role,
-                setup: setup.prepare()?,
-            }
+            timed(
+                setup.ttl_seconds,
+                Mutation::CreateOrganisationMember {
+                    organisation_id: ids.organisation()?,
+                    member_id: required(ids.organisation_member_id)?,
+                    role,
+                    setup: setup.prepare()?,
+                },
+            )
         }
         (OrganisationMember, &Method::PATCH) => Mutation::EditOrganisationMember {
             organisation_id: ids.organisation()?,
@@ -362,7 +470,7 @@ pub(super) async fn mutation(
             let SetupPut {
                 member_id,
                 token,
-                expires_at,
+                ttl_seconds,
                 note,
             } = body(request).await?;
             if let Some(note) = note.as_deref() {
@@ -371,36 +479,42 @@ pub(super) async fn mutation(
             let setup = Grant {
                 id: required(ids.setup_id)?,
                 token,
-                expires_at,
+                ttl_seconds,
             }
             .prepare()?;
-            Mutation::IssueSetup {
-                organisation_id: ids.organisation()?,
-                member_id,
-                setup,
-                note,
-            }
+            timed(
+                ttl_seconds,
+                Mutation::IssueSetup {
+                    organisation_id: ids.organisation()?,
+                    member_id,
+                    setup,
+                    note,
+                },
+            )
         }
         (FirstOwnerSetup, &Method::PUT) => {
             let FirstOwnerSetupPut {
                 id,
                 token,
-                expires_at,
+                ttl_seconds,
                 note,
             } = body(request).await?;
             if let Some(note) = note.as_deref() {
                 validate_setup_note(note)?;
             }
-            Mutation::IssueFirstOwnerSetup {
-                organisation_id: ids.organisation()?,
-                setup: Grant {
-                    id,
-                    token,
-                    expires_at,
-                }
-                .prepare()?,
-                note,
-            }
+            timed(
+                ttl_seconds,
+                Mutation::IssueFirstOwnerSetup {
+                    organisation_id: ids.organisation()?,
+                    setup: Grant {
+                        id,
+                        token,
+                        ttl_seconds,
+                    }
+                    .prepare()?,
+                    note,
+                },
+            )
         }
         (Project, &Method::PUT) => {
             let ProjectPut {
@@ -440,9 +554,6 @@ pub(super) async fn mutation(
                 actions,
                 token,
             } = body(request).await?;
-            if actions.len() > 1 {
-                return Err(ErrorCode::InvalidRequest.into());
-            }
             Mutation::CreateProjectKey {
                 project: ids.project()?,
                 key_id: required(ids.key_id)?,
@@ -457,174 +568,4 @@ pub(super) async fn mutation(
         }
         _ => return Err(ErrorCode::Internal.into()),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn node(incarnation: u64) -> NodeActor {
-        NodeActor {
-            node_id: Uuid::from_u128(7),
-            incarnation,
-        }
-    }
-
-    fn rotation(incarnation: u64, mesh_public_key: &str, retained: bool) -> Mutation {
-        Mutation::RotateNodeIdentity {
-            node: node(incarnation),
-            identity: PublicNodeIdentity {
-                mesh_public_key: mesh_public_key.to_owned(),
-                endpoints: vec!["198.51.100.7:4100".to_owned()],
-                enrolment_public_key: retained.then(|| "enrolment-key".to_owned()),
-                certificate_fingerprint: retained.then(|| "certificate".to_owned()),
-                certificate_issuer: retained.then(|| ControlCaIssuer {
-                    node_id: Uuid::from_u128(8),
-                    ca_fingerprint: "ca".to_owned(),
-                }),
-                revision: 0,
-            },
-        }
-    }
-
-    fn print(mutation: &Mutation, version: Option<u64>) -> Fingerprint {
-        fingerprint(mutation, Actor::Anonymous, version).expect("fingerprint")
-    }
-
-    /// A replay of the same request must match its receipt after the node's incarnation or
-    /// retained identity changed, and a different request must not.
-    #[test]
-    fn node_route_fingerprints_cover_only_what_the_client_sent() {
-        let pairs = [
-            (rotation(1, "mesh-a", false), rotation(2, "mesh-a", true)),
-            (
-                Mutation::EditNode {
-                    node_id: Uuid::from_u128(7),
-                    incarnation: 1,
-                    name: "edge".to_owned(),
-                },
-                Mutation::EditNode {
-                    node_id: Uuid::from_u128(7),
-                    incarnation: 2,
-                    name: "edge".to_owned(),
-                },
-            ),
-            (
-                Mutation::ConfigureNode {
-                    node: node(1),
-                    name: None,
-                    roles: None,
-                    budgets: None,
-                    tenancy: None,
-                },
-                Mutation::ConfigureNode {
-                    node: node(3),
-                    name: None,
-                    roles: None,
-                    budgets: None,
-                    tenancy: None,
-                },
-            ),
-            (
-                Mutation::RemoveNode {
-                    node: node(1),
-                    force: false,
-                },
-                Mutation::RemoveNode {
-                    node: node(4),
-                    force: false,
-                },
-            ),
-        ];
-        for (first, replay) in &pairs {
-            assert_eq!(print(first, Some(3)), print(replay, Some(3)));
-            assert_ne!(print(first, Some(3)), print(replay, Some(4)));
-        }
-        assert_ne!(
-            print(&rotation(1, "mesh-a", true), Some(3)),
-            print(&rotation(1, "mesh-b", true), Some(3))
-        );
-        assert_ne!(
-            print(
-                &Mutation::RemoveNode {
-                    node: node(1),
-                    force: false
-                },
-                Some(3)
-            ),
-            print(
-                &Mutation::RemoveNode {
-                    node: node(1),
-                    force: true
-                },
-                Some(3)
-            )
-        );
-        assert_ne!(
-            print(
-                &Mutation::RemoveNode {
-                    node: node(1),
-                    force: false
-                },
-                Some(3)
-            ),
-            print(
-                &Mutation::RemoveNode {
-                    node: NodeActor {
-                        node_id: Uuid::from_u128(9),
-                        incarnation: 1,
-                    },
-                    force: false
-                },
-                Some(3)
-            )
-        );
-    }
-
-    /// The legacy candidate is exactly what daemons before `client_intent` stored for the
-    /// node routes, follows the snapshot as it did then, and is absent for every route whose
-    /// fingerprint did not change.
-    #[test]
-    fn legacy_fingerprint_is_the_earlier_definition_for_node_routes_only() {
-        let earlier = |mutation: &Mutation, version: Option<u64>| {
-            Fingerprint::of(&serde_json::to_vec(&(version, mutation)).expect("canonical"))
-        };
-        let edit = |incarnation| Mutation::EditNode {
-            node_id: Uuid::from_u128(7),
-            incarnation,
-            name: "edge".to_owned(),
-        };
-        let configure = |incarnation| Mutation::ConfigureNode {
-            node: node(incarnation),
-            name: Some("edge".to_owned()),
-            roles: None,
-            budgets: None,
-            tenancy: None,
-        };
-        let remove = |incarnation| Mutation::RemoveNode {
-            node: node(incarnation),
-            force: false,
-        };
-        let pairs = [
-            (edit(1), edit(2)),
-            (configure(1), configure(2)),
-            (remove(1), remove(2)),
-            (rotation(1, "mesh-a", true), rotation(1, "mesh-a", false)),
-        ];
-        for (first, replay) in &pairs {
-            let legacy = legacy_fingerprint(first, Some(3)).expect("legacy");
-            assert_eq!(legacy, Some(earlier(first, Some(3))));
-            assert_ne!(legacy, Some(print(first, Some(3))));
-            assert_ne!(legacy_fingerprint(replay, Some(3)).expect("legacy"), legacy);
-            assert_eq!(print(first, Some(3)), print(replay, Some(3)));
-        }
-        let unchanged = Mutation::EditInstallation {
-            name: "Canaveral".to_owned(),
-        };
-        assert_eq!(
-            legacy_fingerprint(&unchanged, Some(3)).expect("legacy"),
-            None
-        );
-        assert_eq!(print(&unchanged, Some(3)), earlier(&unchanged, Some(3)));
-    }
 }

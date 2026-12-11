@@ -1,5 +1,6 @@
 //! Reusable contract checks and a portable in-memory driver.
 
+use crate::{authorize_supervisor, SupervisorToken};
 use crate::{
     Architecture, ContinuousInstant, Driver, DriverError, ErrorCode, InstanceHandle, Limits,
     Observation, Prepared, Probe, Result, RunRef, StopOutcome, VmSpec, VmState,
@@ -10,6 +11,11 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+/// Validate the same proof a native helper checks, for wire fixtures.
+pub fn verify_supervisor(verifier: Option<[u8; 32]>, token: Option<SupervisorToken>) -> Result<()> {
+    authorize_supervisor(verifier, token)
+}
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -44,6 +50,9 @@ pub trait Fixture {
     fn interrupt_recovery(&self, instance: &InstanceHandle, cut: RecoveryCut);
     fn set_stop_cut(&self, run: &RunRef, cut: Option<StopCut>);
     fn process_has_exited(&self, run: &RunRef) -> bool;
+    fn supervisor_token(&self) -> SupervisorToken {
+        SupervisorToken::issue()
+    }
     fn check_start_of_paused_run(&self, run: &RunRef) {
         assert_eq!(self.reopen().start(&run.instance).unwrap(), *run);
     }
@@ -54,6 +63,38 @@ fn reference(instance: &InstanceHandle, observed: Observation) -> RunRef {
         instance: instance.clone(),
         generation: observed.generation.expect("expected a run generation"),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn assert_owner_golden<T: serde::de::DeserializeOwned + Serialize>(
+    driver: &str,
+    has_verifier: impl Fn(&T) -> bool,
+) {
+    use crate::OwnerFile;
+    let records: serde_json::Value =
+        serde_json::from_str(include_str!("../tests/supervised-owner-v1.json")).unwrap();
+    let expected = &records[driver];
+    assert!(serde_json::from_value::<T>(expected.clone()).is_err());
+    let protected: OwnerFile<T> = serde_json::from_value(expected.clone()).unwrap();
+    let protected = protected.into_record(&has_verifier).unwrap();
+    assert_eq!(
+        serde_json::to_value(OwnerFile::new(protected, true)).unwrap(),
+        *expected
+    );
+    let mut legacy = expected["protected_owner_v1"].clone();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("supervisor_verifier");
+    let unprotected: OwnerFile<T> = serde_json::from_value(legacy.clone()).unwrap();
+    let unprotected = unprotected.into_record(&has_verifier).unwrap();
+    assert_eq!(
+        serde_json::to_value(OwnerFile::new(unprotected, false)).unwrap(),
+        legacy
+    );
+    let malformed: OwnerFile<T> =
+        serde_json::from_value(serde_json::json!({"protected_owner_v1": legacy})).unwrap();
+    assert!(malformed.into_record(has_verifier).is_err());
 }
 
 pub fn driver_conformance(fixture: &impl Fixture) {
@@ -278,6 +319,98 @@ pub fn driver_conformance(fixture: &impl Fixture) {
     let replacement = fixture.reopen().prepare(id, &spec).unwrap();
     assert_ne!(replacement.instance, *instance);
     fixture.reopen().destroy(&replacement.instance).unwrap();
+
+    eprintln!("conformance supervised owner");
+    supervised_driver_conformance(
+        &fixture.reopen(),
+        &fixture.reopen(),
+        id,
+        &spec,
+        fixture.supervisor_token(),
+    );
+}
+
+/// Run the supervisor-ownership portion against an independently reopened
+/// driver. This also applies to backends which only offer supervised guests.
+pub fn supervised_driver_conformance(
+    driver: &dyn Driver,
+    reopened: &dyn Driver,
+    id: Uuid,
+    spec: &VmSpec,
+    owner: SupervisorToken,
+) {
+    use VmState::{Paused, Running, Unknown};
+    let wrong = SupervisorToken::issue();
+    let scoped = driver.for_supervisor(&owner);
+    let protected = scoped.prepare(id, spec).unwrap();
+    let instance = &protected.instance;
+    let required = DriverError::Refused(ErrorCode::SupervisorTokenRequired);
+    let mismatch = DriverError::Refused(ErrorCode::SupervisorTokenMismatch);
+    assert_eq!(driver.prepare(id, spec), Err(required));
+    assert_eq!(driver.start(instance), Err(required));
+    assert_eq!(driver.start_paused(instance), Err(required));
+    assert_eq!(driver.destroy(instance), Err(required));
+    assert_eq!(
+        scoped.start(instance),
+        Err(DriverError::Refused(ErrorCode::DeadlineRequired))
+    );
+    let run = scoped.start_paused(instance).unwrap();
+    let later = driver
+        .continuous_now()
+        .unwrap()
+        .checked_add(Duration::from_secs(30))
+        .unwrap();
+    let renewal = later.checked_add(Duration::from_secs(30)).unwrap();
+    assert_eq!(scoped.observe(instance).unwrap().state, Paused);
+    assert_eq!(driver.arm_deadline(&run, later, 7), Err(required));
+    assert_eq!(
+        driver.for_supervisor(&wrong).arm_deadline(&run, later, 7),
+        Err(mismatch)
+    );
+    scoped.arm_deadline(&run, later, 7).unwrap();
+    assert_eq!(reopened.arm_deadline(&run, renewal, 7), Err(required));
+    assert_eq!(
+        reopened
+            .for_supervisor(&wrong)
+            .arm_deadline(&run, renewal, 7),
+        Err(mismatch)
+    );
+    assert_eq!(reopened.resume(&run), Err(required));
+    assert_eq!(reopened.pause(&run), Err(required));
+    assert_eq!(reopened.force_stop(&run), Err(required));
+    assert_eq!(reopened.acknowledge_exit(&run), Err(required));
+    assert_eq!(reopened.destroy(instance), Err(required));
+    let recovered = reopened.for_supervisor(&owner);
+    assert_eq!(recovered.prepare(id, spec).unwrap(), protected);
+    recovered.arm_deadline(&run, renewal, 7).unwrap();
+    match recovered.resume(&run) {
+        Ok(()) => (),
+        Err(DriverError::OutcomeUnknown(_)) => {
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while recovered
+                .observe(instance)
+                .map(|observation| observation.state)
+                != Ok(Running)
+            {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "resume did not take effect"
+                );
+                std::thread::park_timeout(Duration::from_millis(5));
+            }
+        }
+        result => panic!("unexpected supervised resume outcome: {result:?}"),
+    }
+    assert_eq!(recovered.observe(instance).unwrap().state, Running);
+    assert_eq!(reopened.force_stop(&run), Err(required));
+    assert_eq!(
+        reopened.observe(instance).unwrap(),
+        Observation::new(Unknown, Some(run.generation))
+    );
+    recovered.pause(&run).unwrap();
+    assert_eq!(recovered.force_stop(&run), Ok(StopOutcome::Stopped));
+    recovered.acknowledge_exit(&run).unwrap();
+    recovered.destroy(instance).unwrap();
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -307,6 +440,7 @@ struct Instance {
     prepared: Prepared,
     spec: VmSpec,
     observation: Observation,
+    supervisor_verifier: Option<[u8; 32]>,
     supervised: bool,
     deadline: Option<(u64, ContinuousInstant)>,
     stop_cut: Option<StopCut>,
@@ -332,15 +466,23 @@ impl Default for State {
 
 #[derive(Clone)]
 pub struct MemoryDriver {
+    supervisor: Option<SupervisorToken>,
     installation: Uuid,
     state: Arc<Mutex<State>>,
 }
 
 impl MemoryDriver {
+    pub fn scoped(&self, owner: &SupervisorToken) -> Self {
+        Self {
+            supervisor: Some(*owner),
+            ..self.clone()
+        }
+    }
     pub fn new(installation: Uuid) -> Self {
         Self {
             installation,
             state: Arc::default(),
+            supervisor: None,
         }
     }
 
@@ -348,6 +490,7 @@ impl MemoryDriver {
         Self {
             installation,
             state: self.state.clone(),
+            supervisor: None,
         }
     }
 
@@ -428,6 +571,7 @@ impl MemoryDriver {
             if instance.observation.generation != Some(run.generation) {
                 return Err(DriverError::Refused(ErrorCode::StaleRun));
             }
+            authorize_supervisor(instance.supervisor_verifier, self.supervisor)?;
             f(instance, now)
         })
     }
@@ -440,8 +584,15 @@ impl MemoryDriver {
                 Operation::Start
             },
             |state| {
+                authorize_supervisor(
+                    self.find(state, handle)?.supervisor_verifier,
+                    self.supervisor,
+                )?;
                 let cut = state.cut.take();
                 let instance = self.find(state, handle)?;
+                if self.supervisor.is_some() && !paused {
+                    return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
+                }
                 match instance.observation.state {
                     VmState::Stopped => {
                         let current = match cut {
@@ -484,6 +635,9 @@ impl MemoryDriver {
 }
 
 impl Driver for MemoryDriver {
+    fn for_supervisor(&self, owner: &SupervisorToken) -> Box<dyn Driver + '_> {
+        Box::new(self.scoped(owner))
+    }
     fn probe(&self) -> Result<Probe> {
         self.perform(Operation::Probe, |_| {
             Ok(Probe {
@@ -522,6 +676,7 @@ impl Driver for MemoryDriver {
                         ErrorCode::InstanceOwnershipOrSpecDiffers,
                     ));
                 }
+                authorize_supervisor(instance.supervisor_verifier, self.supervisor)?;
                 return Ok(instance.prepared.clone());
             }
             let prepared = Prepared {
@@ -539,6 +694,7 @@ impl Driver for MemoryDriver {
                     prepared: prepared.clone(),
                     spec: spec.clone(),
                     observation: Observation::new(VmState::Stopped, None),
+                    supervisor_verifier: self.supervisor.as_ref().map(SupervisorToken::verifier),
                     supervised: false,
                     deadline: None,
                     stop_cut: None,
@@ -635,6 +791,17 @@ impl Driver for MemoryDriver {
             Ok(instance) if instance.stop_cut == Some(StopCut::ObscureExit) => Err(
                 DriverError::OutcomeUnknown(ErrorCode::CannotVerifyWorkloadStop),
             ),
+            Ok(instance)
+                if instance.supervisor_verifier.is_some()
+                    && instance.observation.state != VmState::Stopped
+                    && authorize_supervisor(instance.supervisor_verifier, self.supervisor)
+                        .is_err() =>
+            {
+                Ok(Observation::new(
+                    VmState::Unknown,
+                    instance.observation.generation,
+                ))
+            }
             Ok(instance) => Ok(instance.observation),
             Err(_) => Ok(Observation::new(VmState::NotOwned, None)),
         })
@@ -656,6 +823,7 @@ impl Driver for MemoryDriver {
     fn destroy(&self, handle: &InstanceHandle) -> Result<()> {
         self.perform(Operation::Destroy, |state| {
             let instance = self.find(state, handle)?;
+            authorize_supervisor(instance.supervisor_verifier, self.supervisor)?;
             if !matches!(
                 instance.observation.state,
                 VmState::Stopped | VmState::ExitedUnverified
@@ -700,6 +868,7 @@ mod tests {
                 network: Network::None,
                 serial_log: true,
                 agent_channel: true,
+                additional_devices: Vec::new(),
             }
         }
         fn interrupt_launch(&self, cut: LaunchCut) {

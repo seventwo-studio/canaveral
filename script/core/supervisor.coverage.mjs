@@ -16,6 +16,9 @@ export function derive(add, rustMembers) {
     ['supervisor-emergency-stop', 'state.rs', 'EmergencyStopResult'],
     ['supervisor-unsupported-authority', 'state.rs', 'UnsupportedAuthority'],
     ['supervisor-record-error', 'record.rs', 'RecordError'],
+    ['lease-wire-message', 'renewal.rs', 'Message'],
+    ['lease-wire-error', 'renewal.rs', 'WireError'],
+    ['lease-wire-refusal', 'renewal.rs', 'RefusalReason'],
   ]) {
     add(kind, rustMembers(`${root}/${file}`, `pub enum ${name}\\b`, /^    ([A-Z]\w*)[ {(,]/gm));
   }

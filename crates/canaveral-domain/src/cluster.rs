@@ -145,10 +145,85 @@ pub struct NodeBudgets {
     pub ephemeral: Resources,
     pub headroom: Resources,
     pub failover_reserve: Option<Resources>,
+    #[serde(default, skip_serializing_if = "volume_contribution_disabled")]
+    pub volume_bytes: u64,
+}
+
+fn volume_contribution_disabled(bytes: &u64) -> bool {
+    *bytes == 0
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeUsage {
+    pub ledger_revision: Version,
+    pub permanent: BucketUsage,
+    pub ephemeral: BucketUsage,
+    pub headroom: Resources,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BucketUsage {
+    pub configured: Resources,
+    pub reserved: Resources,
+    pub free: Resources,
+}
+
+impl BucketUsage {
+    fn new(configured: Resources, reserved: Resources) -> Self {
+        Self {
+            configured,
+            reserved,
+            free: configured.saturating_subtract(reserved),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JoinMaterial {
+    pub installation_id: Uuid,
+    pub endpoints: Vec<std::net::SocketAddr>,
+    pub authorities: Vec<PublicControlCa>,
+}
+
+impl JoinMaterial {
+    pub fn from_nodes(installation_id: Uuid, nodes: &[crate::Node]) -> Self {
+        let mut endpoints = Vec::new();
+        let mut authorities = Vec::new();
+        for node in nodes
+            .iter()
+            .filter(|node| node.cluster.roles.control && node.cluster.state == NodeState::Active)
+        {
+            let Some(ca) = &node.cluster.control_ca else {
+                continue;
+            };
+            authorities.push(ca.clone());
+            for value in &node.cluster.identity.endpoints {
+                if let Ok(address) = value.parse::<std::net::SocketAddr>() {
+                    if endpoints.len() < 16
+                        && address.port() != 0
+                        && !address.ip().is_unspecified()
+                        && !endpoints.contains(&address)
+                    {
+                        endpoints.push(address);
+                    }
+                }
+            }
+        }
+        Self {
+            installation_id,
+            endpoints,
+            authorities,
+        }
+    }
 }
 
 impl NodeBudgets {
     pub fn validate(self, capacity: Resources) -> Result<(), ErrorCode> {
+        if self.volume_bytes > capacity.disk_bytes.min(MAX_API_INTEGER) {
+            return Err(ErrorCode::BudgetDiskExceeded);
+        }
         if self
             .failover_reserve
             .unwrap_or_default()
@@ -424,6 +499,7 @@ impl ReservationRequest {
 pub struct CapacityLedger {
     pub revision: Version,
     pub reservations: BTreeMap<Uuid, ReservationRequest>,
+    pub volume_copies: BTreeMap<Uuid, u64>,
 }
 
 impl Default for CapacityLedger {
@@ -431,11 +507,37 @@ impl Default for CapacityLedger {
         Self {
             revision: 1,
             reservations: BTreeMap::new(),
+            volume_copies: BTreeMap::new(),
         }
     }
 }
 
 impl CapacityLedger {
+    pub(crate) fn volume_bytes(&self) -> u64 {
+        self.volume_copies
+            .values()
+            .fold(0u64, |total, bytes| total.saturating_add(*bytes))
+    }
+
+    pub(crate) fn compute_capacity(&self, mut capacity: Resources) -> Resources {
+        capacity.disk_bytes = capacity.disk_bytes.saturating_sub(self.volume_bytes());
+        capacity
+    }
+
+    pub fn usage_summary(&self, budgets: NodeBudgets) -> NodeUsage {
+        let (permanent, ephemeral, _) = self.usage();
+        NodeUsage {
+            ledger_revision: self.revision,
+            permanent: BucketUsage::new(budgets.permanent, permanent),
+            ephemeral: BucketUsage::new(budgets.ephemeral, ephemeral),
+            headroom: budgets.headroom,
+        }
+    }
+
+    /// Returns permanent, ephemeral and borrowed usage. A failover claim's
+    /// borrowed part counts as ephemeral until that reservation is released.
+    /// This is the one place that decides it: whether borrowed reserve should
+    /// be reclassified as permanent capacity before release is still open.
     pub fn usage(&self) -> (Resources, Resources, Resources) {
         self.reservations.values().fold(
             (
@@ -507,6 +609,10 @@ impl CapacityLedger {
         ephemeral: Resources,
         borrowed: Resources,
     ) -> Result<(), ErrorCode> {
+        if self.volume_bytes() > budgets.volume_bytes.min(capacity.disk_bytes) {
+            return Err(ErrorCode::VolumeContribution);
+        }
+        let capacity = self.compute_capacity(capacity);
         if borrowed
             .shortage(budgets.failover_reserve.unwrap_or_default())
             .is_some()

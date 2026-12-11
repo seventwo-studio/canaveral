@@ -28,7 +28,11 @@ In a browser use `delivery: "cookie"`.
 
 ## Mutations and errors
 
-Each operation has a method named after its OpenAPI operation ID. Pass nested
+Each foundation operation (installation, nodes, join tokens, organisations,
+members, setup, projects, grants, keys, the account, sessions and the watch)
+has a method named after its OpenAPI operation ID. The generated schema and
+routes cover the whole API, but later operations, such as workloads, volumes,
+ephemeral requests and lease capabilities, have no method yet. Pass nested
 path fields by name and JSON input under `body`. HTTP methods return
 `{ data, version }`. A 204 has undefined data. When editing or deleting,
 pass the numeric resource `version`. An organisation has no `version` field:
@@ -54,18 +58,17 @@ error; a later abort or transport failure keeps it), the earliest replay time as
 The daemon checks authentication, authorization and the cluster guards (such
 as 409 `stale_incarnation`) before it looks up an operation's receipt. A refusal
 of a same-ID retry from those checks says nothing about the earlier dispatch.
-Only the codes listed under `x-canaveral-establishes-outcome` on `ErrorCode` in
-the OpenAPI description establish an outcome; the daemon returns them only from
-the receipt lookup or as a rejection it records in the receipt, and its
-`receipt_codes` test fails if one becomes reachable earlier. Every other code,
-including any code added later, leaves the outcome unknown:
+A code could establish an outcome only if the daemon returned it solely from
+the receipt lookup or as a rejection it records in the receipt. The API does
+not publish such a list yet, and the daemon can answer 409 `operation_conflict`
+for a replay whose node changed after the earlier attempt committed. Until it
+does, no refusal establishes an outcome: after an unknown outcome only a 2xx
+settles it, and every refusal leaves it unknown:
 
 | Response to a dispatch | No earlier dispatch is unknown | An earlier dispatch is unknown |
 | --- | --- | --- |
 | 2xx, a fresh commit or a replayed receipt | resolves | resolves |
-| 409 `operation_conflict` | `ApiError` | `ApiError`: the ID is bound to a different request |
-| Another listed code: a recorded application rejection, such as 409 `already_exists`, 412 `version_conflict`, 428 `precondition_required` or 409 `last_owner` | `ApiError` | `ApiError`: the daemon recorded it under the operation ID |
-| 401, 403, 404, 400 `invalid_request`, 409 `stale_incarnation`, 413, 415, 422 budget and placement codes and every other unlisted code | `ApiError` | uncertain, `refused`, no automatic retry |
+| 409 `operation_conflict`, a recorded application rejection such as 409 `already_exists`, 412 `version_conflict`, 428 `precondition_required` or 409 `last_owner`, and 401, 403, 404, 400 `invalid_request`, 409 `stale_incarnation`, 413, 415, 422 budget and placement codes and every other code | `ApiError` | uncertain, `refused`, no automatic retry |
 | 429 `rate_limited` or `receipt_quota_exceeded` | `ApiError` | uncertain, `refused`; `retryAt` honours `Retry-After` |
 | 408, with or without a problem | uncertain, `timeout` | uncertain, `timeout` |
 | 5xx from the daemon or a proxy, including 503 `unavailable` | uncertain, `server` | uncertain, `server` |

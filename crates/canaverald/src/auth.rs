@@ -1,6 +1,6 @@
 use crate::{
     api::{body, State},
-    now, ApiResult,
+    ApiResult,
 };
 use axum::{
     extract::Request,
@@ -372,28 +372,35 @@ pub(crate) async fn sign_in<S: Store + 'static>(
         .ok_or(ErrorCode::InvalidCredentials)?;
     let token = generate(CredentialKind::Session)?;
     let verifier = token_verifier(CredentialKind::Session, &token, ErrorCode::Internal)?;
-    let at = now();
-    let expires_at = at + MAX_SESSION_LIFETIME;
     let result = state
         .propose(CommandV2 {
             actor: Actor::Internal,
-            at,
+            at: 0,
             operation: Some(Operation {
                 id: operation_id,
                 fingerprint: Fingerprint::of(b"sign-in"),
-                legacy_fingerprint: None,
             }),
             if_match: None,
-            mutation: Mutation::SignIn {
-                account_id: input.account_id,
-                checked_version: version,
-                session_id,
-                verifier,
-                expires_at,
-            },
+            mutation: crate::api::input::timed(
+                None,
+                Mutation::SignIn {
+                    account_id: input.account_id,
+                    checked_version: version,
+                    session_id,
+                    verifier,
+                    expires_at: 0,
+                },
+            ),
         })
         .await?;
-    let Applied::Session(session) = result else {
+    let Applied::Timed {
+        outcome,
+        expires_at,
+    } = result
+    else {
+        return Err(ErrorCode::Internal.into());
+    };
+    let Applied::Session(session) = *outcome else {
         return Err(ErrorCode::Internal.into());
     };
     let mut response = match input.delivery {
@@ -418,6 +425,7 @@ pub(crate) async fn sign_in<S: Store + 'static>(
             cookie(&token, MAX_SESSION_LIFETIME, state.config.secure),
         );
     }
+    crate::api::timing_headers(state, &mut response, Some(expires_at)).await?;
     Ok(response)
 }
 
@@ -466,11 +474,10 @@ mod tests {
         state
             .propose(CommandV2 {
                 actor: Actor::Setup(verifier),
-                at: now(),
+                at: crate::now(),
                 operation: Some(Operation {
                     id: Uuid::new_v4(),
                     fingerprint: Fingerprint::of(b"test setup"),
-                    legacy_fingerprint: None,
                 }),
                 if_match: None,
                 mutation: Mutation::RedeemSetup {

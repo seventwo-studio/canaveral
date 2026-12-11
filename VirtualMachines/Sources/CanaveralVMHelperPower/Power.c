@@ -48,3 +48,11 @@ CanaveralPowerWatch *canaveral_power_watch(void *context, CanaveralPowerCallback
 bool canaveral_power_acknowledge(CanaveralPowerWatch *watch, intptr_t acknowledgement) {
     return IOAllowPowerChange(watch->connection, acknowledgement) == kIOReturnSuccess;
 }
+
+bool canaveral_verifier_matches(const uint8_t *left, const uint8_t *right) {
+    volatile uint8_t different = 0;
+    for (size_t i = 0; i < 32; ++i) {
+        different |= left[i] ^ right[i];
+    }
+    return different == 0;
+}

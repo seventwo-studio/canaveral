@@ -8,6 +8,7 @@ use super::{
     wire::{Output, Wire, MTU, TIMER_PERIOD, WIRE_LIMIT},
     Admission, OverlayPrefix,
 };
+use crate::file_lock::FileLock;
 use crate::{
     Adapter, AdapterCapabilities, ContinuousClock, Enforcement, Gate, InterfaceConfig, NodeId,
     PacketDriver, Pair, Path, PeerIdentity, PeerStats, PublicKey, RelayDatagram, Scope, Tick,
@@ -604,7 +605,7 @@ pub struct MacosAdapter {
     /// first, so no handle reaches the shared state afterwards.
     stoppers: Arc<Mutex<Option<std::sync::Weak<Shared>>>>,
     routing: RefCell<RoutingSocket>,
-    _lock: File,
+    _lock: FileLock,
     /// The system-wide lock on this node's pass anchor. The sentinel holds
     /// a copy, so the lock outlives this process until the anchor is empty.
     anchor_lock: File,
@@ -682,7 +683,11 @@ impl MacosAdapter {
         // checked descriptor.
         let runtime = RuntimeDirectory::open(&config.runtime, system::service_user())?;
         let owner = format!("{}-{}", config.scope.installation, config.node);
-        let lock = lock_owner(&runtime, &format!("{owner}.lock"), &config.underlay)?;
+        let lock = FileLock::held(lock_owner(
+            &runtime,
+            &format!("{owner}.lock"),
+            &config.underlay,
+        )?);
         let routing = RefCell::new(system::network_step(
             "open PF_ROUTE",
             &config.underlay,

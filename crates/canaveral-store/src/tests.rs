@@ -1,9 +1,9 @@
 use super::*;
 use canaveral_domain::{
-    testing::store_conformance_at, Actor, CredentialKind, Fingerprint, HostPlatform, Installation,
-    KeyAction, NodeInventory, Operation, PasswordHash, ProjectScope, QueryKind, Reader, ReceiptKey,
-    ReceiptPrincipal, Record, RecordKey, Resource, SetupGrant, Subject, Verifier, RECEIPT_QUOTA,
-    RECEIPT_REPLAY_WINDOW,
+    testing::store_conformance_at_with_clock, Actor, CredentialKind, Fingerprint, HostPlatform,
+    Installation, KeyAction, NodeInventory, Operation, PasswordHash, ProjectScope, QueryKind,
+    Reader, ReceiptKey, ReceiptPrincipal, Record, RecordKey, Resource, SetupGrant, Subject,
+    Verifier, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
 use futures_util::{stream, StreamExt};
 use records::Rows;
@@ -34,7 +34,7 @@ fn verifier(kind: CredentialKind) -> Verifier {
     kind.verifier(&token(kind)).unwrap()
 }
 
-fn operator() -> Actor {
+pub(super) fn operator() -> Actor {
     Actor::Session(verifier(CredentialKind::Session))
 }
 
@@ -42,21 +42,25 @@ fn operator_id() -> Uuid {
     verifier(CredentialKind::Setup).setup_account_id()
 }
 
-fn command(actor: Actor, seq: u64, if_match: Option<u64>, mutation: Mutation) -> Command {
+pub(super) fn command(
+    actor: Actor,
+    seq: u64,
+    if_match: Option<u64>,
+    mutation: Mutation,
+) -> Command {
     Command::V2(canaveral_domain::CommandV2 {
         actor,
         at: AT,
         operation: Some(Operation {
             id: Uuid::from_u128(seq.into()),
             fingerprint: Fingerprint::of(&serde_json::to_vec(&(if_match, &mutation)).unwrap()),
-            legacy_fingerprint: None,
         }),
         if_match,
         mutation,
     })
 }
 
-fn initialise(identity: Identity) -> Command {
+pub(super) fn initialise(identity: Identity) -> Command {
     command(
         Actor::Internal,
         0,
@@ -86,6 +90,45 @@ fn initialise(identity: Identity) -> Command {
             },
         },
     )
+}
+
+/// Runs the domain's ephemeral invariant check over every record in `tx`.
+pub(crate) fn assert_ephemeral_invariants(
+    tx: &rusqlite::Transaction<'_>,
+    after: &canaveral_domain::Outcome,
+) {
+    use canaveral_domain::{Record, RecordKey};
+    let mut statement = tx.prepare("SELECT key, data FROM records").unwrap();
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .unwrap()
+        .map(|row| {
+            let (key, data) = row.unwrap();
+            (
+                database::decode::<RecordKey>(&key).unwrap(),
+                database::decode::<Record>(&data).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    canaveral_domain::testing::assert_ephemeral_invariants(rows, after);
+}
+
+async fn seed_clock(store: &SqliteStore, at: u64) {
+    store
+        .database
+        .run(move |handle| {
+            let transaction = handle
+                .connection
+                .unchecked_transaction()
+                .map_err(database::sql_error)?;
+            let mut rows = Rows::new(&transaction, None);
+            canaveral_domain::testing::advance_fixture_clock(&mut rows, at)?;
+            transaction.commit().map_err(database::sql_error)
+        })
+        .await
+        .unwrap();
 }
 
 pub(super) async fn bootstrap(store: &SqliteStore) {
@@ -136,7 +179,25 @@ async fn sign_in(store: &SqliteStore, account_id: Uuid, session: Verifier) {
     assert!(matches!(result, Ok(Outcome::V1(Applied::Session(_)))));
 }
 
-fn edit(seq: u64) -> Command {
+/// A sign-in for the operator account with a fresh session.
+pub(super) fn sign_in_command(seq: u64) -> Command {
+    let session: Verifier =
+        serde_json::from_value(serde_json::to_value([seq as u8; 32]).unwrap()).unwrap();
+    command(
+        Actor::Internal,
+        seq,
+        None,
+        Mutation::SignIn {
+            account_id: operator_id(),
+            checked_version: 1,
+            session_id: Uuid::from_u128(seq.into()),
+            verifier: session,
+            expires_at: AT + 100,
+        },
+    )
+}
+
+pub(super) fn edit(seq: u64) -> Command {
     command(
         operator(),
         seq,
@@ -158,7 +219,7 @@ fn installed(outcome: Outcome) -> Installation {
     value
 }
 
-async fn read_installation(store: &SqliteStore) -> Versioned<View> {
+pub(super) async fn read_installation(store: &SqliteStore) -> Versioned<View> {
     store
         .read(Query {
             actor: operator(),
@@ -196,7 +257,7 @@ async fn domain_conformance() {
     )
     .await
     .unwrap();
-    store_conformance_at(&store, AT).await;
+    store_conformance_at_with_clock(&store, AT, seed_clock).await;
     store.shutdown().await.unwrap();
 }
 
@@ -400,6 +461,31 @@ async fn foreign_or_newer_store_refused() {
         (5, 2),
         (6, 3),
         (7, 4),
+        (8, 5),
+        (9, 6),
+        (10, 7),
+        (35, 32),
+        (36, 33),
+        (37, 34),
+        (38, 35),
+        (38, 36),
+        (39, 35),
+        (39, 36),
+        (39, database::RAFT_FORMAT),
+        (database::SCHEMA_VERSION, 36),
+        (38, database::RAFT_FORMAT),
+        (database::SCHEMA_VERSION, 35),
+        (database::SCHEMA_VERSION, 34),
+        (18, 15),
+        (36, database::RAFT_FORMAT),
+        (35, database::RAFT_FORMAT),
+        (database::SCHEMA_VERSION, 32),
+        (database::SCHEMA_VERSION, 33),
+        (37, database::RAFT_FORMAT),
+        (database::SCHEMA_VERSION, 7),
+        (database::SCHEMA_VERSION, 6),
+        (database::SCHEMA_VERSION, 5),
+        (11, 8),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
         (database::SCHEMA_VERSION, 3),
@@ -420,13 +506,13 @@ async fn foreign_or_newer_store_refused() {
             error,
             OpenError::UnsupportedRaftFormat {
                 found_schema: schema,
-                expected_schema: 8,
+                expected_schema: database::SCHEMA_VERSION,
                 found_format: found,
-                expected_format: 5,
+                expected_format: database::RAFT_FORMAT,
             }
         );
         assert_eq!(error.to_string(), format!(
-            "store has schema {schema} and Raft format {found}, expected schema 8 and Raft format 5. Recreate the store in a fresh state directory."
+            "store has schema {schema} and Raft format {found}, expected schema 40 and Raft format 37. Recreate the store in a fresh state directory."
         ));
         assert!(before == fs::read(&path).unwrap());
     }
@@ -548,6 +634,11 @@ pub(crate) enum Point {
     AfterAppend,
     MidApply,
     AfterApply,
+    BeforeMembershipAppend,
+    AfterJointFlush,
+    AfterJointCommit,
+    BeforeFinalCommit,
+    AfterFinalCommit,
     SnapshotBuild,
     SnapshotPublish,
     SnapshotInstall,
@@ -560,7 +651,8 @@ pub(crate) enum Point {
 pub(crate) enum Fault {
     Park(Point),
     SnapshotError(Point, Arc<std::sync::atomic::AtomicUsize>),
-    PauseSnapshot {
+    Pause {
+        point: Point,
         entered: Arc<tokio::sync::Notify>,
         release: Arc<std::sync::Mutex<Option<mpsc::Receiver<()>>>>,
     },
@@ -600,7 +692,11 @@ impl Fault {
             Self::ScanWal { directory, needles } if point == Point::MidApply => {
                 scan_credentials(directory, needles, true);
             }
-            Self::PauseSnapshot { entered, release } if point == Point::SnapshotBuild => {
+            Self::Pause {
+                point: target,
+                entered,
+                release,
+            } if point == *target => {
                 let receiver = release.lock().unwrap().take();
                 if let Some(receiver) = receiver {
                     entered.notify_one();
@@ -789,12 +885,7 @@ async fn no_plaintext_credentials() {
         .iter()
         .all(|encoded| contains_bytes(&bytes, encoded)));
 
-    let Command::V2(mut advance) = initialise(store.identity());
-    advance.at += RECEIPT_REPLAY_WINDOW;
-    assert_eq!(
-        store.propose(Command::V2(advance)).await,
-        Ok(Applied::Empty.into())
-    );
+    seed_clock(&store, AT + RECEIPT_REPLAY_WINDOW).await;
     store
         .database
         .run(move |handle| {
@@ -1252,6 +1343,197 @@ async fn measure_quick_check() {
     );
 }
 
+pub(super) async fn seed_ephemeral_queue(
+    store: &SqliteStore,
+) -> (
+    canaveral_domain::NodeActor,
+    ProjectScope,
+    Uuid,
+    canaveral_domain::EphemeralSpec,
+) {
+    use canaveral_domain::{
+        EphemeralKind, EphemeralSpec, ImageSource, NodeActor, NodeBudgets, Resources, WorkloadKind,
+    };
+    let node = NodeActor {
+        node_id: store.identity().node_id,
+        incarnation: 1,
+    };
+    let project = ProjectScope {
+        organisation_id: Uuid::from_u128(101),
+        project_id: Uuid::from_u128(102),
+    };
+    let request_id = Uuid::from_u128(103);
+    let cpu = Resources {
+        cpu_millicores: 100,
+        ..Resources::default()
+    };
+    let spec = EphemeralSpec {
+        kind: EphemeralKind::LinuxSandbox,
+        image: "fixture:1".into(),
+        image_source: ImageSource::Installation,
+        architecture: "aarch64".into(),
+        workload_kind: WorkloadKind::General,
+        resources: cpu,
+        duration_seconds: 10,
+        access: Default::default(),
+        priority: 1,
+        preemptible: true,
+        queue_deadline: AT + 50,
+    };
+    let setup = [
+        (
+            Some(1),
+            Mutation::ConfigureNode {
+                node,
+                name: None,
+                roles: None,
+                tenancy: None,
+                budgets: Some(NodeBudgets {
+                    ephemeral: cpu,
+                    ..NodeBudgets::default()
+                }),
+            },
+        ),
+        (
+            None,
+            Mutation::CreateOrganisation {
+                organisation_id: project.organisation_id,
+                name: "Fixture organisation".into(),
+                first_owner_id: Uuid::from_u128(105),
+                setup: None,
+            },
+        ),
+        (
+            None,
+            Mutation::CreateProject {
+                project,
+                name: "Fixture project".into(),
+                first_owner_id: Uuid::from_u128(106),
+            },
+        ),
+        (
+            None,
+            Mutation::SubmitEphemeral {
+                project,
+                request_id,
+                spec: spec.clone(),
+            },
+        ),
+    ];
+    for (i, (version, mutation)) in setup.into_iter().enumerate() {
+        let outcome = store
+            .propose(command(operator(), i as u64 + 10, version, mutation))
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, Outcome::V1(Applied::Resource(_))),
+            "{outcome:?}"
+        );
+    }
+    (node, project, request_id, spec)
+}
+
+#[tokio::test]
+async fn ephemeral_queue_and_lease_survive_sqlite_restart() {
+    use canaveral_domain::{Collection, EphemeralState, Object};
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("store.db");
+    let store = create(&path).await;
+    bootstrap(&store).await;
+    let (node, project, request_id, _) = seed_ephemeral_queue(&store).await;
+    let lease_id = Uuid::from_u128(104);
+    store.shutdown().await.unwrap();
+
+    let store = SqliteStore::open(&path, OpenOptions::default())
+        .await
+        .unwrap();
+    let View::EphemeralAdmission(Some(expected)) = store
+        .read(Query {
+            actor: Actor::Node(node),
+            at: AT,
+            kind: QueryKind::PlanEphemeralAdmission,
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("waiting request was not restored")
+    };
+    assert_eq!(
+        (expected.project, expected.request_id),
+        (project, request_id)
+    );
+    let admit = command(
+        Actor::Node(node),
+        20,
+        None,
+        Mutation::AdmitEphemeral { expected, lease_id },
+    );
+    let outcome = store.propose(admit.clone()).await.unwrap();
+    assert!(
+        matches!(outcome, Outcome::V1(Applied::Resource(Resource::Ephemeral(ref value)))
+        if value.state == EphemeralState::Admitted && value.lease.is_some_and(|lease| lease.id == lease_id))
+    );
+    store.shutdown().await.unwrap();
+
+    let store = SqliteStore::open(&path, OpenOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(store.propose(admit).await.unwrap(), outcome);
+    for (actor, mutation) in [
+        (
+            operator(),
+            Mutation::ReleaseEphemeral {
+                project,
+                request_id,
+                generation: expected.generation,
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::DestroyEphemeral {
+                project,
+                request_id,
+                generation: expected.generation,
+                lease_id,
+            },
+        ),
+    ] {
+        let outcome = store
+            .propose(command(actor, 30, None, mutation))
+            .await
+            .unwrap();
+        assert!(
+            // Destroy is terminal, so it replies with the version it wrote.
+            matches!(
+                outcome,
+                Outcome::V1(Applied::Resource(Resource::Ephemeral(_)) | Applied::Recorded { .. })
+            ),
+            "{outcome:?}"
+        );
+    }
+    let View::Resource(Resource::Ephemeral(request)) = store
+        .read(Query {
+            actor: operator(),
+            at: AT,
+            kind: QueryKind::Get(Subject::Object(Object {
+                collection: Collection::Ephemeral { project },
+                id: request_id,
+            })),
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("missing request")
+    };
+    assert_eq!(request.state, EphemeralState::Destroyed);
+    store.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn empty_member_startup_and_identity() {
     let dir = tempdir().unwrap();
@@ -1323,7 +1605,7 @@ async fn empty_member_startup_and_identity() {
     );
 }
 
-fn copy_snapshot(file: &mut fs::File) -> fs::File {
+pub(super) fn copy_snapshot(file: &mut fs::File) -> fs::File {
     use std::io::Seek;
     file.rewind().unwrap();
     let mut copy = tempfile::tempfile().unwrap();
@@ -1332,7 +1614,7 @@ fn copy_snapshot(file: &mut fs::File) -> fs::File {
     copy
 }
 
-fn assert_same_snapshot(left: &mut fs::File, right: &mut fs::File) {
+pub(super) fn assert_same_snapshot(left: &mut fs::File, right: &mut fs::File) {
     use std::io::{Read, Seek};
     left.rewind().unwrap();
     right.rewind().unwrap();
@@ -1370,7 +1652,7 @@ async fn snapshots_round_trip_conformance() {
     )
     .await
     .unwrap();
-    store_conformance_at(&source, AT).await;
+    store_conformance_at_with_clock(&source, AT, seed_clock).await;
     await_purge(&source, None).await;
     assert_watch_retention(&source).await;
     let receiver_dir = tempdir().unwrap();
@@ -1428,7 +1710,7 @@ async fn snapshots_round_trip_conformance() {
         for boundary in (65_536..length).step_by(65_536) {
             snapshot.snapshot.rewind().unwrap();
             let mut prefix = tempfile::tempfile().unwrap();
-            std::io::copy(&mut (&mut snapshot.snapshot).take(boundary), &mut prefix).unwrap();
+            std::io::copy(&mut (&mut *snapshot.snapshot).take(boundary), &mut prefix).unwrap();
             assert!(
                 snapshot::install(&receiver.database, snapshot.meta.clone(), prefix)
                     .await
@@ -1798,7 +2080,7 @@ async fn current_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 8 is newer than supported schema 2"
+        "store schema 40 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();
@@ -2319,7 +2601,7 @@ async fn create_resumes_only_pending_bootstrap() {
         installation_id: Some(Uuid::new_v4()),
         node_id: Some(Uuid::new_v4()),
     };
-    let pending = Database::open(path.clone(), OpenMode::Bootstrap(options)).unwrap();
+    let pending = Database::open(path.clone(), OpenMode::Bootstrap(options), false).unwrap();
     let marker = pending.marker();
     pending.close().await.unwrap();
 
@@ -2371,7 +2653,7 @@ async fn create_resumes_only_pending_bootstrap() {
     drop(original);
     let interrupted = tempdir().unwrap();
     let path = interrupted.path().join("store.db");
-    let pending = Database::open(path.clone(), OpenMode::Bootstrap(options)).unwrap();
+    let pending = Database::open(path.clone(), OpenMode::Bootstrap(options), false).unwrap();
     pending
         .run(move |handle| {
             handle
@@ -2482,7 +2764,8 @@ async fn log_byte_probe_does_not_take_writer() {
 async fn pause_snapshot_build(store: &SqliteStore) -> (Arc<tokio::sync::Notify>, mpsc::Sender<()>) {
     let entered = Arc::new(tokio::sync::Notify::new());
     let (release, receiver) = mpsc::channel();
-    let fault = Fault::PauseSnapshot {
+    let fault = Fault::Pause {
+        point: Point::SnapshotBuild,
         entered: entered.clone(),
         release: Arc::new(std::sync::Mutex::new(Some(receiver))),
     };
@@ -2591,7 +2874,7 @@ async fn independently_applied_log_produces_identical_snapshot() {
         node_id: Uuid::new_v4(),
         ..source.marker()
     };
-    let mirror = Database::open(mirror_path.clone(), OpenMode::EmptyMember(marker)).unwrap();
+    let mirror = Database::open(mirror_path.clone(), OpenMode::EmptyMember(marker), false).unwrap();
     mirror.run(|handle| {
         handle.connection.execute_batch(
             "PRAGMA foreign_keys=ON;
@@ -2914,8 +3197,8 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!((version, database::SCHEMA_VERSION), (8, 8));
-    // Schema 3 epoch, schema 4 bootstrap flag, then the reservation limit's Raft format.
+    assert_eq!((version, database::SCHEMA_VERSION), (40, 40));
+    // Schema 3 adds the epoch and schema 4 the bootstrap flag.
     let (epoch, bootstrap_pending, raft_format): (i64, bool, u32) = db
         .query_row(
             "SELECT epoch, bootstrap_pending, raft_format FROM identity WHERE singleton = 1",
@@ -2925,7 +3208,7 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
         .unwrap();
     assert_eq!(
         (epoch, bootstrap_pending, raft_format),
-        (database::sql_index(marker.epoch).unwrap(), false, 5)
+        (database::sql_index(marker.epoch).unwrap(), false, 37)
     );
     for table in [
         "identity",
@@ -2965,4 +3248,122 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
         View::AssignmentNode(Some(NodeActor { node_id, .. })) if node_id == marker.node_id
     ));
     reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn current_format_refuses_earlier_stores_before_replay() {
+    use rusqlite::params;
+
+    // Include the ephemeral queue, lease-key draft and permanent model.
+    for (schema, format) in [
+        (8u32, 5u32),
+        (9, 6),
+        (10, 7),
+        (21, 18),
+        (35, 32),
+        (37, 34),
+        (38, 35),
+        (37, 36),
+        (39, 34),
+        (38, 36),
+        (39, 35),
+    ] {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("store.db");
+        let id = Uuid::new_v4();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(include_str!("schema_v1.sql")).unwrap();
+        db.execute_batch(&format!(
+            "ALTER TABLE identity ADD COLUMN raft_format INTEGER NOT NULL DEFAULT {format};"
+        ))
+        .unwrap();
+        db.execute(
+            "INSERT INTO identity VALUES (1, ?1, ?1, ?2)",
+            params![id.as_bytes().as_slice(), format],
+        )
+        .unwrap();
+        db.execute_batch(include_str!("schema_v3.sql")).unwrap();
+        db.execute_batch(
+            "ALTER TABLE identity ADD COLUMN bootstrap_pending INTEGER NOT NULL DEFAULT 0;",
+        )
+        .unwrap();
+        db.pragma_update(None, "application_id", 0x434e5653)
+            .unwrap();
+        db.pragma_update(None, "user_version", schema).unwrap();
+        db.execute("INSERT INTO raft_log VALUES (0, x'00')", [])
+            .unwrap();
+        drop(db);
+        let before = fs::read(&path).unwrap();
+        assert_eq!(
+            SqliteStore::open(&path, OpenOptions::default()).await.err(),
+            Some(OpenError::UnsupportedRaftFormat {
+                found_schema: schema,
+                expected_schema: database::SCHEMA_VERSION,
+                found_format: format,
+                expected_format: database::RAFT_FORMAT,
+            })
+        );
+        assert!(fs::read(&path).unwrap() == before);
+    }
+}
+
+#[tokio::test]
+async fn clock_proposals_are_local_to_standalone_until_term_provenance_exists() {
+    let tick = command(
+        Actor::Internal,
+        50,
+        None,
+        Mutation::AdvanceClock {
+            expected_at: AT,
+            elapsed_seconds: 1,
+        },
+    );
+    let directory = tempdir().unwrap();
+    let standalone = create(&directory.path().join("clock.db")).await;
+    bootstrap(&standalone).await;
+    assert!(standalone.ephemeral_clock_available().await.unwrap());
+    assert!(
+        !matches_identity(&tick, standalone.identity()),
+        "forwarded clock must be refused"
+    );
+    assert_eq!(
+        standalone.propose(tick.clone()).await.unwrap(),
+        Applied::Empty.into()
+    );
+    let peek_clock = Query {
+        actor: Actor::Internal,
+        at: 0,
+        kind: QueryKind::Clock,
+    };
+    assert_eq!(
+        standalone
+            .read(peek_clock.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        View::Clock(AT + 1)
+    );
+    standalone.shutdown().await.unwrap();
+
+    // A store that is not the sole voter refuses a tick before Raft.
+    let directory = tempdir().unwrap();
+    let member = SqliteStore::create_empty_member(
+        directory.path().join("clock.db"),
+        StoreMarker {
+            installation_id: Uuid::new_v4(),
+            node_id: Uuid::new_v4(),
+            epoch: 1,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!member.ephemeral_clock_available().await.unwrap());
+    let before = member.health().await.unwrap().last_applied;
+    assert_eq!(
+        member.propose(tick).await.unwrap(),
+        Applied::Rejected(ErrorCode::InvalidRequest).into()
+    );
+    assert_eq!(member.health().await.unwrap().last_applied, before);
+    member.shutdown().await.unwrap();
 }

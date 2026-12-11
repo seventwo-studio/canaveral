@@ -4,7 +4,7 @@ use rustix::{
 };
 use serde_json::{json, Value};
 use std::{
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::unix::net::UnixStream,
     path::Path,
     thread,
@@ -78,7 +78,7 @@ fn retry<T>(deadline: BootInstant, mut call: impl FnMut() -> io::Result<T>) -> i
     }
 }
 
-pub(super) fn connect(path: &Path, deadline: BootInstant) -> io::Result<UnixStream> {
+pub(crate) fn connect(path: &Path, deadline: BootInstant) -> io::Result<UnixStream> {
     let addr = SocketAddrUnix::new(path)?;
     retry(deadline, || {
         let fd = net::socket_with(
@@ -103,6 +103,21 @@ pub(super) fn write_all(
             return Err(io::ErrorKind::WriteZero.into());
         }
         data = &data[written..];
+    }
+    Ok(())
+}
+
+pub(super) fn read_exact(
+    reader: &mut impl Read,
+    mut buffer: &mut [u8],
+    deadline: BootInstant,
+) -> io::Result<()> {
+    while !buffer.is_empty() {
+        let read = retry(deadline, || reader.read(buffer))?;
+        if read == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        buffer = &mut buffer[read..];
     }
     Ok(())
 }
@@ -181,10 +196,18 @@ impl Qmp {
     }
 
     pub(super) fn command(&mut self, command: &str, deadline: BootInstant) -> io::Result<Value> {
+        self.send(command, deadline)?;
+        self.reply(deadline)
+    }
+
+    pub(super) fn send(&mut self, command: &str, deadline: BootInstant) -> io::Result<()> {
         self.request += 1;
         let mut message = serde_json::to_vec(&json!({"execute": command, "id": self.request}))?;
         message.push(b'\n');
-        write_all(self.reader.get_mut(), &message, deadline)?;
+        write_all(self.reader.get_mut(), &message, deadline)
+    }
+
+    pub(super) fn reply(&mut self, deadline: BootInstant) -> io::Result<Value> {
         loop {
             let response = self.read(deadline)?;
             // Async events can precede a greeting-complete command reply.

@@ -2,6 +2,27 @@ use super::*;
 use crate::store::MemoryTransaction;
 use std::collections::{BTreeMap, BTreeSet};
 
+thread_local! {
+    static CHECK_EPHEMERAL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Applies a command, then checks the whole ephemeral and permanent state
+/// against their invariants. Every command a test applies goes through here.
+fn apply(tx: &mut MemoryTransaction, command: Command) -> StorageResult<Outcome> {
+    let outcome = super::apply(tx, command)?;
+    if CHECK_EPHEMERAL.get() {
+        super::assert_invariants(tx, &outcome);
+    }
+    Ok(outcome)
+}
+
+/// Turns the per-command invariant check off for the rest of this test, for
+/// timing tests that seed partial indexes directly or apply too many commands
+/// to check the whole state after each.
+fn skip_ephemeral_invariants() {
+    CHECK_EPHEMERAL.set(false);
+}
+
 const AT: u64 = 10;
 const CONTROL: NodeActor = NodeActor {
     node_id: Uuid::from_u128(1),
@@ -66,6 +87,7 @@ fn inventory(physical: [u64; 4], at: u64) -> NodeInventory {
 
 fn budgets() -> NodeBudgets {
     NodeBudgets {
+        volume_bytes: 0,
         permanent: amounts([250, 320, 420, 510]),
         ephemeral: amounts([450, 480, 560, 610]),
         headroom: amounts([50, 60, 70, 80]),
@@ -119,6 +141,52 @@ fn node(actor: NodeActor, control: bool) -> Node {
 fn put_resource(tx: &mut MemoryTransaction, subject: Subject, resource: Resource) {
     tx.put(RecordKey::Subject(subject), Record::Resource(resource))
         .unwrap();
+}
+
+#[test]
+fn operator_node_usage_aggregates_charges_without_exposing_assignments() {
+    let (mut tx, operator) = fixture();
+    let reservation = ReservationRequest {
+        workload_id: id(801),
+        failover: true,
+        organisation_id: Some(id(802)),
+        workload_kind: WorkloadKind::General,
+        preemptible: false,
+        bucket: Bucket::Permanent,
+        architecture: "aarch64".into(),
+        role: HostRole::Vm,
+        resources: amounts([275, 300, 410, 505]),
+        borrowed: amounts([50, 10, 0, 0]),
+    };
+    tx.put(
+        RecordKey::CapacityLedger(HOST.node_id),
+        Record::CapacityLedger(CapacityLedger {
+            revision: 7,
+            reservations: [(id(803), reservation)].into_iter().collect(),
+            volume_copies: BTreeMap::new(),
+        }),
+    )
+    .unwrap();
+    let query = Query {
+        actor: operator,
+        at: AT,
+        kind: QueryKind::NodeUsage {
+            node_id: HOST.node_id,
+        },
+    };
+    let View::NodeUsage(usage) = read_view(&tx, query).unwrap().unwrap().value else {
+        panic!("missing operator usage projection");
+    };
+    assert_eq!(usage.ledger_revision, 7);
+    assert_eq!(usage.permanent.reserved, amounts([225, 290, 410, 505]));
+    assert_eq!(usage.permanent.free, amounts([25, 30, 10, 5]));
+    assert_eq!(usage.ephemeral.reserved, amounts([50, 10, 0, 0]));
+    assert_eq!(usage.ephemeral.free, amounts([400, 470, 560, 610]));
+    assert_eq!(usage.headroom, budgets().headroom);
+    let json = serde_json::to_string(&usage).unwrap();
+    for private in [id(801), id(802), id(803)] {
+        assert!(!json.contains(&private.to_string()));
+    }
 }
 
 fn put_node(tx: &mut MemoryTransaction, node: Node) {
@@ -190,13 +258,14 @@ fn command(actor: Actor, seq: u64, version: Option<u64>, mutation: Mutation) -> 
         operation: Some(Operation {
             id: id(u128::from(seq)),
             fingerprint: Fingerprint::of(&seq.to_be_bytes()),
-            legacy_fingerprint: None,
         }),
         mutation,
     }
 }
 
 fn run(tx: &mut MemoryTransaction, command: CommandV2) -> Applied {
+    let at = maintenance::clock(tx).unwrap().at.max(command.at);
+    maintenance::advance(tx, at).unwrap();
     let Outcome::V1(applied) = apply(tx, Command::V2(command)).unwrap();
     applied
 }
@@ -271,6 +340,7 @@ fn generated_budgets(rng: &mut Rng) -> NodeBudgets {
     let permanent = rng.dimensions([900, 850, 820, 810]);
     let ephemeral = rng.dimensions([900, 850, 820, 810]);
     NodeBudgets {
+        volume_bytes: 0,
         permanent: amounts(permanent),
         ephemeral: amounts(ephemeral),
         headroom: amounts(rng.dimensions([100, 80, 90, 110])),
@@ -486,6 +556,7 @@ fn check_sequence(seed: u64, sequence: &[Step]) -> [bool; 6] {
                         required_node: None,
                         excluded_nodes: Default::default(),
                     },
+                    slot: None,
                 },
                 stale,
             ),
@@ -560,6 +631,7 @@ fn check_sequence(seed: u64, sequence: &[Step]) -> [bool; 6] {
             expected_revision,
             workload_id,
             request,
+            ..
         } = &mut mutation
         {
             if seq.is_multiple_of(2) {
@@ -1273,7 +1345,7 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         Mutation::ReplaceNodeEnrolmentKey { .. } => ReplaceKey,
         Mutation::RemoveNode { .. } => Remove,
         Mutation::RotateNodeIdentity { .. } => Rotate,
-        Mutation::Assign { .. } => Assign,
+        Mutation::Assign { .. } | Mutation::AssignPermanent { .. } => Assign,
         Mutation::Unassign { .. } => Unassign,
         Mutation::SetPlacementHold { .. } => Hold,
         Mutation::EditNode { .. } => EditNode,
@@ -1296,7 +1368,44 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::RedeemSetup { .. }
         | Mutation::AcceptSetup { .. }
         | Mutation::SignIn { .. }
-        | Mutation::SignOut => return None,
+        | Mutation::SignOut
+        | Mutation::CreateVolume { .. }
+        | Mutation::GrowVolume { .. }
+        | Mutation::DeleteVolume { .. }
+        | Mutation::AllocateVolume { .. }
+        | Mutation::GrantVolumeAttachments { .. }
+        | Mutation::RefreshPermanentVolumes { .. }
+        | Mutation::BeginVolumeOperation { .. }
+        | Mutation::ReportVolume { .. }
+        | Mutation::ClearVolumeHold { .. }
+        | Mutation::DiscardVolumeCopy { .. }
+        | Mutation::CreatePermanent { .. }
+        | Mutation::EditPermanent { .. }
+        | Mutation::DeletePermanent { .. }
+        | Mutation::ManagePermanent { .. }
+        | Mutation::PermitPermanentReport { .. }
+        | Mutation::ReportPermanent { .. }
+        | Mutation::SetPermanentProtection { .. }
+        | Mutation::UpdatePermanentRun { .. }
+        | Mutation::FencePermanentExecution { .. }
+        | Mutation::ConfirmPermanentRemoval { .. }
+        | Mutation::RelativeTime { .. }
+        | Mutation::AdvanceClock { .. }
+        | Mutation::SetEphemeralCeiling { .. }
+        | Mutation::SetEphemeralPolicy { .. }
+        | Mutation::SubmitEphemeral { .. }
+        | Mutation::CancelEphemeral { .. }
+        | Mutation::AdmitEphemeral { .. }
+        | Mutation::ReadyEphemeral { .. }
+        | Mutation::RenewEphemeral { .. }
+        | Mutation::ReleaseEphemeral { .. }
+        | Mutation::ExpireEphemeral { .. }
+        | Mutation::NoticeEphemeralPreemption { .. }
+        | Mutation::CancelEphemeralPreemption { .. }
+        | Mutation::FinishEphemeralPreemption { .. }
+        | Mutation::FailEphemeral { .. }
+        | Mutation::IssueLeaseKey { .. }
+        | Mutation::DestroyEphemeral { .. } => return None,
     })
 }
 
@@ -1622,6 +1731,7 @@ fn command_rows() -> Vec<(Mutation, Option<u64>)> {
                     required_node: None,
                     excluded_nodes: Default::default(),
                 },
+                slot: None,
             },
             None,
         ),
@@ -1830,6 +1940,7 @@ fn reservations_distinguish_dimensions_guard_roles_and_have_one_owner() {
                             expected_revision: 1,
                             workload_id: id(90),
                             request,
+                            slot: None,
                         }
                     )
                 ),
@@ -1862,6 +1973,7 @@ fn reservations_distinguish_dimensions_guard_roles_and_have_one_owner() {
                     expected_revision: 1,
                     workload_id: id(90),
                     request: request.clone(),
+                    slot: None,
                 }
             )
         ),
@@ -1879,6 +1991,7 @@ fn reservations_distinguish_dimensions_guard_roles_and_have_one_owner() {
                     expected_revision: 1,
                     workload_id: id(90),
                     request: request.clone(),
+                    slot: None,
                 }
             )
         ),
@@ -1916,7 +2029,7 @@ fn reservations_distinguish_dimensions_guard_roles_and_have_one_owner() {
                 }
             )
         ),
-        Applied::Resource(Resource::Node(_))
+        Applied::Recorded { .. }
     ));
     assert!(matches!(
         run(
@@ -1930,6 +2043,7 @@ fn reservations_distinguish_dimensions_guard_roles_and_have_one_owner() {
                     expected_revision: 1,
                     workload_id: id(90),
                     request,
+                    slot: None,
                 }
             )
         ),
@@ -2374,6 +2488,7 @@ fn placement_revisions_and_scheduler_receipts_survive_interleaved_commands() {
         expected_revision,
         workload_id,
         request: request.clone(),
+        slot: None,
     };
     let actor = Actor::Node(CONTROL);
     let hold = |expected_revision, draining| Mutation::SetPlacementHold {
@@ -2416,7 +2531,7 @@ fn placement_revisions_and_scheduler_receipts_survive_interleaved_commands() {
     };
     assert!(matches!(
         run(&mut tx, command(actor, 6, None, release)),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     assert!(matches!(
         read_as(
@@ -2489,6 +2604,7 @@ fn placement_at_cluster_scale() {
             })
             .collect();
         ledgers.push(CapacityLedger {
+            volume_copies: Default::default(),
             revision: 101,
             reservations,
         });
@@ -2532,7 +2648,8 @@ fn placement_explanation_wire_golden() {
                     node: HOST,
                     expected_revision: 1,
                     workload_id,
-                    request: request.clone()
+                    request: request.clone(),
+                    slot: None,
                 },
             )
         ),
@@ -2656,7 +2773,8 @@ fn node_admission_rejections_leave_capacity_and_changes_unchanged() {
                         node: HOST,
                         expected_revision: 1,
                         workload_id: id(90),
-                        request
+                        request,
+                        slot: None,
                     }
                 )
             ),
@@ -2875,6 +2993,7 @@ fn preemptible_capacity_is_reported_without_evicting() {
         workload_id,
         expected_revision,
         request,
+        slot: None,
     };
     let request = PlacementRequest {
         bucket: Bucket::Ephemeral,
@@ -2939,6 +3058,7 @@ fn only_preemptible_environments_may_occupy_the_failover_reserve() {
                     expected_revision,
                     workload_id,
                     request,
+                    slot: None,
                 },
             ),
         )
@@ -3017,7 +3137,7 @@ fn only_preemptible_environments_may_occupy_the_failover_reserve() {
                 },
             ),
         ),
-        Applied::Empty | Applied::Resource(_)
+        Applied::Empty | Applied::Recorded { .. }
     ));
     assert!(matches!(
         assign(&mut tx, id(833), failover),
@@ -3055,6 +3175,7 @@ fn budget_changes_cannot_push_non_preemptible_usage_into_the_reserve() {
                     expected_revision,
                     workload_id,
                     request,
+                    slot: None,
                 },
             ),
         )
@@ -3158,7 +3279,7 @@ fn budget_changes_cannot_push_non_preemptible_usage_into_the_reserve() {
                 },
             ),
         ),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     assert!(matches!(
         assign(&mut tx, id(842), failover),
@@ -3227,6 +3348,7 @@ fn dedicated_nodes_and_macos_guest_slots_constrain_placement() {
                     expected_revision: seq,
                     workload_id: id(u128::from(seq) + 100),
                     request: request.clone(),
+                    slot: None,
                 },
             ),
         );
@@ -3248,6 +3370,7 @@ fn assignment_lookup_and_fencing_reconcile_pruned_receipts() {
         expected_revision: 1,
         workload_id,
         request: placement_request(),
+        slot: None,
     };
     let lookup = QueryKind::AssignmentNode { workload_id };
     assert_eq!(
@@ -3303,7 +3426,7 @@ fn assignment_lookup_and_fencing_reconcile_pruned_receipts() {
                 }
             )
         ),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     assert_eq!(
         read_as(&tx, actor, lookup.clone()),
@@ -3326,14 +3449,62 @@ fn assignment_lookup_and_fencing_reconcile_pruned_receipts() {
 }
 
 #[test]
+fn one_principal_cannot_hold_back_another_principals_budget() {
+    let (mut tx, _) = fixture();
+    // SECOND fills its scheduler budget first, so its 60,000 receipts come
+    // before control's in the shared prune queue.
+    fill_budget(&mut tx, ReceiptBudget::Scheduler(SECOND), AT);
+    fill_budget(&mut tx, ReceiptBudget::Scheduler(CONTROL), AT + 1);
+    let assign = |seq, at| {
+        let mut command = command(
+            Actor::Node(CONTROL),
+            seq,
+            None,
+            Mutation::Assign {
+                node: HOST,
+                expected_revision: 1,
+                workload_id: id(802),
+                request: placement_request(),
+                slot: None,
+            },
+        );
+        command.at = at;
+        command
+    };
+    assert_eq!(
+        run(&mut tx, assign(1, AT + 1)),
+        Applied::Rejected(ErrorCode::ReceiptQuotaExceeded)
+    );
+    // One window later the shared queue has pruned at most one tick's worth
+    // of SECOND's receipts, yet control's own oldest receipt has left its
+    // window, so control is admitted.
+    let at = AT + 1 + maintenance::SCHEDULER_RECEIPT_WINDOW;
+    assert!(matches!(
+        run(&mut tx, assign(2, at)),
+        Applied::Resource(Resource::Node(_))
+    ));
+    assert!(
+        maintenance::count(&tx, ReceiptBudget::Scheduler(SECOND)).unwrap()
+            >= u64::from(maintenance::SCHEDULER_RECEIPT_QUOTA) - PRUNE_LIMIT as u64
+    );
+    // Background pruning still reaches an idle budget and removes all of it.
+    let idle = ReceiptBudget::Ordinary(ReceiptPrincipal::Node(SECOND));
+    fill_budget(&mut tx, idle, at);
+    let mut tick = at + maintenance::RECEIPT_REPLAY_WINDOW;
+    while maintenance::count(&tx, idle).unwrap() > 0 {
+        maintenance::advance(&mut tx, tick).unwrap();
+        tick += 1;
+        assert!(tick < at + maintenance::RECEIPT_REPLAY_WINDOW + 64);
+    }
+    assert_eq!(tx.get(&RecordKey::ReceiptQueue(idle)).unwrap(), None);
+    super::assert_invariants(&tx, &"the idle budget's last prune");
+}
+
+#[test]
 fn scheduler_quota_is_separate_from_node_actions() {
     let (mut tx, _) = fixture();
     let actor = Actor::Node(CONTROL);
-    tx.put(
-        RecordKey::ReceiptCount(ReceiptPrincipal::Scheduler(CONTROL)),
-        Record::ReceiptCount(super::maintenance::SCHEDULER_RECEIPT_QUOTA),
-    )
-    .unwrap();
+    fill_budget(&mut tx, ReceiptBudget::Scheduler(CONTROL), AT);
     assert_eq!(
         run(
             &mut tx,
@@ -3345,7 +3516,8 @@ fn scheduler_quota_is_separate_from_node_actions() {
                     node: HOST,
                     expected_revision: 1,
                     workload_id: id(801),
-                    request: placement_request()
+                    request: placement_request(),
+                    slot: None,
                 }
             )
         ),
@@ -3370,6 +3542,38 @@ fn scheduler_quota_is_separate_from_node_actions() {
         ),
         Applied::Resource(_)
     ));
+}
+
+/// Fills `budget` to its quota with real receipts recorded at `at`, so
+/// admission and the receipt invariants both see a full budget.
+fn fill_budget(tx: &mut MemoryTransaction, budget: ReceiptBudget, at: Timestamp) {
+    let principal = match budget {
+        ReceiptBudget::Ordinary(principal) => principal,
+        ReceiptBudget::Scheduler(node)
+        | ReceiptBudget::Observation(node)
+        | ReceiptBudget::Terminal(node) => ReceiptPrincipal::Node(node),
+    };
+    let quota = u64::from(maintenance::quota(budget).expect("metered budget"));
+    let mut visits = Vec::new();
+    for index in maintenance::count(tx, budget).unwrap()..quota {
+        let key = ReceiptKey {
+            principal,
+            method: "FILL".into(),
+            path: format!("{budget:?}"),
+            operation_id: Uuid::from_u128((1 << 100) + u128::from(index)),
+        };
+        tx.put(
+            RecordKey::Receipt(key.clone()),
+            Record::Receipt {
+                at,
+                fingerprint: Fingerprint::of(b"fill"),
+                outcome: Applied::Empty.into(),
+            },
+        )
+        .unwrap();
+        visits.extend(maintenance::record(tx, key, budget, at).unwrap());
+    }
+    maintenance::schedule(tx, visits, at).unwrap();
 }
 
 fn unit_reservation(workload_id: Uuid, bucket: Bucket) -> ReservationRequest {
@@ -3400,6 +3604,11 @@ fn fill_ledger(tx: &mut MemoryTransaction, count: usize) {
         tx.put(
             RecordKey::AssignmentNode(workload_id),
             Record::AssignmentNode(HOST.node_id),
+        )
+        .unwrap();
+        tx.put(
+            RecordKey::AssignmentRevision(workload_id),
+            Record::ExecutionRevision(ledger.revision),
         )
         .unwrap();
     }
@@ -3434,6 +3643,7 @@ fn assign_unit(
                 workload_id,
                 expected_revision,
                 request: request.clone(),
+                slot: None,
             },
         ),
     )
@@ -3463,6 +3673,7 @@ fn fence_host(tx: &mut MemoryTransaction, seq: u64) -> Applied {
 /// a failover reserve of `reserve` millicores inside the ephemeral budget.
 fn limit_budgets(free: u64, reserve: u64) -> NodeBudgets {
     NodeBudgets {
+        volume_bytes: 0,
         permanent: amounts([MAX_NODE_RESERVATIONS as u64 + free, 0, 0, 0]),
         ephemeral: amounts([300, 0, 0, 0]),
         headroom: Resources::default(),
@@ -3557,7 +3768,10 @@ fn ordinary_reservations_stop_at_the_limit_and_failover_claims_are_exempt() {
     );
 
     // One fencing commit clears the whole ledger, failover claims included.
-    assert!(matches!(fence_host(&mut tx, 1_002), Applied::Resource(_)));
+    assert!(matches!(
+        fence_host(&mut tx, 1_002),
+        Applied::Recorded { .. }
+    ));
     assert!(mutation::node_ledger(&tx, HOST.node_id)
         .unwrap()
         .reservations
@@ -3678,7 +3892,7 @@ fn fencing_completes_on_a_ledger_past_the_limit() {
         },
     );
     fill_ledger(&mut tx, MAX_NODE_RESERVATIONS + 1);
-    assert!(matches!(fence_host(&mut tx, 1), Applied::Resource(_)));
+    assert!(matches!(fence_host(&mut tx, 1), Applied::Recorded { .. }));
     assert!(mutation::node_ledger(&tx, HOST.node_id)
         .unwrap()
         .reservations
@@ -3692,79 +3906,11 @@ fn fencing_completes_on_a_ledger_past_the_limit() {
     }
 }
 
-fn rename(name: &str) -> Mutation {
-    Mutation::EditNode {
-        node_id: HOST.node_id,
-        incarnation: HOST.incarnation,
-        name: name.into(),
-    }
-}
+#[path = "ephemeral_tests.rs"]
+mod ephemeral_tests;
 
-fn with_fingerprints(
-    mut command: CommandV2,
-    fingerprint: &[u8],
-    legacy: Option<&[u8]>,
-) -> CommandV2 {
-    let operation = command.operation.as_mut().unwrap();
-    operation.fingerprint = Fingerprint::of(fingerprint);
-    operation.legacy_fingerprint = legacy.map(Fingerprint::of);
-    command
-}
+#[path = "permanent_tests.rs"]
+mod permanent_tests;
 
-/// A receipt stored under an earlier fingerprint definition replays when the command
-/// carries that fingerprint as its legacy candidate, and only then.
-#[test]
-fn legacy_receipt_fingerprint_replays_the_recorded_outcome() {
-    let (mut tx, operator) = fixture();
-    let committed = with_fingerprints(
-        command(operator, 1, Some(1), rename("renamed")),
-        b"old",
-        None,
-    );
-    let outcome = run(&mut tx, committed.clone());
-    assert!(matches!(outcome, Applied::Resource(Resource::Node(_))));
-    // A later change cannot alter the answer to the replay.
-    run(&mut tx, command(operator, 2, Some(2), rename("later")));
-    let replay = |fingerprint: &[u8], legacy: Option<&[u8]>| {
-        with_fingerprints(committed.clone(), fingerprint, legacy)
-    };
-    assert_eq!(run(&mut tx, replay(b"new", Some(b"old"))), outcome);
-    assert_eq!(
-        run(&mut tx, replay(b"new", None)),
-        Applied::Rejected(ErrorCode::OperationConflict)
-    );
-    assert_eq!(
-        run(&mut tx, replay(b"different", Some(b"different-old"))),
-        Applied::Rejected(ErrorCode::OperationConflict)
-    );
-}
-
-/// A new receipt stores only the current fingerprint: a replay matches it whatever legacy
-/// candidate the snapshot now yields, and a legacy candidate alone never matches it.
-#[test]
-fn new_receipts_store_only_the_current_fingerprint() {
-    let (mut tx, operator) = fixture();
-    let committed = with_fingerprints(
-        command(operator, 1, Some(1), rename("renamed")),
-        b"intent",
-        Some(b"snapshot-1"),
-    );
-    let outcome = run(&mut tx, committed.clone());
-    assert!(matches!(outcome, Applied::Resource(Resource::Node(_))));
-    for legacy in [Some(&b"snapshot-2"[..]), None] {
-        assert_eq!(
-            run(
-                &mut tx,
-                with_fingerprints(committed.clone(), b"intent", legacy)
-            ),
-            outcome
-        );
-    }
-    assert_eq!(
-        run(
-            &mut tx,
-            with_fingerprints(committed, b"other intent", Some(b"snapshot-1"))
-        ),
-        Applied::Rejected(ErrorCode::OperationConflict)
-    );
-}
+#[path = "storage_tests.rs"]
+mod storage_tests;

@@ -2,8 +2,8 @@ import CanaveralVMHelperCore
 import Darwin
 import Foundation
 
-struct Reference: Codable, Equatable {
-    struct Instance: Codable, Equatable {
+struct Reference: Codable, Equatable, Sendable {
+    struct Instance: Codable, Equatable, Sendable {
         let id: UUID
         let installation: UUID
         let ownership: UUID
@@ -17,6 +17,9 @@ struct Request: Codable {
     /// The session from the attach acknowledgement. Every request over the
     /// attach FIFOs must carry the current one.
     let session: UUID?
+    /// The supervisor token on a protected run's attach, configuration and
+    /// mutations. Protocol version 2 only.
+    let owner: [UUID]?
     let message: Message
     struct Message: Codable {
         let kind: Kind
@@ -28,7 +31,7 @@ struct Request: Codable {
             let fields = try decoder.container(keyedBy: CodingKeys.self)
             kind = Kind(rawValue: try fields.decode(String.self, forKey: .kind)) ?? .unknown
             switch kind {
-            case .hello, .attach, .configure, .arm, .start, .pause, .resume, .stop, .observe:
+            case .hello, .attach, .configure, .arm, .start, .install, .pause, .resume, .stop, .observe:
                 body = try fields.decode(Body.self, forKey: .body)
             case .unknown:
                 body = nil
@@ -36,13 +39,14 @@ struct Request: Codable {
         }
     }
     enum Kind: String, Codable, CaseIterable {
-        case hello, attach, configure, arm, start, pause, resume, stop, observe, unknown
+        case hello, attach, configure, arm, start, install, pause, resume, stop, observe, unknown
     }
     struct Body: Codable {
         let versions: [UInt16]?
         let run: Reference?
         let spec: Spec?
         let supervised: Bool?
+        let supervisor_verifier: [UInt8]?
         let instant: Instant?
         let epoch: UInt64?
         let ticket: UUID?

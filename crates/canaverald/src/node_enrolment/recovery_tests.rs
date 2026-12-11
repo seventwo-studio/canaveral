@@ -152,7 +152,6 @@ async fn enrolment_survives_sigkill_at_every_durable_boundary() {
         Some(Operation {
             id: Uuid::new_v4(),
             fingerprint: Fingerprint::of(b"boundary fixture"),
-            legacy_fingerprint: None,
         }),
     )
     .await

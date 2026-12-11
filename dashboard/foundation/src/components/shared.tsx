@@ -14,7 +14,10 @@ import type { OneTimeCredential } from "./credential";
 export const uuidPattern = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 export const setupPattern = "cnv_setup_[A-Za-z0-9_\\-]{42}[AEIMQUYcgkosw048]";
 export const value = (form: FormData, key: string) => String(form.get(key) ?? "").trim();
-export const invitationExpiry = () => Math.floor(Date.now() / 1000) + 23 * 60 * 60;
+/** How long an invitation credential lasts, counted by the daemon from when it applies the request. */
+export const invitationTtlSeconds = 23 * 60 * 60;
+/** When an invitation issued now expires, for display. The daemon's clock decides the exact time. */
+export const invitationExpiry = () => Math.floor(Date.now() / 1000) + invitationTtlSeconds;
 export const intent = () => ({ operationId: crypto.randomUUID() });
 
 export function problem(error: unknown): string {
