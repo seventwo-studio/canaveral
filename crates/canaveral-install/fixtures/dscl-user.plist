@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>dsAttrTypeNative:IsHidden</key>
+	<array>
+		<string>1</string>
+	</array>
+	<key>dsAttrTypeStandard:GeneratedUID</key>
+	<array>
+		<string>1E1394FC-1558-478A-939C-457A9C5E0CB9</string>
+	</array>
+	<key>dsAttrTypeStandard:NFSHomeDirectory</key>
+	<array>
+		<string>/nonexistent</string>
+	</array>
+	<key>dsAttrTypeStandard:Password</key>
+	<array>
+		<string>*</string>
+	</array>
+	<key>dsAttrTypeStandard:PrimaryGroupID</key>
+	<array>
+		<string>400</string>
+	</array>
+	<key>dsAttrTypeStandard:RealName</key>
+	<array>
+		<string>Canaveral Core 1e1394fc-1558-478a-939c-457a9c5e0cb9</string>
+	</array>
+	<key>dsAttrTypeStandard:RecordName</key>
+	<array>
+		<string>_canaveral_core</string>
+	</array>
+	<key>dsAttrTypeStandard:UniqueID</key>
+	<array>
+		<string>400</string>
+	</array>
+	<key>dsAttrTypeStandard:UserShell</key>
+	<array>
+		<string>/usr/bin/false</string>
+	</array>
+	<key>dsAttrTypeNative:recordtype</key>
+	<array>
+		<string>dsRecTypeStandard:Users</string>
+		<string>dsRecTypeNative:users</string>
+	</array>
+	<key>dsAttrTypeNative:accountPolicyData</key>
+	<array>
+		<data>AA==</data>
+	</array>
+</dict>
+</plist>

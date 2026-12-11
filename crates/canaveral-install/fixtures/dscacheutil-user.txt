@@ -1,0 +1,7 @@
+name: _canaveral_core
+password: *
+uid: 400
+gid: 400
+dir: /nonexistent
+shell: /usr/bin/false
+gecos: Canaveral Core 1e1394fc-1558-478a-939c-457a9c5e0cb9

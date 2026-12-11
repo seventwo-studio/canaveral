@@ -1,0 +1,5 @@
+MainPID=100
+LoadState=loaded
+ActiveState=active
+FragmentPath=/etc/systemd/system/canaveral-core.service
+DropInPaths=

@@ -1,3 +1,4 @@
+#![cfg(unix)]
 #![forbid(unsafe_code)]
 
 //! HTTP control plane and local host supervision for Canaveral.

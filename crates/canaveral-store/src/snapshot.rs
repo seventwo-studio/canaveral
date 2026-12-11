@@ -27,7 +27,11 @@ use uuid::Uuid;
 /// are refused rather than installed under it. Format 5 adds permanent
 /// resource records, report permits and their quota totals; format 4 images
 /// lack them and are refused. Format 29 includes permanent execution state.
-const MAGIC: &[u8; 8] = b"CNVSNP29";
+pub(crate) const FORMAT: &str = "CNVSNP29";
+const MAGIC: &[u8; 8] = match FORMAT.as_bytes().first_chunk() {
+    Some(magic) if FORMAT.len() == 8 => magic,
+    _ => panic!("snapshot format is eight bytes"),
+};
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;
