@@ -4752,6 +4752,7 @@ coverage:
     checks:
       - job: core/foundation
         tests:
+          - canaverald::capability_host::ssh::tests::dropping_the_execution_guard_releases_an_inherited_lock
           - http::capability_routes::ssh::ssh_unresolved_records_are_read_before_removal_and_removal_waits_for_providers
   - capabilities:
       - trait:TargetConnector.lifecycle
