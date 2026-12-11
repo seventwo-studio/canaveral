@@ -1120,6 +1120,8 @@ coverage:
         tests:
           - coverage-checker::missing derived capability fails
           - coverage-checker::snapshot receiver and compaction limits are derived from Rust
+          - coverage-checker::installer public surface is derived from Rust and CLI inventory
+          - coverage-checker::a registered platform job must keep every runner in its matrix
           - coverage-checker::replication traits, limits, membership and gate changes are derived from Rust
           - coverage-checker::missing or ignored test fails
           - coverage-checker::nonexistent hosted job fails
@@ -3140,6 +3142,341 @@ coverage:
           - canaveral_mesh::linux::program::tests::gate_program_checks_deadline_revision_epoch_generation_and_relay_permit
           - canaveral_mesh::linux::program::tests::relay_expiry_mutation_has_no_unreachable_instructions
           - canaveral_mesh::linux::program::tests::renewal_commit_checks_kernel_clock_and_expected_state_before_update
+  - capabilities:
+      - cli:install
+      - cli:uninstall
+    checks:
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+          - canaverald-bin::install_cli::tests::dispatch_preserves_the_explicit_install_and_removal_choices
+          - install_commands::installer_commands_are_advertised_only_when_enabled
+      - job: core/installer-windows
+        tests:
+          - install_commands::installer_commands_report_unsupported_without_touching_state
+          - install_commands::installer_commands_are_advertised_only_when_enabled
+  - capabilities:
+      - installer-cli:install --allow-state-format-change
+    checks:
+      - job: core/installer
+        tests:
+          - canaverald-bin::install_cli::tests::dispatch_preserves_the_explicit_install_and_removal_choices
+          - canaverald-bin::install_cli::tests::install_state_format_opt_in_is_explicit
+      - job: core/installer-windows
+        tests:
+          - canaverald-bin::install_cli::tests::dispatch_preserves_the_explicit_install_and_removal_choices
+  - capabilities:
+      - installer-cli:uninstall --purge
+      - installer-cli:uninstall --purge-all-state-without-confirmation
+    checks:
+      - job: core/installer
+        tests:
+          - canaverald-bin::install_cli::tests::dispatch_preserves_the_explicit_install_and_removal_choices
+          - canaverald-bin::install_cli::tests::uninstall_modes_are_mutually_exclusive_and_default_to_keep_state
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+      - job: core/installer-windows
+        tests:
+          - canaverald-bin::install_cli::tests::dispatch_preserves_the_explicit_install_and_removal_choices
+  - capabilities:
+      - installer-cli:--state-format-version
+      - feature:installer-status-contract
+      - trait:FixtureDaemon.start
+      - trait:FixtureDaemon.stop
+      - trait:FixtureDaemon.status
+      - trait:FixtureDaemon.state_format
+      - trait:FixtureDaemon.api_ready
+      - trait:FixtureDaemon.confirm
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::state_format_version_is_a_standalone_probe
+          - durable::system_install_contract
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+  - capabilities:
+      - feature:installer-feature-disabled-cli
+    checks:
+      - job: core/installer
+        tests:
+          - install_commands-no-installer::installer_commands_are_advertised_only_when_enabled
+          - install_commands-no-installer::installer_free_cli_rejects_both_service_commands
+      - job: core/installer-windows
+        tests:
+          - install_commands-no-installer::installer_free_binary_reports_unsupported_daemon_platform
+  - capabilities:
+      - installer-error:Unsupported
+      - trait:Host.preflight
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::unsupported_preflight_precedes_every_mutation
+          - canaveral_install::host::native::probe_tests::native_linux_preflight_without_systemd_is_read_only
+      - job: core/installer-windows
+        tests:
+          - install_commands::installer_commands_report_unsupported_without_touching_state
+          - canaveral_install::tests::native_entry_points_report_unsupported
+  - capabilities:
+      - installer-error:RootRequired
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::probe_tests::native_constructor_refuses_non_root
+  - capabilities:
+      - installer-error:Busy
+      - trait:Host.lock
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::private_file_lock_survives_parent_contention_and_rejects_symlink
+  - capabilities:
+      - installer-error:Invalid
+      - installer-error:Downgrade
+      - installer-error:VersionConflict
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::rejects_invalid_release_downgrade_and_version_conflict_without_mutation
+  - capabilities:
+      - installer-error:Foreign
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::foreign_service_refusal
+          - canaveral_install::tests::foreign_file_refusal
+          - canaveral_install::tests::foreign_account_and_systemd_drop_in_refusal
+          - canaveral_install::tests::incomplete_atomic_write_is_recovered_only_in_owned_namespace
+  - capabilities:
+      - installer-error:Command
+      - trait:Host.run_with_timeout
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::native_spawn_enforces_command_timeout
+          - canaveral_install::tests::upgrade_rolls_back_on_failed_health_check
+  - capabilities:
+      - installer-error:StateFormatChange
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::state_format_gate_refuses_before_stopping_and_allows_explicit_override
+  - capabilities:
+      - installer-error:ConfirmationRequired
+      - trait:Host.confirm
+      - installer-removal:ConfirmName
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::purge_requires_confirmation
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+  - capabilities:
+      - installer-error:Unhealthy
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::failed_first_activation_can_be_replaced
+  - capabilities:
+      - installer-error:Io
+      - installer-phase:Prepare
+      - installer-phase:Start
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::interrupted_install_retry
+          - canaveral_install::tests::interrupted_upgrade_and_purge_retry
+  - capabilities:
+      - installer-error:RolledBack
+      - installer-phase:Restore
+      - installer-phase:RestoreStart
+      - feature:installer-rollback
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::upgrade_rolls_back_on_failed_health_check
+          - canaveral_install::tests::interrupted_rollback_retries_to_the_previous_release
+  - capabilities:
+      - installer-operation:Install
+      - installer-change:Installed
+      - trait:Host.source_image
+      - feature:installer-bootstrap-file
+      - feature:installer-cli-result-format
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::fresh_install
+          - canaveral_install::tests::setup_credential_not_logged
+          - canaveral_install::host::native::tests::native_setup_file_rejects_hardlinks_and_symlinks
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+          - canaverald-bin::install_cli::tests::reports_each_install_result_without_serializing_credential_contents
+  - capabilities:
+      - installer-change:Verified
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::install_twice_is_noop
+  - capabilities:
+      - installer-change:Repaired
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::repairs_missing_files_and_stopped_service
+  - capabilities:
+      - installer-change:Upgraded
+      - feature:installer-state-format-compatibility
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::state_format_gate_refuses_before_stopping_and_allows_explicit_override
+          - canaveral_install::host::native::probe_tests::fake_binary_reports_its_schema_raft_and_snapshot_formats
+          - canaveral_install::state_format::tests::state_format_line_carries_schema_raft_and_snapshot
+          - canaveral_install::host::native::probe_tests::state_format_command_caps_both_output_streams_and_times_out
+  - capabilities:
+      - installer-operation:Remove
+      - installer-removal:KeepState
+      - installer-removal:DeleteAllState
+      - feature:installer-dedicated-group
+      - trait:Host.remove_file
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::uninstall_keeps_state
+          - canaveral_install::tests::purge_requires_confirmation
+          - canaveral_install::tests::dedicated_group_is_retained_with_state_and_purged_after_account
+          - canaveral_install::tests::interrupted_upgrade_and_purge_retry
+          - canaveral_install::tests::keep_state_uninstall_refuses_after_upgrade_definition_is_published
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+  - capabilities:
+      - installer-platform:Linux
+      - installer-platform:MacOs
+      - feature:installer-systemd-unit
+      - feature:installer-launchd-plist
+      - trait:Host.run
+      - trait:Host.create_link
+      - trait:Host.link_target
+      - trait:Host.create_directory
+      - trait:Host.set_directory
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::fresh_install
+          - canaveral_install::tests::service_definitions_lint_when_available
+          - canaveral_install::tests::systemd_allows_global_drop_ins_and_refuses_unit_and_alias_drop_ins
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+  - capabilities:
+      - feature:installer-macos-record-recovery
+      - trait:Host.new_marker
+      - trait:Host.plist_json
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::directory_plist::tests::captured_directory_services_xml_preserves_arrays_and_opaque_values
+          - canaveral_install::directory_plist::tests::rejects_ambiguous_directory_services_records
+          - canaveral_install::tests::incomplete_macos_identity_can_be_repaired_or_purged
+          - canaveral_install::tests::dedicated_group_is_retained_with_state_and_purged_after_account
+  - capabilities:
+      - feature:installer-macos-log-lifecycle
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::macos_logs_are_private_and_removed_with_service
+  - capabilities:
+      - trait:Host.entry
+      - trait:Host.read
+      - trait:Host.children
+      - trait:Host.atomic_write
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::native_atomic_writes_check_ancestors_and_do_not_reuse_scratch
+          - canaveral_install::tests::fresh_install
+          - canaveral_install::tests::foreign_file_refusal
+  - capabilities:
+      - trait:Host.remove_directory
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::native_purge_is_one_descriptor_walk_that_stays_on_its_mount
+          - canaveral_install::tests::interrupted_upgrade_and_purge_retry
+  - capabilities:
+      - trait:Host.copy_tree
+      - feature:installer-migration-backup
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::native_copy_tree_preserves_modes_and_copies_links_as_links
+          - canaveral_install::host::native::tests::native_copy_tree_refuses_hardlinks_to_foreign_files
+          - canaveral_install::tests::rollback_restores_state_saved_before_a_migrating_upgrade
+          - canaveral_install::tests::keep_state_uninstall_refuses_after_upgrade_definition_is_published
+          - canaveral_install::tests::interrupted_rollback_keeps_writes_made_after_the_restore
+          - canaveral_install::tests::interrupted_migrating_upgrade_converges_and_rolls_back_with_its_state
+  - capabilities:
+      - feature:installer-descriptor-relative-root-operations
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::native_operations_never_resolve_through_a_symlinked_or_writable_ancestor
+          - canaveral_install::host::native::tests::native_atomic_writes_check_ancestors_and_do_not_reuse_scratch
+          - canaveral_install::host::native::tests::native_purge_is_one_descriptor_walk_that_stays_on_its_mount
+          - canaveral_install::host::native::tests::native_copy_tree_preserves_modes_and_copies_links_as_links
+  - capabilities:
+      - feature:installer-verified-source-image
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::native_source_image_is_the_verified_running_executable
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+  - capabilities:
+      - feature:installer-boot-consistency
+      - feature:installer-interruption-recovery
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::interrupted_install_retry
+          - canaveral_install::tests::interrupted_upgrade_and_purge_retry
+          - canaveral_install::tests::interrupted_rollback_retries_to_the_previous_release
+          - canaveral_install::tests::interrupted_migrating_upgrade_converges_and_rolls_back_with_its_state
+  - capabilities:
+      - feature:installer-account-partial-recovery
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::interrupted_useradd_between_passwd_and_shadow_is_repaired
+          - canaveral_install::tests::interrupted_directory_import_is_recognised_only_with_its_journal
+          - canaveral_install::tests::incomplete_macos_identity_can_be_repaired_or_purged
+  - capabilities:
+      - trait:Host.run_as
+      - trait:Host.state_format
+      - trait:Host.setup_file
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::probe_tests::state_format_command_caps_both_output_streams_and_times_out
+          - canaveral_install::host::native::tests::native_setup_file_rejects_hardlinks_and_symlinks
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+  - capabilities:
+      - trait:Host.api_ready
+      - trait:Host.pause
+      - feature:installer-http-readiness-deadline
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::probe_tests::api_probe_rejects_trickling_response_after_deadline
+          - canaveral_install::host::native::probe_tests::api_probe_honors_deadline_when_peer_never_replies
+          - canaveral_install::host::native::probe_tests::api_probe_requires_a_complete_status_line_within_the_byte_limit
+          - canaveral_install::tests::upgrade_rolls_back_on_failed_health_check
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
   - capabilities:
       - feature:ci-change-scoping
     checks:
@@ -5383,6 +5720,10 @@ unhosted:
     reason: Requires authorized hosts and measured pre-wake inhibition and watchdog stop deadlines under driver or daemon stalls
   - capability: supervisor-native-replacement-worker-containment
     reason: Requires daemon wiring and approved host trials proving lingering workers cannot mutate an instance after binding replacement
+  - capability: installer-native-service-lifecycle
+    reason: Real account, launchd and systemd changes, boot persistence and power-loss recovery require an authorized disposable host.
+  - capability: installer-native-read-only-usr
+    reason: The live read-only mount trial requires a disposable Linux host with mount privileges.
   - capability: firecracker-native-arm64
     reason: The hosted job uses x86-64, and the same suite runs on ARM64 in the nested KVM lab
   - capability: firecracker-physical-host-reboot
