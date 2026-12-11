@@ -8,6 +8,7 @@ mod asset_types;
 mod auth;
 mod capability_host;
 mod cursor;
+pub use capability_host::remote as capability_channel;
 mod dashboard;
 mod diagnostics;
 mod host;
@@ -15,16 +16,18 @@ mod limits;
 mod transport;
 mod watch;
 
-pub use api::{router, router_with_connector, ApiConfig, API_ROUTES};
+pub use api::{
+    router, router_with_capability_channel, router_with_connector, ApiConfig, API_ROUTES,
+};
 pub use capability_host::{
     AgentConnection, CapabilityCall, CapabilityCaller, CapabilityFuture, CapabilityHop,
-    CapabilityProvider, CapabilityResult, DisplayImage, DisplayStream, HostCapabilityProvider,
-    LifecycleAttempt, LifecycleAuthority, LifecycleDriver, LifecycleObservation,
-    LifecycleOperation, LifecyclePower, LifecycleProvider, LifecycleSequence, LifecycleStatus,
-    NetworkEvent, NetworkHandle, NetworkOperation, ProviderBindings, RfbEndpoint, RfbProvider,
-    RfbSocket, SshBinding, SshCredential, SshEndpoint, SshHostKey, SshKey, SshProjectSecret,
-    SshProvider, SshSecretResolver, SshSocket, SshTransports, SshUnresolved, TargetAdvertisement,
-    TargetConnector,
+    CapabilityProvider, CapabilityResult, DisplayImage, DisplayStream, FileTransferRoute,
+    HostCapabilityProvider, LifecycleAttempt, LifecycleAuthority, LifecycleDriver,
+    LifecycleObservation, LifecycleOperation, LifecyclePower, LifecycleProvider, LifecycleSequence,
+    LifecycleStatus, NetworkEvent, NetworkHandle, NetworkOperation, ProviderBindings, RfbEndpoint,
+    RfbProvider, RfbSocket, SshBinding, SshCredential, SshEndpoint, SshHostKey, SshKey,
+    SshProjectSecret, SshProvider, SshSecretResolver, SshSocket, SshTransports, SshUnresolved,
+    TargetAdvertisement, TargetConnector,
 };
 pub use dashboard::embedded_digest;
 pub use diagnostics::Diagnostics;

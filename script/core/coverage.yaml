@@ -6088,6 +6088,112 @@ coverage:
     checks:
       - job: core/vm-firecracker
         tests: [firecracker_native::deadline_after_launcher_death]
+  - capabilities:
+      - query:BulkLease
+      - feature:bulk-capability-lease-refusals-and-public-concealment
+    checks:
+      - job: core/foundation
+        tests:
+          # Includes owner access loss and stale credential generations.
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::lease_verifier_requires_live_parents_node_and_notice
+  - capabilities:
+      - feature:bulk-capability-enrolled-node-routing
+      - feature:bulk-capability-live-guest-binding
+      - trait:TargetConnector.managed_agent_generation
+      - trait:HostCapabilityProvider.file_transfer_route
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::remote::tests::control_api_discovers_remote_guest_and_prepares_only_file_operations
+          - canaverald::capability_host::remote::tests::enrolled_tls_pins_host_and_guest_generation
+          - canaverald::capability_host::remote::tests::local_route_requires_enrolment_and_keeps_the_ssh_fallback
+  - capabilities:
+      - feature:bulk-capability-quotas-and-control-lane
+      - feature:bulk-capability-inflight-trust-and-lease-revocation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::remote::tests::cancel_precedes_dispatch_and_control_remains_live_at_job_limit
+          - canaverald::capability_host::remote::tests::quota_limits_are_independent_and_released_on_drop
+          - canaverald::capability_host::remote::tests::trust_and_lease_changes_interrupt_remote_dispatch
+  - capabilities:
+      - feature:bulk-capability-shared-session-admission
+      - feature:bulk-capability-listener-recovery-and-compatibility
+      - feature:bulk-capability-live-host-authority
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::remote::tests::remote_discovery_uses_the_local_session_limit
+          - canaverald::capability_host::remote::tests::transient_accept_failures_keep_the_listener_and_compatibility_route_alive
+          - canaverald::capability_host::remote::tests::host_checks_the_address_and_latest_fence_incarnation_and_deadline
+  - capabilities:
+      - feature:bulk-data-chunk-credit
+      - feature:bulk-data-control-independent-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::remote::data::tests::each_chunk_uses_fresh_credit_at_the_confirmed_offset
+          - canaverald::capability_host::remote::data::tests::malformed_header_is_refused_before_payload_read
+          - canaverald::capability_host::remote::data::tests::stalled_data_does_not_consume_control_credit_or_slots
+          - canaverald::capability_host::remote::tests::stalled_host_data_listener_keeps_control_slots_available
+  - capabilities:
+      - feature:bulk-data-enrolled-file-relay
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::remote::tests::separate_data_listener_forwards_both_file_directions_on_one_guest_session
+          - canaverald::capability_host::remote::tests::reusable_data_lane_stops_on_change_and_poll_during_credit_wait
+          - canaverald::capability_host::remote::tests::cached_lane_refuses_host_removed_from_client_trust
+          - canaverald::capability_host::remote::tests::full_host_pool_can_reclaim_an_idle_reusable_lane
+          - canaverald::capability_host::remote::tests::client_pool_reclaims_idle_lane_with_spare_host_slots
+          - canaverald::capability_host::remote::tests::reusable_relay_completes_slow_snapshot_from_real_agent
+          - canaverald::capability_host::remote::tests::reusable_relay_admits_large_upload_begin_on_real_agent
+  - capabilities:
+      - feature:bulk-guest-configured-byte-bound
+    checks:
+      - job: core/capability-agent
+        tests:
+          - canaveral_agent::unix::tests::managed_transfer_bound_is_explicit_and_does_not_change_default_limits
+          # Uses the managed relay deadline with protocol keepalives.
+          - agent_conformance::managed_child_snapshots_default_ceiling_within_the_relay_deadline
+          - agent_conformance::managed_child_heartbeats_continue_during_slow_copy_and_verify
+  - capabilities:
+      - feature:bulk-data-retained-staging-admission
+      - feature:bulk-data-uncertain-publication-receipts
+      - feature:bulk-data-control-cancellation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::remote::retained::tests::retained_transfers_count_against_staging_after_the_request_finishes
+          - canaverald::capability_host::remote::retained::tests::staging_budgets_accept_defaults_and_enforce_operator_caps
+          - canaverald::capability_host::remote::retained::tests::publish_retries_return_only_evidence_or_uncertainty
+          - canaverald::capability_host::remote::retained::tests::publish_without_a_reservation_or_receipt_is_uncertain
+          - canaverald::capability_host::remote::tests::transient_bulk_failure_preserves_guest_until_authority_is_revoked
+          - canaverald::capability_host::remote::tests::host_expires_one_upload_without_interrupting_a_siblings_chunk
+          - canaverald::capability_host::remote::retained::tests::retiring_a_publication_preserves_evidence_across_sessions_and_leases
+          - canaverald::capability_host::remote::retained::tests::expired_reservation_does_not_retire_an_active_sibling
+          - canaverald::capability_host::remote::tests::publish_retry_after_guest_disconnect_remains_uncertain
+          - canaverald::capability_host::remote::tests::publish_refused_at_the_ordered_queue_can_be_retried
+          - canaverald::capability_host::remote::tests::lease_ending_after_guest_publish_is_reported_as_uncertain
+          - canaverald::capability_host::remote::tests::retained_watch_releases_staging_on_lease_end_and_generation_change
+          - canaverald::capability_host::remote::tests::host_enrolment_loss_revokes_session_and_releases_staging
+          - canaverald::capability_host::remote::tests::separate_data_listener_forwards_both_file_directions_on_one_guest_session
+  - capabilities:
+      - feature:bulk-data-public-route
+      - error:capability_publish_uncertain
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::remote::tests::public_websocket_transfers_large_files_and_reports_uncertain_publish
+          - canaverald::capability_host::remote::tests::guest_without_managed_staging_cannot_advertise_the_route
+  - capabilities:
+      - feature:bulk-data-private-stage-sweep
+    checks:
+      - job: core/capability-agent
+        tests:
+          - canaveral_agent::files::managed_stage_tests::managed_stage_sweeps_only_private_files_and_publishes_verified_uploads
+          - canaveral_agent::files::managed_stage_tests::managed_stage_refuses_symlinks_and_writable_parents_before_sweeping
+          - canaveral_agent::files::managed_stage_tests::managed_stage_expiry_removes_only_the_idle_transfer
 
   - capabilities:
       - api:listVms

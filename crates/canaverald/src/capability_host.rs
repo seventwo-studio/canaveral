@@ -12,7 +12,10 @@ use std::collections::BTreeMap;
 use std::future::{pending, Future};
 use std::num::NonZeroU64;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
@@ -29,6 +32,7 @@ pub use ssh::{
     SshSecretResolver, SshSocket, SshTransports, SshUnresolved,
 };
 mod providers;
+pub mod remote;
 pub use lifecycle::{
     LifecycleAttempt, LifecycleAuthority, LifecycleDriver, LifecycleObservation,
     LifecycleOperation, LifecyclePower, LifecycleProvider, LifecycleSequence, LifecycleStatus,
@@ -58,6 +62,13 @@ pub struct AgentConnection {
 
 pub trait TargetConnector: Send + Sync {
     fn connect(&self, target: LeaseTarget) -> CapabilityFuture<'_, AgentConnection>;
+
+    /// The live private agent attachment for a platform-managed execution.
+    /// The supervisor must provide an execution-private staging parent on
+    /// the workspace filesystem before exposing this attachment.
+    fn managed_agent_generation(&self, _target: LeaseTarget) -> Option<NonZeroU64> {
+        None
+    }
 
     fn providers(&self, _target: LeaseTarget) -> ProviderBindings {
         ProviderBindings::guest()
@@ -90,11 +101,24 @@ pub struct CapabilityCall {
     pub request: Request,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileTransferRoute {
+    ManagedAgent,
+    Ssh,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetAdvertisement {
     pub channel: Uuid,
     pub advertisement: Advertisement,
+    #[serde(
+        default,
+        rename = "fileTransferRoute",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub file_transfer_route: Option<FileTransferRoute>,
 }
 
 /// The control-to-host seam. Both calls carry a lease proof and the exact host incarnation.
@@ -307,6 +331,8 @@ pub(crate) async fn revalidate(
 }
 
 struct Pending {
+    dispatched: Option<Arc<AtomicBool>>,
+    managed_generation: Option<NonZeroU64>,
     request: Request,
     reply: oneshot::Sender<CapabilityResult<Reply>>,
     queue_slot: OwnedSemaphorePermit,
@@ -335,6 +361,7 @@ struct Session {
     queue_slots: Arc<Semaphore>,
     network: network::Outbound,
     display_progress: Arc<Notify>,
+    revoke: Arc<Notify>,
     state: watch::Receiver<SessionState>,
 }
 
@@ -411,18 +438,37 @@ impl Drop for AdvertisementPermit<'_> {
     }
 }
 
-pub(crate) struct LocalCapabilityHop<S> {
-    pub store: Arc<S>,
-    pub node: Option<NodeActor>,
-    clock: Arc<ClockProgress>,
-    pub connector: Arc<dyn TargetConnector>,
-    pub changes: ChangeSignal,
-    pub shutdown: Option<watch::Receiver<()>>,
+pub struct LocalCapabilityHop<S> {
+    pub(crate) store: Arc<S>,
+    pub(crate) node: Option<NodeActor>,
+    pub(crate) clock: Arc<ClockProgress>,
+    pub(crate) connector: Arc<dyn TargetConnector>,
+    pub(crate) changes: ChangeSignal,
+    pub(crate) shutdown: Option<watch::Receiver<()>>,
     sessions: Sessions,
     advertisements: AdvertisementAdmission,
 }
 
 impl<S: Store + 'static> LocalCapabilityHop<S> {
+    /// Start one session registry to share between the API and node listener.
+    pub async fn start(
+        store: Arc<S>,
+        node: NodeActor,
+        connector: Arc<dyn TargetConnector>,
+        changes: ChangeSignal,
+        shutdown: watch::Receiver<()>,
+    ) -> Arc<Self> {
+        let clock = ClockProgress::start(&store, Some(shutdown.clone())).await;
+        Arc::new(Self::new(
+            store,
+            Some(node),
+            clock,
+            connector,
+            changes,
+            Some(shutdown),
+        ))
+    }
+
     pub(crate) fn new(
         store: Arc<S>,
         node: Option<NodeActor>,
@@ -441,6 +487,55 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
             sessions: Arc::default(),
             advertisements: AdvertisementAdmission::default(),
         }
+    }
+
+    fn invoke_ordered(
+        &self,
+        caller: CapabilityCaller,
+        call: CapabilityCall,
+        managed_generation: Option<NonZeroU64>,
+        dispatched: Option<Arc<AtomicBool>>,
+    ) -> CapabilityFuture<'_, Reply> {
+        Box::pin(async move {
+            self.check(caller).await?;
+            let mut session = self.session(caller, Some(call.channel))?;
+            let advertisement = session.ready().await?;
+            if let Some(generation) = managed_generation {
+                if advertisement.guest_generation != Some(generation)
+                    || !advertisement.guest_transfer(call.request.operation)
+                {
+                    return Err(ErrorCode::CapabilityChannelLost);
+                }
+            }
+            if advertisement.provider(call.request.operation).is_none() {
+                return Ok(Reply::Error(contract::Error::CapabilityUnsupported));
+            }
+            if call.request.operation.capability() == contract::Capability::Network
+                || call.request.operation == contract::Operation::DisplayFrames
+            {
+                return Err(ErrorCode::UpgradeRequired);
+            }
+            call.request.validate_arguments().map_err(contract_error)?;
+            let queue_slot = session.reserve_call()?;
+            let (reply, result) = oneshot::channel();
+            match session.calls.try_send(Pending {
+                dispatched,
+                managed_generation,
+                request: call.request,
+                reply,
+                queue_slot,
+            }) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => return Err(ErrorCode::CapabilityBusy),
+                Err(mpsc::error::TrySendError::Closed(_)) => return Err(session.failure().await),
+            }
+            let reply = match result.await {
+                Ok(reply) => reply?,
+                Err(_) => return Err(session.failure().await),
+            };
+            revalidate(&*self.store, &self.clock, caller).await?;
+            Ok(reply)
+        })
     }
 
     async fn check(&self, caller: CapabilityCaller) -> CapabilityResult<()> {
@@ -482,6 +577,7 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
         let (network, opens, lane) = network::channels();
         let (status, state) = watch::channel(SessionState::Connecting);
         let display_progress = Arc::new(Notify::new());
+        let revoke = Arc::new(Notify::new());
         let session = Session {
             channel,
             verifier: caller.verifier,
@@ -490,6 +586,7 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
             queue_slots: Arc::new(Semaphore::new(CAPABILITY_QUEUE_DEPTH)),
             network,
             display_progress: display_progress.clone(),
+            revoke: revoke.clone(),
             state,
         };
         sessions.insert(scope, session.clone());
@@ -516,6 +613,7 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
                 let exit = tokio::select! {
                     biased;
                     error = &mut monitor => SessionExit::End(error),
+                    () = revoke.notified() => SessionExit::End(ErrorCode::CapabilityChannelLost),
                     lifecycle = next_lifecycle(&fence, lifecycle.as_ref(), lifecycle_calls) => lifecycle,
                     error = run(
                         &fence,
@@ -612,10 +710,13 @@ impl<S: Store + 'static> CapabilityHop for LocalCapabilityHop<S> {
             self.check(caller).await?;
             let mut session = self.session(caller, None)?;
             let advertisement = session.ready().await?;
+            let file_transfer_route =
+                remote::local_route(self, caller.target, &advertisement).await;
             revalidate(&*self.store, &self.clock, caller).await?;
             Ok(TargetAdvertisement {
                 channel: session.channel,
                 advertisement: advertisement.advertisement.clone(),
+                file_transfer_route,
             })
         })
     }
@@ -625,37 +726,7 @@ impl<S: Store + 'static> CapabilityHop for LocalCapabilityHop<S> {
         caller: CapabilityCaller,
         call: CapabilityCall,
     ) -> CapabilityFuture<'_, Reply> {
-        Box::pin(async move {
-            self.check(caller).await?;
-            let mut session = self.session(caller, Some(call.channel))?;
-            let advertisement = session.ready().await?;
-            if advertisement.provider(call.request.operation).is_none() {
-                return Ok(Reply::Error(contract::Error::CapabilityUnsupported));
-            }
-            if call.request.operation.capability() == contract::Capability::Network
-                || call.request.operation == contract::Operation::DisplayFrames
-            {
-                return Err(ErrorCode::UpgradeRequired);
-            }
-            call.request.validate_arguments().map_err(contract_error)?;
-            let queue_slot = session.reserve_call()?;
-            let (reply, result) = oneshot::channel();
-            match session.calls.try_send(Pending {
-                request: call.request,
-                reply,
-                queue_slot,
-            }) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => return Err(ErrorCode::CapabilityBusy),
-                Err(mpsc::error::TrySendError::Closed(_)) => return Err(session.failure().await),
-            }
-            let reply = match result.await {
-                Ok(reply) => reply?,
-                Err(_) => return Err(session.failure().await),
-            };
-            revalidate(&*self.store, &self.clock, caller).await?;
-            Ok(reply)
-        })
+        self.invoke_ordered(caller, call, None, None)
     }
 
     fn channel_end(&self, caller: CapabilityCaller, channel: Uuid) -> CapabilityFuture<'_, ()> {
@@ -882,6 +953,7 @@ async fn run(
                 Deadlines::default(),
             )
             .await
+            .map(|driver| (driver, connection.generation))
             .map_err(|_| ErrorCode::CapabilityChannelLost)
         };
         let connection = if bindings.uses_guest() && (lifecycle.is_none() || expected.is_some()) {
@@ -898,10 +970,17 @@ async fn run(
                 .as_ref()
                 .ok()
                 .and_then(Option::as_ref)
-                .map(NodeDriver::advertisement),
+                .map(|(driver, _)| driver.advertisement()),
             lifecycle.is_some(),
         ) {
-            Ok(active) => Arc::new(active),
+            Ok(mut active) => {
+                active.guest_generation = connection
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .map(|(_, generation)| *generation);
+                Arc::new(active)
+            }
             Err(error) => return error,
         };
         if active.advertisement.operations.is_empty() {
@@ -910,7 +989,7 @@ async fn run(
             }
         }
         status.send_replace(SessionState::Open(active.clone()));
-        if let Some(driver) = connection.ok().flatten() {
+        if let Some((driver, _)) = connection.ok().flatten() {
             break (driver, active, expected);
         }
         let poll_guest = lifecycle.is_some() && bindings.uses_guest();
@@ -937,6 +1016,7 @@ async fn run(
                         reply: owner,
                         request,
                         queue_slot,
+                        ..
                     } = call;
                     drop(queue_slot);
                     if owner.is_closed() {
@@ -1021,6 +1101,14 @@ async fn run(
                         }
                     }
                     let Work::Call(call) = work else { return None };
+                    if call.managed_generation.is_some_and(|generation| {
+                        connector.managed_agent_generation(caller.target) != Some(generation)
+                    }) {
+                        if let Some(work) = waiting.take() {
+                            work.fail(ErrorCode::CapabilityChannelLost);
+                        }
+                        continue;
+                    }
                     if active.has_host() {
                         replay = receipts.check(&call.request);
                         if replay.is_some() {
@@ -1032,6 +1120,10 @@ async fn run(
                         Some(CapabilityProvider::Host(_))
                     ) {
                         return None;
+                    }
+                    // A partial write may already reach the guest.
+                    if let Some(dispatched) = &call.dispatched {
+                        dispatched.store(true, Ordering::Release);
                     }
                     return Some(
                         match reconnect_binding(&call.request, mutation_high_water) {
@@ -1062,6 +1154,7 @@ async fn run(
             reply: owner,
             request,
             queue_slot,
+            ..
         } = match work {
             Work::Call(call) => call,
             Work::Network(open) => {

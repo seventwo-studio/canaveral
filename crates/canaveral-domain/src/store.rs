@@ -125,6 +125,12 @@ pub enum QueryKind {
         scope: crate::LeaseScope,
         verifier: crate::Verifier,
     },
+    /// Validate a bulk capability hop against the current committed lease.
+    BulkLease {
+        control: crate::NodeActor,
+        target: crate::LeaseTarget,
+        verifier: crate::Verifier,
+    },
     /// A live lease with no outstanding termination notice.
     LifecycleLeaseTarget {
         scope: crate::LeaseScope,
@@ -195,6 +201,7 @@ pub enum View {
     Clock(Timestamp),
     LeaseKeyPrevious(Option<crate::Fingerprint>),
     LeaseTarget(crate::LeaseTarget),
+    BulkLease(Result<Timestamp, crate::BulkLeaseRefusal>),
     LocalCluster {
         installation_id: Uuid,
         nodes: Vec<crate::Node>,

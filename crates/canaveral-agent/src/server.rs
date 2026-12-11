@@ -113,11 +113,13 @@ use canaveral_capability::{
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::io::AsyncRead;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinError;
 use tokio::time::Instant;
 
 pub const TICK: Duration = Duration::from_millis(20);
@@ -125,7 +127,34 @@ const FRAME_QUEUE_DEPTH: usize = protocol::MAX_PENDING + protocol::MAX_STREAMS *
 const FRAME_QUEUE_STALL: Duration = Duration::from_secs(1);
 const MAX_INPUT_BEFORE_DISPATCH: usize = 8;
 
-pub trait ServedTarget: Target {
+type FinishReply<T> = Box<dyn FnOnce(&mut T, bool) -> Reply + Send>;
+
+type RunningReply<T> = Pin<Box<dyn Future<Output = Result<FinishReply<T>, JoinError>> + Send>>;
+
+pub struct DeferredReply<T> {
+    cancelled: Arc<AtomicBool>,
+    worker: RunningReply<T>,
+}
+
+impl<T: 'static> DeferredReply<T> {
+    pub fn spawn(work: impl FnOnce(Arc<AtomicBool>) -> FinishReply<T> + Send + 'static) -> Self {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let signal = cancelled.clone();
+        let worker = Box::pin(tokio::task::spawn_blocking(move || work(signal)));
+        Self { cancelled, worker }
+    }
+}
+
+impl<T> Drop for DeferredReply<T> {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+pub trait ServedTarget: Target + Sized {
+    fn defer(&mut self, _request: &Request) -> Option<Result<DeferredReply<Self>, Reply>> {
+        None
+    }
     fn accepts(&self, binding: &Binding) -> bool;
     fn tick(&mut self) -> canaveral_capability::Result<()> {
         Ok(())
@@ -643,10 +672,16 @@ async fn write_frame(
     Ok(())
 }
 
-enum Event {
+enum Event<T> {
     Message(Message),
     Tick,
     Dispatch,
+    Completed(Result<FinishReply<T>, JoinError>),
+}
+
+struct Running<T> {
+    id: u64,
+    reply: DeferredReply<T>,
 }
 
 trait Tick {
@@ -667,6 +702,7 @@ async fn active<T: ServedTarget + Send + 'static>(
     mut tick: impl Tick,
 ) -> protocol::Result<()> {
     let mut pending = BTreeMap::<u64, Option<Request>>::new();
+    let mut running: Option<Running<_>> = None;
     let mut terminals = BTreeMap::<u64, TerminalRead>::new();
 
     let mut network = target
@@ -678,14 +714,21 @@ async fn active<T: ServedTarget + Send + 'static>(
     let mut previous_tick = false;
     loop {
         let message = loop {
-            let event = if input_while_pending >= MAX_INPUT_BEFORE_DISPATCH {
+            let event = if running.is_none() && input_while_pending >= MAX_INPUT_BEFORE_DISPATCH {
                 Event::Dispatch
             } else {
+                let idle_worker = running.is_none();
                 let work = async {
                     tokio::select! {
                         biased;
+                        result = async {
+                            match &mut running {
+                                Some(work) => (&mut work.reply.worker).await,
+                                None => std::future::pending().await,
+                            }
+                        } => Ok(Event::Completed(result)),
                         result = incoming.recv() => Ok(Event::Message(result.ok_or(Fault::Disconnected)?)),
-                        _ = std::future::ready(()), if !pending.is_empty() => Ok(Event::Dispatch),
+                        _ = std::future::ready(()), if idle_worker && !pending.is_empty() => Ok(Event::Dispatch),
                     }
                 };
                 let timer = tick.next();
@@ -715,6 +758,14 @@ async fn active<T: ServedTarget + Send + 'static>(
                         network.tick(session, out).await?;
                     }
                 }
+                Event::Completed(completion) => {
+                    let job = running.take().ok_or(Fault::Unexpected)?;
+                    let finish = completion.map_err(|_| Fault::Io)?;
+                    let cancelled = job.reply.cancelled.load(Ordering::Acquire);
+                    let reply = target.call(move |target| finish(target, cancelled)).await?;
+                    out.emit(session, Message::Reply { id: job.id, reply })
+                        .await?;
+                }
                 Event::Dispatch => {
                     input_while_pending = 0;
                     let Some((id, request)) = pending.pop_first() else {
@@ -735,7 +786,22 @@ async fn active<T: ServedTarget + Send + 'static>(
                                 Reply::Error(Error::CapabilityUnsupported)
                             }
                         }
-                        Some(call) => target.call(move |target| target.invoke(call)).await?,
+                        Some(call) => {
+                            match target
+                                .call(move |target| {
+                                    target
+                                        .defer(&call)
+                                        .unwrap_or_else(|| Err(target.invoke(call)))
+                                })
+                                .await?
+                            {
+                                Ok(reply) => {
+                                    running = Some(Running { id, reply });
+                                    continue;
+                                }
+                                Err(reply) => reply,
+                            }
+                        }
                     };
                     out.emit(session, Message::Reply { id, reply }).await?;
                 }
@@ -750,6 +816,9 @@ async fn active<T: ServedTarget + Send + 'static>(
                 pending.insert(id, Some(request));
             }
             Message::Cancel { id } => {
+                if let Some(work) = running.as_ref().filter(|work| work.id == id) {
+                    work.reply.cancelled.store(true, Ordering::Release);
+                }
                 if let Some(request) = pending.get_mut(&id) {
                     *request = None;
                 }
@@ -1107,6 +1176,7 @@ mod tests {
     fn counted(count: &Arc<std::sync::atomic::AtomicUsize>) -> Arc<Mutex<Counted>> {
         Arc::new(Mutex::new(Counted {
             advertisement: Advertisement {
+                managed_staging: false,
                 version: canaveral_capability::VERSION,
                 operations: Vec::new(),
                 limits: Default::default(),
@@ -1174,6 +1244,7 @@ mod tests {
         }))
         .unwrap();
         let advertisement = Advertisement {
+            managed_staging: false,
             version: canaveral_capability::VERSION,
             operations: vec![Operation::FilesDelete],
             limits: Default::default(),

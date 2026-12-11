@@ -20,6 +20,7 @@ fn binding() -> Binding {
 
 fn offer(version: u16) -> Advertisement {
     Advertisement {
+        managed_staging: false,
         version,
         operations: vec![Operation::FilesDownload],
         limits: Limits::default(),

@@ -314,7 +314,11 @@ async fn upgrade<S: Store + 'static>(
     mut parts: Parts,
     caller: CapabilityCaller,
 ) -> ApiResult<Response> {
-    host::check_local(state.capability_node, caller.target)?;
+    let remote = match host::check_local(state.capability_node, caller.target) {
+        Ok(()) => false,
+        Err(ErrorCode::CapabilityRemote) if state.capability_remote_files => true,
+        Err(error) => return Err(error.into()),
+    };
     let ws = WebSocketUpgrade::from_request_parts(&mut parts, &state)
         .await
         .map_err(|_| ErrorCode::UpgradeRequired)?;
@@ -333,6 +337,15 @@ async fn upgrade<S: Store + 'static>(
     } else {
         return Err(ErrorCode::UpgradeRequired.into());
     };
+    if remote {
+        if protocol != SUBPROTOCOL {
+            return Err(ErrorCode::CapabilityRemote.into());
+        }
+        let status = state.capabilities.advertisement(caller).await?;
+        if status.advertisement.operations.is_empty() {
+            return Err(ErrorCode::CapabilityRemote.into());
+        }
+    }
     let permit = state.capability_sockets.take(caller.target.scope)?;
     let connection = parts.extensions.remove::<Arc<ConnectionPermit>>();
     let changes = state.config.change_signal.subscribe();
