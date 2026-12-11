@@ -662,7 +662,7 @@ test('core jobs from main run only when their own inputs change', () => {
   };
   assert.deepEqual(selectedCore(['crates/canaveral-vm/src/lib.rs']), ['apple-helper', 'linux-capabilities', 'vm-driver', 'vm-firecracker', 'vm-linux']);
   assert.deepEqual(selectedCore(['script/core/build-firecracker-fixture.sh']), ['apple-helper', 'linux-capabilities', 'vm-driver', 'vm-firecracker', 'vm-linux']);
-  assert.deepEqual(selectedCore(['crates/canaveral-capability/src/lib.rs']), ['capability-agent', 'capability-windows', 'foundation', 'linux-capabilities']);
+  assert.deepEqual(selectedCore(['crates/canaveral-capability/src/lib.rs']), ['capability-agent', 'capability-windows', 'foundation', 'installer', 'linux-capabilities']);
   assert.deepEqual(selectedCore(['crates/canaveral-mesh/src/relay.rs']), ['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']);
   assert.deepEqual(selectedCore(['script/test_mesh_linux.sh']), ['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']);
   assert.deepEqual(selectedCore(['script/core/linux-mesh-fixture.test.mjs']), ['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']);

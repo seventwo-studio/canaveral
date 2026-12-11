@@ -372,6 +372,7 @@ jobs:
       - run: cargo test -p canaveral-install --all-features --locked
       - run: cargo test -p canaverald --bin canaverald --test install_commands --test installer --locked
       - run: cargo clippy -p canaverald --all-targets --no-default-features --locked -- -D warnings
+      - run: cargo build -p canaveral-agent --features unverified-workspace --bin canaveral-agent-unverified-test --locked
       - run: cargo test -p canaverald --no-default-features --locked
       - run: node script/core/check-coverage.mjs --job core/installer
 
