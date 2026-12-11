@@ -227,23 +227,40 @@ export async function readFreshness({ api, token, repository, sha, pr, ref, requ
 // waiting while that run is still in progress.
 export const carryTitle = 'Carry forward ci-required (unchanged input)';
 
-// Runs that may hold the full result for this head: pull request runs of this
-// workflow other than this one and other carried runs, newest first.
-export function carryCandidates(runs, { self, head }) {
+// Runs of this pull request that may hold the full result for this head:
+// pull request runs of this workflow for the same head commit, head
+// repository and head branch, other than this one, newest first. Where GitHub
+// lists the pull requests a run belongs to, the list must name this one with
+// its current base. A run of another pull request from the same branch (a
+// stacked pull request against another base), of a fork, or of this pull
+// request before it was retargeted is never carried.
+export function carryCandidates(runs, { self, head, repo, branch, pr, base }) {
+  if (!Number.isSafeInteger(repo) || typeof branch !== 'string' || !branch || typeof base !== 'string' || !base) return [];
   return (Array.isArray(runs) ? runs : [])
     .filter(run => object(run) && Number.isSafeInteger(run.id) && run.id !== self && run.head_sha === head
-      && run.event === 'pull_request' && run.display_title !== carryTitle)
+      && run.event === 'pull_request' && run.head_repository?.id === repo && run.head_branch === branch
+      && (!Array.isArray(run.pull_requests) || !run.pull_requests.length
+        || run.pull_requests.some(item => item?.number === pr && item.base?.ref === base)))
     .sort((a, b) => b.id - a.id);
 }
 
-// What one candidate run says about the head. A run from before carried runs
-// existed reported `ci-unchanged` and is passed over. Any other run is the
-// full run: it must finish with exactly one successful `ci-required` job.
-// A draft run reports `ci-draft` and cannot stand in for it.
+// What one candidate run says about the head. A run still in progress is
+// waited for unless its title marks it as another carried run. A finished run
+// is judged by its jobs, not by its title, which the pull request's author
+// controls: every full run, draft or ready, runs `validate`. A carried run,
+// a run from before carried runs existed (`ci-unchanged`) and a run
+// cancelled before `validate` was created skip it and are passed over. A full
+// run must report exactly one successful `ci-required` job; a draft run
+// reports `ci-draft` and cannot stand in for it.
 export function carryVerdict(run, jobs) {
-  if (!Array.isArray(jobs)) return { state: 'fail', message: `Could not read the jobs of run ${run?.id}.` };
-  if (jobs.some(job => job?.name === 'ci-unchanged')) return { state: 'skip' };
-  if (run.status !== 'completed') return { state: 'wait', message: `Waiting for full run ${run.id} to finish.` };
+  if (run?.status !== 'completed') {
+    return run?.display_title === carryTitle ? { state: 'skip' } : { state: 'wait', message: `Waiting for full run ${run?.id} to finish.` };
+  }
+  if (!Array.isArray(jobs)) return { state: 'fail', message: `Could not read the jobs of run ${run.id}.` };
+  const validate = jobs.filter(job => job?.name === 'validate');
+  if (jobs.some(job => job?.name === 'ci-unchanged') || validate.length !== 1 || validate[0].conclusion === 'skipped') {
+    return { state: 'skip' };
+  }
   const gates = jobs.filter(job => job?.name === 'ci-required');
   if (gates.length !== 1) return { state: 'fail', message: `Full run ${run.id} for this head reported no ci-required job.` };
   if (gates[0].status === 'completed' && gates[0].conclusion === 'success') {
@@ -255,10 +272,11 @@ export function carryVerdict(run, jobs) {
 
 // Reports the newest full run's ci-required conclusion for this run's head
 // commit. Returns the errors that fail the gate; none means it passed. Fails
-// closed on a moved head, an unreadable API, no full run, or a full run that
-// is still running after the given number of polls.
+// closed on a moved head, an unreadable API, a full run that is still running
+// after the given number of polls, and no full run of this pull request after
+// `grace` polls (GitHub can list a just-created run late).
 export async function carryForward({ api, token, repository, run, pr, request = fetch, delays = [1000, 5000, 15000],
-  interval = 30_000, polls = Infinity, wait = ms => new Promise(done => setTimeout(done, ms)), log = console.log }) {
+  interval = 60_000, polls = Infinity, grace = 3, wait = ms => new Promise(done => setTimeout(done, ms)), log = console.log }) {
   if (!api || !token || !/^[\w.-]+\/[\w.-]+$/.test(repository ?? '') || !/^[1-9]\d*$/.test(String(run ?? ''))
       || !/^[1-9]\d*$/.test(String(pr ?? ''))) return ['Missing the run context needed to carry ci-required forward.'];
   const get = repositoryReader({ api, token, repository, request, delays });
@@ -266,8 +284,9 @@ export async function carryForward({ api, token, repository, run, pr, request = 
   try {
     const own = await get(`actions/runs/${self}`);
     const head = own?.head_sha;
-    if (!/^[\da-f]{40}$/i.test(head ?? '') || !Number.isSafeInteger(own?.workflow_id)) {
-      return ['Could not read this run\'s head commit and workflow.'];
+    if (!/^[\da-f]{40}$/i.test(head ?? '') || !Number.isSafeInteger(own?.workflow_id)
+        || !Number.isSafeInteger(own?.head_repository?.id) || typeof own?.head_branch !== 'string' || !own.head_branch) {
+      return ['Could not read this run\'s head commit, branch and workflow.'];
     }
     async function jobs(id) {
       const all = [];
@@ -280,19 +299,27 @@ export async function carryForward({ api, token, repository, run, pr, request = 
       return undefined;
     }
     let reported;
+    let missing = 0;
     for (let poll = 1; ; poll++) {
       const pull = await get(`pulls/${pr}`);
       if (pull?.head?.sha !== head) return [`The pull request head is now ${pull?.head?.sha}; this run is for ${head}.`];
       const query = new URLSearchParams({ head_sha: head, event: 'pull_request', per_page: '100' });
       const list = await get(`actions/workflows/${own.workflow_id}/runs?${query}`);
       if (!Array.isArray(list?.workflow_runs)) return ['Could not list the runs for this head.'];
+      const scope = { self, head, repo: own.head_repository.id, branch: own.head_branch, pr: Number(pr), base: pull?.base?.ref };
       let verdict = { state: 'skip' };
-      for (const candidate of carryCandidates(list.workflow_runs, { self, head })) {
-        verdict = carryVerdict(candidate, await jobs(candidate.id));
+      for (const candidate of carryCandidates(list.workflow_runs, scope)) {
+        // A run still in progress is not read job by job; its jobs can still change.
+        verdict = carryVerdict(candidate, candidate.status === 'completed' ? await jobs(candidate.id) : undefined);
         if (verdict.state !== 'skip') break;
       }
       if (verdict.state === 'skip') {
-        return [`No full validation run exists for head ${head}. Push a commit or add the ci:full label.`];
+        if (++missing >= grace) {
+          return [`No full validation run of this pull request exists for head ${head}. Push a commit or add the ci:full label.`];
+        }
+        verdict = { state: 'wait', message: 'No full run of this pull request is listed for this head yet.' };
+      } else {
+        missing = 0;
       }
       if (verdict.state === 'pass') { log(verdict.message); return []; }
       if (verdict.state === 'fail') return [verdict.message];

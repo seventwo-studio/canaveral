@@ -555,8 +555,8 @@ test('unchanged-input events neither cancel the full run nor leave the head with
     const url = new URL(request.url, 'http://fixture');
     const path = url.pathname.replace('/repos/owner/repo/', '');
     const job = /^actions\/runs\/(\d+)\/jobs$/.exec(path);
-    const body = path === 'actions/runs/11' ? { id: 11, head_sha: head, workflow_id: 5 }
-      : path === 'pulls/7' ? { head: { sha: live.head } }
+    const body = path === 'actions/runs/11' ? { id: 11, head_sha: head, workflow_id: 5, head_repository: { id: 100 }, head_branch: 'feat/x' }
+      : path === 'pulls/7' ? { head: { sha: live.head }, base: { ref: 'main' } }
         : path === 'actions/workflows/5/runs' && url.searchParams.get('head_sha') === head
           && url.searchParams.get('event') === 'pull_request' ? { workflow_runs: live.runs }
           : job && live.jobs[job[1]] ? { total_count: live.jobs[job[1]].length, jobs: live.jobs[job[1]] } : undefined;
@@ -570,22 +570,24 @@ test('unchanged-input events neither cancel the full run nor leave the head with
   const env = { RESULTS: JSON.stringify(results), DRAFT_FEEDBACK: 'false', UNCHANGED_INPUT: 'true', BASE_CHECK: 'true',
     PR_NUMBER: '7', GATE_TOKEN: 'fixture', GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`,
     GITHUB_REPOSITORY: 'owner/repo', GITHUB_RUN_ID: '11' };
-  const run = (id, title, conclusion) => ({ id, head_sha: head, event: 'pull_request', display_title: title, status: 'completed', conclusion });
+  const run = (id, title, conclusion, number = 7) => ({ id, head_sha: head, event: 'pull_request', display_title: title, status: 'completed', conclusion,
+    head_repository: { id: 100 }, head_branch: 'feat/x', pull_requests: [{ number, base: { ref: number === 7 ? 'main' : 'release' } }] });
   live.runs = [run(11, carryTitle, null), run(10, 'feat: example', 'success')];
-  live.jobs[10] = [{ name: 'detect', status: 'completed', conclusion: 'success' }, { name: 'ci-required', status: 'completed', conclusion: 'success' }];
+  live.jobs[10] = ['detect', 'validate', 'ci-required'].map(name => ({ name, status: 'completed', conclusion: 'success' }));
   const carried = await runGate(env);
   assert.equal(carried.status, 0, carried.output);
   assert.match(carried.output, /Full run 10 for this head passed ci-required/);
-  live.jobs[10][1].conclusion = 'failure';
+  live.jobs[10][2].conclusion = 'failure';
   assert.match((await runGate(env)).output, /concluded failure/);
   assert.equal((await runGate(env)).status, 1);
-  live.runs = [run(11, carryTitle, null)];
-  const none = await runGate(env);
-  assert.equal(none.status, 1);
-  assert.match(none.output, /No full validation run exists/);
-  assert.doesNotMatch(none.output, /fixture|127\.0\.0\.1/);
+  // A stacked pull request's passing run for the same commit is not carried.
+  live.runs = [run(11, carryTitle, null), run(12, 'feat: example', 'success', 8), run(10, 'feat: example', 'failure')];
+  live.jobs[12] = ['detect', 'validate', 'ci-required'].map(name => ({ name, status: 'completed', conclusion: 'success' }));
+  const stacked = await runGate(env);
+  assert.match(stacked.output, /full run 10 for this head concluded failure/);
+  assert.doesNotMatch(stacked.output, /fixture|127\.0\.0\.1/);
+  // Polling while no full run is listed is covered in ci-gate.test.mjs.
   live.runs = [run(11, carryTitle, null), run(10, 'feat: example', 'success')];
-  live.jobs[10][1].conclusion = 'success';
   live.head = '3'.repeat(40);
   assert.match((await runGate(env)).output, /head is now 3{40}/);
   assert.equal((await runGate({ ...env, GATE_TOKEN: '' })).status, 1);

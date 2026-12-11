@@ -280,12 +280,22 @@ full run's older suite no longer counts. PR #217 could not enter the merge
 queue after a body edit landed one second after a push, and PR #221 after an
 edit made 42 seconds after its full run had passed. So the run is titled
 `Carry forward ci-required (unchanged input)` and its gate reports
-`ci-required` with the conclusion of the newest full run for the same head.
-It waits up to two hours while that run is in progress. It fails if there is
-no full run, if that run's `ci-required` did not pass, if it reported only
-`ci-draft`, or if the head moves. After re-running a failed full run, re-run
-the carried run's `ci-required` job too, or edit the PR again: only the newest
-suite counts. Changing the base branch is an input change and runs the full set.
+`ci-required` with the conclusion of the newest full run of the same pull
+request for the same head. It considers only runs from the same head
+repository and branch, and where GitHub lists a run's pull requests, only a
+run of this pull request against its current base. A stacked pull request
+or a fork with the same commit cannot lend it a pass. A finished run counts
+as a full run by its jobs, since every full run runs `validate`; the title
+only marks carried runs still in progress. It waits up to two hours while
+that run is in progress, polling once a minute, and allows three polls for
+GitHub to list a new run. It fails if there is no full run, if that run's
+`ci-required` did not pass, if it reported only `ci-draft`, or if the head
+moves. After re-running a failed full run, re-run the carried run's
+`ci-required` job too, or edit the PR again: only the newest suite counts.
+The reverse also holds: a carried success stays in the newest suite if the
+full run is later re-run and fails. Re-run the carried run then as well. The
+`merge_group` run validates the change again before it merges.
+Changing the base branch is an input change and runs the full set.
 
 A ready pull request's run tests GitHub's merge commit of the head into the
 base tip at the time of the event. After every job has finished, the gate

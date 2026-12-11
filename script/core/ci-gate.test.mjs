@@ -245,64 +245,108 @@ test('the draft checkpoint records every job that ran without proof as pending',
   assert.equal(jobCheckpoint(results), undefined);
 });
 
-// A carried run reports the ci-required conclusion of the newest full run for
-// its head. Older carried runs, older-format ci-unchanged runs, other heads and
-// other events never stand in for that run.
+// A carried run reports the ci-required conclusion of the newest full run of
+// its own pull request for its head. Other heads, other events, other pull
+// requests from the same commit and forks never stand in for that run.
+const scope = { self: 11, head: sha('2'), repo: 100, branch: 'feat/x', pr: 7, base: 'main' };
+const candidate = (id, extra = {}) => ({ id, head_sha: sha('2'), event: 'pull_request', display_title: 'feat: x', status: 'completed',
+  head_repository: { id: 100 }, head_branch: 'feat/x', pull_requests: [{ number: 7, base: { ref: 'main' } }], ...extra });
+const job = (name, conclusion = 'success', status = 'completed') => ({ name, status, conclusion });
+const full = (gate = job('ci-required')) => [job('detect'), job('validate'), gate];
+
 test('a carried run reads only the newest full run for its head', () => {
-  const head = sha('2');
-  const run = (id, extra = {}) => ({ id, head_sha: head, event: 'pull_request', display_title: 'feat: x', status: 'completed', ...extra });
-  const runs = [run(8), run(12, { display_title: carryTitle }), run(11), run(10, { head_sha: sha('4') }), run(9, { event: 'merge_group' }), null];
-  assert.deepEqual(carryCandidates(runs, { self: 11, head }).map(item => item.id), [8]);
-  assert.deepEqual(carryCandidates(runs, { self: 12, head }).map(item => item.id), [11, 8]);
-  assert.deepEqual(carryCandidates(undefined, { self: 12, head }), []);
-  const job = (name, conclusion = 'success', status = 'completed') => ({ name, status, conclusion });
-  for (const [label, candidate, jobs, state] of [
-    ['passed', run(1), [job('detect'), job('ci-required')], 'pass'],
-    ['failed', run(1), [job('ci-required', 'failure')], 'fail'],
-    ['cancelled', run(1, { conclusion: 'cancelled' }), [job('ci-required', 'cancelled')], 'fail'],
-    ['cancelled before its gate', run(1, { conclusion: 'cancelled' }), [], 'fail'],
-    ['draft', run(1), [job('ci-draft')], 'fail'],
-    ['two gates', run(1), [job('ci-required'), job('ci-required')], 'fail'],
-    ['gate still running', run(1), [job('ci-required', null, 'in_progress')], 'fail'],
-    ['jobs unreadable', run(1), undefined, 'fail'],
-    ['in progress', run(1, { status: 'in_progress' }), [], 'wait'],
-    ['queued for concurrency', run(1, { status: 'pending' }), [], 'wait'],
-    ['older ci-unchanged run', run(1), [job('detect'), job('ci-unchanged')], 'skip'],
-  ]) assert.equal(carryVerdict(candidate, jobs).state, state, label);
+  const runs = [candidate(8), candidate(12, { display_title: carryTitle }), candidate(11), candidate(10, { head_sha: sha('4') }),
+    candidate(9, { event: 'merge_group' }), null];
+  assert.deepEqual(carryCandidates(runs, scope).map(item => item.id), [12, 8]);
+  assert.deepEqual(carryCandidates(runs, { ...scope, self: 12 }).map(item => item.id), [11, 8]);
+  assert.deepEqual(carryCandidates(undefined, scope), []);
+  for (const [label, verdictRun, jobs, state] of [
+    ['passed', candidate(1), full(), 'pass'],
+    ['failed', candidate(1), full(job('ci-required', 'failure')), 'fail'],
+    ['cancelled', candidate(1, { conclusion: 'cancelled' }), full(job('ci-required', 'cancelled')), 'fail'],
+    ['draft', candidate(1), full(job('ci-draft')), 'fail'],
+    ['two gates', candidate(1), [...full(), job('ci-required')], 'fail'],
+    ['gate still running', candidate(1), full(job('ci-required', null, 'in_progress')), 'fail'],
+    ['jobs unreadable', candidate(1), undefined, 'fail'],
+    ['in progress', candidate(1, { status: 'in_progress' }), undefined, 'wait'],
+    ['queued for concurrency', candidate(1, { status: 'pending' }), undefined, 'wait'],
+    ['another carried run in progress', candidate(1, { status: 'in_progress', display_title: carryTitle }), undefined, 'skip'],
+    ['finished carried run', candidate(1), [job('detect'), job('validate', 'skipped'), job('ci-required')], 'skip'],
+    ['older ci-unchanged run', candidate(1), [job('detect'), job('validate', 'skipped'), job('ci-unchanged')], 'skip'],
+    ['cancelled before validate', candidate(1, { conclusion: 'cancelled' }), [], 'skip'],
+  ]) assert.equal(carryVerdict(verdictRun, jobs).state, state, label);
+});
+
+test('a carried run never carries another pull request\'s or a fork\'s run for the same commit', () => {
+  for (const [label, run] of [
+    ['stacked pull request from the same branch', candidate(10, { pull_requests: [{ number: 8, base: { ref: 'release' } }] })],
+    ['this pull request before a retarget', candidate(10, { pull_requests: [{ number: 7, base: { ref: 'old' } }] })],
+    ['fork with the same commit', candidate(10, { head_repository: { id: 200 }, pull_requests: [] })],
+    ['fork run without a repository', candidate(10, { head_repository: undefined, pull_requests: [] })],
+    ['another branch with the same commit', candidate(10, { head_branch: 'feat/y', pull_requests: [] })],
+  ]) assert.deepEqual(carryCandidates([run], scope), [], label);
+  // GitHub lists no pull requests for some runs; the head repository and branch must still match.
+  assert.deepEqual(carryCandidates([candidate(10, { pull_requests: [] })], scope).map(item => item.id), [10]);
+  assert.deepEqual(carryCandidates([candidate(10, { pull_requests: [{ number: 8, base: { ref: 'main' } }, { number: 7, base: { ref: 'main' } }] })], scope)
+    .map(item => item.id), [10]);
+  assert.deepEqual(carryCandidates([candidate(10)], { ...scope, repo: undefined }), []);
+  assert.deepEqual(carryCandidates([candidate(10)], { ...scope, base: undefined }), []);
+});
+
+test('a finished run is judged by its jobs, not by an author-controlled title', () => {
+  // A pull request titled like a carried run: its finished full run still counts, and a carried run never does.
+  assert.equal(carryVerdict(candidate(1, { display_title: carryTitle }), full(job('ci-required', 'failure'))).state, 'fail');
+  assert.equal(carryVerdict(candidate(1, { display_title: carryTitle }), full()).state, 'pass');
+  assert.equal(carryVerdict(candidate(1), [job('detect'), job('validate', 'skipped'), job('ci-required')]).state, 'skip');
 });
 
 test('a carried run waits for the full run and fails closed', async () => {
   const head = sha('2');
-  const state = { head, runs: [], jobs: {}, paths: [] };
+  const state = { head, base: 'main', runs: [], jobs: {}, paths: [] };
   const request = async url => {
     const path = url.pathname.replace('/repos/owner/repo/', '');
     state.paths.push(path);
-    const job = /^actions\/runs\/(\d+)\/jobs$/.exec(path);
-    const body = path === 'actions/runs/11' ? { id: 11, head_sha: head, workflow_id: 5 }
-      : path === 'pulls/7' ? { head: { sha: state.head } }
+    const jobs = /^actions\/runs\/(\d+)\/jobs$/.exec(path);
+    const body = path === 'actions/runs/11' ? { id: 11, head_sha: head, workflow_id: 5, head_repository: { id: 100 }, head_branch: 'feat/x' }
+      : path === 'pulls/7' ? { head: { sha: state.head }, base: { ref: state.base } }
         : path === 'actions/workflows/5/runs' ? { workflow_runs: state.runs }
-          : job && state.jobs[job[1]] ? { total_count: state.jobs[job[1]].length, jobs: state.jobs[job[1]] } : undefined;
+          : jobs && state.jobs[jobs[1]] ? { total_count: state.jobs[jobs[1]].length, jobs: state.jobs[jobs[1]] } : undefined;
     return body ? { ok: true, json: async () => body } : { ok: false };
   };
   const logs = [];
   const context = { api: 'https://example.test', token: 'fixture', repository: 'owner/repo', run: '11', pr: '7', request,
-    delays: [], interval: 0, polls: 3, log: line => logs.push(line) };
-  const full = { id: 10, head_sha: head, event: 'pull_request', display_title: 'feat: x', status: 'in_progress' };
-  state.runs = [{ ...full, id: 11, display_title: carryTitle }, full];
-  state.jobs[10] = [{ name: 'ci-required', status: 'completed', conclusion: 'success' }];
-  // The full run finishes on the third poll.
+    delays: [], interval: 0, polls: 3, wait: async () => {}, log: line => logs.push(line) };
+  const running = candidate(10, { status: 'in_progress' });
+  state.runs = [candidate(11, { display_title: carryTitle, status: 'in_progress' }), running];
+  state.jobs[10] = full();
+  // The full run finishes on the third poll, and its jobs are read only then.
   let polls = 0;
   const waits = [];
-  const wait = async ms => { waits.push(ms); if (++polls === 2) full.status = 'completed'; };
+  const wait = async ms => { waits.push(ms); if (++polls === 2) running.status = 'completed'; };
   assert.deepEqual(await carryForward({ ...context, wait }), []);
   assert.equal(waits.length, 2);
   assert.deepEqual(logs, ['Waiting for full run 10 to finish.', 'Full run 10 for this head passed ci-required.']);
-  full.status = 'in_progress';
-  assert.match((await carryForward({ ...context, wait: async () => {} }))[0], /Gave up waiting/);
-  // A newer full run for the same head replaces the one being waited on.
-  state.runs.unshift({ ...full, id: 13, status: 'completed' });
-  state.jobs[13] = [{ name: 'ci-required', status: 'completed', conclusion: 'failure' }];
+  assert.equal(state.paths.filter(path => path === 'actions/runs/10/jobs').length, 1);
+  running.status = 'in_progress';
+  assert.match((await carryForward(context))[0], /Gave up waiting/);
+  // A newer full run of this pull request replaces the one being waited on.
+  state.runs.unshift(candidate(13));
+  state.jobs[13] = full(job('ci-required', 'failure'));
   assert.match((await carryForward(context))[0], /full run 13 for this head concluded failure/);
+  // Another pull request's passing run for the same commit is not carried.
+  state.runs = [candidate(14, { pull_requests: [{ number: 8, base: { ref: 'release' } }] }), candidate(13)];
+  state.jobs[14] = full();
+  assert.match((await carryForward(context))[0], /full run 13 for this head concluded failure/);
+  // A full run listed late is found within the grace polls; none at all fails closed after them.
+  state.runs = [];
+  let listed = 0;
+  const late = async () => { if (++listed === 2) state.runs = [candidate(13, { pull_requests: [] })]; };
+  state.jobs[13] = full();
+  assert.deepEqual(await carryForward({ ...context, wait: late, polls: 5 }), []);
+  state.runs = [];
+  let graceWaits = 0;
+  assert.match((await carryForward({ ...context, polls: 10, wait: async () => { graceWaits++; } }))[0], /No full validation run of this pull request/);
+  assert.equal(graceWaits, 2);
   state.runs = undefined;
   assert.match((await carryForward(context))[0], /Could not list the runs/);
   state.runs = [];
