@@ -34,6 +34,8 @@ pub struct TlsTransport {
     trust_revision: tokio::sync::watch::Sender<u64>,
     handshakes: Mutex<HashMap<IpAddr, usize>>,
     #[cfg(test)]
+    pub(super) handshake_timeout: Duration,
+    #[cfg(test)]
     unknown_issuer_rejections: std::sync::atomic::AtomicUsize,
     identity: PeerIdentity,
     expires: SystemTime,
@@ -82,6 +84,8 @@ impl TlsTransport {
             trust_revision,
             handshakes: Mutex::default(),
             #[cfg(test)]
+            handshake_timeout: DIAL_TIMEOUT,
+            #[cfg(test)]
             unknown_issuer_rejections: Default::default(),
             identity,
             expires,
@@ -116,6 +120,11 @@ impl TlsTransport {
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_handshakes(&self) -> usize {
+        self.handshakes.lock().unwrap().values().sum()
     }
 
     #[cfg(test)]
@@ -209,7 +218,11 @@ impl Transport for TlsTransport {
                 (credentials.server.clone(), self.trust_revision.subscribe())
             };
             socket.set_nodelay(true)?;
-            let stream = tokio::time::timeout(DIAL_TIMEOUT, server.accept(socket))
+            #[cfg(not(test))]
+            let handshake_timeout = DIAL_TIMEOUT;
+            #[cfg(test)]
+            let handshake_timeout = self.handshake_timeout;
+            let stream = tokio::time::timeout(handshake_timeout, server.accept(socket))
                 .await
                 .map_err(|_| io::ErrorKind::TimedOut)?
                 .map_err(|_error| {

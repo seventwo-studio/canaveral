@@ -764,9 +764,21 @@ async fn refuse_foreign_certificates(fixture: &Fixture, leader: &mut Process) {
             "seed {SEED}: {label}: expected one of {expected:?}, got {result:?}"
         );
         if label == "untrusted authority" {
-            let rejected_after = leader
-                .ask(json!({"action":"unknownIssuerRejections"}))
-                .await;
+            let rejected_after = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let count = leader
+                        .ask(json!({"action":"unknownIssuerRejections"}))
+                        .await;
+                    if count != rejected_before {
+                        break count;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("seed {SEED}: the server did not reject the probe's certificate issuer")
+            });
             assert_eq!(
                 rejected_after,
                 json!(rejected_before.as_u64().unwrap() + 1),
@@ -1004,17 +1016,18 @@ async fn stalled_tls_handshake_leaves_capacity_for_a_valid_peer() {
     };
     let (leaf, key) = certificate(&ca, identity(1));
     let address = "127.0.0.1:0".parse().unwrap();
-    let server = Arc::new(
-        TlsTransport::bind(address, roots(ca.der().clone()), vec![leaf], key)
-            .await
-            .unwrap(),
-    );
+    let mut server = TlsTransport::bind(address, roots(ca.der().clone()), vec![leaf], key)
+        .await
+        .unwrap();
+    // Keep the silent connection in its worker throughout the valid peer's dial.
+    server.handshake_timeout = TEST_TIMEOUT * 2;
+    let server = Arc::new(server);
     let endpoint = server.local_addr().unwrap();
     let (leaf, key) = certificate(&ca, identity(2));
     let client = TlsTransport::bind(address, roots(ca.der().clone()), vec![leaf], key)
         .await
         .unwrap();
-    let mut options = ReplicationOptions::new(server);
+    let mut options = ReplicationOptions::new(server.clone());
     options.seed_peers = vec![Peer {
         identity: client.identity(),
         addresses: Vec::new(),
@@ -1030,6 +1043,13 @@ async fn stalled_tls_handshake_leaves_capacity_for_a_valid_peer() {
             .await
             .unwrap();
     let _stalled = TcpStream::connect(endpoint).await.unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while server.active_handshakes() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("silent connection did not reach the TLS handshake");
     let target = Peer {
         identity: identity(1),
         addresses: vec![endpoint],
@@ -1053,10 +1073,11 @@ async fn stalled_tls_handshake_leaves_capacity_for_a_valid_peer() {
         ),
         "seed {seed}"
     );
+    assert_eq!(server.active_handshakes(), 1, "silent handshake ended");
     store.shutdown().await.unwrap();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn tls_accept_times_out_a_silent_socket_after_waiting_idle() {
     use tokio::{io::AsyncReadExt, net::TcpStream, time};
 
@@ -1079,9 +1100,22 @@ async fn tls_accept_times_out_a_silent_socket_after_waiting_idle() {
     let endpoint = server.local_addr().unwrap();
     let (accepted, ()) = time::timeout(TEST_TIMEOUT, async {
         tokio::join!(server.accept(), async {
+            // Advance the idle wait without letting paused time skip over TCP I/O.
+            time::pause();
             time::advance(DIAL_TIMEOUT * 2).await;
+            time::resume();
             let mut stalled = TcpStream::connect(endpoint).await.unwrap();
             let started = time::Instant::now();
+            while server.active_handshakes() == 0 {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                stalled.try_read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            time::pause();
+            time::advance(DIAL_TIMEOUT).await;
+            time::resume();
             assert_eq!(stalled.read(&mut [0]).await.unwrap(), 0);
             assert!(started.elapsed() >= DIAL_TIMEOUT);
         })
