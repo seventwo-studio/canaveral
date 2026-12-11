@@ -1,4 +1,5 @@
 name: Validate Canaveral
+run-name: ${{ !(github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) && 'Carry forward ci-required (unchanged input)' || '' }}
 on:
   workflow_dispatch:
     inputs:
@@ -457,14 +458,15 @@ jobs:
             docker buildx build . --target "$target" --platform linux/amd64 --progress plain --output type=cacheonly
           done
   ci-required:
-    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true && 'ci-draft' || (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) && 'ci-required' || 'ci-unchanged' }}
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true && 'ci-draft' || 'ci-required' }}
     if: ${{ always() }}
     needs: ["detect","browser-vm-image","typescript-parallel-1","typescript-parallel-2","typescript-timed-1","typescript-timed-2","rust","core","validate","legacy-validation","dashboard","model-conformance","runner-conformance","apple-satellite-conformance","native-compile","remote-tls-acceptance","workflow-lint","container-images"]
     permissions:
       contents: read
+      actions: read
       pull-requests: read
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: ${{ !(github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) && 120 || 5 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:

@@ -3675,10 +3675,14 @@ coverage:
           - ci-scoping::the actual gate re-reads the pull request base on ready pull requests
   - capabilities:
       - feature:ci-unchanged-input-events
+      - feature:ci-carried-required-check
     checks:
       - job: validate
         tests:
-          - ci-scoping::unchanged-input events neither cancel nor satisfy the full run
+          - ci-scoping::unchanged-input events neither cancel the full run nor leave the head without ci-required
+          - ci-scoping::a carried run reads only the newest full run for its head
+          - ci-scoping::a carried run waits for the full run and fails closed
+          - ci-scoping::the workflow check rejects step skips, allowed failures and unproven reusable jobs
   - capabilities:
       - feature:ci-ready-scoped-omissions
     checks:

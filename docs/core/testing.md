@@ -273,9 +273,18 @@ label does not schedule another check.
 
 On a ready pull request, adding any other label or editing the title or body
 changes no validation input. That run uses its own concurrency group, so it never
-cancels the full run for the same head. It skips every job and reports
-`ci-unchanged`, which cannot satisfy `ci-required`. Changing the base branch
-is an input change and runs the full set.
+cancels the full run for the same head, and it skips every job. GitHub still
+gives it a new check suite for the head commit, and it reads the required
+check only from the newest suite of this workflow. A `ci-required` in the
+full run's older suite no longer counts. PR #217 could not enter the merge
+queue after a body edit landed one second after a push. So the run is titled
+`Carry forward ci-required (unchanged input)` and its gate reports
+`ci-required` with the conclusion of the newest full run for the same head.
+It waits up to two hours while that run is in progress. It fails if there is
+no full run, if that run's `ci-required` did not pass, if it reported only
+`ci-draft`, or if the head moves. After re-running a failed full run, re-run
+the carried run's `ci-required` job too, or edit the PR again: only the newest
+suite counts. Changing the base branch is an input change and runs the full set.
 
 A ready pull request's run tests GitHub's merge commit of the head into the
 base tip at the time of the event. After every job has finished, the gate
@@ -616,10 +625,11 @@ for the same revisions is at least 2,457. The replay script is not checked in.
   recognizes the correct required check. If workflow startup fails, GitHub
   posts no `ci-required` check. The missing check stays expected and
   blocks merging. The startup annotation may only appear on the run page.
-- [ ] While a ready PR's full run is in progress, edit its title and add a
-  label other than `ci:full`. Confirm each starts a `ci-unchanged` run that
-  skips every job, and that the full run continues and still posts
-  `ci-required`.
+- [ ] While a ready PR's full run is in progress, edit its body and add a
+  label other than `ci:full`. Confirm each starts a carried run that skips
+  every job, that a later carried run cancels the earlier one, that the full
+  run continues, and that the carried `ci-required` passes once the full run
+  passes. Confirm the PR can then enter the merge queue.
 - [ ] On a ready PR that changes only dashboard sources, confirm `detect`
   plans the merge commit, the browser image, native compile and lease jobs
   are skipped, and `ci-required` passes and lists them as omitted. Then

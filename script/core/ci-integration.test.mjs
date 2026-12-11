@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { calledWorkflows, checkScopes } from './check-coverage.mjs';
 import { discoverInputs, repositoryInputs, undeclaredInputs } from './ci-discovery.mjs';
-import { gateErrors, proofJobs, readyOmissions, readyScoped, requiredCoreJobs, requiredJobs, shards } from './ci-gate.mjs';
+import { carryTitle, gateErrors, proofJobs, readyOmissions, readyScoped, requiredCoreJobs, requiredJobs, shards } from './ci-gate.mjs';
 import { carryJobs, chooseMode, fingerprintJobs } from './ci-history.mjs';
 import {
   activeEvent, classify, classifyCheckout, comparisonAncestry, condition, config, coreJobsInput, diffPaths, draftFeedback,
@@ -473,7 +473,7 @@ function evaluate(source, context) {
     if (token === '!') { const operand = primary(); return () => !truthy(operand()); }
     if (token === '(') { const inner = or(); expect(')'); return inner; }
     if (token.startsWith("'")) return () => token.slice(1, -1).replace(/''/g, "'");
-    if (['true', 'false', 'null'].includes(token)) return () => JSON.parse(token);
+    if (['true', 'false', 'null'].includes(token) || /^\d+$/.test(token)) return () => JSON.parse(token);
     if (tokens[index] === '(') {
       assert.ok(['format', 'fromJSON', 'toJSON'].includes(token));
       index++;
@@ -513,7 +513,7 @@ const render = (text, context) => {
   return whole ? evaluate(whole[1], context) : text.replace(/\$\{\{([\s\S]*?)\}\}/g, (_, inner) => String(evaluate(inner, context)));
 };
 
-test('unchanged-input events neither cancel nor satisfy the full run', async () => {
+test('unchanged-input events neither cancel the full run nor leave the head without ci-required', async t => {
   const { validate } = workflows;
   // A ready run's plan selects every job; ready omissions are checked below.
   const plan = JSON.stringify({ validate: Object.fromEntries(requiredJobs.map(id => [id, true])) });
@@ -525,9 +525,9 @@ test('unchanged-input events neither cancel nor satisfy the full run', async () 
     ['ready push', pr(false, 'synchronize'), true, 'ci-required'],
     ['ready for review', pr(false, 'ready_for_review'), true, 'ci-required'],
     ['ready base change', pr(false, 'edited', { changes: { base: { ref: { from: 'old' } } } }), true, 'ci-required'],
-    ['ready title edit', pr(false, 'edited', { changes: { title: { from: 'old' } } }), false, 'ci-unchanged'],
-    ['ready body edit', pr(false, 'edited', { changes: { body: { from: 'old' } } }), false, 'ci-unchanged'],
-    ['ready label', pr(false, 'labeled', { label: { name: 'documentation' } }), false, 'ci-unchanged'],
+    ['ready title edit', pr(false, 'edited', { changes: { title: { from: 'old' } } }), false, 'ci-required'],
+    ['ready body edit', pr(false, 'edited', { changes: { body: { from: 'old' } } }), false, 'ci-required'],
+    ['ready label', pr(false, 'labeled', { label: { name: 'documentation' } }), false, 'ci-required'],
     ['ready full label', pr(false, 'labeled', { label: { name: 'ci:full' } }), true, 'ci-required'],
     ['draft label', pr(true, 'labeled', { label: { name: 'documentation' } }), true, 'ci-draft'],
     ['draft full label', pr(true, 'labeled', { label: { name: 'ci:full' } }), true, 'ci-draft'],
@@ -536,6 +536,8 @@ test('unchanged-input events neither cancel nor satisfy the full run', async () 
     assert.equal(!!evaluate(activeEvent, context), active, label);
     assert.equal(render(validate.jobs['ci-required'].name, context), gate, label);
     assert.equal(render(validate.jobs['ci-required'].steps[1].env.UNCHANGED_INPUT, context), !active, label);
+    assert.equal(render(validate['run-name'], context), active ? '' : carryTitle, label);
+    assert.equal(render(String(validate.jobs['ci-required']['timeout-minutes']), context), active ? 5 : 120, label);
     const group = render(validate.concurrency.group, context);
     assert.equal(group, context.github.event_name === 'pull_request' ? `validate-7-${active ? 'run' : 'unchanged'}` : 'validate-99', label);
     if (context.github.event.pull_request?.draft) continue;
@@ -544,12 +546,50 @@ test('unchanged-input events neither cancel nor satisfy the full run', async () 
       assert.equal(!!evaluate(job.if, context), active, `${label}: ${id}`);
     }
   }
+  // The carried run's gate reports the newest full run's ci-required for the
+  // same head. The fixture repeats PR #217: a synchronize run (10) and a body
+  // edit's run (11) one second apart, the edit's run carrying forward.
+  const head = '2'.repeat(40);
+  const live = { head, runs: [], jobs: {} };
+  const server = createServer((request, response) => {
+    const url = new URL(request.url, 'http://fixture');
+    const path = url.pathname.replace('/repos/owner/repo/', '');
+    const job = /^actions\/runs\/(\d+)\/jobs$/.exec(path);
+    const body = path === 'actions/runs/11' ? { id: 11, head_sha: head, workflow_id: 5 }
+      : path === 'pulls/7' ? { head: { sha: live.head } }
+        : path === 'actions/workflows/5/runs' && url.searchParams.get('head_sha') === head
+          && url.searchParams.get('event') === 'pull_request' ? { workflow_runs: live.runs }
+          : job && live.jobs[job[1]] ? { total_count: live.jobs[job[1]].length, jobs: live.jobs[job[1]] } : undefined;
+    response.writeHead(body ? 200 : 404, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(body ?? {}));
+  });
+  await new Promise(ready => server.listen(0, '127.0.0.1', ready));
+  t.after(() => server.close());
   const results = Object.fromEntries(['detect', ...requiredJobs].map(id => [id, { result: 'skipped' }]));
   results.detect = { result: 'success', outputs: {} };
-  const unchanged = await runGate({ RESULTS: JSON.stringify(results), DRAFT_FEEDBACK: 'false', UNCHANGED_INPUT: 'true', BASE_CHECK: 'true' });
-  assert.equal(unchanged.status, 0);
-  assert.match(unchanged.output, /No validation input changed/);
-  assert.equal((await runGate({ RESULTS: JSON.stringify(results), DRAFT_FEEDBACK: 'false', UNCHANGED_INPUT: 'false' })).status, 1);
+  const env = { RESULTS: JSON.stringify(results), DRAFT_FEEDBACK: 'false', UNCHANGED_INPUT: 'true', BASE_CHECK: 'true',
+    PR_NUMBER: '7', GATE_TOKEN: 'fixture', GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`,
+    GITHUB_REPOSITORY: 'owner/repo', GITHUB_RUN_ID: '11' };
+  const run = (id, title, conclusion) => ({ id, head_sha: head, event: 'pull_request', display_title: title, status: 'completed', conclusion });
+  live.runs = [run(11, carryTitle, null), run(10, 'feat: example', 'success')];
+  live.jobs[10] = [{ name: 'detect', status: 'completed', conclusion: 'success' }, { name: 'ci-required', status: 'completed', conclusion: 'success' }];
+  const carried = await runGate(env);
+  assert.equal(carried.status, 0, carried.output);
+  assert.match(carried.output, /Full run 10 for this head passed ci-required/);
+  live.jobs[10][1].conclusion = 'failure';
+  assert.match((await runGate(env)).output, /concluded failure/);
+  assert.equal((await runGate(env)).status, 1);
+  live.runs = [run(11, carryTitle, null)];
+  const none = await runGate(env);
+  assert.equal(none.status, 1);
+  assert.match(none.output, /No full validation run exists/);
+  assert.doesNotMatch(none.output, /fixture|127\.0\.0\.1/);
+  live.runs = [run(11, carryTitle, null), run(10, 'feat: example', 'success')];
+  live.jobs[10][1].conclusion = 'success';
+  live.head = '3'.repeat(40);
+  assert.match((await runGate(env)).output, /head is now 3{40}/);
+  assert.equal((await runGate({ ...env, GATE_TOKEN: '' })).status, 1);
+  assert.equal((await runGate({ ...env, UNCHANGED_INPUT: 'false' })).status, 1);
 });
 
 test('the workflow check rejects step skips, allowed failures and unproven reusable jobs', () => {
@@ -583,6 +623,10 @@ test('the workflow check rejects step skips, allowed failures and unproven reusa
     ['gate step allowed to fail', v => { v.jobs['ci-required'].steps[1]['continue-on-error'] = true; }, /ci-required must run the shared gate/],
     ['gate base check removed', v => { delete v.jobs['ci-required'].steps[1].env.BASE_CHECK; }, /ci-required must run the shared gate/],
     ['gate cannot read the pull request', v => { delete v.jobs['ci-required'].permissions; }, /ci-required must run the shared gate/],
+    ['gate cannot read earlier runs', v => { delete v.jobs['ci-required'].permissions.actions; }, /ci-required must run the shared gate/],
+    ['carried runs untitled', v => { delete v['run-name']; }, /ci-required must run the shared gate/],
+    ['carried run cannot wait for the full run', v => { v.jobs['ci-required']['timeout-minutes'] = 5; }, /ci-required must run the shared gate/],
+    ['unchanged events report another check', v => { v.jobs['ci-required'].name = v.jobs['ci-required'].name.replace("|| 'ci-required'", "|| 'ci-unchanged'"); }, /ci-required must run the shared gate/],
     ['gate unchanged mode widened', v => { v.jobs['ci-required'].steps[1].env.UNCHANGED_INPUT = 'true'; }, /ci-required must run the shared gate/],
     ['edits cancel full runs', v => { v.concurrency.group = "validate-${{ github.event.pull_request.number || github.run_id }}"; }, /cancel only superseded runs/],
     ['always-on job skipped', v => { delete v.jobs.validate.if; }, /Unsanctioned condition for job validate/],

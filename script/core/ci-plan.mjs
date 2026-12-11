@@ -4,7 +4,7 @@ import { dirname, posix, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { mergeInputReaders, repositoryInputs, treeInputs, undeclaredInputs } from './ci-discovery.mjs';
-import { jobCheckpoint, readyScoped } from './ci-gate.mjs';
+import { carryTitle, jobCheckpoint, readyScoped } from './ci-gate.mjs';
 import { carryJobs, chooseMode, fingerprintJobs, readDraftHistory } from './ci-history.mjs';
 import { archivedMetadata, changedCoverageJobs, changedLockPackages, changedMembers, coverageCheckerInput, inventoryJobs, packageKey, workflowJobs } from './ci-inputs.mjs';
 
@@ -13,15 +13,23 @@ export const draftFeedback = "github.event_name == 'pull_request' && github.even
 export const fullValidation = "github.event_name != 'pull_request' || github.event.pull_request.draft != true";
 // On a ready pull request, a label other than `ci:full` or a title or body
 // edit changes no validation input. That run must not cancel or repeat the
-// full run for the same head and base: it has its own concurrency group, skips
-// every job and reports `ci-unchanged`, which cannot satisfy the required
-// check. A base change (`changes.base`) is an input change and runs in full.
+// full run for the same head and base: it has its own concurrency group and
+// skips every job. Its check suite is still the newest for the head, and
+// GitHub reads the required check from that suite only, so its gate reports
+// `ci-required` with the conclusion of the newest full run for the head (see
+// carryForward in ci-gate.mjs), waiting up to carryTimeout minutes for it.
+// A base change (`changes.base`) is an input change and runs in full.
 // Adding `ci:full` asks for a full run: on a ready pull request it restarts
 // the full run for the head, and on a draft the planner selects every job.
 export const activeEvent = "github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)";
 export const concurrencyGroup = "validate-${{ github.event_name == 'pull_request' && format('{0}-{1}', github.event.pull_request.number, (" + activeEvent + ") && 'run' || 'unchanged') || github.run_id }}";
-export const gateName = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true && 'ci-draft' || (" + activeEvent + ") && 'ci-required' || 'ci-unchanged' }}";
+export const gateName = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true && 'ci-draft' || 'ci-required' }}";
 export const unchangedInput = '${{ !(' + activeEvent + ') }}';
+// Carried runs are told apart from full runs by this title. Every other run
+// keeps GitHub's default title, which a blank run-name selects.
+export const runName = "${{ !(" + activeEvent + ") && '" + carryTitle + "' || '' }}";
+export const carryTimeout = 120;
+export const gateTimeout = '${{ !(' + activeEvent + ') && ' + carryTimeout + ' || 5 }}';
 // Only a ready pull request's run can go stale against a moving base branch.
 export const baseCheck = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft != true }}";
 export const gateEnv = Object.freeze({

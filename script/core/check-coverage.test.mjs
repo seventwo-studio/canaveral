@@ -22,7 +22,7 @@ test('workload driver methods, reconciliation states and limits are derived from
   assert.deepEqual(limit, ['MAX_RECONCILE_STEPS_PER_WAKE']);
 });
 
-import { concurrencyGroup, condition, coreJobsInput, coreResultsOutput, gateEnv, gateName } from './ci-plan.mjs';
+import { concurrencyGroup, condition, coreJobsInput, coreResultsOutput, gateEnv, gateName, gateTimeout, runName } from './ci-plan.mjs';
 import { derive as deriveContainer, rustRuns as containerRuns } from './container.coverage.mjs';
 import { rustRuns as vmRuns } from './vm.coverage.mjs';
 
@@ -64,12 +64,14 @@ function fixture() {
     sources: { api: ['api:list'] },
     inventories: { 'core/foundation': { commands: [command], tests: new Set(['http::verified']) } },
     validate: {
+      'run-name': runName,
       on: { pull_request: { types: ['opened', 'synchronize', 'reopened', 'labeled', 'ready_for_review', 'converted_to_draft', 'edited'] } },
       concurrency: { group: concurrencyGroup, 'cancel-in-progress': "${{ github.event_name == 'pull_request' }}" },
       jobs: {
         detect: {},
         core: { uses: './.github/workflows/core.yaml', needs: 'detect', if: condition('core'), with: { jobs: coreJobsInput } },
-        'ci-required': { name: gateName, needs: ['detect', 'core'], if: '${{ always() }}', permissions: { contents: 'read', 'pull-requests': 'read' }, steps: [
+        'ci-required': { name: gateName, needs: ['detect', 'core'], if: '${{ always() }}', 'timeout-minutes': gateTimeout,
+          permissions: { contents: 'read', actions: 'read', 'pull-requests': 'read' }, steps: [
           { run: 'node script/core/ci-gate.mjs', env: { ...gateEnv } },
           { if: 'cancelled()', run: 'exit 1' },
         ] },

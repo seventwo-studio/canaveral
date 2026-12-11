@@ -162,11 +162,11 @@ export function freshnessErrors(tested, current) {
   return errors;
 }
 
-export async function readFreshness({ api, token, repository, sha, pr, ref, request = fetch, delays = [500, 1500] }) {
-  if (!api || !token || !/^[\w.-]+\/[\w.-]+$/.test(repository ?? '') || !/^[\da-f]{40}$/i.test(sha ?? '')
-      || !/^[1-9]\d*$/.test(String(pr ?? ''))) return {};
+// Reads JSON from the repository's REST API, retrying after each delay. The
+// error names no URL: network errors may include internal addresses.
+function repositoryReader({ api, token, repository, request, delays }) {
   const endpoint = new URL(`repos/${repository}/`, api.endsWith('/') ? api : api + '/');
-  async function get(path) {
+  return async function get(path) {
     for (let attempt = 0; ; attempt++) {
       try {
         const response = await request(new URL(path, endpoint), {
@@ -180,7 +180,13 @@ export async function readFreshness({ api, token, repository, sha, pr, ref, requ
       if (attempt >= delays.length) throw Error('GitHub API unavailable');
       await new Promise(done => setTimeout(done, delays[attempt]));
     }
-  }
+  };
+}
+
+export async function readFreshness({ api, token, repository, sha, pr, ref, request = fetch, delays = [500, 1500] }) {
+  if (!api || !token || !/^[\w.-]+\/[\w.-]+$/.test(repository ?? '') || !/^[\da-f]{40}$/i.test(sha ?? '')
+      || !/^[1-9]\d*$/.test(String(pr ?? ''))) return {};
+  const get = repositoryReader({ api, token, repository, request, delays });
   try {
     const commit = await get(`commits/${sha}`);
     const pull = await get(`pulls/${pr}`);
@@ -211,12 +217,106 @@ export async function readFreshness({ api, token, repository, sha, pr, ref, requ
   }
 }
 
+// On a ready pull request, a label other than `ci:full` or a title or body
+// edit changes no validation input, but it still starts a run of this
+// workflow for the head commit. GitHub then reads `ci-required` from that
+// newest run's check suite and ignores the one in the full run's older suite,
+// so a run without its own `ci-required` leaves the pull request unmergeable.
+// That run is named carryTitle, skips every job, and its gate reports the
+// `ci-required` conclusion of the newest full run for the same head commit,
+// waiting while that run is still in progress.
+export const carryTitle = 'Carry forward ci-required (unchanged input)';
+
+// Runs that may hold the full result for this head: pull request runs of this
+// workflow other than this one and other carried runs, newest first.
+export function carryCandidates(runs, { self, head }) {
+  return (Array.isArray(runs) ? runs : [])
+    .filter(run => object(run) && Number.isSafeInteger(run.id) && run.id !== self && run.head_sha === head
+      && run.event === 'pull_request' && run.display_title !== carryTitle)
+    .sort((a, b) => b.id - a.id);
+}
+
+// What one candidate run says about the head. A run from before carried runs
+// existed reported `ci-unchanged` and is passed over. Any other run is the
+// full run: it must finish with exactly one successful `ci-required` job.
+// A draft run reports `ci-draft` and cannot stand in for it.
+export function carryVerdict(run, jobs) {
+  if (!Array.isArray(jobs)) return { state: 'fail', message: `Could not read the jobs of run ${run?.id}.` };
+  if (jobs.some(job => job?.name === 'ci-unchanged')) return { state: 'skip' };
+  if (run.status !== 'completed') return { state: 'wait', message: `Waiting for full run ${run.id} to finish.` };
+  const gates = jobs.filter(job => job?.name === 'ci-required');
+  if (gates.length !== 1) return { state: 'fail', message: `Full run ${run.id} for this head reported no ci-required job.` };
+  if (gates[0].status === 'completed' && gates[0].conclusion === 'success') {
+    return { state: 'pass', message: `Full run ${run.id} for this head passed ci-required.` };
+  }
+  return { state: 'fail', message: `ci-required in full run ${run.id} for this head concluded ${gates[0].conclusion ?? gates[0].status}. `
+    + 'After a re-run of that run passes, re-run this job.' };
+}
+
+// Reports the newest full run's ci-required conclusion for this run's head
+// commit. Returns the errors that fail the gate; none means it passed. Fails
+// closed on a moved head, an unreadable API, no full run, or a full run that
+// is still running after the given number of polls.
+export async function carryForward({ api, token, repository, run, pr, request = fetch, delays = [1000, 5000, 15000],
+  interval = 30_000, polls = Infinity, wait = ms => new Promise(done => setTimeout(done, ms)), log = console.log }) {
+  if (!api || !token || !/^[\w.-]+\/[\w.-]+$/.test(repository ?? '') || !/^[1-9]\d*$/.test(String(run ?? ''))
+      || !/^[1-9]\d*$/.test(String(pr ?? ''))) return ['Missing the run context needed to carry ci-required forward.'];
+  const get = repositoryReader({ api, token, repository, request, delays });
+  const self = Number(run);
+  try {
+    const own = await get(`actions/runs/${self}`);
+    const head = own?.head_sha;
+    if (!/^[\da-f]{40}$/i.test(head ?? '') || !Number.isSafeInteger(own?.workflow_id)) {
+      return ['Could not read this run\'s head commit and workflow.'];
+    }
+    async function jobs(id) {
+      const all = [];
+      for (let page = 1; page <= 10; page++) {
+        const list = await get(`actions/runs/${id}/jobs?filter=latest&per_page=100&page=${page}`);
+        if (!Array.isArray(list?.jobs)) return undefined;
+        all.push(...list.jobs);
+        if (list.jobs.length < 100 || all.length >= list.total_count) return all;
+      }
+      return undefined;
+    }
+    let reported;
+    for (let poll = 1; ; poll++) {
+      const pull = await get(`pulls/${pr}`);
+      if (pull?.head?.sha !== head) return [`The pull request head is now ${pull?.head?.sha}; this run is for ${head}.`];
+      const query = new URLSearchParams({ head_sha: head, event: 'pull_request', per_page: '100' });
+      const list = await get(`actions/workflows/${own.workflow_id}/runs?${query}`);
+      if (!Array.isArray(list?.workflow_runs)) return ['Could not list the runs for this head.'];
+      let verdict = { state: 'skip' };
+      for (const candidate of carryCandidates(list.workflow_runs, { self, head })) {
+        verdict = carryVerdict(candidate, await jobs(candidate.id));
+        if (verdict.state !== 'skip') break;
+      }
+      if (verdict.state === 'skip') {
+        return [`No full validation run exists for head ${head}. Push a commit or add the ci:full label.`];
+      }
+      if (verdict.state === 'pass') { log(verdict.message); return []; }
+      if (verdict.state === 'fail') return [verdict.message];
+      if (poll >= polls) return [`Gave up waiting for the full run for head ${head}. Re-run this job after it finishes.`];
+      if (verdict.message !== reported) log(reported = verdict.message);
+      await wait(interval);
+    }
+  } catch {
+    return ['Could not read this pull request\'s runs from GitHub. Re-run this job.'];
+  }
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.env.UNCHANGED_INPUT === 'true') {
-    // Label and title or body events on a ready pull request: the full run for
-    // this head and base reports ci-required; this run proves nothing.
-    console.log('No validation input changed. The ci-required check from the full run for this head stands.');
-    process.exit(0);
+    // Label and title or body events on a ready pull request validate nothing
+    // themselves. This run's suite is now the newest for the head, so it must
+    // report the full run's ci-required conclusion. See carryTitle.
+    console.log('No validation input changed. Carrying forward ci-required from the newest full run for this head.');
+    const errors = await carryForward({
+      api: process.env.GITHUB_API_URL, token: process.env.GATE_TOKEN, repository: process.env.GITHUB_REPOSITORY,
+      run: process.env.GITHUB_RUN_ID, pr: process.env.PR_NUMBER,
+    });
+    for (const error of errors) console.error(error);
+    process.exit(errors.length ? 1 : 0);
   }
   const results = decode(process.env.RESULTS);
   const full = process.env.DRAFT_FEEDBACK !== 'true';

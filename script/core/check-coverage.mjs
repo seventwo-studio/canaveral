@@ -5,7 +5,7 @@ import { run } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { proofJobs, stepConditions, failureUpload } from './ci-gate.mjs';
-import { activeEvent, commandScopeIssues, concurrencyGroup, condition, config, coreJobsInput, coreResultsOutput, draftFeedback, gateEnv, gateName, planEvent } from './ci-plan.mjs';
+import { activeEvent, commandScopeIssues, concurrencyGroup, condition, config, coreJobsInput, coreResultsOutput, draftFeedback, gateEnv, gateName, gateTimeout, planEvent, runName } from './ci-plan.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const read = path => readFileSync(resolve(root, path), 'utf8');
@@ -379,7 +379,8 @@ export function checkScopes(validate, core, scopes = config, called = calledWork
     issues.push('The core reusable workflow must receive the plan and return all job results');
   }
   if (gate?.if !== '${{ always() }}' || gate.name !== gateName || Object.hasOwn(gate, 'continue-on-error')
-      || gate.permissions?.['pull-requests'] !== 'read'
+      || gate.permissions?.['pull-requests'] !== 'read' || gate.permissions?.actions !== 'read'
+      || gate['timeout-minutes'] !== gateTimeout || validate['run-name'] !== runName
       || !gate.steps?.some(step => step.run === 'node script/core/ci-gate.mjs'
         && Object.entries(gateEnv).every(([key, value]) => step.env?.[key] === value)
         && !step.if && !Object.hasOwn(step, 'continue-on-error'))

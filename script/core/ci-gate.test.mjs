@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { freshnessErrors, gateErrors, jobCheckpoint, proofJobs, readFreshness, requiredCoreJobs, requiredJobs, shards } from './ci-gate.mjs';
+import { carryCandidates, carryForward, carryTitle, carryVerdict, freshnessErrors, gateErrors, jobCheckpoint, proofJobs, readFreshness, requiredCoreJobs, requiredJobs, shards } from './ci-gate.mjs';
 
 const success = outputs => ({ result: 'success', outputs });
 function fixture(scope = true) {
@@ -243,4 +243,73 @@ test('the draft checkpoint records every job that ran without proof as pending',
   assert.equal(uncovered.passed.validate, undefined);
   results.detect.result = 'failure';
   assert.equal(jobCheckpoint(results), undefined);
+});
+
+// A carried run reports the ci-required conclusion of the newest full run for
+// its head. Older carried runs, older-format ci-unchanged runs, other heads and
+// other events never stand in for that run.
+test('a carried run reads only the newest full run for its head', () => {
+  const head = sha('2');
+  const run = (id, extra = {}) => ({ id, head_sha: head, event: 'pull_request', display_title: 'feat: x', status: 'completed', ...extra });
+  const runs = [run(8), run(12, { display_title: carryTitle }), run(11), run(10, { head_sha: sha('4') }), run(9, { event: 'merge_group' }), null];
+  assert.deepEqual(carryCandidates(runs, { self: 11, head }).map(item => item.id), [8]);
+  assert.deepEqual(carryCandidates(runs, { self: 12, head }).map(item => item.id), [11, 8]);
+  assert.deepEqual(carryCandidates(undefined, { self: 12, head }), []);
+  const job = (name, conclusion = 'success', status = 'completed') => ({ name, status, conclusion });
+  for (const [label, candidate, jobs, state] of [
+    ['passed', run(1), [job('detect'), job('ci-required')], 'pass'],
+    ['failed', run(1), [job('ci-required', 'failure')], 'fail'],
+    ['cancelled', run(1, { conclusion: 'cancelled' }), [job('ci-required', 'cancelled')], 'fail'],
+    ['cancelled before its gate', run(1, { conclusion: 'cancelled' }), [], 'fail'],
+    ['draft', run(1), [job('ci-draft')], 'fail'],
+    ['two gates', run(1), [job('ci-required'), job('ci-required')], 'fail'],
+    ['gate still running', run(1), [job('ci-required', null, 'in_progress')], 'fail'],
+    ['jobs unreadable', run(1), undefined, 'fail'],
+    ['in progress', run(1, { status: 'in_progress' }), [], 'wait'],
+    ['queued for concurrency', run(1, { status: 'pending' }), [], 'wait'],
+    ['older ci-unchanged run', run(1), [job('detect'), job('ci-unchanged')], 'skip'],
+  ]) assert.equal(carryVerdict(candidate, jobs).state, state, label);
+});
+
+test('a carried run waits for the full run and fails closed', async () => {
+  const head = sha('2');
+  const state = { head, runs: [], jobs: {}, paths: [] };
+  const request = async url => {
+    const path = url.pathname.replace('/repos/owner/repo/', '');
+    state.paths.push(path);
+    const job = /^actions\/runs\/(\d+)\/jobs$/.exec(path);
+    const body = path === 'actions/runs/11' ? { id: 11, head_sha: head, workflow_id: 5 }
+      : path === 'pulls/7' ? { head: { sha: state.head } }
+        : path === 'actions/workflows/5/runs' ? { workflow_runs: state.runs }
+          : job && state.jobs[job[1]] ? { total_count: state.jobs[job[1]].length, jobs: state.jobs[job[1]] } : undefined;
+    return body ? { ok: true, json: async () => body } : { ok: false };
+  };
+  const logs = [];
+  const context = { api: 'https://example.test', token: 'fixture', repository: 'owner/repo', run: '11', pr: '7', request,
+    delays: [], interval: 0, polls: 3, log: line => logs.push(line) };
+  const full = { id: 10, head_sha: head, event: 'pull_request', display_title: 'feat: x', status: 'in_progress' };
+  state.runs = [{ ...full, id: 11, display_title: carryTitle }, full];
+  state.jobs[10] = [{ name: 'ci-required', status: 'completed', conclusion: 'success' }];
+  // The full run finishes on the third poll.
+  let polls = 0;
+  const waits = [];
+  const wait = async ms => { waits.push(ms); if (++polls === 2) full.status = 'completed'; };
+  assert.deepEqual(await carryForward({ ...context, wait }), []);
+  assert.equal(waits.length, 2);
+  assert.deepEqual(logs, ['Waiting for full run 10 to finish.', 'Full run 10 for this head passed ci-required.']);
+  full.status = 'in_progress';
+  assert.match((await carryForward({ ...context, wait: async () => {} }))[0], /Gave up waiting/);
+  // A newer full run for the same head replaces the one being waited on.
+  state.runs.unshift({ ...full, id: 13, status: 'completed' });
+  state.jobs[13] = [{ name: 'ci-required', status: 'completed', conclusion: 'failure' }];
+  assert.match((await carryForward(context))[0], /full run 13 for this head concluded failure/);
+  state.runs = undefined;
+  assert.match((await carryForward(context))[0], /Could not list the runs/);
+  state.runs = [];
+  state.head = sha('3');
+  assert.match((await carryForward(context))[0], /head is now 3{40}/);
+  assert.match((await carryForward({ ...context, request: async () => { throw Error('https://internal.test'); } }))[0], /^Could not read this pull request's runs/);
+  for (const missing of ['token', 'run', 'pr', 'repository']) {
+    assert.match((await carryForward({ ...context, [missing]: '' }))[0], /Missing the run context/);
+  }
 });
