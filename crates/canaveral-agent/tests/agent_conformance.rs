@@ -185,7 +185,16 @@ async fn memory(
     agent: Shared<Agent>,
     binding: Binding,
 ) -> (MemoryClient, JoinHandle<Shared<Agent>>) {
-    let (a, b) = tokio::io::duplex(8192);
+    memory_with_buffer(agent, binding, 8192, Fault::Disconnected).await
+}
+
+async fn memory_with_buffer(
+    agent: Shared<Agent>,
+    binding: Binding,
+    buffer: usize,
+    expected: Fault,
+) -> (MemoryClient, JoinHandle<Shared<Agent>>) {
+    let (a, b) = tokio::io::duplex(buffer);
     let (a_read, a_write) = tokio::io::split(a);
     let (b_read, b_write) = tokio::io::split(b);
     let agent_binding = binding.clone();
@@ -199,7 +208,7 @@ async fn memory(
                 Duration::from_millis(1)
             )
             .await,
-            Err(Fault::Disconnected),
+            Err(expected),
         );
         agent
     });
@@ -237,9 +246,17 @@ fn process(program: &str, args: &[&str]) -> Process {
     }
 }
 
-async fn suite(client: &mut impl Harness, root: &OsPath) {
+async fn suite(
+    client: &mut Client<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>,
+    root: &OsPath,
+) {
     let mut hostile = Hostile::new(root);
     conformance::unsupported(client).await;
+    network::conformance(client).await;
+
+    // The shared files suite skips its directory checks for adapters without
+    // mkdir, so the agent must keep advertising it.
+    assert!(client.advertisement().supports(Operation::FilesMkdir));
     conformance::files(client).await;
     conformance::processes(
         client,
@@ -1162,7 +1179,7 @@ async fn broker_reconnect_preserves_terminals_transfers_and_receipts() {
     wire::send(
         &mut node,
         &Message::Hello {
-            versions: vec![1],
+            versions: vec![wire::VERSION],
             contract_versions: vec![1],
             binding: stale,
         },
@@ -1267,9 +1284,16 @@ async fn shared_backpressure_and_timeout_contracts() {
     let (mut client, task) = memory(agent(root.path(), Limits::default()), binding()).await;
     let mut blocking = process("/bin/cat", &["/dev/zero"]);
     blocking.timeout_ms = 25;
-    tokio::time::timeout(OBSERVE, conformance::process_timeout(&mut client, blocking))
-        .await
-        .unwrap();
+    tokio::time::timeout(
+        OBSERVE,
+        conformance::process_timeout(
+            &mut client,
+            blocking,
+            canaveral_capability::ProcessState::TimedOut,
+        ),
+    )
+    .await
+    .unwrap();
     drop(client);
     task.await.unwrap();
 }
@@ -1544,6 +1568,9 @@ async fn live_agent_expires_idle_and_absolute_transfers_and_terminals() {
     }
 }
 
+#[path = "agent_conformance/network.rs"]
+mod network;
+
 /// The agent's own aborts must be acknowledged within the documented 10 s,
 /// even while the node keeps the channel alive with Ping.
 #[tokio::test(start_paused = true)]
@@ -1628,7 +1655,10 @@ async fn unacknowledged_agent_abort_closes_the_channel() {
 /// The abort deadline holds while the agent is blocked writing: a node that
 /// stops reading after the agent's abort, while still sending Pings, fills
 /// the pipe with Pongs. The agent must close with the abort-acknowledgement
-/// fault within 10 s of the abort, not wait out the 30 s frame timeout.
+/// fault within 10 s of the abort, not wait out the 30 s frame timeout. The
+/// node sends fewer Pings than the agent's input queue holds, so the
+/// agent's input-stall bound, which would close a node that keeps flooding
+/// earlier, does not decide the outcome.
 #[tokio::test(start_paused = true)]
 async fn abort_deadline_caps_a_blocked_write() {
     let root = workspace();
@@ -1665,21 +1695,20 @@ async fn abort_deadline_caps_a_blocked_write() {
     ));
     let aborted = tokio::time::Instant::now();
     // Each Ping is valid once the agent has answered the previous one; the
-    // node never reads the answers, so the agent's Pong write blocks.
-    let mut sent = 0;
-    for nonce in 1..=2_000 {
+    // node never reads the answers, so the agent's Pong write blocks once
+    // the Pongs fill the pipe.
+    let queue = wire::MAX_PENDING + wire::MAX_STREAMS * 3;
+    let pong = wire::encode(&Message::Pong { nonce: 99 }).unwrap().len();
+    let pings = 1024 / pong + 8;
+    assert!(pings < queue, "{pings} Pings fit the input queue");
+    for nonce in 1..=pings as u64 {
         let ping = Message::Ping { nonce };
-        match tokio::time::timeout(
-            Duration::from_millis(10),
-            wire::send(&mut client.writer, &ping, OBSERVE),
-        )
-        .await
-        {
-            Ok(Ok(())) => sent += 1,
-            _ => break,
-        }
+        wire::send(&mut client.writer, &ping, OBSERVE)
+            .await
+            .unwrap();
     }
-    assert!(sent > 40, "the pipe fills before the Pings stop: {sent}");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!task.is_finished(), "the blocked write holds the channel");
     assert_eq!(
         task.await.unwrap(),
         Err(Fault::PeerDeadline(wire::DeadlineKind::AbortAck))

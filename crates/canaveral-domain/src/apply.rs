@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 mod ephemeral;
+mod lease_key;
+pub use lease_key::LeaseCredential;
 mod maintenance;
 mod mutation;
 mod permanent;
@@ -19,6 +21,7 @@ pub enum RecordKey {
     CapacityLedger(Uuid),
     AssignmentNode(Uuid),
     EphemeralAssignment(Uuid),
+    LeaseCredential(Object),
     EphemeralPolicy(EphemeralScope),
     EphemeralCeiling(Uuid),
     PermanentUsage(EphemeralScope),
@@ -183,6 +186,7 @@ pub enum Record {
     CapacityLedger(CapacityLedger),
     AssignmentNode(Uuid),
     EphemeralObject(Object),
+    LeaseCredential(LeaseCredential),
     EphemeralPolicy(EphemeralPolicy),
     PermanentUsage(EphemeralCapacity),
     PermanentObject(Object),
@@ -1004,6 +1008,28 @@ fn settle(tx: &impl Reader, command: &CommandV2) -> Decision<Settled> {
                 return Err(StoreError::Corrupt.into());
             };
             if Some(fingerprint) == operation.map(|op| op.fingerprint) {
+                // A raw lease key cannot be returned twice, so a claim replays
+                // against the key it issued instead of its recorded outcome.
+                if let (
+                    Mutation::IssueLeaseKey {
+                        scope,
+                        generation,
+                        previous,
+                        ..
+                    },
+                    Outcome::V1(Applied::Empty),
+                ) = (&command.mutation, &outcome)
+                {
+                    return lease_key::replay(
+                        tx,
+                        identity,
+                        command.at,
+                        *scope,
+                        *generation,
+                        *previous,
+                    )
+                    .map(Settled::Replay);
+                }
                 // A replay returns the recorded outcome unchanged, whatever
                 // has happened to the resource since.
                 return Ok(Settled::Replay(outcome));
@@ -1069,7 +1095,10 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         Some(Outcome::V1(applied)) => Plan::new(applied),
         None => match prepare(tx, identity, command) {
             Ok(plan) => plan,
-            Err(error @ Failure::Rejected(ErrorCode::RateLimited)) => return Err(error),
+            // A stale claim must leave its operation ID available for re-proposal.
+            Err(
+                error @ Failure::Rejected(ErrorCode::RateLimited | ErrorCode::LeaseKeyClaimRaced),
+            ) => return Err(error),
             Err(Failure::Rejected(code)) => Plan::new(Applied::Rejected(code)),
             Err(error) => return Err(error),
         },
@@ -1403,6 +1432,19 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
                 Target::Organisation(organisation_id),
             )?;
             View::EphemeralPolicy(ephemeral::ceiling(reader, organisation_id)?)
+        }
+        QueryKind::LeaseKeyPrevious { scope } => {
+            View::LeaseKeyPrevious(lease_key::previous(reader, identity, scope)?)
+        }
+        QueryKind::LeaseTarget { scope, verifier }
+        | QueryKind::LifecycleLeaseTarget { scope, verifier } => {
+            if !matches!(identity, Identity::Internal) {
+                return Err(ErrorCode::NotFound.into());
+            }
+            let lifecycle = matches!(query.kind, QueryKind::LifecycleLeaseTarget { .. });
+            View::LeaseTarget(lease_key::check_key(
+                reader, at, scope, verifier, lifecycle,
+            )?)
         }
         QueryKind::EphemeralPolicy(scope) => ephemeral::read_policy(reader, identity, scope)?,
         QueryKind::EphemeralQueue => {

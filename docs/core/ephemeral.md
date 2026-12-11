@@ -391,16 +391,14 @@ Organisation and project owners read and write their respective
 `ephemeral-policy` resource. Operators read and write each organisation's
 `ephemeral-ceiling`.
 
-A lease key remains deferred. It needs a distinct credential bound to the
-lease ID with a non-reusable lease identity, its own verifier and target-capability grants, checked against
-the live lease on every use. The key must become invalid at the lease
-deadline or terminal transition, including fencing. The capability service
-must settle one-time secret delivery and recovery before issuing it.
-A project key may manage leases through its grant and cannot serve as the
-credential for an individual environment.
+The submitter can claim a lease key when its request is admitted. Capability
+access uses that key after the environment is ready. The key expires with
+the committed deadline or when the lease ends. [Lease capability routes](capabilities.md#lease-capability-routes)
 
 The ephemeral queue first used SQLite schema and state format 9, Raft
-format 6 and snapshot format `CNVSNP04`. Permanent reconciliation raises them to
-37, 34 and `CNVSNP29`.
-Earlier prototype stores are refused before replay. The command envelope
-stays at 2 and the outcome envelope at 1.
+format 6 and snapshot format `CNVSNP04`. Schema and state format 36, Raft
+format 33 and snapshot format `CNVSNP28` combined the permanent resource
+model with lease-key records and one-time claim receipts. Schema and state
+format 37, Raft format 34 and snapshot format `CNVSNP29` add permanent
+reconcile records. Earlier markers are refused. The command envelope stays
+at 2 and the outcome envelope at 1.

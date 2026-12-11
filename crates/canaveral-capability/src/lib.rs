@@ -71,6 +71,13 @@ macro_rules! operations {
         impl Operation {
             pub const ALL: &[Self] = &[$($(Self::$variant,)+)+];
 
+            pub fn wire_name(self) -> Option<&'static str> {
+                match self {
+                    $($(Self::$variant => Some($wire),)+)+
+                    Self::Unknown => None,
+                }
+            }
+
             pub fn capability(self) -> Capability {
                 match self {
                     $($(Self::$variant)|+ => Capability::$capability,)+
@@ -199,6 +206,27 @@ impl Request {
             operation,
             mutation,
             arguments: serde_json::to_value(args).map_err(|_| Error::InvalidRequest)?,
+        })
+    }
+
+    pub fn requires_mutation(&self) -> Result<bool> {
+        use Operation::*;
+        Ok(match self.operation {
+            FilesUpload => match self.args::<Upload>()? {
+                Upload::Status(_) => false,
+                Upload::Unknown => return Err(Error::CapabilityUnsupported),
+                _ => true,
+            },
+            FilesDownload => match self.args::<Download>()? {
+                Download::Read(_) => false,
+                Download::Unknown => return Err(Error::CapabilityUnsupported),
+                _ => true,
+            },
+            FilesWrite | FilesDelete | FilesMkdir | CommandsRun | CommandsCancel | TerminalOpen
+            | TerminalResize | TerminalWrite | TerminalClose | TerminalReconnect | DisplayOpen
+            | DisplayClose | InputPointer | InputKeys | InputText | InputGestures
+            | AccessibilityAct | AppsInstall | AppsLaunch | AppsTerminate => true,
+            _ => false,
         })
     }
 

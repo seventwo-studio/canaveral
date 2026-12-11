@@ -24,8 +24,9 @@ let package = Package(
         .executableTarget(name: "CanaveralVMCheck", dependencies: ["CanaveralMachines"], path: "Tests/VMConfigurationCheck"),
         .executableTarget(name: "CanaveralVMRunner", dependencies: ["CanaveralVMCore", "CanaveralMachines"], path: "Apps/VMRunner"),
         .target(name: "CanaveralVMHelperCore"),
+        .target(name: "CanaveralVMSlotAnchor"),
         .target(name: "CanaveralVMHelperPower", linkerSettings: [.linkedFramework("IOKit")]),
-        .executableTarget(name: "CanaveralVMHelper", dependencies: ["CanaveralVMHelperCore", "CanaveralVMHelperPower"]),
+        .executableTarget(name: "CanaveralVMHelper", dependencies: ["CanaveralVMHelperCore", "CanaveralVMHelperPower", "CanaveralVMSlotAnchor"]),
         .executableTarget(name: "CanaveralVMWatchdogFixture", dependencies: ["CanaveralVMHelperCore"],
                           path: "Tests/VMWatchdogFixture"),
         .testTarget(name: "CanaveralVMHelperTests", dependencies: [

@@ -136,6 +136,18 @@ pub enum QueryKind {
         work: crate::PermanentWork,
     },
     Clock,
+    LeaseKeyPrevious {
+        scope: crate::LeaseScope,
+    },
+    LeaseTarget {
+        scope: crate::LeaseScope,
+        verifier: crate::Verifier,
+    },
+    /// A live lease with no outstanding termination notice.
+    LifecycleLeaseTarget {
+        scope: crate::LeaseScope,
+        verifier: crate::Verifier,
+    },
     EphemeralPolicy(crate::EphemeralScope),
     EphemeralCeiling {
         organisation_id: Uuid,
@@ -214,6 +226,8 @@ pub enum View {
         next_after: Option<Uuid>,
     },
     Clock(Timestamp),
+    LeaseKeyPrevious(Option<crate::Fingerprint>),
+    LeaseTarget(crate::LeaseTarget),
     LocalCluster {
         installation_id: Uuid,
         nodes: Vec<crate::Node>,

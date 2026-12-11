@@ -88,24 +88,42 @@
 //! What still runs synchronously on the connection task is in-memory
 //! session bookkeeping and the JSON encoding and decoding of one frame of
 //! at most 128 KiB. No target code and no file or process system call runs
-//! there.
+//! there. The Network relay's loopback TCP sockets are non-blocking and
+//! driven by the reactor; they never block that task.
+//!
+//! # Input while the agent writes or waits
+//!
+//! Frames are read by their own branch of the connection task into a queue
+//! of [`FRAME_QUEUE_DEPTH`] frames, so the node's EOF is observed while
+//! the request loop waits on a write or a target call. A queue that stays
+//! full for [`FRAME_QUEUE_STALL`] closes the channel. The request loop
+//! takes at most [`MAX_INPUT_BEFORE_DISPATCH`] input frames while a request
+//! is pending before it dispatches one, and after a tick it gives ready
+//! input or dispatch a turn before ticking again.
 
 pub use crate::transport::{Transport, MAX_WRITE_BYTES};
 use canaveral_agent_protocol::{
     self as protocol, Binding, DeadlineKind, Deadlines, Fault, Message, Session, Side,
     StreamBinding, IO_TIMEOUT,
 };
-use canaveral_capability::{Advertisement, ByteRange, Error, Reply, Request, Target, TerminalRead};
+use canaveral_capability::{
+    Advertisement, ByteRange, Empty, Error, NetworkForward, NetworkTunnel, Operation, Reply,
+    Request, Target, TerminalRead,
+};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::io::AsyncRead;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 pub const TICK: Duration = Duration::from_millis(20);
+const FRAME_QUEUE_DEPTH: usize = protocol::MAX_PENDING + protocol::MAX_STREAMS * 3;
+const FRAME_QUEUE_STALL: Duration = Duration::from_secs(1);
+const MAX_INPUT_BEFORE_DISPATCH: usize = 8;
 
 pub trait ServedTarget: Target {
     fn accepts(&self, binding: &Binding) -> bool;
@@ -390,10 +408,79 @@ async fn session<T: ServedTarget + Send + 'static>(
     )
     .await?;
     let watchdog = aborts.watchdog();
+    // EOF must be observable while the request loop waits on a write or a
+    // target call.
+    let (incoming, mut input) = mpsc::channel(FRAME_QUEUE_DEPTH);
+    let mut out = Out {
+        writer,
+        aborts: &mut aborts,
+    };
     tokio::select! {
         biased;
         () = watchdog.expired() => Err(Fault::PeerDeadline(DeadlineKind::AbortAck)),
-        result = active(target, &mut session, reader, writer, tick, &mut aborts) => result,
+        result = read_frames(reader, incoming) => result,
+        result = active(target, &mut session, &mut input, &mut out, tick) => result,
+    }
+}
+
+async fn read_frames(
+    reader: &mut (impl AsyncRead + Unpin),
+    incoming: mpsc::Sender<Message>,
+) -> protocol::Result<()> {
+    let mut last_input = Instant::now();
+    loop {
+        let message = protocol::receive_active(reader, last_input).await?;
+        last_input = Instant::now();
+        tokio::time::timeout(FRAME_QUEUE_STALL, incoming.send(message))
+            .await
+            .map_err(|_| Fault::Deadline)?
+            .map_err(|_| Fault::Disconnected)?;
+    }
+}
+
+/// Where the request loop and the Network relay send frames.
+pub(crate) trait Frames {
+    /// Send a frame other than `StreamAbort`.
+    fn emit(
+        &mut self,
+        session: &mut Session,
+        message: Message,
+    ) -> impl Future<Output = protocol::Result<()>>;
+
+    /// Send `StreamAbort`, which the node must acknowledge in time.
+    fn abort(
+        &mut self,
+        session: &mut Session,
+        id: u64,
+        error: Error,
+    ) -> impl Future<Output = protocol::Result<()>>;
+
+    /// The node acknowledged this side's abort.
+    fn acknowledged(&mut self, id: u64) -> protocol::Result<()>;
+}
+
+/// The channel's checked writer with its abort deadlines.
+struct Out<'a, W> {
+    writer: &'a mut W,
+    aborts: &'a mut Aborts,
+}
+
+impl<W: Transport> Frames for Out<'_, W> {
+    async fn emit(&mut self, session: &mut Session, message: Message) -> protocol::Result<()> {
+        emit(session, self.writer, self.aborts, message).await
+    }
+
+    async fn abort(
+        &mut self,
+        session: &mut Session,
+        id: u64,
+        error: Error,
+    ) -> protocol::Result<()> {
+        self.aborts.send(session, self.writer, id, error).await
+    }
+
+    fn acknowledged(&mut self, id: u64) -> protocol::Result<()> {
+        self.aborts.acknowledged(id)
     }
 }
 
@@ -562,47 +649,102 @@ enum Event {
     Dispatch,
 }
 
+trait Tick {
+    fn next(&mut self) -> impl Future<Output = ()> + Send;
+}
+
+impl Tick for tokio::time::Interval {
+    async fn next(&mut self) {
+        self.tick().await;
+    }
+}
+
 async fn active<T: ServedTarget + Send + 'static>(
     target: &Channel<'_, T>,
     session: &mut Session,
-    reader: &mut (impl AsyncRead + Unpin),
-    writer: &mut impl Transport,
-    mut tick: tokio::time::Interval,
-    aborts: &mut Aborts,
+    incoming: &mut mpsc::Receiver<Message>,
+    out: &mut Out<'_, impl Transport>,
+    mut tick: impl Tick,
 ) -> protocol::Result<()> {
     let mut pending = BTreeMap::<u64, Option<Request>>::new();
     let mut terminals = BTreeMap::<u64, TerminalRead>::new();
 
-    let mut last_input = tokio::time::Instant::now();
+    let mut network = target
+        .advertisement()
+        .limits
+        .network
+        .map(crate::network::Network::new);
+    let mut input_while_pending = 0;
+    let mut previous_tick = false;
     loop {
-        // Keep the frame future alive over ticks and dispatch so an interrupted
-        // read can never make a payload look like a subsequent frame header.
-        let input = protocol::receive_active(reader, last_input);
-        tokio::pin!(input);
         let message = loop {
-            let event = tokio::select! {
-                biased;
-                _ = tick.tick() => Event::Tick,
-                result = &mut input => Event::Message(result?),
-                _ = std::future::ready(()), if !pending.is_empty() => Event::Dispatch,
+            let event = if input_while_pending >= MAX_INPUT_BEFORE_DISPATCH {
+                Event::Dispatch
+            } else {
+                let work = async {
+                    tokio::select! {
+                        biased;
+                        result = incoming.recv() => Ok(Event::Message(result.ok_or(Fault::Disconnected)?)),
+                        _ = std::future::ready(()), if !pending.is_empty() => Ok(Event::Dispatch),
+                    }
+                };
+                let timer = tick.next();
+                tokio::pin!(work, timer);
+                // After one tick, give ready input or dispatch a turn before
+                // ticking again. When work is idle, ticks keep running.
+                if previous_tick {
+                    tokio::select! {
+                        biased;
+                        event = &mut work => event?,
+                        () = &mut timer => Event::Tick,
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = &mut timer => Event::Tick,
+                        event = &mut work => event?,
+                    }
+                }
             };
+            previous_tick = matches!(event, Event::Tick);
             match event {
                 Event::Message(message) => break message,
-                Event::Tick => pump(target, session, writer, &mut terminals, aborts).await?,
+                Event::Tick => {
+                    pump(target, session, out, &mut terminals).await?;
+                    if let Some(network) = &mut network {
+                        network.tick(session, out).await?;
+                    }
+                }
                 Event::Dispatch => {
+                    input_while_pending = 0;
                     let Some((id, request)) = pending.pop_first() else {
                         return Err(Fault::Unexpected);
                     };
                     let reply = match request {
                         None => Reply::Error(Error::Cancelled),
+                        Some(call)
+                            if network.is_some()
+                                && matches!(
+                                    call.operation,
+                                    Operation::NetworkTunnel | Operation::NetworkForward
+                                ) =>
+                        {
+                            if target.advertisement().supports(call.operation) {
+                                Reply::from_result(network_intent(&call))
+                            } else {
+                                Reply::Error(Error::CapabilityUnsupported)
+                            }
+                        }
                         Some(call) => target.call(move |target| target.invoke(call)).await?,
                     };
-                    emit(session, writer, aborts, Message::Reply { id, reply }).await?;
+                    out.emit(session, Message::Reply { id, reply }).await?;
                 }
             }
         };
         session.incoming(&message)?;
-        last_input = tokio::time::Instant::now();
+        if !pending.is_empty() {
+            input_while_pending += 1;
+        }
         match message {
             Message::Request { id, request } => {
                 pending.insert(id, Some(request));
@@ -612,13 +754,23 @@ async fn active<T: ServedTarget + Send + 'static>(
                     *request = None;
                 }
             }
-            Message::Ping { nonce } => {
-                emit(session, writer, aborts, Message::Pong { nonce }).await?;
-            }
+            Message::Ping { nonce } => out.emit(session, Message::Pong { nonce }).await?,
             Message::Pong { .. } | Message::StreamCredit { .. } => {}
             Message::StreamOpen { id, .. } if session.orphaned(id) => {
                 // A ticket crossed this side's abort of its control stream.
-                aborts.send(session, writer, id, Error::Cancelled).await?;
+                out.abort(session, id, Error::Cancelled).await?;
+            }
+            message @ Message::StreamOpen {
+                binding:
+                    StreamBinding::Tunnel { .. }
+                    | StreamBinding::ForwardControl { .. }
+                    | StreamBinding::ForwardConnection { .. },
+                ..
+            } => {
+                let Some(network) = &mut network else {
+                    return Err(Fault::Unexpected);
+                };
+                network.message(message, session, out).await?;
             }
             Message::StreamOpen { id, binding } => {
                 let terminal = match binding {
@@ -644,23 +796,56 @@ async fn active<T: ServedTarget + Send + 'static>(
                 match check {
                     Ok(_) => {
                         terminals.insert(id, terminal.ok_or(Fault::Unexpected)?);
-                        emit(session, writer, aborts, Message::StreamReady { id }).await?;
+                        out.emit(session, Message::StreamReady { id }).await?;
                     }
-                    Err(error) => aborts.send(session, writer, id, error).await?,
+                    Err(error) => out.abort(session, id, error).await?,
                 }
             }
-            Message::StreamAborted { id } => aborts.acknowledged(id)?,
+            Message::StreamAborted { id } => out.acknowledged(id)?,
+            message @ (Message::StreamData { .. }
+            | Message::StreamEnd { .. }
+            | Message::StreamEventReject { .. }) => {
+                let Some(network) = &mut network else {
+                    return Err(Fault::Unexpected);
+                };
+                network.message(message, session, out).await?;
+            }
             Message::StreamAbort { id, .. } => {
+                if let Some(network) = &mut network {
+                    network
+                        .close(id, true, Error::Cancelled, session, out)
+                        .await?;
+                }
                 if let Some(terminal) = terminals.remove(&id) {
                     target
                         .call(move |target| target.detach_terminal(terminal.session))
                         .await?;
                 }
-                emit(session, writer, aborts, Message::StreamAborted { id }).await?;
+                out.emit(session, Message::StreamAborted { id }).await?;
             }
             _ => return Err(Fault::Unexpected),
         }
     }
+}
+
+/// Check a Network request before the node opens its stream. The relay
+/// itself starts when the stream opens.
+fn network_intent(call: &Request) -> canaveral_capability::Result<Empty> {
+    let (port, id) = match call.operation {
+        Operation::NetworkTunnel => {
+            let args = call.args::<NetworkTunnel>()?;
+            (args.port, args.stream)
+        }
+        Operation::NetworkForward => {
+            let args = call.args::<NetworkForward>()?;
+            (args.port, args.control)
+        }
+        _ => return Err(Error::CapabilityUnsupported),
+    };
+    if call.mutation.is_some() || port == 0 || id == 0 {
+        return Err(Error::InvalidRequest);
+    }
+    Ok(Empty {})
 }
 
 /// Tick the target and read every attached terminal's output in one call,
@@ -668,9 +853,8 @@ async fn active<T: ServedTarget + Send + 'static>(
 async fn pump<T: ServedTarget + Send + 'static>(
     target: &Channel<'_, T>,
     session: &mut Session,
-    writer: &mut impl Transport,
+    out: &mut Out<'_, impl Transport>,
     terminals: &mut BTreeMap<u64, TerminalRead>,
-    aborts: &mut Aborts,
 ) -> protocol::Result<()> {
     let chunk = target.advertisement().limits.chunk_bytes;
     let reads: Vec<_> = terminals
@@ -696,10 +880,8 @@ async fn pump<T: ServedTarget + Send + 'static>(
             Ok(output) => {
                 let bytes = output.data.as_slice().len() as u32;
                 if bytes != 0 {
-                    emit(
+                    out.emit(
                         session,
-                        writer,
-                        aborts,
                         Message::StreamData {
                             id,
                             offset: output.offset,
@@ -711,12 +893,12 @@ async fn pump<T: ServedTarget + Send + 'static>(
                     terminal.cursor += u64::from(bytes);
                 }
                 if output.eof {
-                    emit(session, writer, aborts, Message::StreamEnd { id }).await?;
+                    out.emit(session, Message::StreamEnd { id }).await?;
                     ended.push(id);
                 }
             }
             Err(error) => {
-                aborts.send(session, writer, id, error).await?;
+                out.abort(session, id, error).await?;
                 ended.push(id);
             }
         }
@@ -940,6 +1122,127 @@ mod tests {
             transport: Some(()),
             scheduled: false,
         }
+    }
+
+    /// Counts ticks and records the tick at which a request dispatched.
+    struct BusyTarget {
+        advertisement: Advertisement,
+        ticks: Arc<std::sync::atomic::AtomicUsize>,
+        dispatch: Arc<Mutex<Option<usize>>>,
+    }
+
+    impl Target for BusyTarget {
+        fn advertisement(&self) -> &Advertisement {
+            &self.advertisement
+        }
+
+        fn invoke(&mut self, _: Request) -> Reply {
+            *self.dispatch.lock().unwrap() = Some(self.ticks.load(Ordering::SeqCst));
+            Reply::from_result(Ok(Empty {}))
+        }
+    }
+
+    impl ServedTarget for BusyTarget {
+        fn accepts(&self, _: &Binding) -> bool {
+            true
+        }
+
+        fn tick(&mut self) -> canaveral_capability::Result<()> {
+            let ticks = self.ticks.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.dispatch.lock().unwrap().is_none() {
+                assert!(ticks <= 9, "a ready tick starved an ordinary request");
+            }
+            Ok(())
+        }
+    }
+
+    /// A tick that is always ready.
+    struct ReadyTicks;
+
+    impl Tick for ReadyTicks {
+        async fn next(&mut self) {
+            tokio::task::consume_budget().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn saturated_ticks_and_input_dispatch_within_nine_ticks() {
+        let binding: Binding = serde_json::from_value(serde_json::json!({
+            "target": "00000000-0000-0000-0000-000000000001",
+            "generation": 1,
+            "session": "00000000-0000-0000-0000-000000000002",
+        }))
+        .unwrap();
+        let advertisement = Advertisement {
+            version: canaveral_capability::VERSION,
+            operations: vec![Operation::FilesDelete],
+            limits: Default::default(),
+        };
+        let mut session = Session::new(Side::Agent, binding.clone()).unwrap();
+        session
+            .incoming(&Message::Hello {
+                versions: vec![protocol::VERSION],
+                contract_versions: vec![canaveral_capability::VERSION],
+                binding: binding.clone(),
+            })
+            .unwrap();
+        session
+            .outgoing(&Message::Ready {
+                version: protocol::VERSION,
+                binding,
+                advertisement: advertisement.clone(),
+            })
+            .unwrap();
+        let dispatch = Arc::new(Mutex::new(None));
+        let shared = Shared::new(BusyTarget {
+            advertisement,
+            ticks: Arc::default(),
+            dispatch: Arc::clone(&dispatch),
+        });
+        let channel = Channel {
+            shared: &shared,
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+        let (input, mut incoming) = mpsc::channel(FRAME_QUEUE_DEPTH);
+        input
+            .try_send(Message::Request {
+                id: 1,
+                request: Request::new(
+                    Operation::FilesDelete,
+                    Some(1),
+                    serde_json::json!({"path":"entry"}),
+                )
+                .unwrap(),
+            })
+            .unwrap();
+        for nonce in 1..FRAME_QUEUE_DEPTH as u64 {
+            input.try_send(Message::Ping { nonce }).unwrap();
+        }
+        let (mut writer, mut reader) = tokio::io::duplex(1 << 20);
+        let mut aborts = Aborts::default();
+        let mut out = Out {
+            writer: &mut writer,
+            aborts: &mut aborts,
+        };
+        let serve = active(&channel, &mut session, &mut incoming, &mut out, ReadyTicks);
+        let receive = async {
+            for _ in 0..=MAX_INPUT_BEFORE_DISPATCH {
+                match protocol::receive(&mut reader, IO_TIMEOUT).await.unwrap() {
+                    Message::Reply {
+                        id: 1,
+                        reply: Reply::Ok(_),
+                    } => return,
+                    Message::Pong { .. } => {}
+                    other => panic!("unexpected frame {other:?}"),
+                }
+            }
+            panic!("an ordinary request did not dispatch within the input bound");
+        };
+        tokio::select! {
+            result = serve => panic!("agent exited: {result:?}"),
+            () = receive => {}
+        }
+        assert!(matches!(*dispatch.lock().unwrap(), Some(1..=9)));
     }
 
     /// `disconnected` is not lost when it cannot be scheduled: outside a

@@ -25,12 +25,12 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 The SQLite application ID identifies Canaveral. Open requires SQLite schema
-and state format 37 and Raft format 34 before replay. Stores with earlier
-markers, including schema 35 and Raft format 32, are refused. Recreate
-incompatible stores in a fresh state directory. New stores initialize the
-epoch, snapshot storage, bootstrap flag and snapshot size fields added in
-schemas 3 and 4. Raft format 34 carries permanent resources and execution
-records.
+and state format 37 and Raft format 34 before replay. Both build on schema
+and state format 36 and Raft format 33, which introduced the lease-key
+records, by adding permanent reconcile records. Earlier markers are refused.
+Recreate incompatible stores in a fresh state directory. New stores initialize
+the epoch, snapshot storage, bootstrap flag and snapshot size fields added in
+schemas 3 and 4.
 
 | Table | Contents |
 | --- | --- |
@@ -54,8 +54,10 @@ the limit of 1,024 ordinary reservations per node, from which failover claims
 are exempt, so an assignment that format 4 accepted can be rejected; its
 rejection code is new in outcome version 1. Raft format 6 adds ephemeral
 requests, leases, quotas, policies, the fair queue indexes and the
-replicated logical clock. Voter data carries the node ID and an optional
-address list.
+replicated logical clock. Raft format 33 combines the permanent model with
+lease-key records bound to the request generation and one-time claim
+receipts. Raft format 34 adds permanent reconcile records to that format.
+Voter data carries the node ID and an optional address list.
 
 Exact record lookups and pruning use the complete encoded key. Collection
 queries match the complete encoded scope and page over UUID bytes. Retained
@@ -67,10 +69,11 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-Snapshot install requires the exact marker `CNVSNP29`. This format retains
-reservation failover provenance, the ephemeral queue, leases and replicated
-clock. It also carries permanent resource records, report permits and quota
-totals. The former draft marker `CNVSNP05` is refused. Each JSON frame has an eight-byte
+Snapshot install requires the exact marker `CNVSNP29`. It adds permanent
+reconcile records, including execution runs and restart deadlines, to
+`CNVSNP28`, which added lease-key records to the permanent resource records,
+report permits and quota totals of `CNVSNP27`. Older markers are refused.
+Each JSON frame has an eight-byte
 big-endian length. The header holds the installation ID, epoch, last applied
 log ID, committed membership with its log ID, retained change floor, latest
 cursor and number of record frames. Records follow in encoded-key order and
@@ -242,7 +245,7 @@ encoding; forwarded entries wrap it with the member's identity.
 
 | Mutation | Who may forward it | What the leader verifies | What a learner can do |
 | --- | --- | --- | --- |
-| `EnrolNode`, `ConfigureNode`, `SetNodeDefaults`, `SetEphemeralCeiling`, `SetEphemeralPolicy`, `SubmitEphemeral`, `CancelEphemeral`, `RenewEphemeral`, `ReleaseEphemeral`, `CreateJoinToken`, `RevokeJoinToken`, `RemoveNode`, `EditInstallation`, `EditNode`, `CreateOrganisation`, `EditOrganisation`, `CreateOrganisationMember`, `EditOrganisationMember`, `IssueSetup`, `IssueFirstOwnerSetup`, `CreateProject`, `EditProject`, `CreateProjectMember`, `EditProjectMember`, `CreateProjectKey`, `Delete`, `EditMe`, `RedeemSetup`, `AcceptSetup`, `SignOut` | A voter, with a session, project key, setup or join credential | The member is a voter; the domain checks the credential | Nothing: refused, because its replica holds every verifier |
+| `EnrolNode`, `ConfigureNode`, `SetNodeDefaults`, `SetEphemeralCeiling`, `SetEphemeralPolicy`, `SubmitEphemeral`, `CancelEphemeral`, `RenewEphemeral`, `ReleaseEphemeral`, `IssueLeaseKey`, `CreateJoinToken`, `RevokeJoinToken`, `RemoveNode`, `EditInstallation`, `EditNode`, `CreateOrganisation`, `EditOrganisation`, `CreateOrganisationMember`, `EditOrganisationMember`, `IssueSetup`, `IssueFirstOwnerSetup`, `CreateProject`, `EditProject`, `CreateProjectMember`, `EditProjectMember`, `CreateProjectKey`, `Delete`, `EditMe`, `RedeemSetup`, `AcceptSetup`, `SignOut` | A voter, with a session, project key, setup or join credential | The member is a voter; the domain checks the credential | Nothing: refused, because its replica holds every verifier |
 | `RotateNodeIdentity` with an operator session | A voter | The member is a voter; the domain checks the session | Nothing: refused |
 | `RotateNodeIdentity` as a node | The member's own node | The node and incarnation are the member's own | Rotate its own node's identity |
 | `ReportInventory` for itself | The member's own node | The node and incarnation are the member's own | Report its own inventory |

@@ -843,8 +843,8 @@ fn migrate(
                 tx.execute("UPDATE identity SET raft_format = 6", [])
                     .map_err(open_sql)?;
             }
-            // Permanent resource and execution records, report permits and quota
-            // totals change the replicated values.
+            // Format 37 adds permanent reconcile records to schema 36, which
+            // introduced lease-key records. Raft format 34 carries both.
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;

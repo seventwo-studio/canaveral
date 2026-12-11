@@ -193,6 +193,16 @@ fn bind_live(tx: &impl Reader, mutation: &mut Mutation) {
                     request_id,
                     generation,
                 },
+        }
+        | Mutation::IssueLeaseKey {
+            scope:
+                LeaseScope {
+                    project,
+                    request_id,
+                    ..
+                },
+            generation,
+            ..
         } => (*project, *request_id, generation),
         _ => return,
     };
@@ -4675,6 +4685,344 @@ fn ephemeral_drop_project_follows_history_by_sequence() {
     };
     assert!(pruned(own));
     assert!(!pruned(other));
+}
+
+#[test]
+fn lease_verifier_requires_live_parents_node_and_notice() {
+    let (mut tx, _, owner, _) = world();
+    let scope = LeaseScope {
+        project: PROJECT,
+        request_id: id(601),
+        lease_id: id(701),
+    };
+    let verifier = verifier(60);
+    send(
+        &mut tx,
+        owner,
+        1,
+        10,
+        submit(
+            PROJECT,
+            scope.request_id,
+            EphemeralSpec {
+                preemptible: true,
+                ..spec(950)
+            },
+        ),
+    );
+    let expected = choose(&tx, 10).unwrap();
+    send(
+        &mut tx,
+        CONTROL_ACTOR,
+        2,
+        10,
+        Mutation::AdmitEphemeral {
+            expected,
+            lease_id: scope.lease_id,
+        },
+    );
+    send(
+        &mut tx,
+        HOST_ACTOR,
+        3,
+        10,
+        Mutation::ReadyEphemeral {
+            project: PROJECT,
+            request_id: scope.request_id,
+            generation: LIVE,
+            lease_id: scope.lease_id,
+        },
+    );
+    let issue = command(
+        owner,
+        4,
+        None,
+        Mutation::IssueLeaseKey {
+            scope,
+            generation: generation_of(&tx, PROJECT, scope.request_id).unwrap(),
+            previous: None,
+            verifier,
+        },
+    );
+    assert_eq!(run(&mut tx, issue.clone()), Applied::Empty);
+    let mut conflicting = issue;
+    conflicting.operation.as_mut().unwrap().fingerprint = Fingerprint::of(b"different intent");
+    assert_eq!(
+        run(&mut tx, conflicting),
+        Applied::Rejected(ErrorCode::OperationConflict)
+    );
+    let project = project_object(PROJECT);
+    let delete = |seq, tx: &MemoryTransaction| {
+        command(
+            owner,
+            seq,
+            Some(required(tx, project).ok().unwrap().version()),
+            Mutation::Delete { object: project },
+        )
+    };
+    let blocked = delete(90, &tx);
+    // Evaluate the parent check without advancing beyond this live lease.
+    let blocked = CommandV2 { at: 10, ..blocked };
+    assert_eq!(
+        run(&mut tx, blocked),
+        Applied::Rejected(ErrorCode::ParentNotEmpty)
+    );
+    let read = |tx: &MemoryTransaction| {
+        read_as(
+            tx,
+            Actor::Internal,
+            QueryKind::LeaseTarget { scope, verifier },
+        )
+    };
+    assert_eq!(
+        read(&tx),
+        Ok(View::LeaseTarget(LeaseTarget { scope, node: HOST }))
+    );
+    for changed in [0, 1, 2] {
+        let mut copy = tx.clone();
+        let mut node = fixture_node(&copy, HOST);
+        match changed {
+            0 => node.cluster.placement.fenced = true,
+            1 => node.cluster.state = NodeState::Removed,
+            _ => node.cluster.incarnation += 1,
+        }
+        put_node(&mut copy, node);
+        assert_eq!(read(&copy), Err(ErrorCode::NotFound), "node case {changed}");
+    }
+    for deleted in [
+        obj(Collection::Organisations, PROJECT.organisation_id),
+        project_object(PROJECT),
+    ] {
+        let mut copy = tx.clone();
+        copy.put(
+            RecordKey::Subject(Subject::Object(deleted)),
+            Record::Tombstone,
+        )
+        .unwrap();
+        assert_eq!(read(&copy), Err(ErrorCode::NotFound), "parent cascade");
+    }
+    let mut disabled = tx.clone();
+    let mut org = organisation(&disabled, PROJECT.organisation_id)
+        .unwrap()
+        .unwrap();
+    org.state = OrganisationState::Disabled;
+    disabled
+        .put(
+            RecordKey::Subject(Subject::Object(obj(Collection::Organisations, org.id))),
+            Record::Resource(Resource::Organisation(org)),
+        )
+        .unwrap();
+    assert_eq!(read(&disabled), Err(ErrorCode::NotFound));
+
+    let waiting = id(602);
+    send(
+        &mut tx,
+        owner,
+        5,
+        11,
+        submit(
+            PROJECT,
+            waiting,
+            EphemeralSpec {
+                priority: 7,
+                ..spec(100)
+            },
+        ),
+    );
+    let notices = notices(send(
+        &mut tx,
+        CONTROL_ACTOR,
+        6,
+        12,
+        Mutation::NoticeEphemeralPreemption {
+            trigger: EphemeralPreemption::HigherPriority {
+                project: PROJECT,
+                request_id: waiting,
+                generation: LIVE,
+            },
+        },
+    ));
+    let deadline = notices[0].deadline;
+    advance_fixture_clock(&mut tx, deadline).unwrap();
+    assert_eq!(
+        read(&tx),
+        Err(ErrorCode::NotFound),
+        "notice elapsed without a finish"
+    );
+    send(
+        &mut tx,
+        owner,
+        7,
+        deadline,
+        Mutation::CancelEphemeral {
+            project: PROJECT,
+            request_id: waiting,
+            generation: LIVE,
+        },
+    );
+    // Withdrawing the hold restores a notice that was never finished, as the
+    // queue does for every withdrawal, and the same key works again.
+    assert!(
+        matches!(read_ephemeral(&tx, owner, PROJECT, scope.request_id),
+        Ok(View::Resource(Resource::Ephemeral(request))) if request.state == EphemeralState::Ready)
+    );
+    assert_eq!(
+        read(&tx),
+        Ok(View::LeaseTarget(LeaseTarget { scope, node: HOST })),
+        "a restored lease keeps its key"
+    );
+    send(
+        &mut tx,
+        owner,
+        8,
+        deadline,
+        Mutation::ReleaseEphemeral {
+            project: PROJECT,
+            request_id: scope.request_id,
+            generation: LIVE,
+        },
+    );
+    assert_eq!(read(&tx), Err(ErrorCode::NotFound), "release ends the key");
+    send(
+        &mut tx,
+        HOST_ACTOR,
+        9,
+        deadline,
+        Mutation::DestroyEphemeral {
+            project: PROJECT,
+            request_id: scope.request_id,
+            generation: LIVE,
+            lease_id: scope.lease_id,
+        },
+    );
+    let delete = delete(91, &tx);
+    assert_eq!(run(&mut tx, delete), Applied::Empty);
+    assert!(object_resource(&tx, project).unwrap().is_none());
+    assert_eq!(read(&tx), Err(ErrorCode::NotFound));
+}
+
+#[test]
+fn lease_claim_ordering_and_stale_preconditions() {
+    for retry_first in [false, true] {
+        let (mut tx, _, owner, _) = world();
+        let scope = LeaseScope {
+            project: PROJECT,
+            request_id: id(602),
+            lease_id: id(702),
+        };
+        send(
+            &mut tx,
+            owner,
+            1,
+            10,
+            submit(PROJECT, scope.request_id, spec(500)),
+        );
+        let expected = choose(&tx, 10).unwrap();
+        send(
+            &mut tx,
+            CONTROL_ACTOR,
+            2,
+            10,
+            Mutation::AdmitEphemeral {
+                expected,
+                lease_id: scope.lease_id,
+            },
+        );
+        send(
+            &mut tx,
+            HOST_ACTOR,
+            3,
+            10,
+            Mutation::ReadyEphemeral {
+                project: scope.project,
+                request_id: scope.request_id,
+                generation: LIVE,
+                lease_id: scope.lease_id,
+            },
+        );
+        let generation = generation_of(&tx, PROJECT, scope.request_id).unwrap();
+        let claim = |previous, verifier| {
+            command(
+                owner,
+                4,
+                None,
+                Mutation::IssueLeaseKey {
+                    scope,
+                    generation,
+                    previous,
+                    verifier,
+                },
+            )
+        };
+        let observed = |tx: &MemoryTransaction| {
+            read_as(tx, owner, QueryKind::LeaseKeyPrevious { scope }).unwrap()
+        };
+        let check_key = |tx: &MemoryTransaction, verifier| {
+            read_as(
+                tx,
+                Actor::Internal,
+                QueryKind::LeaseTarget { scope, verifier },
+            )
+        };
+        assert_eq!(observed(&tx), View::LeaseKeyPrevious(None));
+        assert_eq!(
+            read_as(&tx, Actor::Internal, QueryKind::LeaseKeyPrevious { scope }),
+            Err(ErrorCode::NotFound),
+        );
+
+        let original = verifier(60);
+        let retry = verifier(61);
+        let raced = Applied::Rejected(ErrorCode::LeaseKeyClaimRaced);
+        // A claim naming another generation of this request ID changes nothing.
+        let mut other_generation = claim(None, original);
+        other_generation.operation = Some(Operation {
+            id: id(5),
+            fingerprint: Fingerprint::of(b"another generation"),
+        });
+        if let Mutation::IssueLeaseKey { generation, .. } = &mut other_generation.mutation {
+            *generation += 1;
+        }
+        assert_eq!(
+            run(&mut tx, other_generation),
+            Applied::Rejected(ErrorCode::EphemeralTransition),
+        );
+        assert_eq!(observed(&tx), View::LeaseKeyPrevious(None));
+        // A stale precondition before issuance must leave the ID available.
+        assert_eq!(
+            run(
+                &mut tx,
+                claim(Some(Fingerprint::of(original.as_bytes())), original)
+            ),
+            raced,
+        );
+        assert_eq!(observed(&tx), View::LeaseKeyPrevious(None));
+
+        let (winner, stale) = if retry_first {
+            (retry, original)
+        } else {
+            (original, retry)
+        };
+        assert_eq!(run(&mut tx, claim(None, winner)), Applied::Empty);
+        let current = Fingerprint::of(winner.as_bytes());
+        assert_eq!(run(&mut tx, claim(None, stale)), raced);
+        assert_eq!(observed(&tx), View::LeaseKeyPrevious(Some(current)));
+        assert_eq!(
+            check_key(&tx, winner),
+            Ok(View::LeaseTarget(LeaseTarget { scope, node: HOST }))
+        );
+        assert_eq!(check_key(&tx, stale), Err(ErrorCode::NotFound));
+
+        assert_eq!(
+            run(&mut tx, claim(Some(current), stale)),
+            Applied::Rejected(ErrorCode::LeaseKeyAlreadyIssued),
+        );
+        assert_eq!(observed(&tx), View::LeaseKeyPrevious(Some(current)));
+        assert_eq!(
+            check_key(&tx, winner),
+            Ok(View::LeaseTarget(LeaseTarget { scope, node: HOST }))
+        );
+        assert_eq!(check_key(&tx, stale), Err(ErrorCode::NotFound));
+    }
 }
 
 #[test]

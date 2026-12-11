@@ -156,9 +156,11 @@ publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
 The store requires schema and state format 37 and Raft format 34 at open
-before replay, and `CNVSNP29` at snapshot install. Earlier layouts,
-including schema 35, Raft format 32 and `CNVSNP27`, are refused.
-Snapshots include intent, observations, report permits, tracked and detached execution runs,
+before replay, and `CNVSNP29` at snapshot install. These formats add
+permanent reconcile records to schema and state format 36, Raft format 33
+and `CNVSNP28`, which introduced lease-key records and one-time claim
+receipts. The store refuses all earlier markers. Snapshots include intent,
+observations, report permits, tracked and detached execution runs,
 restart deadlines, quota totals, live-list indexes and final tombstones.
 Tests check the permanent state after every applied command, with the
 ephemeral queue's check: the live-list copy and quota totals match the

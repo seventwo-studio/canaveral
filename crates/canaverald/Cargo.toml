@@ -18,6 +18,8 @@ serde_json.workspace = true
 [target.'cfg(unix)'.dependencies]
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
+canaveral-agent-protocol = { path = "../canaveral-agent-protocol" }
+canaveral-capability = { path = "../canaveral-capability" }
 canaveral-domain = { path = "../canaveral-domain" }
 canaveral-store = { path = "../canaveral-store" }
 futures-util = "0.3"
@@ -28,6 +30,8 @@ hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots"] }
 ring = "0.17"
+russh = { version = "=0.66.1", default-features = false, features = ["ring", "cipher-aes-gcm"] }
+russh-sftp = { version = "=4.0.0", features = ["raw-string"] }
 rpassword = "7"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem", "x509-parser"] }
 time = "0.3"
@@ -43,6 +47,7 @@ tokio-tungstenite = "0.29"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json"] }
 uuid = { workspace = true, features = ["v4"] }
+zeroize = "1"
 
 [build-dependencies]
 flate2 = { version = "1", optional = true }
@@ -55,3 +60,4 @@ canaveral-store = { path = "../canaveral-store", features = ["test-bootstrap-cra
 jsonschema = { version = "0.46", default-features = false }
 serde_yaml_ng = "0.10"
 tokio = { version = "1", features = ["io-util", "process", "test-util"] }
+tokio-tungstenite = "0.29"

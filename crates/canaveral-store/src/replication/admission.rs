@@ -246,6 +246,7 @@ fn credential_authorized(mutation: &Mutation) -> bool {
         | Mutation::CancelEphemeral { .. }
         | Mutation::RenewEphemeral { .. }
         | Mutation::ReleaseEphemeral { .. }
+        | Mutation::IssueLeaseKey { .. }
         | Mutation::CreatePermanent { .. }
         | Mutation::EditPermanent { .. }
         | Mutation::DeletePermanent { .. }
@@ -290,7 +291,42 @@ mod tests {
             | "confirm_permanent_removal"
             | "sign_in"
             | "unassign" => Some(Relay::Voter),
-            _ => Some(Relay::Credential),
+            "accept_setup"
+            | "cancel_ephemeral"
+            | "configure_node"
+            | "create_join_token"
+            | "create_organisation"
+            | "create_organisation_member"
+            | "create_permanent"
+            | "create_project"
+            | "create_project_key"
+            | "create_project_member"
+            | "delete"
+            | "delete_permanent"
+            | "edit_installation"
+            | "edit_me"
+            | "edit_node"
+            | "edit_organisation"
+            | "edit_organisation_member"
+            | "edit_permanent"
+            | "edit_project"
+            | "edit_project_member"
+            | "enrol_node"
+            | "issue_first_owner_setup"
+            | "issue_lease_key"
+            | "issue_setup"
+            | "manage_permanent"
+            | "redeem_setup"
+            | "release_ephemeral"
+            | "remove_node"
+            | "renew_ephemeral"
+            | "revoke_join_token"
+            | "set_ephemeral_ceiling"
+            | "set_ephemeral_policy"
+            | "set_node_defaults"
+            | "sign_out"
+            | "submit_ephemeral" => Some(Relay::Credential),
+            _ => panic!("missing relay class for {kind}"),
         }
     }
 
@@ -411,7 +447,7 @@ mod tests {
         let learner = peer(3, 1);
         let commands = fixtures();
         let kinds: BTreeSet<_> = commands.iter().map(|(kind, _)| kind.as_str()).collect();
-        assert_eq!(kinds.len(), 62, "the fixture names every mutation kind");
+        assert_eq!(kinds.len(), 63, "the fixture names every mutation kind");
         for (kind, command) in &commands {
             let rule = table(kind);
             // The originator's own command follows the table.
@@ -514,7 +550,11 @@ mod tests {
                 "{kind} as a session: needs a voter"
             );
         }
-        let (_, initialise) = &commands[0];
+        let (_, initialise) = commands
+            .iter()
+            .find(|(kind, _)| kind == "initialise")
+            .expect("the fixture has an initialise command");
+        assert!(permitted(&from(initialise, voter), voter, &voters));
         let foreign = PeerIdentity {
             installation_id: Uuid::from_u128(9),
             ..voter
