@@ -452,8 +452,9 @@ pub(super) fn prune_node_cleanup(
     // Tracked runs still belong to their resource and may owe stop proof.
     for (index, record) in reader.objects(Collection::PermanentRuns { node }, None, usize::MAX)? {
         match record {
-            Record::PermanentCleanupRun { .. } => {
+            Record::PermanentCleanupRun { run, .. } => {
                 plan.put(RecordKey::Subject(Subject::Object(index)), Record::Pruned);
+                plan.put(RecordKey::ServiceHealth(run.work.permit.id), Record::Pruned);
             }
             Record::PermanentWork(_) => {}
             _ => return Err(StoreError::Corrupt),
@@ -489,6 +490,7 @@ fn prune_runs(
             continue;
         }
         let record = if obsolete_node(reader, run.work)? {
+            plan.put(RecordKey::ServiceHealth(run.work.permit.id), Record::Pruned);
             Record::Pruned
         } else if execution_fenced(reader, run.work.permit)? {
             // Fencing releases the slot. The same incarnation can still clean
@@ -747,12 +749,9 @@ fn accept_observation(
                 }),
             }
     });
-    // A cleanup run outlives its resource and has no readiness to keep.
-    let observed = match value.as_deref() {
-        Some(value) => service::observe(plan, reader, value, work, sample, repeated)?,
-        None => Some((false, false)),
-    };
-    let Some((ready, endpoint_changed)) = observed else {
+    let Some((ready, endpoint_changed)) =
+        service::observe(plan, reader, value.as_deref(), work, sample, repeated)?
+    else {
         return Ok((false, false));
     };
     if let Indeterminate { reason } = sample.state {
@@ -1971,12 +1970,20 @@ pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(
     // until each one finishes, from the highest down.
     let mut spans = BTreeMap::new();
     let mut cleanup_runs = BTreeSet::new();
+    // Execution evidence: health records and the permits of tracked or
+    // cleanup runs that may own them.
+    let mut health = Vec::new();
+    let mut run_permits = BTreeSet::new();
     for (key, row) in rows {
         match (key, row) {
             (RecordKey::ServiceReplicaSpan(object), Record::ServiceReplicaSpan(span)) => {
                 spans.insert(*object, *span);
             }
             (RecordKey::ServiceReplicaSpan(_), row) => {
+                return fail(format!("{key:?} holds {row:?}"));
+            }
+            (RecordKey::ServiceHealth(id), Record::ServiceHealth(_)) => health.push(*id),
+            (RecordKey::ServiceHealth(_), row) => {
                 return fail(format!("{key:?} holds {row:?}"));
             }
             (RecordKey::Subject(Subject::Object(object)), row) => match object.collection {
@@ -2016,6 +2023,7 @@ pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(
                             return fail(format!("invalid permanent cleanup row {key:?}: {row:?}"));
                         }
                         cleanup_runs.insert(key.clone());
+                        run_permits.insert(run.work.permit.id);
                     }
                     _ => return fail(format!("permanent run index {key:?} holds {row:?}")),
                 },
@@ -2052,6 +2060,7 @@ pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(
                     {
                         return fail(format!("invalid tracked run for {object:?}: {run:?}"));
                     }
+                    run_permits.insert(run.work.permit.id);
                 }
             }
             (
@@ -2072,6 +2081,11 @@ pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(
             .any(|key| tracked_runs.contains_key(key))
     {
         return fail("the permanent run index differs from the tracked runs".into());
+    }
+    if let Some(id) = health.iter().find(|id| !run_permits.contains(*id)) {
+        return fail(format!(
+            "health record for permit {id} names no tracked or cleanup run"
+        ));
     }
     if live != resources {
         return fail("the live list differs from the permanent resources".into());

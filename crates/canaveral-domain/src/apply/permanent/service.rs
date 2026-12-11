@@ -86,23 +86,25 @@ pub(super) fn require_ready(
 pub(super) fn observe(
     plan: &mut Plan,
     reader: &impl Reader,
-    value: &PermanentResource,
+    value: Option<&PermanentResource>,
     work: PermanentWork,
     sample: PermanentObservation,
     repeated: bool,
 ) -> StorageResult<Option<(bool, bool)>> {
     let running = sample.state == (PermanentObservationState::Running { ready: true });
     let now = maintenance::clock(reader)?.at;
-    // The existing per-permit health record also holds the committed time
-    // of the latest accepted lifecycle sample, including for VMs.
+    // The per-permit health record also holds the committed time of the
+    // latest accepted lifecycle sample, for VMs and cleanup runs too, so a
+    // repeated sample is accepted at most once per committed second.
     let mut state = health(reader, work.permit)?;
     if repeated && state.observed_at == now {
         return Ok(None);
     }
-    let PermanentConfig::Service(service) = &value.spec.workload else {
+    let Some(PermanentConfig::Service(service)) = value.map(|value| &value.spec.workload) else {
         state.observed_at = now;
         save(plan, work.permit, state);
-        return Ok(Some((running, false)));
+        // A cleanup run outlives its resource and has no readiness to keep.
+        return Ok(Some((running && value.is_some(), false)));
     };
     let before = ready(service, &state, now);
     if !running || now.saturating_sub(state.observed_at) >= SERVICE_OBSERVATION_STALE_SECONDS {

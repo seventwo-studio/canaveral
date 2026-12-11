@@ -498,7 +498,8 @@ A ready probe can also accept consecutive failures within that second,
 up to its failure threshold. Recovery waits for the clock to advance.
 Loss of running evidence resets probe readiness and preserves the probe
 sequence and pacing watermark.
-Each execution accepts a lifecycle sample once per committed second
+Each execution, including a cleanup run that outlives its resource,
+accepts a lifecycle sample once per committed second
 unless the evidence changes its observed state, hold or resolution.
 Repeated sequence-only samples within that second write nothing and
 leave the last accepted sequence in place.

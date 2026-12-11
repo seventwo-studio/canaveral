@@ -4497,3 +4497,210 @@ fn frozen_clock_probe_failures_can_withdraw_but_cannot_flap() {
     }
     assert!(tx == before_repeats);
 }
+
+fn service_health_records(tx: &MemoryTransaction) -> usize {
+    tx.rows()
+        .keys()
+        .filter(|key| matches!(key, RecordKey::ServiceHealth(_)))
+        .count()
+}
+
+fn delete_service(tx: &mut MemoryTransaction, owner: Actor, object: Object, seq: u64) -> Applied {
+    let version = stored(tx, object).version;
+    resource_reply(run(
+        tx,
+        command(
+            owner,
+            seq,
+            Some(version),
+            Mutation::DeletePermanent { object },
+        ),
+    ));
+    run(
+        tx,
+        command(
+            Actor::Node(CONTROL),
+            seq + 1,
+            None,
+            Mutation::ConfirmPermanentRemoval { object },
+        ),
+    )
+}
+
+fn remove_host(tx: &mut MemoryTransaction, seq: u64, force: bool) {
+    let version = fixture_node(tx, HOST).version;
+    assert_eq!(
+        run(
+            tx,
+            command(
+                fixture().1,
+                seq,
+                Some(version),
+                Mutation::RemoveNode { node: HOST, force }
+            ),
+        ),
+        Applied::Empty
+    );
+}
+
+fn fence_and_unassign(tx: &mut MemoryTransaction, work: PermanentWork, seq: u64) {
+    assert_eq!(
+        run(
+            tx,
+            command(
+                Actor::Node(CONTROL),
+                seq,
+                None,
+                Mutation::FencePermanentExecution {
+                    object: work.object,
+                    replica: 0,
+                    permit_id: work.permit.id,
+                },
+            ),
+        ),
+        Applied::Empty
+    );
+    let expected_revision = mutation::node_ledger(tx, HOST.node_id).unwrap().revision;
+    let unassigned = run(
+        tx,
+        command(
+            Actor::Node(CONTROL),
+            seq + 1,
+            None,
+            Mutation::Unassign {
+                node: HOST,
+                expected_revision,
+                workload_id: permanent_assignment(work.object, 0),
+            },
+        ),
+    );
+    assert!(
+        !matches!(unassigned, Applied::Rejected(_)),
+        "{unassigned:?}"
+    );
+}
+
+/// A deleted service whose fenced execution still owes engine cleanup on
+/// HOST: a cleanup run that keeps the execution's health record.
+fn service_cleanup_run() -> (MemoryTransaction, PermanentWork) {
+    let (mut tx, owner, work) = observed_service(None);
+    fence_and_unassign(&mut tx, work, 10);
+    assert_eq!(
+        delete_service(&mut tx, owner, work.object, 12),
+        Applied::Empty
+    );
+    assert!(matches!(
+        read_as(
+            &tx,
+            Actor::Node(HOST),
+            QueryKind::PermanentCleanupRun { work }
+        ),
+        Ok(View::PermanentCleanupRun { .. })
+    ));
+    assert_eq!(service_health_records(&tx), 1);
+    (tx, work)
+}
+
+#[test]
+fn node_reenrolment_and_removal_drop_service_health_records() {
+    // Force removal keeps the tracked run, which still owes its resource stop
+    // proof. Once the node is gone the run is obsolete, and pruning it drops
+    // the run's health record.
+    let (mut tx, owner, work) = observed_service(None);
+    assert_eq!(service_health_records(&tx), 1);
+    remove_host(&mut tx, 9, true);
+    assert_eq!(service_health_records(&tx), 1);
+    // The fence is the removal's stop proof for the slot.
+    fence_and_unassign(&mut tx, work, 10);
+    assert_eq!(
+        delete_service(&mut tx, owner, work.object, 11),
+        Applied::Empty
+    );
+    assert_run_pruned(&tx, work);
+    assert_eq!(service_health_records(&tx), 0);
+
+    // Removing the node drops its cleanup runs and their health records.
+    let (mut tx, work) = service_cleanup_run();
+    remove_host(&mut tx, 20, false);
+    assert_run_pruned(&tx, work);
+    assert_eq!(service_health_records(&tx), 0);
+
+    // So does re-enrolment, for a removal recorded before removal pruned
+    // the cleanup index.
+    let (mut tx, work) = service_cleanup_run();
+    let mut node = fixture_node(&tx, HOST);
+    node.cluster.state = NodeState::Removed;
+    put_node(&mut tx, node);
+    let actor = token(&mut tx, 40, JoinTokenState::Available, 1000);
+    let claimed = run(
+        &mut tx,
+        command(actor, 21, None, join_claim(HOST.node_id, "new-host-key")),
+    );
+    assert!(
+        matches!(&claimed, Applied::Resource(Resource::Node(node))
+            if node.cluster.incarnation == HOST.incarnation + 1),
+        "{claimed:?}"
+    );
+    assert_run_pruned(&tx, work);
+    assert_eq!(service_health_records(&tx), 0);
+}
+
+#[test]
+fn cleanup_run_samples_are_paced_by_the_committed_clock() {
+    let (mut tx, work) = service_cleanup_run();
+    let cleanup = |tx: &MemoryTransaction| {
+        let Ok(View::PermanentCleanupRun { run, revision, .. }) = read_as(
+            tx,
+            Actor::Node(HOST),
+            QueryKind::PermanentCleanupRun { work },
+        ) else {
+            panic!("missing cleanup run")
+        };
+        (run, revision)
+    };
+    let stopped = |sequence| {
+        PermanentRunUpdate::Observe(PermanentObservation {
+            sequence,
+            exits: 0,
+            restarts: 0,
+            uncertain_if_live: false,
+            state: PermanentObservationState::Stopped,
+        })
+    };
+    let observe = |tx: &mut MemoryTransaction, seq, sequence| {
+        let (_, revision) = cleanup(tx);
+        run(
+            tx,
+            command(
+                Actor::Node(HOST),
+                seq,
+                Some(revision),
+                Mutation::UpdatePermanentRun {
+                    work,
+                    update: stopped(sequence),
+                },
+            ),
+        )
+    };
+    let (before, _) = cleanup(&tx);
+    let sequence = before.sample.map_or(0, |sample| sample.sequence);
+    assert!(matches!(
+        observe(&mut tx, 30, sequence + 1),
+        Applied::PermanentReceipt { .. }
+    ));
+    let (accepted, revision) = cleanup(&tx);
+    // A repeated sample in the same committed second writes nothing.
+    // Earlier command times leave the committed clock where it is.
+    assert_eq!(observe(&mut tx, 29, sequence + 2), Applied::Empty);
+    assert_eq!(cleanup(&tx), (accepted, revision));
+    let now = maintenance::clock(&tx).unwrap().at;
+    maintenance::advance(&mut tx, now + 1).unwrap();
+    assert!(matches!(
+        observe(&mut tx, 28, sequence + 3),
+        Applied::PermanentReceipt { .. }
+    ));
+    assert_eq!(
+        cleanup(&tx).0.sample.map(|sample| sample.sequence),
+        Some(sequence + 3)
+    );
+}
