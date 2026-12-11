@@ -5348,6 +5348,25 @@ coverage:
           - canaverald-bin::cli::permanent::tests::all_permanent_cli_responses_accept_additive_fields_at_each_level
           - canaverald-bin::cli::permanent::tests::cli_edit_preserves_future_intent_and_surfaces_the_conflict_etag
   - capabilities:
+      - feature:vm-apple-macos-interrupted-launch-recovery
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::macos_recovers_the_gap_between_owner_and_run_writes]
+      - job: core/apple-helper
+        tests: [CanaveralVMHelperTests::ProtocolTests.testSlotProvisioningRecognizesInterruptedLaunchWrites]
+  - capabilities:
+      - error:VmErrorCode.MacOsRestoreTimedOut
+      - feature:vm-apple-macos-abandoned-preflight-cleanup
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+          - apple_driver::macos_configure_timeout_preserves_uncertain_containment
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testRestoreMetadataTimeoutRejectsLateCallback
+          - CanaveralVMHelperTests::ProtocolTests.testPreflightRemovesOnlyAbandonedPrivateRestoreStages
+  - capabilities:
       - apple-message:Request.Install
       - error:VmErrorCode.MacOsRestoreRequired
       - error:VmErrorCode.MacOsRestoreUnverified

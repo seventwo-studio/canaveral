@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 function stripSwiftImports(path, content) {
   if (!/\.swift$/i.test(path)) return content;
-  const swiftImport = /^\s*(?:@[\w.]+(?:\([^)]*\))?\s+)*import\s+(?:(?:typealias|struct|class|enum|protocol|let|var|func)\s+)?[\w.]+\s*(?:\/\/.*)?$/;
+  const swiftImport = /^\s*(?:@testable\s+|@preconcurrency\s+)?import\s+(?:AppKit|ApplicationServices|CanaveralGuestDesktop|CanaveralGuestPTYSupport|CanaveralMachines|CanaveralVMCore|CanaveralVMHelper|CanaveralVMHelperCore|CanaveralVMHelperPower|CanaveralVMSlotAnchor|Carbon|CryptoKit|Darwin|Foundation|ImageIO|Network|Observation|PackageDescription|ScreenCaptureKit|Security|SwiftUI|UniformTypeIdentifiers|Virtualization|XCTest|os|struct\s+OSLog\.Logger|zlib)\s*(?:\/\/.*)?$/;
   let multiline = null;
   return content.split('\n').map(line => {
     if (multiline === null && swiftImport.test(line)) return '';

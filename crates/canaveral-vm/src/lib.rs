@@ -423,6 +423,7 @@ pub enum ErrorCode {
     MacOsRestoreRequired,
     MacOsRestoreUnverified,
     MacOsRestoreUnsupported,
+    MacOsRestoreTimedOut,
     WrongGuestOs,
     LaunchWasCancelled,
     NoLiveInstanceToArm,

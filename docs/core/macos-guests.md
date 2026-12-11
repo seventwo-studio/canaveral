@@ -10,6 +10,11 @@ requires the source and each staging destination to support APFS cloning.
 Preflight stages in the account's temporary directory and configuration stages
 in the instance directory. A clone refusal yields `mac_os_restore_clone_unavailable`
 and removes the failed stage in either path.
+At preflight start the helper removes abandoned, account-owned stages older
+than five minutes. It skips active stages and symlinks. A preflight timeout
+at 300 seconds or a framework metadata timeout returns
+`mac_os_restore_timed_out`. The same code reports a 120-second configure
+RPC timeout, with the configuration outcome unknown until reconciled.
 
 Compatibility inspection and installation use a private hash-verified copy.
 Compatibility inspection allows up to 60 seconds for the framework metadata
@@ -77,6 +82,15 @@ and an empty live census of this account's VM helpers and virtualization
 services. A live or unidentifiable writer, an unavailable census, or an
 identity mismatch returns `mac_os_slot_journal_unavailable` and holds
 admission. The existing per-generation stop proofs still apply.
+
+Darwin's shared-memory namespace is global. Another local account can
+create the predictable `/cnv-mac-slots-<euid>` name before the service
+account does. Ownership and permission checks hold admission with
+`mac_os_slot_journal_unavailable` if the name is occupied by a foreign
+object. Check for competing local accounts if the error persists after
+journal repair. A host reboot clears the object. Preserve the journal
+and ownership inventory and run the provisioning checks again before
+admitting guests.
 
 For repair, retain the ownership inventory, independently account for
 every writer, and move the unreadable or rolled-back journal aside before

@@ -1185,6 +1185,47 @@ extension ProtocolTests {
         try slots.markStarted(run, in: instance)
     }
 
+    func testSlotProvisioningRecognizesInterruptedLaunchWrites() throws {
+        for ownerFirst in [true, false] {
+            for firstLaunch in [true, false] {
+                let root = try privateFixture()
+                defer { try? FileManager.default.removeItem(at: root) }
+                let session = MacHostBoot(host: UUID(), boot: UUID())
+                let slots = slotFixture(directory: root.appendingPathComponent("journal"), session: session)
+                let prior = slotTestRun()
+                let current = Reference(instance: prior.instance, generation: UUID())
+                let instance = try own(prior, in: root, session: session)
+                let ownerURL = instance.appendingPathComponent("owner.json")
+                let runURL = instance.appendingPathComponent("run.json")
+                let ownerInstance = try JSONSerialization.jsonObject(with: JSONEncoder().encode(prior.instance))
+                var owner: [String: Any] = ["instance": ownerInstance, "spec": try macSpec()]
+                if ownerFirst {
+                    owner["macos_generation"] = current.generation.uuidString
+                    owner["macos_launch"] = firstLaunch ? [:] : ["previous_generation": prior.generation.uuidString]
+                } else if !firstLaunch {
+                    owner["macos_generation"] = prior.generation.uuidString
+                }
+                try json(["protected_owner_v1": owner]).write(to: ownerURL)
+                func writeRun(_ reference: Reference, state: String, stopped: Bool) throws {
+                    let value = try JSONSerialization.jsonObject(with: JSONEncoder().encode(reference))
+                    try json(["reference": value, "supervised": true, "macos": true,
+                              "state": state, "framework_stop_confirmed": stopped]).write(to: runURL)
+                    XCTAssertEqual(chmod(runURL.path, 0o600), 0)
+                }
+                if ownerFirst && !firstLaunch {
+                    try writeRun(prior, state: "stopped", stopped: false)
+                    XCTAssertThrowsError(try slots.initializeEmpty(roots: [root.path]))
+                    try writeRun(prior, state: "stopped", stopped: true)
+                } else if !ownerFirst {
+                    try writeRun(current, state: "running", stopped: false)
+                    XCTAssertThrowsError(try slots.initializeEmpty(roots: [root.path]))
+                    try writeRun(current, state: "launch_unknown", stopped: false)
+                }
+                try slots.initializeEmpty(roots: [root.path])
+            }
+        }
+    }
+
     func testLostJournalCannotOpenEmptySlotsWithTwoWritersAfterRestart() throws {
         let root = try privateFixture()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1695,6 +1736,42 @@ extension ProtocolTests {
         XCTAssertNotEqual(try probe("unsupported"), 0)
     }
 
+    func testPreflightRemovesOnlyAbandonedPrivateRestoreStages() throws {
+        let root = try privateFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = FileManager.default
+        let now = Date()
+        let old = now.addingTimeInterval(-600)
+        func stage(_ name: String = ".restore-\(UUID().uuidString)", age: Date) throws -> URL {
+            let directory = root.appendingPathComponent(name)
+            try manager.createDirectory(at: directory, withIntermediateDirectories: false,
+                                        attributes: [.posixPermissions: 0o700])
+            try Data([1]).write(to: directory.appendingPathComponent("restore.ipsw"))
+            try manager.setAttributes([.modificationDate: age], ofItemAtPath: directory.path)
+            return directory
+        }
+        let abandoned = try stage(age: old)
+        let active = try stage(age: old)
+        let recent = try stage(age: now)
+        let other = try stage(".restore-unrelated", age: old)
+        let alias = root.appendingPathComponent(".restore-\(UUID().uuidString)")
+        try manager.createSymbolicLink(at: alias, withDestinationURL: other)
+        let linkedImage = try stage(age: old)
+        let file = linkedImage.appendingPathComponent("restore.ipsw")
+        try manager.removeItem(at: file)
+        try manager.createSymbolicLink(at: file, withDestinationURL: other.appendingPathComponent("restore.ipsw"))
+        try manager.setAttributes([.modificationDate: old], ofItemAtPath: linkedImage.path)
+        let lease = open(active.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        XCTAssertGreaterThanOrEqual(lease, 0)
+        defer { close(lease) }
+        XCTAssertEqual(flock(lease, LOCK_EX | LOCK_NB), 0)
+        try StagedMacRestore.removeAbandoned(in: root, now: now)
+        XCTAssertFalse(manager.fileExists(atPath: abandoned.path))
+        for retained in [active, recent, other, alias, linkedImage] {
+            XCTAssertEqual(try Data(contentsOf: retained.appendingPathComponent("restore.ipsw")), Data([1]))
+        }
+    }
+
     @MainActor func testRestoreMetadataTimeoutRejectsLateCallback() async {
         let late = expectation(description: "framework callback arrived after timeout")
         do {
@@ -1705,7 +1782,7 @@ extension ProtocolTests {
                 }
             }
             XCTFail("late private restore metadata was accepted")
-        } catch { XCTAssertEqual(error as? ConfigurationError, .restoreUnsupported) }
+        } catch { XCTAssertEqual(error as? ConfigurationError, .restoreTimedOut) }
         await fulfillment(of: [late], timeout: 2)
     }
 }

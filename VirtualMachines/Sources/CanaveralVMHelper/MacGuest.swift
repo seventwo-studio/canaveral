@@ -158,17 +158,49 @@ private func trustedRestoreDirectory(_ path: URL) throws -> FileHandle {
 
 struct StagedMacRestore: Sendable {
     private static let name = "restore.ipsw"
+    private static let prefix = ".restore-"
     let path: String
     private let image: Spec.RestoreBoot.Image
     private let directory: URL
     private let parentDevice: Int32
     private let parentInode: UInt64
     private let fileStamp: RestoreStamp
+    // Keep an advisory lock while any preflight or installer is using the stage.
+    private let lease: FileHandle
+
+    static func removeAbandoned(in base: URL, now: Date = Date()) throws {
+        let parent = try physicalPath(base)
+        let baseHandle = try trustedRestoreDirectory(parent)
+        let baseFD = baseHandle.fileDescriptor
+        // Earlier helpers didn't lock their stages. Give them the full
+        // preflight budget before considering a stage abandoned.
+        let cutoff = now.timeIntervalSince1970 - 300
+        for component in try FileManager.default.contentsOfDirectory(atPath: parent.path)
+            where component.hasPrefix(prefix) {
+            let suffix = String(component.dropFirst(prefix.count))
+            guard UUID(uuidString: suffix)?.uuidString == suffix else { continue }
+            let fd = openat(baseFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { continue }
+            defer { close(fd) }
+            var entry = stat()
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0, fstat(fd, &entry) == 0,
+                  entry.st_uid == geteuid(), entry.st_mode & 0o077 == 0,
+                  Double(entry.st_mtimespec.tv_sec) < cutoff,
+                  (try? restrictACL(fd)) != nil
+            else { continue }
+            var image = stat()
+            if fstatat(fd, name, &image, AT_SYMLINK_NOFOLLOW) == 0 {
+                guard image.st_mode & S_IFMT == S_IFREG, image.st_uid == geteuid(),
+                      image.st_nlink == 1, unlinkat(fd, name, 0) == 0 else { continue }
+            } else if errno != ENOENT { continue }
+            _ = unlinkat(baseFD, component, AT_REMOVEDIR)
+        }
+    }
 
     init(_ media: Spec.RestoreBoot.Image, in base: URL, clone: RestoreClone) throws {
         guard let parent = try? physicalPath(base) else { throw ConfigurationError.restoreUnverified }
         let baseHandle = try trustedRestoreDirectory(parent)
-        let component = ".restore-\(UUID().uuidString)"
+        let component = Self.prefix + UUID().uuidString
         guard mkdirat(baseHandle.fileDescriptor, component, 0o700) == 0 else {
             throw ConfigurationError.restoreUnverified
         }
@@ -180,10 +212,11 @@ struct StagedMacRestore: Sendable {
             _ = unlinkat(baseHandle.fileDescriptor, component, AT_REMOVEDIR)
             throw ConfigurationError.restoreUnverified
         }
-        defer { close(fd) }
+        lease = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         do {
             var info = stat()
-            guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o077 == 0
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0,
+                  fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o077 == 0
             else { throw ConfigurationError.restoreUnverified }
             try restrictACL(fd)
             parentDevice = info.st_dev
@@ -252,7 +285,7 @@ func boundedRestoreLookup<T: Sendable>(seconds: Double = 60,
             waiter?.resume(with: result)
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {
-            finish(.failure(ConfigurationError.restoreUnsupported))
+            finish(.failure(ConfigurationError.restoreTimedOut))
         }
         lookup(finish)
     }
@@ -437,6 +470,7 @@ private struct MacInstallOutcome: Codable {
 @MainActor func preflightMacGuest(_ spec: Spec, in directory: URL = FileManager.default.temporaryDirectory,
                                   clone: @escaping RestoreClone = cloneRestore) async throws {
     guard let image = spec.macOSRestore else { throw ConfigurationError.restoreRequired }
+    try await Task.detached { try StagedMacRestore.removeAbandoned(in: directory) }.value
     let (staged, _) = try await inspectStagedRestore(image, in: directory, clone: clone) {
         try await restoreHardware($0, spec: spec)
     }

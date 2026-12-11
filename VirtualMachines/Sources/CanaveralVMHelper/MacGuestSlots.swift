@@ -65,10 +65,35 @@ struct MacOperatorStop: Codable {
 }
 
 private struct MacInstanceOwner: Decodable {
+    struct Launch: Decodable {
+        let previous_generation: UUID?
+        let committed: Bool?
+    }
+
     let instance: Reference.Instance
     let spec: Spec
     let macos_generation: UUID?
     let macos_session: MacHostBoot?
+    let macos_launch: Launch?
+}
+
+private struct MacInstanceRun: Decodable {
+    let reference: Reference
+    let supervised: Bool
+    let macos: Bool
+    let state: String
+    let framework_stop_confirmed: Bool?
+    let never_launched: Bool?
+
+    var stopped: Bool {
+        state == "stopped" && (framework_stop_confirmed == true || never_launched == true)
+    }
+
+    var incompleteLaunch: Bool {
+        framework_stop_confirmed != true
+            && ((state == "launch_unknown" && never_launched != true)
+                || (state == "stopped" && never_launched == true))
+    }
 }
 
 private struct MacInstanceOwnerFile: Decodable {
@@ -293,7 +318,7 @@ struct MacGuestSlots: Sendable {
         }
     }
 
-    private func owner(in instance: URL) throws -> (run: Reference, session: MacHostBoot?)? {
+    private func macOwner(in instance: URL) throws -> MacInstanceOwner? {
         try privateDirectory(instance)
         guard let file = try read(MacInstanceOwnerFile.self, at: instance.appendingPathComponent("owner.json"))
         else { throw ConfigurationError.slotJournalUnavailable }
@@ -301,7 +326,11 @@ struct MacGuestSlots: Sendable {
             if let spec = file.spec, spec.macOSRestore == nil { return nil }
             throw ConfigurationError.slotJournalUnavailable
         }
-        guard owner.spec.macOSRestore != nil else { return nil }
+        return owner.spec.macOSRestore == nil ? nil : owner
+    }
+
+    private func owner(in instance: URL) throws -> (run: Reference, session: MacHostBoot?)? {
+        guard let owner = try macOwner(in: instance) else { return nil }
         guard let generation = owner.macos_generation else {
             var info = stat()
             guard lstat(instance.appendingPathComponent("run.json").path, &info) != 0, errno == ENOENT
@@ -313,8 +342,31 @@ struct MacGuestSlots: Sendable {
 
     private func unprovedOwner(in instance: URL, current: MacHostBoot) throws -> Bool {
         do {
-            guard let owner = try owner(in: instance) else { return false }
-            return !instanceStopProof(owner.run, in: instance, current: current)
+            guard let owner = try macOwner(in: instance) else { return false }
+            let run = try read(MacInstanceRun.self, at: instance.appendingPathComponent("run.json"))
+            if let run, !run.macos || !run.supervised || run.reference.instance != owner.instance {
+                return true
+            }
+            if let launch = owner.macos_launch, launch.committed != true {
+                // Match Rust's owner-first repair. The reservation census
+                // independently requires proof for every charged generation.
+                let safe = owner.macos_generation == run?.reference.generation
+                    ? run?.incompleteLaunch == true
+                    : launch.previous_generation == run?.reference.generation && (run?.stopped ?? true)
+                guard owner.macos_generation != nil, owner.macos_session == nil,
+                      safe
+                else { return true }
+                return (try? syncVMReceiptDirectory(instance)) == nil
+            }
+            if owner.macos_launch != nil, owner.macos_generation != run?.reference.generation { return true }
+            if let run, owner.macos_generation != run.reference.generation {
+                guard run.incompleteLaunch else { return true }
+                return (try? syncVMReceiptDirectory(instance)) == nil
+            }
+            if run?.stopped == true { return (try? syncVMReceiptDirectory(instance)) == nil }
+            guard let generation = owner.macos_generation else { return false }
+            let reference = Reference(instance: owner.instance, generation: generation)
+            return !instanceStopProof(reference, in: instance, current: current)
         } catch { return true }
     }
 

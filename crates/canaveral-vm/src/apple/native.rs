@@ -26,13 +26,13 @@ const REAP_INTERVAL: Duration = Duration::from_millis(20);
 /// build never accepts it as stop proof; see `legacy_stop_proof`.
 const LEGACY_STOP_PROOF: &str = "framework-stopped.json";
 
-/// Each helper publishes stop proof under a name for its own launch
-/// generation, so a helper of one generation can never replace another
-/// generation's proof.
 fn macos_recovery_proof_path(directory: &Path, generation: Uuid) -> PathBuf {
     directory.join(format!("macos-recovered-stop-{generation}.json"))
 }
 
+/// Each helper publishes stop proof under a name for its own launch
+/// generation, so a helper of one generation can never replace another
+/// generation's proof.
 fn stop_proof_path(directory: &Path, generation: Uuid) -> PathBuf {
     directory.join(format!("framework-stopped-{generation}.json"))
 }
@@ -504,7 +504,12 @@ impl NativeBackend {
             && !session.boot.is_nil()
             && session.boot != boot
             && self
-                .run_slot_tool("--macos-verify-reboot", run, directory)
+                .run_slot_tool(
+                    "--macos-verify-reboot",
+                    run,
+                    directory,
+                    Self::slot_tool_deadline(),
+                )
                 .is_ok())
     }
 
@@ -554,11 +559,12 @@ impl Backend for NativeBackend {
                         Some(3) => Err(refuse(ErrorCode::WrongGuestOs)),
                         Some(4) => Err(refuse(ErrorCode::MacOsRestoreUnverified)),
                         Some(6) => Err(refuse(ErrorCode::MacOsRestoreCloneUnavailable)),
+                        Some(7) => Err(refuse(ErrorCode::MacOsRestoreTimedOut)),
                         _ => Err(refuse(ErrorCode::MacOsRestoreUnsupported)),
                     };
                 }
                 if Instant::now() >= deadline {
-                    return Err(refuse(ErrorCode::MacOsRestoreUnsupported));
+                    return Err(refuse(ErrorCode::MacOsRestoreTimedOut));
                 }
                 thread::sleep(Duration::from_millis(20));
             }
@@ -854,12 +860,27 @@ impl Backend for NativeBackend {
         self.stop_evidence(run, directory).map_err(driver_error)
     }
 
-    fn recover_unstarted_macos(&self, run: &RunRef, directory: &Path) -> Result<()> {
-        self.run_slot_tool("--macos-recover-unstarted", run, directory)
+    fn recover_unstarted_macos(
+        &self,
+        run: &RunRef,
+        directory: &Path,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.run_slot_tool(
+            "--macos-recover-unstarted",
+            run,
+            directory,
+            deadline.min(Self::slot_tool_deadline()),
+        )
     }
 
     fn reconcile_macos_slot(&self, run: &RunRef, directory: &Path) -> Result<()> {
-        self.run_slot_tool("--macos-reconcile-slot", run, directory)
+        self.run_slot_tool(
+            "--macos-reconcile-slot",
+            run,
+            directory,
+            Self::slot_tool_deadline(),
+        )
     }
 
     /// Earlier helper builds wrote only the bare generation to the shared
@@ -938,7 +959,20 @@ impl NativeBackend {
         Ok(())
     }
 
-    fn run_slot_tool(&self, mode: &str, run: &RunRef, directory: &Path) -> Result<()> {
+    fn slot_tool_deadline() -> Instant {
+        Instant::now() + Duration::from_millis(2500)
+    }
+
+    fn run_slot_tool(
+        &self,
+        mode: &str,
+        run: &RunRef,
+        directory: &Path,
+        deadline: Instant,
+    ) -> Result<()> {
+        if Instant::now() >= deadline {
+            return Err(unknown());
+        }
         let mut helper = Command::new(&self.helper)
             .arg(mode)
             .current_dir(directory)
@@ -951,7 +985,6 @@ impl NativeBackend {
         let result = (|| {
             serde_json::to_writer(helper.stdin.take().ok_or_else(unknown)?, run)
                 .map_err(|_| unknown())?;
-            let deadline = Instant::now() + Duration::from_millis(2500);
             while Instant::now() < deadline {
                 if let Some(status) = helper.try_wait().map_err(|_| unknown())? {
                     return if status.success() {
@@ -960,7 +993,10 @@ impl NativeBackend {
                         Err(unknown())
                     };
                 }
-                thread::sleep(Duration::from_millis(5));
+                thread::sleep(
+                    Duration::from_millis(5)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
             }
             Err(unknown())
         })();
@@ -1662,10 +1698,6 @@ mod tests {
         }
     }
 
-    /// `admit_launch` can reap helper A while A's entry is still registered.
-    /// If the kernel hands A's PID to helper B and B is registered before the
-    /// next poll, B must still be kept: entries are distinct `Arc`s, and only
-    /// a second registration of the same `Arc` is a duplicate.
     #[test]
     fn macos_requires_verification_of_the_slot_anchor_after_reboot() {
         let directory = tempfile::tempdir().unwrap();
@@ -1686,6 +1718,7 @@ mod tests {
                 .unwrap(),
             macos_generation: Some(run.generation),
             macos_session: None,
+            macos_launch: None,
         };
         save(&path.join("owner.json"), &OwnerFile::new(&owner, true)).unwrap();
         let mut rendezvous = Rendezvous {
@@ -1743,6 +1776,10 @@ mod tests {
         assert!(backend.stopped_proof(&run, path).unwrap());
     }
 
+    /// `admit_launch` can reap helper A while A's entry is still registered.
+    /// If the kernel hands A's PID to helper B and B is registered before the
+    /// next poll, B must still be kept: entries are distinct `Arc`s, and only
+    /// a second registration of the same `Arc` is a duplicate.
     #[test]
     fn reaper_keeps_a_child_that_reuses_a_registered_pid() {
         let mut reaper = Reaper::default();

@@ -624,6 +624,7 @@ enum ControlState: Equatable {
                 case .wrongOS: exit(3)
                 case .restoreUnverified: exit(4)
                 case .restoreCloneUnavailable: exit(6)
+                case .restoreTimedOut: exit(7)
                 default: exit(5)
                 }
             } catch { exit(5) }

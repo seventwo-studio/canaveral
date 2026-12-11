@@ -34,6 +34,7 @@ enum Fault {
     DieAtHello,
     /// The helper refuses configuration, for example for a wrong token.
     RefuseConfigure(DriverError),
+    HangConfigure,
     ProofThenDisconnect(bool),
     LateMacStopProof,
 }
@@ -85,6 +86,9 @@ impl Channel for FakeChannel {
         }
         let refuse_configure = match (&frame.message, guest.fault) {
             (Request::Configure { .. }, Some(Fault::RefuseConfigure(error))) => Some(error),
+            (Request::Configure { .. }, Some(Fault::HangConfigure)) => {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             _ => None,
         };
         // The same token checks as the Swift helper: configuration binds the
@@ -1182,6 +1186,100 @@ fn macos_stop_waits_for_a_late_generation_proof() {
     fixture.channel(&run).0.lock().unwrap().fault = Some(Fault::LateMacStopProof);
     assert_eq!(scoped.force_stop(&run), Ok(StopOutcome::Stopped));
     assert_eq!(scoped.observe(&instance).unwrap().state, VmState::Stopped);
+}
+
+#[test]
+fn macos_recovers_the_gap_between_owner_and_run_writes() {
+    use serde_json::{json, Value};
+
+    for (owner_first, first_launch) in [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let fixture = TestFixture::new();
+        let token = SupervisorToken::issue();
+        let driver = fixture.reopen();
+        let driver = driver.for_supervisor(&token);
+        let id = Uuid::new_v4();
+        let instance = driver.prepare(id, &mac_spec(&fixture)).unwrap().instance;
+        let directory = fixture.root.path().join(id.to_string());
+        let owner_path = directory.join("owner.json");
+        let run_path = directory.join("run.json");
+        let prior = (!first_launch).then(|| {
+            let run = driver.start_paused(&instance).unwrap();
+            assert_eq!(driver.force_stop(&run), Ok(StopOutcome::Stopped));
+            run
+        });
+        let generation = Uuid::new_v4();
+        let run = RunRef {
+            instance: instance.clone(),
+            generation,
+        };
+        let mut owner: Value = serde_json::from_slice(&fs::read(&owner_path).unwrap()).unwrap();
+        let record = owner["protected_owner_v1"].as_object_mut().unwrap();
+        if owner_first {
+            record.insert("macos_generation".into(), json!(generation));
+            record.insert(
+                "macos_launch".into(),
+                json!({
+                    "previous_generation": prior.as_ref().map(|run| run.generation),
+                }),
+            );
+        } else {
+            // Legacy driver: it overwrote the prior run before advancing owner.
+            record.remove("macos_launch");
+            let intent = json!({
+                "reference": run,
+                "state": "launch_unknown",
+                "supervised": true,
+                "macos": true,
+            });
+            fs::write(&run_path, serde_json::to_vec(&intent).unwrap()).unwrap();
+        }
+        fs::write(&owner_path, serde_json::to_vec(&owner).unwrap()).unwrap();
+        let reopened = fixture.reopen();
+        let restarted = reopened.for_supervisor(&token);
+        if owner_first && prior.is_some() {
+            let stopped = fs::read(&run_path).unwrap();
+            let mut older: Value = serde_json::from_slice(&stopped).unwrap();
+            older["framework_stop_confirmed"] = json!(false);
+            fs::write(&run_path, serde_json::to_vec(&older).unwrap()).unwrap();
+            assert_eq!(
+                restarted.observe(&instance).unwrap().state,
+                VmState::Unknown
+            );
+            assert!(restarted.force_stop(&run).is_err());
+            fs::write(&run_path, stopped).unwrap();
+        }
+        assert_eq!(
+            restarted.observe(&instance).unwrap(),
+            Observation::new(VmState::Stopped, Some(generation))
+        );
+        assert_eq!(restarted.force_stop(&run), Ok(StopOutcome::Stopped));
+        let settled: Value = serde_json::from_slice(&fs::read(&run_path).unwrap()).unwrap();
+        assert_eq!(settled["never_launched"], true);
+        assert_eq!(reopened.observe_macos_install(&run, &token).unwrap(), None);
+        let relaunched = restarted.start_paused(&instance).unwrap();
+        assert_ne!(relaunched.generation, generation);
+        assert_eq!(restarted.force_stop(&relaunched), Ok(StopOutcome::Stopped));
+        restarted.destroy(&instance).unwrap();
+    }
+}
+
+#[test]
+fn macos_configure_timeout_preserves_uncertain_containment() {
+    let fixture = TestFixture::new();
+    let token = SupervisorToken::issue();
+    let driver = fixture.reopen();
+    let driver = driver.for_supervisor(&token);
+    let instance = driver
+        .prepare(Uuid::new_v4(), &mac_spec(&fixture))
+        .unwrap()
+        .instance;
+    *fixture.backend.launch_fault.lock().unwrap() = Some(Fault::HangConfigure);
+    assert_eq!(
+        driver.start_paused(&instance),
+        Err(DriverError::OutcomeUnknown(ErrorCode::MacOsRestoreTimedOut))
+    );
+    assert!(driver.destroy(&instance).is_err());
 }
 
 #[test]
