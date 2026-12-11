@@ -356,21 +356,20 @@ test("staged socket survives a pre-publication process exit and disabled startup
 test("HTTP revocation aborts each blocked command, file step, and artifact adapter", { skip: !process.getuid }, async t => {
   const { LocalAdmission } = await import("../../src/host/local-api/admission.ts");
   const { LocalMachines } = await import("../../src/host/local-api/machines.ts");
-  const { setTimeout: delay } = await import("node:timers/promises");
-  for (const kind of ["command", "step", "artifact"]) await t.test(kind, async t => {
+  for (const kind of ["command", "step", "artifact"]) await t.test(kind, { timeout: 3000 }, async t => {
+    t.mock.timers.enable({ apis: ["setInterval"] });
     const f = fixture(t), token = f.authorization(["host:access"]), socket = join(f.stateDir, "local-api/api.sock");
     const id = randomUUID(), target = "machine:" + id, path = "/v1/targets/" + target;
     const ledger = new LocalAdmission(f.stateDir, { cpu: 4, memoryMiB: 4096, diskGiB: 32 });
     const template = { os: "ios", mode: "device", arch: "arm64", revision: "1" };
     const entry = ledger.create(id, "fixture", {}, () => ({ id, template, desired: "running", resources: { cpu: 1, memoryMiB: 1024, diskGiB: 8 } }), () => {}).entry;
     ledger.update({ ...entry, observed: "running" });
-    let entered!: () => void, aborted = false;
-    const started = new Promise<void>(resolve => { entered = resolve; });
+    const started = Promise.withResolvers<AbortSignal>();
     const block = async (signal: AbortSignal): Promise<never> => {
-      entered();
-      try { await delay(3000, undefined, { signal }); }
-      catch (error) { aborted = signal.aborted; throw error; }
-      throw new Error("Request revocation missed the adapter");
+      const aborted = once(signal, "abort");
+      started.resolve(signal);
+      await aborted;
+      throw signal.reason;
     };
     const machines = new LocalMachines(ledger, {
       prepare: () => ({}), lifecycle: async () => "running", gate() {},
@@ -399,12 +398,11 @@ test("HTTP revocation aborts each blocked command, file step, and artifact adapt
       assert.equal((await post("/files/transfers", { id: requestId, direction: "upload", ...transfer })).status, 201);
       response = post("/files/transfers/" + requestId + "/steps", { step: 1, request: { action: "beginUpload", ...transfer } });
     }
-    await started;
-    const start = performance.now();
+    const signal = await Promise.race([started.promise, response.then(() => assert.fail("request ended before entering the adapter"))]);
     f.credentials.revoke(f.credentials.authenticate(token).id);
+    t.mock.timers.tick(100);
+    assert.ok(signal.aborted, "the next monitor pass must abort the still-blocked adapter");
     assert.equal((await response).status, 401);
-    assert.ok(aborted);
-    assert.ok(performance.now() - start <= 250);
   });
 });
 

@@ -80,7 +80,20 @@ try {
  const cancel=await call('/v1/model-jobs/'+second+'/cancel',{version:1,applicationId:appId,id:second,message:{type:'cancel'}},app.credential);
  assert.equal(cancel.cancelRequested,true,`cancel did not reach active generation: ${cancel.state}`);
  assert.equal((await exited)[0],0,errors);
- view=await inspect(second);assert.equal(view.state,'cancelled',errors);assert.equal(view.reservationHeld,false);assert.throws(()=>process.kill(cancelledPid,0),{code:'ESRCH'});assert(!existsSync(join(dir,'state','workspace')));
+ view=await inspect(second);
+ // Cancelling records intent on the controller. If the executor loses fresh
+ // contact before observing that intent, it must fence instead (model-job-contract.md).
+ if (view.state === 'failed') {
+   assert.match(errors, /^model execution: controller contact deadline$/m);
+ } else {
+   assert.equal(view.state,'cancelled',errors);
+ }
+ assert.equal(view.cancelRequested,true);
+ assert.equal(view.stopped,true);
+ assert.equal(view.cleanup,'complete');
+ assert.equal(view.reservationHeld,false);
+ assert.throws(()=>process.kill(cancelledPid,0),{code:'ESRCH'});
+ assert(!existsSync(join(dir,'state','workspace')));
  // A stalled listing must not hold the generation deadline hostage.
  let delayedListings=0,listingStarted;
  const stalled=http.createServer((req,res)=>{
