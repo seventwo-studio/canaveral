@@ -488,5 +488,13 @@ jobs:
           path: ci-state.json
           retention-days: 14
           if-no-files-found: error
+      # Whose run this is, for carried runs after a title, body or label change.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.draft != true && (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base))
+        with:
+          name: ci-required-proof-${{ github.run_attempt }}
+          path: ci-required-proof.json
+          retention-days: 30
+          if-no-files-found: error
       - if: cancelled()
         run: exit 1

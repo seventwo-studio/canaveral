@@ -5,7 +5,7 @@ import { run } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { proofJobs, stepConditions, failureUpload } from './ci-gate.mjs';
-import { activeEvent, commandScopeIssues, concurrencyGroup, condition, config, coreJobsInput, coreResultsOutput, draftFeedback, gateEnv, gateName, gateTimeout, planEvent, runName } from './ci-plan.mjs';
+import { activeEvent, commandScopeIssues, concurrencyGroup, condition, config, coreJobsInput, coreResultsOutput, draftFeedback, gateEnv, gateName, gateTimeout, planEvent, proofUpload, runName } from './ci-plan.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const read = path => readFileSync(resolve(root, path), 'utf8');
@@ -223,7 +223,7 @@ const expression = value => typeof value === 'string' ? value.trim().replace(/^\
 // Change detection checks out and plans every active pull request event, keeps
 // draft checkpoints, and only reports on other events.
 const detectStepConditions = [planEvent, draftFeedback + " && github.event.action != 'ready_for_review'", "github.event_name != 'pull_request'"];
-const gateStepConditions = ['always() && !cancelled() && ' + draftFeedback, 'cancelled()'];
+const gateStepConditions = ['always() && !cancelled() && ' + draftFeedback, proofUpload.if, 'cancelled()'];
 const proofStep = 'echo \'completed=true\' >> "$GITHUB_OUTPUT"';
 
 // Every step of a required job either runs or carries a sanctioned condition,
@@ -381,6 +381,8 @@ export function checkScopes(validate, core, scopes = config, called = calledWork
   if (gate?.if !== '${{ always() }}' || gate.name !== gateName || Object.hasOwn(gate, 'continue-on-error')
       || gate.permissions?.['pull-requests'] !== 'read' || gate.permissions?.actions !== 'read'
       || gate['timeout-minutes'] !== gateTimeout || validate['run-name'] !== runName
+      || !gate.steps?.some(step => step.uses?.startsWith('actions/upload-artifact@') && step.if === proofUpload.if
+        && Object.entries(proofUpload.with).every(([key, value]) => step.with?.[key] === value))
       || !gate.steps?.some(step => step.run === 'node script/core/ci-gate.mjs'
         && Object.entries(gateEnv).every(([key, value]) => step.env?.[key] === value)
         && !step.if && !Object.hasOwn(step, 'continue-on-error'))

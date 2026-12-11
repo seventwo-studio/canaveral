@@ -25,10 +25,15 @@ export const activeEvent = "github.event_name != 'pull_request' || github.event.
 export const concurrencyGroup = "validate-${{ github.event_name == 'pull_request' && format('{0}-{1}', github.event.pull_request.number, (" + activeEvent + ") && 'run' || 'unchanged') || github.run_id }}";
 export const gateName = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true && 'ci-draft' || 'ci-required' }}";
 export const unchangedInput = '${{ !(' + activeEvent + ') }}';
-// Carried runs are told apart from full runs by this title. Every other run
-// keeps GitHub's default title, which a blank run-name selects.
+// Carried runs carry this title so people can tell them apart. Every other
+// run keeps GitHub's default title, which a blank run-name selects.
 export const runName = "${{ !(" + activeEvent + ") && '" + carryTitle + "' || '' }}";
 export const carryTimeout = 120;
+// A full run of a ready pull request uploads its gate's proof (see proofName
+// in ci-gate.mjs), whether the gate passed or failed.
+export const readyFullRun = "github.event_name == 'pull_request' && github.event.pull_request.draft != true && (" + activeEvent + ")";
+export const proofUpload = Object.freeze({ if: 'always() && !cancelled() && ' + readyFullRun,
+  with: Object.freeze({ name: 'ci-required-proof-${{ github.run_attempt }}', path: 'ci-required-proof.json', 'retention-days': 30, 'if-no-files-found': 'error' }) });
 export const gateTimeout = '${{ !(' + activeEvent + ') && ' + carryTimeout + ' || 5 }}';
 // Only a ready pull request's run can go stale against a moving base branch.
 export const baseCheck = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft != true }}";

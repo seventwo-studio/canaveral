@@ -3682,7 +3682,8 @@ coverage:
           - ci-scoping::unchanged-input events neither cancel the full run nor leave the head without ci-required
           - ci-scoping::a carried run reads only the newest full run for its head
           - ci-scoping::a carried run waits for the full run and fails closed
-          - ci-scoping::a carried run never carries another pull request's or a fork's run for the same commit
+          - ci-scoping::a carried run never carries another pull request's or an earlier base's run for the same commit
+          - ci-scoping::the actual gate re-reads the pull request base on ready pull requests
           - ci-scoping::a finished run is judged by its jobs, not by an author-controlled title
           - ci-scoping::the workflow check rejects step skips, allowed failures and unproven reusable jobs
   - capabilities:

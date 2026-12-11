@@ -22,7 +22,7 @@ test('workload driver methods, reconciliation states and limits are derived from
   assert.deepEqual(limit, ['MAX_RECONCILE_STEPS_PER_WAKE']);
 });
 
-import { concurrencyGroup, condition, coreJobsInput, coreResultsOutput, gateEnv, gateName, gateTimeout, runName } from './ci-plan.mjs';
+import { concurrencyGroup, condition, coreJobsInput, coreResultsOutput, gateEnv, gateName, gateTimeout, proofUpload, runName } from './ci-plan.mjs';
 import { derive as deriveContainer, rustRuns as containerRuns } from './container.coverage.mjs';
 import { rustRuns as vmRuns } from './vm.coverage.mjs';
 
@@ -73,6 +73,7 @@ function fixture() {
         'ci-required': { name: gateName, needs: ['detect', 'core'], if: '${{ always() }}', 'timeout-minutes': gateTimeout,
           permissions: { contents: 'read', actions: 'read', 'pull-requests': 'read' }, steps: [
           { run: 'node script/core/ci-gate.mjs', env: { ...gateEnv } },
+          { uses: 'actions/upload-artifact@' + 'a'.repeat(40), if: proofUpload.if, with: { ...proofUpload.with } },
           { if: 'cancelled()', run: 'exit 1' },
         ] },
       },
