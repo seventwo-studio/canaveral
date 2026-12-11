@@ -1,7 +1,7 @@
 use crate::{
     apply, read_view, scan_changes, Actor, Applied, Collection, Command, ErrorCode, Object,
     Organisation, Outcome, PasswordHash, ProjectScope, Reader, Record, RecordKey, Resource,
-    Session, Timestamp,
+    Session, Timestamp, Version,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -148,7 +148,28 @@ pub enum QueryKind {
         object: Object,
         replica: u16,
     },
+    PermanentCleanupRun {
+        work: crate::PermanentWork,
+    },
     Clock,
+    LeaseKeyPrevious {
+        scope: crate::LeaseScope,
+    },
+    LeaseTarget {
+        scope: crate::LeaseScope,
+        verifier: crate::Verifier,
+    },
+    /// Validate a bulk capability hop against the current committed lease.
+    BulkLease {
+        control: crate::NodeActor,
+        target: crate::LeaseTarget,
+        verifier: crate::Verifier,
+    },
+    /// A live lease with no outstanding termination notice.
+    LifecycleLeaseTarget {
+        scope: crate::LeaseScope,
+        verifier: crate::Verifier,
+    },
     EphemeralPolicy(crate::EphemeralScope),
     EphemeralCeiling {
         organisation_id: Uuid,
@@ -180,6 +201,10 @@ pub enum QueryKind {
     },
     Session,
     WatchCheckpoint(WatchScope),
+    /// The recorded outcome of this command's operation, if it committed.
+    /// Runs the same authentication, authorisation and receipt lookup as
+    /// apply and changes nothing.
+    Replay(Box<crate::CommandV2>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -220,12 +245,20 @@ pub enum View {
         next_after: Option<Uuid>,
     },
     PermanentExecution(Box<crate::PermanentExecution>),
+    PermanentCleanupRun {
+        run: crate::PermanentRun,
+        revision: Version,
+        reported: bool,
+    },
     PermanentScanAfter(Option<Uuid>),
     PermanentRunScan {
         work: Option<crate::PermanentWork>,
         next_after: Option<Uuid>,
     },
     Clock(Timestamp),
+    LeaseKeyPrevious(Option<crate::Fingerprint>),
+    LeaseTarget(crate::LeaseTarget),
+    BulkLease(Result<Timestamp, crate::BulkLeaseRefusal>),
     LocalCluster {
         installation_id: Uuid,
         nodes: Vec<crate::Node>,
@@ -251,6 +284,7 @@ pub enum View {
     },
     Session(Session),
     WatchCheckpoint(WatchGrant),
+    Replay(Option<Outcome>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -312,6 +346,44 @@ pub(crate) struct MemoryTransaction {
     changes: VecDeque<ChangeRecord>,
     cursor: Cursor,
     floor: Cursor,
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl MemoryTransaction {
+    pub(crate) fn rows(&self) -> &BTreeMap<RecordKey, Record> {
+        &self.rows
+    }
+
+    pub(crate) fn from_rows(rows: impl IntoIterator<Item = (RecordKey, Record)>) -> Self {
+        Self {
+            rows: rows.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+}
+
+#[cfg(test)]
+impl MemoryTransaction {
+    /// Every row except receipts, their pruning schedule and the clock, so a
+    /// test can assert that a refused or replayed command changed nothing.
+    pub(crate) fn domain_rows(&self) -> BTreeMap<RecordKey, Record> {
+        self.rows
+            .iter()
+            .filter(|(key, _)| {
+                !matches!(
+                    key,
+                    RecordKey::Receipt(_)
+                        | RecordKey::ReceiptQueue(_)
+                        | RecordKey::BudgetReceipt(..)
+                        | RecordKey::Maintenance
+                        | RecordKey::PruneQueue(_)
+                        | RecordKey::SchedulerMaintenance
+                        | RecordKey::SchedulerPruneQueue(_)
+                )
+            })
+            .map(|(key, row)| (key.clone(), row.clone()))
+            .collect()
+    }
 }
 
 impl Reader for MemoryTransaction {
@@ -385,6 +457,7 @@ impl MemoryStore {
             .map_err(|_| crate::StoreError::Unavailable)?;
         let mut tx = state.clone();
         crate::apply::advance_fixture_clock(&mut tx, at)?;
+        crate::apply::assert_invariants(&tx, &"a fixture clock step");
         *state = tx;
         Ok(())
     }
@@ -399,6 +472,11 @@ impl Store for MemoryStore {
         let mut tx = self.state.lock().map_err(|_| StoreError::Unavailable)?;
         let mut candidate = tx.clone();
         let outcome = apply(&mut candidate, command)?;
+        // Every test and fixture proposal is checked against the whole
+        // ephemeral and permanent state, as the domain tests check each
+        // applied command.
+        #[cfg(any(test, feature = "testing"))]
+        crate::apply::assert_invariants(&candidate, &outcome);
         *tx = candidate;
         Ok(outcome)
     }

@@ -135,7 +135,7 @@ pub(crate) fn gate_entries(entries: &[Entry]) -> Vec<GateEntry<'_>> {
         .iter()
         .map(|entry| {
             let (command, voter_sets) = match &entry.payload {
-                EntryPayload::Normal(prepared) => (Some(&prepared.0), None),
+                EntryPayload::Normal(prepared) => (Some(&prepared.command), None),
                 EntryPayload::Membership(membership) => {
                     (None, Some(membership.get_joint_config().as_slice()))
                 }

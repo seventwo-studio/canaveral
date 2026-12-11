@@ -298,7 +298,7 @@ fn volume_plans_reserve_against_revisions_and_keep_fenced_copy_bytes() {
                 },
             }
         ),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     let retained = f.ledger(HOST);
     let mut host = fixture_node(&f.tx, HOST);
@@ -558,7 +558,7 @@ fn volume_attachment_requires_exact_committed_dispatch_and_detach_proof() {
                 },
             }
         ),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     let workload_id = permanent_assignment(object, 0);
     f.tx.put(
@@ -798,7 +798,7 @@ fn volume_observations_retain_ownership_and_the_confirmed_detach_releases_it() {
                 }
             }
         ),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     assert!(matches!(
         f.begin(volume, VolumeOperation::Detach),
@@ -1006,7 +1006,10 @@ fn path_attachment_replay_and_detach_use_the_exact_committed_identity() {
     let Applied::VolumeDispatch(marked) = f.begin(volume, path) else {
         panic!("no attach")
     };
+    let terminal = ReceiptBudget::Terminal(HOST);
+    let receipts = maintenance::count(&f.tx, terminal).unwrap();
     assert_eq!(f.begin(volume, path), Applied::VolumeDispatch(marked));
+    assert_eq!(maintenance::count(&f.tx, terminal).unwrap(), receipts);
     assert_eq!(
         f.copy(volume).attachment.unwrap().exposure,
         Some(VolumeExposure::Path)
@@ -1049,7 +1052,7 @@ fn path_attachment_replay_and_detach_use_the_exact_committed_identity() {
                 }
             }
         ),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     let Applied::VolumeDispatch(detach) = f.begin(volume, VolumeOperation::Detach) else {
         panic!("no detach")
@@ -1422,7 +1425,7 @@ fn final_attachment_refusals_require_proof_before_releasing_the_writer() {
                 },
             }
         ),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     assert!(matches!(
         f.begin(volume, VolumeOperation::Detach),
@@ -1756,7 +1759,7 @@ fn undelivered_attach_recovers_with_stop_and_owned_detached_evidence() {
                 },
             }
         ),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     f.begin(volume, VolumeOperation::Observe);
     f.complete(

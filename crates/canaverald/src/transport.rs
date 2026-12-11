@@ -280,7 +280,10 @@ fn connection_refusal() -> Vec<u8> {
     ).into_bytes()
 }
 
-async fn accept_resilient<T, F, Attempt>(mut accept: F, retry_at: &mut tokio::time::Instant) -> T
+pub(crate) async fn accept_resilient<T, F, Attempt>(
+    mut accept: F,
+    retry_at: &mut tokio::time::Instant,
+) -> T
 where
     F: FnMut() -> Attempt,
     Attempt: Future<Output = io::Result<T>>,

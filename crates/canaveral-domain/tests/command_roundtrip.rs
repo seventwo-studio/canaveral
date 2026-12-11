@@ -50,6 +50,32 @@ fn samples() -> Golden {
         serde_json::from_value(serde_json::json!("fixture-phc-placeholder")).unwrap();
     let mutations = [
         (
+            Actor::ProjectKey(verifier),
+            Mutation::IssueLeaseKey {
+                scope: LeaseScope {
+                    project,
+                    request_id: id,
+                    lease_id: id,
+                },
+                generation: 1,
+                previous: None,
+                verifier,
+            },
+        ),
+        (
+            Actor::ProjectKey(verifier),
+            Mutation::IssueLeaseKey {
+                scope: LeaseScope {
+                    project,
+                    request_id: id,
+                    lease_id: id,
+                },
+                generation: 1,
+                previous: Some(Fingerprint::of(verifier.as_bytes())),
+                verifier,
+            },
+        ),
+        (
             Actor::Internal,
             Mutation::AdvanceClock {
                 expected_at: at,
@@ -363,6 +389,7 @@ fn samples() -> Golden {
                     required_node: Some(id),
                     excluded_nodes: Default::default(),
                 },
+                slot: None,
             },
         ),
         (
@@ -451,6 +478,7 @@ fn samples() -> Golden {
             Mutation::CancelEphemeralPreemption {
                 node,
                 workload_id: id,
+                hold_id: id,
             },
         ),
         (
@@ -465,6 +493,7 @@ fn samples() -> Golden {
             Mutation::FailEphemeral {
                 project,
                 request_id: id,
+                generation: 7,
                 lease_id: id,
             },
         ),
@@ -488,6 +517,7 @@ fn samples() -> Golden {
             Mutation::CancelEphemeral {
                 project,
                 request_id: id,
+                generation: 7,
             },
         ),
         (
@@ -496,6 +526,7 @@ fn samples() -> Golden {
                 expected: EphemeralAdmission {
                     project,
                     request_id: id,
+                    generation: 7,
                     node,
                     expected_revision: 3,
                 },
@@ -507,6 +538,7 @@ fn samples() -> Golden {
             Mutation::ReadyEphemeral {
                 project,
                 request_id: id,
+                generation: 7,
                 lease_id: id,
             },
         ),
@@ -515,6 +547,7 @@ fn samples() -> Golden {
             Mutation::RenewEphemeral {
                 project,
                 request_id: id,
+                generation: 7,
                 deadline: expires_at,
             },
         ),
@@ -523,6 +556,7 @@ fn samples() -> Golden {
             Mutation::ReleaseEphemeral {
                 project,
                 request_id: id,
+                generation: 7,
             },
         ),
         (
@@ -530,6 +564,7 @@ fn samples() -> Golden {
             Mutation::ExpireEphemeral {
                 project,
                 request_id: id,
+                generation: 7,
             },
         ),
         (
@@ -538,6 +573,7 @@ fn samples() -> Golden {
                 trigger: EphemeralPreemption::HigherPriority {
                     project,
                     request_id: id,
+                    generation: 7,
                 },
             },
         ),
@@ -546,7 +582,9 @@ fn samples() -> Golden {
             Mutation::FinishEphemeralPreemption {
                 project,
                 request_id: id,
+                generation: 7,
                 lease_id: id,
+                hold_id: id,
             },
         ),
         (
@@ -554,6 +592,7 @@ fn samples() -> Golden {
             Mutation::DestroyEphemeral {
                 project,
                 request_id: id,
+                generation: 7,
                 lease_id: id,
             },
         ),
@@ -776,6 +815,34 @@ fn samples() -> Golden {
                 replica: 0,
                 generation: 1,
                 node,
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::Assign {
+                node,
+                expected_revision: 3,
+                workload_id: permanent_assignment(permanent_object, 0),
+                request: PlacementRequest {
+                    organisation_id: Some(id),
+                    workload_kind: WorkloadKind::IsolatedService,
+                    preemptible: false,
+                    bucket: Bucket::Permanent,
+                    architecture: "aarch64".into(),
+                    role: HostRole::Container,
+                    resources: Resources {
+                        cpu_millicores: 200,
+                        ..Resources::default()
+                    },
+                    failover: false,
+                    required_node: Some(id),
+                    excluded_nodes: Default::default(),
+                },
+                slot: Some(PermanentSlot {
+                    object: permanent_object,
+                    replica: 0,
+                    generation: 1,
+                }),
             },
         ),
         (
@@ -1103,9 +1170,11 @@ fn samples() -> Golden {
                 _ => Some(EphemeralLease { id, node, admitted_at: at, deadline: at+600, max_deadline: at+3600,
                     notice_deadline: (state == EphemeralState::PreemptionNotice).then_some(at+15),
                     ended_as: match state { EphemeralState::Released | EphemeralState::Expired | EphemeralState::Preempted => Some(state), EphemeralState::Destroyed => Some(EphemeralState::Released), _ => None },
-                    notice_from: None, fenced: false })
+                    notice_from: None,
+                    notice_hold: (state == EphemeralState::PreemptionNotice).then_some(id),
+                    fenced: false })
             };
-            let value = serde_json::from_value(serde_json::json!({ "id": id, "project": project, "spec": spec, "createdAt": at, "version": version, "state": state, "refusal": (state == EphemeralState::Refused).then_some(ErrorCode::EphemeralQuota), "lease": lease, "sequence": 0, "submittedTurn": 0 })).unwrap();
+            let value = serde_json::from_value(serde_json::json!({ "id": id, "generation": 7, "project": project, "spec": spec, "createdAt": at, "version": version, "state": state, "refusal": (state == EphemeralState::Refused).then_some(ErrorCode::EphemeralQuota), "lease": lease, "sequence": 0, "submittedTurn": 0 })).unwrap();
             Applied::Resource(Resource::Ephemeral(Box::new(value)))
         }))
         .chain([
@@ -1115,10 +1184,12 @@ fn samples() -> Golden {
                 created_at: at,
                 expires_at,
             }),
-            Applied::EphemeralNotices(vec![EphemeralNotice { project, request_id: id, lease_id: id, node, deadline: at + 15 }]),
+            Applied::EphemeralHold(Some(EphemeralHoldGrant { node_id: id, hold_id: id, expires_at: at + 60, notices: vec![EphemeralNotice { project, request_id: id, generation: 7, lease_id: id, node, hold_id: id, deadline: at + 15 }] })),
+            Applied::EphemeralHold(None),
             Applied::PermanentPermit(ReportPermit { id: 1, reservation_revision: Some(2), node, generation: 1, protection: PermanentProtection::Local }),
             Applied::PermanentReceipt { version: 1 },
             Applied::VolumeDispatch(dispatch),
+            Applied::Recorded { version: 4 },
             Applied::PermanentVersionConflict { version: 2 },
             Applied::EphemeralPolicyChanged { waiting: 1, held: 2 },
             Applied::Timed { outcome: Box::new(Applied::Empty), expires_at },

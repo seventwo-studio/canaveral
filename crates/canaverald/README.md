@@ -131,12 +131,42 @@ scripts, fonts, images and connections from its configured origin,
 including the WebSocket. It permits inline style elements for the dashboard's
 dialog scroll locking and disallows inline style attributes.
 
-The integration build with the `installer` feature exposes
-`install [--allow-state-format-change]` and
-`uninstall [--purge | --purge-all-state-without-confirmation]`.
-Uninstall keeps state by default. `--purge` prompts for the installation
-name. Installation reports the location of the protected setup credential
-file when one is pending.
+## Install and remove the system service
+
+The default build includes the installer. On Apple silicon macOS or Linux
+with systemd, run the verified release executable from a directory outside
+the service installation.
+
+```sh
+sudo ./canaverald install
+```
+
+The installer creates the service account, starts the service on
+`127.0.0.1:8080` and reports the protected setup file's path when it is
+pending. Run the same command to verify or repair the installed version.
+To upgrade, run `sudo ./canaverald-next install` with the newer release.
+The installer checks the state formats and restores the previous binary and
+service definition if activation fails. Use `--allow-state-format-change`
+for a deliberate format change. The installer then copies the stopped state
+first and restores the copy if the upgrade rolls back.
+
+Choose one removal mode and run it from the external release executable.
+
+```sh
+sudo ./canaverald uninstall
+sudo ./canaverald uninstall --purge
+sudo ./canaverald uninstall --purge-all-state-without-confirmation
+```
+
+Ordinary uninstall keeps state and the service account. Interactive purge
+requires the current installation name from a healthy, installed daemon.
+The last command purges without prompting.
+
+The fixture tests generate both service definitions, run the installed daemon
+on ephemeral loopback ports, and verify health, restart and removal against a
+fake system root. Native account provisioning, launchd and systemd behavior,
+permissions under the dedicated account, and cold-boot recovery require the
+[hardware trial](../canaveral-install/TRIAL.md).
 
 ## Paths
 
@@ -171,8 +201,9 @@ is removed durably once the credential is redeemed or expires. The state
 owner can explicitly read a pending credential with `setup-credential`.
 Pass `--state-dir` when the daemon uses a custom directory.
 
-`canaverald --state-format-version` prints the state's format version
-without accessing state or configuration.
+`canaverald --state-format-version` prints the state's SQLite schema, Raft
+log format and snapshot format as `schema=N raft=N snapshot=TAG`, without
+accessing state or configuration.
 
 `status` gets installation, node and local control diagnostics through the API.
 `status --local` uses filesystem permissions and works without a session or
@@ -214,7 +245,9 @@ The joining machine reads the string from standard input or
 user-only. Run `canaverald serve --state-dir PATH` on that machine after join
 succeeds. It reads the saved node identity and reports inventory over mTLS.
 It runs without a tenant API or replica. Join can resume an incomplete
-attempt with the original join string. To enrol a removed ID with a fresh
+attempt with the original join string, also after the token has expired
+once the token has bound this node's key: the resumed request proves
+possession of that key. A new claim needs an unexpired token. To enrol a removed ID with a fresh
 token, use `join --node-id UUID --previous-incarnation N` in a fresh state
 directory. The recovery path for previous workloads and data is separate.
 
@@ -259,9 +292,12 @@ The logical clock driver requires a standalone Raft voter. With multiple
 voters the clock stands still until the store can prove the issuing node
 led the term that committed the tick. Leases, sessions, setup credentials,
 join tokens, preemption holds and notices do not expire while it stands
-still. Refusal windows do not reopen. The daemon refuses ephemeral
+still. Refusal windows do not reopen. The daemon refuses new ephemeral
 submissions, renewals and placement explanations with
-`ephemeral_clock_unavailable` (503) when the store cannot advance time.
+`ephemeral_clock_unavailable` (503) when the store cannot advance time. A
+retried submission or renewal whose operation already committed still
+returns its recorded outcome: the receipt is looked up before the clock
+check.
 
 The listener permits up to 32 simultaneous TLS handshakes, four per IPv4
 /24 or IPv6 /64, with a two-second deadline. It then allows up to six
@@ -306,22 +342,17 @@ trusted public CA entries with `QueryKind::LocalCluster`. A
 committed change. Use the persisted local identity and replace TLS roots
 from a fresh snapshot before a new connection. A contact returns the
 trust bundle and advertised endpoints from the same committed snapshot.
-The member persists the committed change-stream cursor as its trust revision.
-It rejects older revisions, conflicting bundles at the same revision, and
-updates without any overlap with its existing pins. It uses committed
-control endpoints when advertised and keeps its existing endpoints otherwise.
-A former control that retains its key can still claim a higher revision
-and retain itself as the overlapping CA. The replication wiring package
-must attach a verifiable proof to each trust update. The proof must bind
-the installation, committed log position, control membership, and exact
-trust bundle and endpoints. The member must verify the commit and any
-membership transition from the authorities and membership it already
-trusts, using a quorum of control signatures or equivalent verifiable
-evidence from replicated state. On a fork, the member must retain its
-current bundle and endpoints, report the conflicting update, and stay
-fenced from the forged side. The regression test
-`former_control_can_forge_a_higher_revision_until_quorum_proofs_exist`
-records today's behaviour and must be turned around in that package.
+A member cannot yet verify that the cluster committed a change to the
+bundle or the control endpoints: a removed control keeps its CA key and can
+claim any revision. The member therefore fails closed. It keeps the
+authorities and endpoints from its join string, refuses any differing
+view, verifies issued certificates against its own pins and logs one
+warning per refusal streak. It still renews through any control it pins.
+As a result it does not drop a removed control's CA either, and it learns
+no new control until re-enrolled. Accepting committed changes needs a proof
+that the member can verify from the authorities it already pins, bound to
+the installation, committed log position, control membership and exact
+bundle and endpoints. The architecture does not yet define that proof.
 Store replication, workload recovery, setting
 up WireGuard, and the proof-authorized TLS key replacement exchange are
 separate. The domain supports deliberate replacement of the enrolled TLS

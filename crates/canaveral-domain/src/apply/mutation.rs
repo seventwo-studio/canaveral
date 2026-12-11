@@ -200,6 +200,7 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         CancelEphemeral {
             project,
             request_id,
+            ..
         } => (
             CANCEL_EPHEMERAL,
             Target::Project(project),
@@ -217,10 +218,21 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         ReleaseEphemeral {
             project,
             request_id,
+            ..
         } => (
             RELEASE_EPHEMERAL,
             Target::Project(project),
             &[project.organisation_id, project.project_id, request_id],
+        ),
+        IssueLeaseKey { scope, .. } => (
+            ISSUE_LEASE_KEY,
+            Target::Project(scope.project),
+            &[
+                scope.project.organisation_id,
+                scope.project.project_id,
+                scope.request_id,
+                scope.lease_id,
+            ],
         ),
         AdmitEphemeral { .. }
         | ReadyEphemeral { .. }
@@ -926,6 +938,20 @@ pub(super) fn prepare(
             );
             Ok(plan)
         }
+        Mutation::IssueLeaseKey {
+            scope,
+            generation,
+            previous,
+            verifier,
+        } => lease_key::issue(
+            reader,
+            identity,
+            at,
+            *scope,
+            *generation,
+            *previous,
+            *verifier,
+        ),
         mutation
             if ephemeral::internal_command(mutation)
                 || matches!(

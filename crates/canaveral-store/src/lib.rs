@@ -33,6 +33,13 @@ pub struct OpenOptions {
 /// version, so an installer can refuse an upgrade that would strand state.
 pub const STATE_FORMAT_VERSION: u32 = database::SCHEMA_VERSION;
 
+/// The Raft log entry encoding this build reads and writes. An installer
+/// gates upgrades on it together with the schema and snapshot formats.
+pub const RAFT_FORMAT_VERSION: u32 = database::RAFT_FORMAT;
+
+/// The snapshot stream format this build reads and writes.
+pub const SNAPSHOT_FORMAT: &str = snapshot::FORMAT;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Identity {
     pub installation_id: Uuid,
@@ -119,7 +126,7 @@ impl From<StoreMarker> for StartupOptions<OpenIdentity> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoreHealth {
     /// Index of the most recently applied Raft entry, including internal entries.
     pub last_applied: Option<u64>,
@@ -134,6 +141,9 @@ pub struct StoreHealth {
     pub snapshot_build_failures: u32,
     /// Last log index covered by the latest durable snapshot.
     pub snapshot_last_index: Option<u64>,
+    /// A replicated store's membership transition whose final configuration
+    /// has not committed, from this replica's Raft state.
+    pub pending_transition: Option<replication::PendingTransition>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -161,11 +171,28 @@ pub enum OpenError {
     BootstrapPending,
     ForeignDatabase,
     CorruptDatabase,
-    ForeignNode { expected: Uuid, found: Uuid },
-    ForeignInstallation { expected: Uuid, found: Uuid },
-    ForeignEpoch { expected: u64, found: u64 },
-    NewerSchema { found: u32, supported: u32 },
-    UnsupportedRaftFormat { found: u32, supported: u32 },
+    ForeignNode {
+        expected: Uuid,
+        found: Uuid,
+    },
+    ForeignInstallation {
+        expected: Uuid,
+        found: Uuid,
+    },
+    ForeignEpoch {
+        expected: u64,
+        found: u64,
+    },
+    NewerSchema {
+        found: u32,
+        supported: u32,
+    },
+    UnsupportedRaftFormat {
+        found_schema: u32,
+        expected_schema: u32,
+        found_format: u32,
+        expected_format: u32,
+    },
     InvalidSchema,
     Storage(StoreError),
     RaftStartup,
@@ -201,10 +228,15 @@ impl fmt::Display for OpenError {
                 )
             }
             Self::InvalidSchema => f.write_str("invalid Canaveral store schema"),
-            Self::UnsupportedRaftFormat { found, supported } => {
+            Self::UnsupportedRaftFormat {
+                found_schema,
+                expected_schema,
+                found_format,
+                expected_format,
+            } => {
                 write!(
                     f,
-                    "store Raft format {found} is incompatible with supported format {supported}"
+                    "store has schema {found_schema} and Raft format {found_format}, expected schema {expected_schema} and Raft format {expected_format}. Recreate the store in a fresh state directory."
                 )
             }
             Self::Storage(error) => write!(f, "could not open store: {error:?}"),
@@ -486,7 +518,15 @@ impl SqliteStore {
         let (last_applied, schema_version, size_bytes, snapshot_size_bytes, snapshot_last_index) =
             self.database.health().await?;
         let snapshot_install_limit_bytes = self.database.snapshot_limits().total_bytes;
+        let pending_transition = match &self.replication {
+            Some(lane) => replication::timeout(lane, lane.pending_transition())
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
         Ok(StoreHealth {
+            pending_transition,
             last_applied,
             schema_version,
             raft_running: raft::running(&self.raft),
@@ -519,6 +559,7 @@ impl SqliteStore {
     async fn barrier(&self) -> StorageResult<()> {
         if let Some(lane) = &self.replication {
             return Box::pin(async {
+                replication::timeout(lane, lane.require_voter()).await?;
                 if !replication::timeout(lane, lane.local_leader()).await? {
                     return lane.forward_read().await;
                 }
@@ -527,8 +568,8 @@ impl SqliteStore {
                     self.raft
                         .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
                         .await
-                        .map(|_| ())
-                        .map_err(std::io::Error::other)
+                        .map_err(std::io::Error::other)?;
+                    lane.require_voter().await
                 })
                 .await
             })
@@ -543,6 +584,10 @@ impl SqliteStore {
 }
 
 impl Store for SqliteStore {
+    /// Only main's standalone store, as its sole voter, drives the clock. A
+    /// replicated store never does in this release: replicated ticking needs
+    /// durable same-term evidence and a baseline reset after a leader change
+    /// (#198), so it stays closed here whatever this member's role.
     async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
         if self.replication.is_some() {
             return Ok(false);
@@ -553,11 +598,12 @@ impl Store for SqliteStore {
     }
 
     async fn propose(&self, command: Command) -> StorageResult<Outcome> {
-        // Clock advancement currently has no authenticated proposer and
-        // accepting term in the replicated command. Only the single-voter
-        // store may submit an internal tick, directly to its local Raft.
-        let internal_tick = matches!(&command, Command::V2(command) if command.actor == Actor::Internal
-                && matches!(command.mutation, Mutation::AdvanceClock { .. }));
+        // Clock advancement has no authenticated proposer and accepting term
+        // in the replicated command yet. Only the single-voter store may
+        // submit an internal tick, directly to its local Raft; a replicated
+        // store refuses one here, before Raft, and apply refuses a bare tick
+        // under any membership but a sole voter.
+        let internal_tick = raft::is_tick(&command);
         let local_clock = internal_tick && self.ephemeral_clock_available().await?;
         if !local_clock && !matches_identity(&command, self.identity()) {
             return Ok(Applied::Rejected(ErrorCode::InvalidRequest).into());
@@ -567,15 +613,22 @@ impl Store for SqliteStore {
                 return Ok(Applied::Rejected(ErrorCode::InvalidRequest).into());
             }
             return Box::pin(async move {
-                if !replication::timeout(lane, lane.local_leader()).await? {
-                    return lane.forward_write(command).await;
+                use replication::ProposalRoute;
+                match replication::timeout(lane, lane.proposal_route(&command)).await? {
+                    ProposalRoute::Local => {
+                        replication::timeout(lane, lane.write_local(command)).await
+                    }
+                    ProposalRoute::Forward => lane.forward_write(command).await,
+                    ProposalRoute::VoterRequired => {
+                        Ok(Applied::Rejected(ErrorCode::VoterRequired).into())
+                    }
+                    ProposalRoute::Refused => Err(StoreError::Unavailable),
                 }
-                replication::timeout(lane, lane.write_local(command)).await
             })
             .await;
         }
         self.raft
-            .client_write(raft::Prepared(command))
+            .client_write(raft::Prepared::local(command))
             .await
             .map_err(|_| StoreError::Unavailable)?
             .data

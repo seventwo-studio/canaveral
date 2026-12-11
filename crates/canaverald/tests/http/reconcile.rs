@@ -2137,14 +2137,21 @@ async fn superseded_permit_remains_in_cleanup_scan() {
     let mut controller = f.reconciler();
     let older = f.grant(&mut controller).await;
     f.passes(&mut controller, 10).await;
+    f.fake
+        .change(older, |engine| engine.state = DriverState::Stopped);
+    let observed = f.view().await.unwrap().resource.observed[0].clone();
     let actor = Actor::Node(f.node);
     commit(
         &f.store,
         actor,
-        Mutation::FencePermanentExecution {
+        Mutation::ReportPermanent {
             object: f.object,
-            replica: 0,
-            permit_id: older.permit.id,
+            report: ReplicaReport {
+                sequence: observed.sequence + 1,
+                state: ReplicaState::Stopped,
+                stop_evidence: Some(StopEvidence::ExitConfirmed),
+                ..observed
+            },
         },
         None,
     )
@@ -2185,11 +2192,163 @@ async fn superseded_permit_remains_in_cleanup_scan() {
         None,
     )
     .await;
+    let view = f.view().await.unwrap();
+    assert!(!view.runnable);
+    assert!(view.runs.iter().any(|run| run.work == older));
     f.passes(&mut f.reconciler(), 32).await;
     f.fake.change(older, |engine| {
         assert_eq!(engine.state, DriverState::Absent);
         assert!(engine.calls.iter().any(|op| op.step == DriverStep::Destroy));
     });
+}
+
+#[tokio::test]
+async fn fenced_run_is_destroyed_after_resource_removal() {
+    let f = ReconcileFixture::build(true, 100).await;
+    f.create(permanent_spec(PermanentKind::Vm)).await;
+    let mut controller = f.reconciler();
+    let work = f.grant(&mut controller).await;
+    f.passes(&mut controller, 10).await;
+    f.fake.change(work, |engine| {
+        assert_eq!(engine.state, DriverState::Running { ready: true });
+    });
+
+    let actor = Actor::Node(f.node);
+    commit(
+        &f.store,
+        actor,
+        Mutation::FencePermanentExecution {
+            object: f.object,
+            replica: 0,
+            permit_id: work.permit.id,
+        },
+        None,
+    )
+    .await;
+    f.delete().await;
+    commit(
+        &f.store,
+        actor,
+        Mutation::Unassign {
+            node: f.node,
+            expected_revision: ledger_revision(&f).await,
+            workload_id: permanent_assignment(f.object, 0),
+        },
+        None,
+    )
+    .await;
+    commit(
+        &f.store,
+        actor,
+        Mutation::ConfirmPermanentRemoval { object: f.object },
+        None,
+    )
+    .await;
+    assert!(f.view().await.is_none());
+    let scan = QueryKind::PermanentRunScan { after: None };
+    assert!(matches!(
+        f.read(scan.clone()).await.unwrap(),
+        View::PermanentRunScan { work: Some(found), .. } if found == work
+    ));
+
+    f.passes(&mut f.reconciler(), 16).await;
+    f.fake.change(work, |engine| {
+        assert_eq!(engine.state, DriverState::Absent);
+        assert_eq!(
+            engine.calls.iter().map(|op| op.step).collect::<Vec<_>>(),
+            [
+                DriverStep::Create,
+                DriverStep::Start,
+                DriverStep::Stop,
+                DriverStep::Destroy,
+            ]
+        );
+    });
+    assert!(matches!(
+        f.read(scan).await.unwrap(),
+        View::PermanentRunScan { work: None, .. }
+    ));
+}
+
+#[tokio::test]
+async fn fenced_run_hold_can_be_cleared_after_replacement() {
+    let f = ReconcileFixture::build(true, 100).await;
+    f.create(permanent_spec(PermanentKind::Vm)).await;
+    let mut controller = f.reconciler();
+    let old = f.grant(&mut controller).await;
+    f.passes(&mut controller, 10).await;
+    let actor = Actor::Node(f.node);
+    for mutation in [
+        Mutation::UpdatePermanentRun {
+            work: old,
+            update: PermanentRunUpdate::Hold(PermanentHold::Observe),
+        },
+        Mutation::FencePermanentExecution {
+            object: f.object,
+            replica: 0,
+            permit_id: old.permit.id,
+        },
+        Mutation::Unassign {
+            node: f.node,
+            expected_revision: ledger_revision(&f).await,
+            workload_id: permanent_assignment(f.object, 0),
+        },
+    ] {
+        commit(&f.store, actor, mutation, None).await;
+    }
+    commit(
+        &f.store,
+        actor,
+        Mutation::AssignPermanent {
+            object: f.object,
+            replica: 0,
+            generation: old.generation(),
+            node: f.node,
+            expected_revision: ledger_revision(&f).await,
+        },
+        None,
+    )
+    .await;
+    commit(
+        &f.store,
+        actor,
+        Mutation::PermitPermanentReport {
+            object: f.object,
+            replica: 0,
+            generation: old.generation(),
+            node: f.node,
+        },
+        None,
+    )
+    .await;
+
+    let view = f.view().await.unwrap();
+    let replacement = view.permit.unwrap();
+    assert_ne!(replacement, old.permit);
+    assert!(view.runnable);
+    assert!(view.runs.is_empty());
+    let cleanup = QueryKind::PermanentCleanupRun { work: old };
+    assert!(matches!(
+        f.read(cleanup.clone()).await.unwrap(),
+        View::PermanentCleanupRun { run, .. } if run.hold == Some(PermanentHold::Observe)
+    ));
+    controller = f.reconciler();
+    assert!(controller.clear_observation(&f.store, old).await.unwrap());
+    assert!(matches!(
+        f.read(cleanup.clone()).await.unwrap(),
+        View::PermanentCleanupRun { run, .. }
+            if run.hold.is_none() && run.resolution == Some(PermanentResolution::Operator)
+    ));
+
+    f.passes(&mut controller, 24).await;
+    f.fake.change(old, |engine| {
+        assert_eq!(engine.state, DriverState::Absent);
+        assert!(engine.calls.iter().any(|op| op.step == DriverStep::Destroy));
+    });
+    assert_eq!(f.read(cleanup).await.unwrap_err(), ErrorCode::NotFound);
+    let view = f.view().await.unwrap();
+    assert_eq!(view.permit, Some(replacement));
+    assert_eq!(view.resource.observed[0].state, ReplicaState::Ready);
 }
 
 #[tokio::test]
@@ -3143,11 +3302,37 @@ async fn confirmed_exit_then_absence_restarts_with_a_new_permit() {
     };
     testing::tick_to(&f.store, at + 2).await;
     f.passes(&mut f.reconciler(), 28).await;
-    assert_ne!(f.view().await.unwrap().permit, Some(grant.permit));
-    assert_eq!(
-        f.view().await.unwrap().resource.observed[0].state,
-        ReplicaState::Ready
-    );
+    let running = f.view().await.unwrap();
+    let replacement = Execution {
+        permit: running.permit.unwrap(),
+        ..grant
+    };
+    assert_ne!(replacement.permit, grant.permit);
+    assert_eq!(running.resource.observed[0].state, ReplicaState::Ready);
+
+    f.fake.change(replacement, |engine| {
+        engine.exits = 1;
+        engine.state = DriverState::Exited {
+            container: None,
+            failed: true,
+        };
+    });
+    f.passes(&mut controller, 8).await;
+    let exit = f.view().await.unwrap().runs[0].exit.unwrap();
+    f.fake
+        .change(replacement, |engine| engine.state = DriverState::Absent);
+    f.passes(&mut controller, 20).await;
+    testing::tick_to(&f.store, exit.observed_at + 3).await;
+    f.passes(&mut f.reconciler(), 12).await;
+    let blocked = f.view().await.unwrap();
+    assert!(blocked.restart_blocked);
+    assert_eq!(blocked.permit, Some(replacement.permit));
+    assert!(blocked.reservation.is_none());
+    testing::tick_to(&f.store, exit.observed_at + 4).await;
+    f.passes(&mut f.reconciler(), 28).await;
+    let restarted = f.view().await.unwrap();
+    assert_ne!(restarted.permit.unwrap(), replacement.permit);
+    assert_eq!(restarted.resource.observed[0].state, ReplicaState::Ready);
 }
 
 #[tokio::test]

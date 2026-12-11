@@ -147,8 +147,10 @@ quota charge until a tenant finishes deleting the volume. A stale copy
 cannot receive reports from the former or replacement incarnation.
 
 Recovery audit records, terminal report reasons, dispatch sizes and
-the updated engine floor records use SQLite schema and state format 21
-and Raft format 18.
+the updated engine floor records use SQLite schema and state format 39,
+Raft format 36 and snapshot marker `CNVSNP31`. These extend format 37,
+Raft format 34 and `CNVSNP29` with the volume records. The store refuses
+older or mixed markers before replay or snapshot install.
 
 This package defines the domain and host exchange. The local adapter owns
 actual provision, I/O and attach. The local engine's raw sparse binding and
