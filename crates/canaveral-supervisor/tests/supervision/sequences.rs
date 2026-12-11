@@ -121,7 +121,7 @@ impl Parameters {
 
 #[derive(Clone, Copy)]
 struct Reply {
-    wire: VerifiedEnvelope,
+    wire: PlacementAuthority,
     sent: Request,
     placement: Placement,
     duration: u64,
@@ -318,7 +318,12 @@ impl Scenario {
         {
             self.require_halt();
         } else if usable && !self.asleep {
-            self.may_start = Some(Authority { reply, due });
+            self.may_start = Some(match self.armed {
+                Some(arm) if self.physical.state == VmState::Paused && due >= arm.authority.due => {
+                    arm.authority
+                }
+                _ => Authority { reply, due },
+            });
             self.fenced = false;
         }
     }

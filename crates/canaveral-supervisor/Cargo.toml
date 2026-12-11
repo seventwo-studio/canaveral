@@ -5,6 +5,7 @@ edition.workspace = true
 license = "MIT"
 
 [dependencies]
+ring = "0.17"
 canaveral-vm = { path = "../canaveral-vm" }
 serde.workspace = true
 serde_json.workspace = true
