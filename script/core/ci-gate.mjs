@@ -29,7 +29,7 @@ export const requiredJobs = Object.freeze([
 // against the tested base. Each is a build-only lane or a self-contained suite
 // whose inputs are closed within its areas: the browser VM disk, the macOS and
 // Android native builds, the release container targets, and the lease TLC
-// suites, which read only models/lease/ and a checksum-pinned TLC release.
+// suites, which read only models/lease/ and a checksum-pinned TLC source archive.
 // Every other job runs on every ready pull request. Main, merge queue groups,
 // nightly and release validation and ci:full run all of them. Adding a job here
 // is a policy change that needs review.
