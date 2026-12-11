@@ -81,9 +81,11 @@ under the instance lock with a short write budget. The driver records the
 submission claim first so an ambiguous reply cannot trigger a second startup
 `cont` for the same generation. It releases the instance lock while waiting for
 the reply and running readback within the remaining startup window, then
-reacquires it to check the generation, halt record and process before succeeding. Adopting a pending launch uses that run's recorded
-startup deadline. A start can also adopt an established run, leaving a paused
-or suspended guest in its current state.
+reacquires it to check the generation, halt record and process before
+succeeding. Adopting a pending launch uses that run's recorded startup
+deadline. Adoption of an established run retries QMP for up to the normal
+five-second start timeout and leaves a paused or suspended guest in its
+current state.
 
 Force-stop has a two-second caller budget and can acquire the instance lock
 while startup waits for QMP confirmation. A timeout yields uncertainty and a

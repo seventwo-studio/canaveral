@@ -1331,6 +1331,7 @@ coverage:
           - linux_driver::force-stop during start readback
           - linux_driver::start rejects readback after concurrent stop
           - linux_driver::adoption cannot continue after the startup deadline
+          - linux_driver::adopts an established run with busy QMP
           - linux_driver::no exec authorization after the startup window
           - linux_driver::no workload exec after the startup window
           - linux_driver::late deadline stop keeps newer records

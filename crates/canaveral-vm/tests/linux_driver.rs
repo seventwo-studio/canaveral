@@ -18,7 +18,7 @@ mod linux {
         io::{self, BufRead, BufReader, Read, Write},
         os::unix::{
             fs::{OpenOptionsExt, PermissionsExt},
-            net::UnixListener,
+            net::{UnixListener, UnixStream},
         },
         path::{Path, PathBuf},
         process::{Child, Command, Stdio},
@@ -1069,6 +1069,36 @@ mod linux {
         });
     }
 
+    fn adopts_established_run_with_busy_qmp() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("");
+        let driver = fixture.driver();
+        let run = driver.start(&handle).unwrap();
+
+        // Age the run without spending its full startup window in the test.
+        let path = dir.join("run.json");
+        let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        record["startup_deadline_ns"] = json!(0);
+        fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+
+        // Read the greeting to ensure the sole QMP client slot is occupied
+        // before start tries to adopt the run.
+        let client = UnixStream::connect(dir.join("qmp.sock")).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut client = BufReader::new(client);
+        assert!(client.read_line(&mut String::new()).unwrap() > 0);
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            drop(client);
+        });
+        let adopted = fixture.driver().start(&handle);
+        release.join().unwrap();
+        assert_eq!(adopted, Ok(run.clone()));
+        assert_eq!(driver.force_stop(&run), Ok(StopOutcome::Stopped));
+    }
+
     fn does_not_rehash_unchanged_base() {
         let fixture = FixtureState::new();
         let (handle, dir) = fixture.prepare("");
@@ -1505,6 +1535,10 @@ mod linux {
         (
             "adoption cannot continue after the startup deadline",
             adoption_cannot_continue_after_startup_deadline,
+        ),
+        (
+            "adopts an established run with busy QMP",
+            adopts_established_run_with_busy_qmp,
         ),
         (
             "no exec authorization after the startup window",

@@ -204,6 +204,10 @@ struct Run {
     startup_deadline_ns: u64,
     #[serde(default)]
     startup_cont_submitted: bool,
+    // Older records lack confirmation. For a live legacy process, discover
+    // its state before deciding whether the startup window still applies.
+    #[serde(default)]
+    startup_confirmed: Option<bool>,
     #[cfg(feature = "testing")]
     cut: Option<crate::testing::LaunchCut>,
 }
@@ -219,6 +223,15 @@ impl Run {
         self.boot == boot
             && self.identity.is_none()
             && !BootInstant::from_nanos(self.startup_deadline_ns).expired()
+    }
+
+    fn confirm_startup(mut self, dir: &Path) -> Result<Self> {
+        if self.startup_confirmed != Some(true) {
+            self.startup_confirmed = Some(true);
+            disk::write(&dir.join(RUN), &self)
+                .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::QmpStateChangeUnconfirmed))?;
+        }
+        Ok(self)
     }
 
     fn reference(&self, instance: &InstanceHandle) -> RunRef {
@@ -638,6 +651,7 @@ impl QemuDriver {
             supervised,
             startup_deadline_ns: deadline.nanos().expect("local timeout is representable"),
             startup_cont_submitted: false,
+            startup_confirmed: Some(false),
             #[cfg(feature = "testing")]
             cut,
         };
@@ -703,8 +717,8 @@ impl QemuDriver {
 
     /// Adopt the current run or launch a new one.
     fn start_inner(&self, handle: &InstanceHandle, paused: bool) -> Result<RunRef> {
-        // Bounds this call's waits for a run that another call is launching.
-        let mut deadline = BootInstant::after(START_TIMEOUT);
+        // Bounds this call's waits when adopting an existing run.
+        let deadline = BootInstant::after(START_TIMEOUT);
         while !deadline.expired() {
             let (lock, dir, record) = self.lock_owned_until(handle, lock_deadline(deadline))?;
             authorize_supervisor(record.supervisor_verifier, self.supervisor)?;
@@ -714,12 +728,16 @@ impl QemuDriver {
             if self.supervisor.is_some() && !paused {
                 return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
             }
-            if deadline.expired() {
-                return Err(unconfirmed_launch());
-            }
             if let Some(run) = read_run(&dir)? {
                 validate_namespace(&run)?;
                 let startup_deadline = BootInstant::from_nanos(run.startup_deadline_ns);
+                let pending = run.boot == self.boot
+                    && (run.startup_confirmed == Some(false) || run.identity.is_none());
+                let adoption_deadline = if pending {
+                    deadline.min(startup_deadline)
+                } else {
+                    deadline
+                };
                 match process_for(&run, self.boot) {
                     Ok(Some(process)) => {
                         if run.supervised && !paused {
@@ -728,17 +746,9 @@ impl QemuDriver {
                         if halt_recorded(&dir, &run)? {
                             return Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress));
                         }
-                        // An established run can be adopted long after startup.
-                        // Give it one short probe even if its startup window has closed.
-                        let probe_deadline = if startup_deadline.expired() {
-                            BootInstant::after(QMP_TIMEOUT).min(deadline)
-                        } else {
-                            BootInstant::after(QMP_TIMEOUT)
-                                .min(deadline)
-                                .min(startup_deadline)
-                        };
+                        let probe_deadline = BootInstant::after(QMP_TIMEOUT).min(adoption_deadline);
                         if let Ok(mut qmp) = process.qmp(&dir, probe_deadline) {
-                            let status = match qmp.status(probe_deadline) {
+                            match qmp.status(probe_deadline) {
                                 Ok(Status::Prelaunch) if !paused => {
                                     return self.continue_launch(
                                         handle,
@@ -748,21 +758,24 @@ impl QemuDriver {
                                         deadline.min(startup_deadline),
                                     );
                                 }
-                                Ok(Status::Running) if paused => Some(Err(DriverError::Refused(
-                                    ErrorCode::InstanceAlreadyRunning,
-                                ))),
+                                Ok(_) if adoption_deadline.expired() => {}
+                                Ok(Status::Running) if paused => {
+                                    return Err(DriverError::Refused(
+                                        ErrorCode::InstanceAlreadyRunning,
+                                    ));
+                                }
                                 Ok(_) if paused && !run.supervised => {
-                                    Some(Err(DriverError::Refused(ErrorCode::DeadlineRequired)))
+                                    return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
+                                }
+                                Ok(Status::Running) => {
+                                    return Ok(run.confirm_startup(&dir)?.reference(handle));
+                                }
+                                Ok(_) if paused => {
+                                    return Ok(run.confirm_startup(&dir)?.reference(handle));
                                 }
                                 // A start of an existing run returns it as it is.
-                                Ok(_) => Some(Ok(())),
-                                Err(_) => None,
-                            };
-                            if deadline.expired() {
-                                return Err(unconfirmed_launch());
-                            }
-                            if let Some(status) = status {
-                                return status.map(|()| run.reference(handle));
+                                Ok(_) => return Ok(run.reference(handle)),
+                                Err(_) => {}
                             }
                         }
                     }
@@ -784,10 +797,19 @@ impl QemuDriver {
                     },
                     Err(_) => {}
                 }
-                if run.boot == self.boot {
-                    deadline = deadline.min(startup_deadline);
+                drop(lock);
+                adoption_deadline.sleep_slice();
+                if adoption_deadline.expired() {
+                    return Err(if pending {
+                        unconfirmed_launch()
+                    } else {
+                        DriverError::OutcomeUnknown(ErrorCode::QmpUnavailable)
+                    });
                 }
             } else {
+                if deadline.expired() {
+                    break;
+                }
                 crate::firecracker::reject_legacy_isolated_attachment(&record.spec)?;
                 if !self.software && !kvm_available() {
                     return Err(DriverError::Refused(ErrorCode::KvmIsUnavailable));
@@ -827,10 +849,8 @@ impl QemuDriver {
                 drop(lock);
                 return self.await_launch(handle, paused, launch);
             }
-            drop(lock);
-            deadline.sleep_slice();
         }
-        Err(unconfirmed_launch())
+        Err(DriverError::OutcomeUnknown(ErrorCode::QmpUnavailable))
     }
 
     /// Wait for the watchdog this call launched to hand over the instance
@@ -925,7 +945,9 @@ impl QemuDriver {
                             return Err(DriverError::OutcomeUnknown(ErrorCode::InterruptedLaunch));
                         }
                         return match (paused, status) {
-                            (false, Status::Running) => Ok(run.reference(handle)),
+                            (false, Status::Running) => {
+                                Ok(run.confirm_startup(&dir)?.reference(handle))
+                            }
                             // Paused by another caller, or halted or
                             // suspended by the guest: never a started run.
                             (false, _) => {
@@ -934,7 +956,7 @@ impl QemuDriver {
                             (true, Status::Running) => {
                                 Err(DriverError::Refused(ErrorCode::InstanceAlreadyRunning))
                             }
-                            (true, _) => Ok(run.reference(handle)),
+                            (true, _) => Ok(run.confirm_startup(&dir)?.reference(handle)),
                         };
                     }
                 }
@@ -1027,7 +1049,7 @@ impl QemuDriver {
         if run.cut == Some(crate::testing::LaunchCut::AfterExecutionBeforeAck) {
             return Err(DriverError::OutcomeUnknown(ErrorCode::InterruptedLaunch));
         }
-        Ok(run.reference(handle))
+        Ok(run.confirm_startup(&dir)?.reference(handle))
     }
 
     fn stop_inner(&self, reference: &RunRef, deadline: BootInstant) -> Result<StopOutcome> {
