@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.canaveral.core</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Library/Application Support/Canaveral Core/canaverald</string>
+        <string>serve</string>
+        <string>--system</string>
+        <string>--config</string>
+        <string>/Library/Application Support/Canaveral Core/config.json</string>
+        <string>--bind</string>
+        <string>127.0.0.1:8080</string>
+        <string>--state-dir</string>
+        <string>/Library/Application Support/Canaveral Core/state</string>
+        <string>--runtime-dir</string>
+        <string>/Library/Application Support/Canaveral Core/runtime</string>
+        <string>--origin</string>
+        <string>http://127.0.0.1:8080</string>
+    </array>
+    <key>UserName</key><string>_canaveral_core</string>
+    <key>Umask</key><integer>63</integer>
+    <key>StandardOutPath</key><string>/Library/Application Support/Canaveral Core/logs/stdout.log</string>
+    <key>StandardErrorPath</key><string>/Library/Application Support/Canaveral Core/logs/stderr.log</string>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+    <key>AbandonProcessGroup</key><false/>
+    <key>HardResourceLimits</key><dict><key>Core</key><integer>0</integer></dict>
+</dict>
+</plist>

@@ -89,9 +89,8 @@ enum Operation {
         command: cluster::Token,
     },
     #[cfg(feature = "installer")]
-    Install(crate::install_cli::Install),
-    #[cfg(feature = "installer")]
-    Uninstall(crate::install_cli::Uninstall),
+    #[command(flatten)]
+    Service(crate::install_cli::ServiceCommand),
     Setup {
         #[arg(long)]
         credential_file: Option<PathBuf>,
@@ -409,10 +408,10 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
         return crate::node_enrolment::join(join).await.map(Some);
     }
     #[cfg(feature = "installer")]
-    match &command {
-        Operation::Install(options) => return crate::install_cli::install(options),
-        Operation::Uninstall(options) => return crate::install_cli::uninstall(options),
-        _ => {}
+    if let Operation::Service(command) = &command {
+        return command
+            .run()
+            .map_err(|error| Failure::Startup(error.to_string()));
     }
     if let Operation::Serve(serve) = command {
         serve.run(args.output).await?;
@@ -445,7 +444,7 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
         Operation::NodeDefaults { command } => command.run(&api).await?,
         Operation::JoinToken { command } => command.run(&api).await?,
         #[cfg(feature = "installer")]
-        Operation::Install(_) | Operation::Uninstall(_) => unreachable!(),
+        Operation::Service(_) => unreachable!(),
         Operation::Setup {
             credential_file,
             password_file,
@@ -569,5 +568,26 @@ mod tests {
         let mut paths = Vec::new();
         collect(&command, "", &mut paths);
         println!("CORE_CLI_SUBCOMMANDS={}", serde_json::json!(paths));
+        let flags: Vec<_> = command
+            .get_arguments()
+            .filter_map(|arg| {
+                arg.get_long()
+                    .filter(|name| *name == "state-format-version")
+            })
+            .map(|name| format!("--{name}"))
+            .chain(
+                ["install", "uninstall"]
+                    .into_iter()
+                    .filter_map(|name| command.find_subcommand(name))
+                    .flat_map(|subcommand| {
+                        subcommand
+                            .get_arguments()
+                            .filter(|arg| !arg.is_global_set())
+                            .filter_map(|arg| arg.get_long())
+                            .map(|flag| format!("{} --{flag}", subcommand.get_name()))
+                    }),
+            )
+            .collect();
+        println!("CORE_INSTALLER_CLI_FLAGS={}", serde_json::json!(flags));
     }
 }

@@ -33,6 +33,7 @@ const rustRuns = [
     job: foundation,
     command: 'cargo test -p canaverald --locked',
     targets: ['canaverald', 'canaverald-bin', 'http', 'durable'],
+    collectCli: true,
   },
   {
     job: foundation,
@@ -59,6 +60,23 @@ const nodeRuns = [
   ...packages.flatMap(pkg => pkg.nodeRuns ?? []),
 ];
 const swiftRuns = packages.flatMap(pkg => pkg.swiftRuns ?? []);
+export const registeredRunners = Object.assign({}, ...packages.map(pkg => pkg.runners ?? {}));
+
+export function checkRunners(core, runners) {
+  const issues = [];
+  for (const [job, expected] of Object.entries(runners)) {
+    const spec = core.jobs?.[job.slice(`${caller}/`.length)];
+    const matrix = spec?.strategy?.matrix;
+    const actual = matrix ? matrix.os : [spec?.['runs-on']];
+    const exact = Array.isArray(actual) && actual.length === expected.length
+      && expected.every(runner => actual.includes(runner));
+    if (!job.startsWith(`${caller}/`) || !spec || !exact
+        || (matrix && (Object.keys(matrix).some(key => key !== 'os') || spec['runs-on'] !== '${{ matrix.os }}'))) {
+      issues.push(`Hosted job ${job} must run on exactly ${expected.join(', ')}`);
+    }
+  }
+  return issues;
+}
 
 export function rustMembers(path, declaration, memberPattern) {
   // These declarations use rustfmt's top-level layout. Match only member
@@ -97,7 +115,7 @@ export function replicationCapabilities() {
   };
 }
 
-function deriveCapabilities(contract, cli) {
+export function deriveCapabilities(contract, cli) {
   const sources = {};
   const add = (kind, names) => {
     if (!Array.isArray(names) || !names.length || names.some(name => typeof name !== 'string' || !name)) {
@@ -123,7 +141,7 @@ function deriveCapabilities(contract, cli) {
   add('command', rustMembers(`${domain}/model.rs`, 'pub enum Mutation', variant));
   add('query', rustMembers(`${domain}/store.rs`, 'pub enum QueryKind', variant));
   add('watch-refusal', rustMembers(`${domain}/wire.rs`, 'pub enum WatchRefusal', variant));
-  add('cli', cli);
+  add('cli', [...cli.commands]);
   add('limit', rustMembers(`${daemon}/limits.rs`, 'pub struct Limits', /^    pub (\w+):/gm));
   add('config-limit', configLimits());
   const traits = [
@@ -140,7 +158,7 @@ function deriveCapabilities(contract, cli) {
   for (const [kind, names] of Object.entries(replicationSurface)) {
     if (kind !== 'trait') add(kind, names);
   }
-  for (const pkg of packages) pkg.derive?.(add, rustMembers, read);
+  for (const pkg of packages) pkg.derive?.(add, rustMembers, read, cli);
   const ids = Object.values(sources).flat();
   if (new Set(ids).size !== ids.length) throw new Error('Duplicate derived capabilities');
   return sources;
@@ -327,8 +345,8 @@ export function checkScopes(validate, core, scopes = config, called = calledWork
   return issues;
 }
 
-export function checkRegistry({ map, sources, inventories, validate, core, selectedJob, scopes = config }) {
-  const issues = checkScopes(validate, core, scopes);
+export function checkRegistry({ map, sources, inventories, validate, core, selectedJob, scopes = config, runners = {} }) {
+  const issues = [...checkRunners(core, runners), ...checkScopes(validate, core, scopes)];
   const workflows = { ...validate.jobs };
   for (const [id, job] of Object.entries(core.jobs)) workflows[`${caller}/${id}`] = job;
   const needs = new Set([validate.jobs['ci-required']?.needs ?? []].flat());
@@ -488,7 +506,7 @@ export function assertFixtureRequiresSetup(executable, variable, execute = spawn
 }
 
 export function rustInventory({ targets, command, inventoryCommand = command, suffix = '', env, cwd, customTargets = [],
-  explicitIgnored, requiredSetup = {} }, cli, { invokeTest = invoke, execute = spawnSync } = {}) {
+  explicitIgnored, requiredSetup = {}, collectCli }, cli, { invokeTest = invoke, execute = spawnSync } = {}) {
   const output = invokeTest('cargo', [
     ...inventoryCommand.split(' ').slice(1), '--no-run', '--message-format=json',
   ], env, cwd);
@@ -506,11 +524,14 @@ export function rustInventory({ targets, command, inventoryCommand = command, su
       customTargets.includes(target) ? [] : rustTests(artifact.executable, ['--ignored'], invokeTest), explicitIgnored);
     for (const name of listed.names) names.add(`${target}${suffix}::${name}`);
     for (const name of listed.skipped) skipped.add(`${target}${suffix}::${name}`);
-    if (target === 'canaverald-bin') {
+    if (collectCli && target === 'canaverald-bin') {
       const inventory = invokeTest(artifact.executable, ['--exact', 'cli::tests::subcommand_inventory', '--nocapture']);
       const line = inventory.split('\n').find(line => line.startsWith('CORE_CLI_SUBCOMMANDS='));
       if (!line) throw new Error('Canaverald did not report its CLI command tree');
-      for (const name of JSON.parse(line.slice('CORE_CLI_SUBCOMMANDS='.length))) cli.add(name);
+      for (const name of JSON.parse(line.slice('CORE_CLI_SUBCOMMANDS='.length))) cli.commands.add(name);
+      const flags = inventory.split('\n').find(line => line.startsWith('CORE_INSTALLER_CLI_FLAGS='));
+      if (!flags) throw new Error('Canaverald did not report its installer CLI flags');
+      for (const name of JSON.parse(flags.slice('CORE_INSTALLER_CLI_FLAGS='.length))) cli.installerFlags.add(name);
     }
   }
   for (const target of targets) {
@@ -587,7 +608,7 @@ async function main() {
   if (jobMode && !selectedJob) throw new Error('--job requires a hosted job ID');
   const inventories = {};
   const skipped = new Set();
-  const cli = new Set();
+  const cli = { commands: new Set(), installerFlags: new Set() };
   for (const [runs, inventoryFor] of [[rustRuns, rustInventory], [nodeRuns, nodeInventory], [swiftRuns, swiftInventory]]) {
     for (const spec of runs) {
       const { job, command, cwd = '.', platformJob = false } = spec;
@@ -611,7 +632,7 @@ async function main() {
     quarantine: quarantine.quarantine.filter(relevant),
     extended: quarantine.extended.filter(relevant),
   }, skipped, new Date().toISOString().slice(0, 10));
-  const sources = selectedJob ? {} : deriveCapabilities(readYaml('api/openapi.yaml'), [...cli]);
+  const sources = selectedJob ? {} : deriveCapabilities(readYaml('api/openapi.yaml'), cli);
   const map = readYaml((selectedJob ? process.argv[4] : process.argv[2]) ?? 'script/core/coverage.yaml');
   if (selectedJob) {
     map.coverage = map.coverage.flatMap(group => {
@@ -626,6 +647,7 @@ async function main() {
     validate: readYaml('.github/workflows/validate.yaml'),
     core: readYaml('.github/workflows/core.yaml'),
     selectedJob,
+    runners: registeredRunners,
   });
   const counts = Object.entries(sources).map(([name, ids]) => `${name}=${ids.length}`);
   if (selectedJob) {
