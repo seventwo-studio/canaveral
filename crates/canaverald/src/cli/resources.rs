@@ -1,4 +1,4 @@
-use super::{expires_at, token, Api, Failure};
+use super::{token, Api, Failure};
 use crate::local;
 use canaveral_domain::{CredentialKind, KeyAction};
 use clap::{Args, Subcommand, ValueEnum};
@@ -14,7 +14,7 @@ pub(super) struct Page {
 }
 
 impl Page {
-    async fn get(self, api: &Api, path: &str) -> Result<Value, Failure> {
+    pub(super) async fn get(self, api: &Api, path: &str) -> Result<Value, Failure> {
         let mut query = reqwest::Url::parse("http://localhost/").expect("fixed URL");
         {
             let mut query = query.query_pairs_mut();
@@ -94,7 +94,7 @@ impl Org {
                         &format!("{base}/{id}"),
                         json!({
                             "name": name, "firstOwnerId": owner, "setup": {
-                                "id": Uuid::new_v4(), "token": setup, "expiresAt": expires_at(),
+                                "id": Uuid::new_v4(), "token": setup,
                             },
                         }),
                     )
@@ -114,16 +114,15 @@ impl Org {
             Self::ReplaceSetup { id, member } => {
                 let setup_id = Uuid::new_v4();
                 let setup = token(CredentialKind::Setup)?;
-                let expires_at = expires_at();
                 let (path, body) = if let Some(member) = member {
                     (
                         format!("{base}/{id}/setup-credentials/{setup_id}"),
-                        json!({"memberId": member, "token": setup, "expiresAt": expires_at}),
+                        json!({"memberId": member, "token": setup}),
                     )
                 } else {
                     (
                         format!("{base}/{id}/first-owner-setup"),
-                        json!({"id": setup_id, "token": setup, "expiresAt": expires_at}),
+                        json!({"id": setup_id, "token": setup}),
                     )
                 };
                 api.put(&path, body).await?;
@@ -214,7 +213,7 @@ impl Member {
                         .put(
                             &path,
                             json!({"role": role, "setup": {
-                                "id": Uuid::new_v4(), "token": setup, "expiresAt": expires_at(),
+                                "id": Uuid::new_v4(), "token": setup,
                             }}),
                         )
                         .await?;
@@ -301,6 +300,8 @@ pub(super) enum Key {
         id: Option<Uuid>,
         #[arg(long)]
         project_read: bool,
+        #[arg(long)]
+        permanent_write: bool,
     },
     List(Page),
     Show {
@@ -321,14 +322,17 @@ impl Key {
                 name,
                 id,
                 project_read,
+                permanent_write,
             } => {
                 let id = id.unwrap_or_else(Uuid::new_v4);
                 let token = token(CredentialKind::ProjectKey)?;
-                let actions = if project_read {
-                    vec![KeyAction::ProjectRead]
-                } else {
-                    Vec::new()
-                };
+                let actions = [
+                    project_read.then_some(KeyAction::ProjectRead),
+                    permanent_write.then_some(KeyAction::PermanentWrite),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
                 let result = api
                     .put(
                         &format!("{base}/{id}"),

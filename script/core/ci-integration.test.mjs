@@ -19,10 +19,6 @@ import {
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const workflow = file => parse(readFileSync(join(root, '.github/workflows', file + '.yaml'), 'utf8'));
 const workflows = { validate: workflow('validate'), core: workflow('core') };
-// A draft branch that forked before main added a core job lacks it and lists
-// it in optionalJobs. Tests about those jobs check the ones the checkout has.
-const present = id => id.startsWith('core/') ? Object.hasOwn(workflows.core.jobs, id.slice(5)) : Object.hasOwn(workflows.validate.jobs, id);
-const presentCore = ids => ids.filter(id => present('core/' + id));
 
 function repo(t) {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'canaveral-ci-git-')));
@@ -567,9 +563,7 @@ test('the workflow check rejects step skips, allowed failures and unproven reusa
     ['nested core step failure', (v, c) => { step(c.jobs.foundation, 'cargo test')['continue-on-error'] = '${{ true }}'; }, /allowed to fail/],
     ['job allowed to fail', v => { v.jobs.rust['continue-on-error'] = false; }, /Job rust is allowed to fail/],
     ['workspace formatting in a scoped job', v => { v.jobs.rust.steps.push({ run: 'cargo fmt --all --check' }); }, /Job rust runs workspace-wide `cargo fmt`/],
-    ...present('core/mesh-control')
-      ? [['workspace graph check outside its area', (v, c) => { c.jobs['mesh-control'].steps.push({ run: 'cargo deny --locked check' }); }, /Job core\/mesh-control runs cargo deny/]]
-      : [['workspace graph check outside its area', v => { v.jobs.rust.steps.push({ run: 'cargo deny --locked check' }); }, /Job rust runs cargo deny/]],
+    ['workspace graph check outside its area', (v, c) => { c.jobs['mesh-control'].steps.push({ run: 'cargo deny --locked check' }); }, /Job core\/mesh-control runs cargo deny/],
     ['reusable workflow command outside the area', (v, c, w) => { w[shard].jobs.test.steps.splice(1, 0, { run: 'cargo test -p canaveral-mesh' }); }, /Job typescript-parallel-1 runs `cargo test` on canaveral-mesh/],
     ['inner job condition', (v, c, w) => { w[browser].jobs.build.if = "github.event_name == 'push'"; }, /condition for job browser-vm-image\/build/],
     ['inner job failure', (v, c, w) => { w[shard].jobs.test['continue-on-error'] = true; }, /typescript-parallel-1\/test is allowed to fail/],
@@ -646,8 +640,7 @@ test('every job in the checked-in workflows has inputs in the area map', () => {
   const fixed = ['detect', 'ci-required', 'core', 'validate', 'workflow-lint', 'remote-tls-acceptance'];
   for (const id of Object.keys(validate.jobs).filter(id => !fixed.includes(id))) assert.ok(Object.hasOwn(config.jobs, id), id);
   for (const id of Object.keys(core.jobs)) assert.ok(Object.hasOwn(config.jobs, 'core/' + id), 'core/' + id);
-  const examples = ['core/linux-mesh-wire', 'core/apple-helper', 'core/lease-proofs', 'core/lease-witnesses'].filter(present);
-  for (const id of examples.length ? examples : ['core/linux-capabilities']) {
+  for (const id of ['core/linux-mesh-wire', 'core/apple-helper', 'core/lease-proofs', 'core/lease-witnesses']) {
     const scopes = structuredClone(config);
     delete scopes.jobs[id];
     assert.ok(checkScopes(validate, core, scopes).includes(`Job ${id} has no inputs in script/core/ci-areas.json`), id);
@@ -667,35 +660,34 @@ test('core jobs from main run only when their own inputs change', () => {
     assert.equal(plan.full, false, paths.join());
     return Object.keys(plan.core).filter(id => plan.core[id]).sort();
   };
-  assert.deepEqual(selectedCore(['crates/canaveral-vm/src/lib.rs']), presentCore(['apple-helper', 'linux-capabilities', 'vm-driver', 'vm-firecracker', 'vm-linux']));
-  assert.deepEqual(selectedCore(['script/core/build-firecracker-fixture.sh']), presentCore(['apple-helper', 'linux-capabilities', 'vm-driver', 'vm-firecracker', 'vm-linux']));
-  assert.deepEqual(selectedCore(['crates/canaveral-capability/src/lib.rs']), presentCore(['capability-agent', 'capability-windows', 'linux-capabilities']));
-  assert.deepEqual(selectedCore(['crates/canaveral-mesh/src/relay.rs']), presentCore(['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']));
-  assert.deepEqual(selectedCore(['script/test_mesh_linux.sh']), presentCore(['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']));
-  assert.deepEqual(selectedCore(['script/core/linux-mesh-fixture.test.mjs']), presentCore(['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']));
-  assert.deepEqual(selectedCore(['crates/canaveral-supervisor/src/lib.rs']), presentCore(['host-supervisor', 'linux-capabilities']));
-  assert.deepEqual(selectedCore(['VirtualMachines/Sources/CanaveralVMHelper/Wire.swift']), presentCore(['apple-helper']));
-  assert.deepEqual(selectedCore(['models/lease/RaftLease.tla']), presentCore(['lease-mutations', 'lease-projection', 'lease-proofs', 'lease-witnesses']));
-  assert.deepEqual(selectedCore(['dashboard/src/app.tsx']), presentCore([]));
+  assert.deepEqual(selectedCore(['crates/canaveral-vm/src/lib.rs']), ['apple-helper', 'linux-capabilities', 'vm-driver', 'vm-firecracker', 'vm-linux']);
+  assert.deepEqual(selectedCore(['script/core/build-firecracker-fixture.sh']), ['apple-helper', 'linux-capabilities', 'vm-driver', 'vm-firecracker', 'vm-linux']);
+  assert.deepEqual(selectedCore(['crates/canaveral-capability/src/lib.rs']), ['capability-agent', 'capability-windows', 'linux-capabilities']);
+  assert.deepEqual(selectedCore(['crates/canaveral-mesh/src/relay.rs']), ['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']);
+  assert.deepEqual(selectedCore(['script/test_mesh_linux.sh']), ['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']);
+  assert.deepEqual(selectedCore(['script/core/linux-mesh-fixture.test.mjs']), ['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']);
+  assert.deepEqual(selectedCore(['crates/canaveral-supervisor/src/lib.rs']), ['host-supervisor', 'linux-capabilities']);
+  assert.deepEqual(selectedCore(['VirtualMachines/Sources/CanaveralVMHelper/Wire.swift']), ['apple-helper']);
+  assert.deepEqual(selectedCore(['models/lease/RaftLease.tla']), ['lease-mutations', 'lease-projection', 'lease-proofs', 'lease-witnesses']);
+  assert.deepEqual(selectedCore(['dashboard/src/app.tsx']), []);
   // Quarantine entries are read by every inventory, including the platform jobs.
   const quarantine = selectedCore(['script/core/quarantine.yaml']);
-  for (const id of presentCore(['foundation', 'vm-driver', 'vm-linux', 'mesh-control', 'linux-mesh-wire', 'apple-helper'])) assert.ok(quarantine.includes(id), id);
+  for (const id of ['foundation', 'vm-driver', 'vm-linux', 'mesh-control', 'linux-mesh-wire', 'apple-helper']) assert.ok(quarantine.includes(id), id);
   // The macOS mesh wire job runs for mesh changes.
-  assert.deepEqual(config.jobs['core/macos-mesh-wire'] ?? config.optionalJobs['core/macos-mesh-wire'], ['mesh']);
+  assert.deepEqual(config.jobs['core/macos-mesh-wire'], ['mesh']);
   const plan = planJobs(classify(['script/test_mesh_macos.sh'], cargo), validate, core);
-  assert.equal(plan.core['macos-mesh-wire'], present('core/macos-mesh-wire') ? true : undefined);
-  assert.equal(plan.core['vm-driver'], present('core/vm-driver') ? false : undefined);
+  assert.equal(plan.core['macos-mesh-wire'], true);
+  assert.equal(plan.core['vm-driver'], false);
 });
 
 test('a red core job from main stays selected on a later unrelated draft push', () => {
   const { validate, core } = workflows;
-  const red = present('core/linux-mesh-wire') ? 'linux-mesh-wire' : 'linux-capabilities';
   const later = planJobs(classify(['dashboard/src/app.tsx'], new Map()), validate, core);
-  assert.equal(later.core[red], false);
-  const carried = carryJobs(later, { pending: ['core/' + red], passed: {} });
-  assert.equal(carried.core[red], true);
+  assert.equal(later.core['linux-mesh-wire'], false);
+  const carried = carryJobs(later, { pending: ['core/linux-mesh-wire'], passed: {} });
+  assert.equal(carried.core['linux-mesh-wire'], true);
   assert.equal(carried.validate.core, true);
-  assert.deepEqual(carried.carried, ['core/' + red]);
+  assert.deepEqual(carried.carried, ['core/linux-mesh-wire']);
   const results = Object.fromEntries(Object.entries(carried.validate).map(([id, selected]) =>
     [id, { result: selected ? 'success' : 'skipped', outputs: { completed: 'true', 'core-coverage': 'true' } }]));
   // Unselected jobs carry an input proof, as planDraft records for unaffected jobs.
@@ -711,7 +703,7 @@ test('a red core job from main stays selected on a later unrelated draft push', 
   };
   assert.deepEqual(report({}), []);
   for (const result of ['failure', 'cancelled', 'skipped']) {
-    assert.deepEqual(report({ [red]: result }), [`core/${red} did not succeed (${result}).`], result);
+    assert.deepEqual(report({ 'linux-mesh-wire': result }), [`core/linux-mesh-wire did not succeed (${result}).`], result);
   }
 });
 
@@ -755,7 +747,7 @@ test('a ready pull request omits only ready-scoped jobs that its merge tree leav
   // Unrelated input: every ready-scoped job whose areas are untouched is omitted.
   const unrelated = ready({ 'dashboard/src/feature.txt': 'new' });
   assert.equal(unrelated.plan.full, false, unrelated.plan.reason);
-  assert.deepEqual(unrelated.plan.omitted.toSorted(), readyScoped.filter(id => id !== 'container-images' && present(id)).sort());
+  assert.deepEqual(unrelated.plan.omitted.toSorted(), readyScoped.filter(id => id !== 'container-images').sort());
   assert.deepEqual(omittedFlags(unrelated.plan), unrelated.plan.omitted.toSorted());
   assert.deepEqual(unrelated.plan.ready, { base, head: unrelated.head, tree: unrelated.tree });
   for (const key of ['reused', 'carried', 'fingerprints', 'checkpoint', 'unaffected']) assert.equal(Object.hasOwn(unrelated.plan, key), false, key);
@@ -773,7 +765,7 @@ test('a ready pull request omits only ready-scoped jobs that its merge tree leav
   // edit keeps the browser image.
   const lease = ready({ 'models/lease/Spec.tla': 'new' }).plan;
   assert.deepEqual(lease.omitted.toSorted(), ['browser-vm-image', 'container-images', 'native-compile']);
-  for (const id of presentCore(['lease-proofs', 'lease-projection', 'lease-mutations', 'lease-witnesses'])) assert.equal(lease.core[id], true, id);
+  for (const id of ['lease-proofs', 'lease-projection', 'lease-mutations', 'lease-witnesses']) assert.equal(lease.core[id], true, id);
   assert.equal(ready({ 'tools/browser-image/feature.txt': 'new' }).plan.validate['browser-vm-image'], true);
 
   // Fail closed: unknown inputs, workflow and CI policy changes, the full
@@ -810,11 +802,9 @@ test('a ready pull request omits only ready-scoped jobs that its merge tree leav
 
 test('the ready gate accepts only planned ready-scoped omissions for the tested merge commit', () => {
   const sha = 'a'.repeat(40);
-  // The merge commit reports the ready-scoped lease job even where this checkout lacks it.
-  const coreJobs = [...new Set([...requiredCoreJobs, 'lease-proofs'])];
   const plan = {
     validate: Object.fromEntries(requiredJobs.map(id => [id, !['native-compile', 'rust', 'remote-tls-acceptance'].includes(id)])),
-    core: Object.fromEntries(coreJobs.map(id => [id, !['lease-proofs', 'foundation'].includes(id)])),
+    core: Object.fromEntries(requiredCoreJobs.map(id => [id, !['lease-proofs', 'foundation'].includes(id)])),
     omitted: ['native-compile', 'rust', 'core/lease-proofs', 'core/foundation'],
     ready: { base: 'b'.repeat(40), head: 'c'.repeat(40), tree: sha },
   };
@@ -828,7 +818,7 @@ test('the ready gate accepts only planned ready-scoped omissions for the tested 
   const results = fullResults();
   results.detect.outputs.plan = JSON.stringify(plan);
   results['native-compile'] = { result: 'skipped', outputs: {} };
-  const core = jobs => { results.core.outputs.results = JSON.stringify(Object.fromEntries(coreJobs.map(id => [id, { result: jobs[id] ?? 'success' }]))); };
+  const core = jobs => { results.core.outputs.results = JSON.stringify(Object.fromEntries(requiredCoreJobs.map(id => [id, { result: jobs[id] ?? 'success' }]))); };
   core({ 'lease-proofs': 'skipped' });
   assert.deepEqual(gateErrors(results, false, { full: true, ready: { sha } }), []);
   // Push, merge group, nightly and release runs pass no ready commit: nothing may be omitted.
@@ -874,7 +864,7 @@ test('ready-scoped jobs follow the plan on pull requests and always run on full 
   assert.equal(render(coreJobsInput, context('push')), '');
   assert.equal(render(coreJobsInput, context('merge_group')), '');
   for (const draft of [false, true]) assert.deepEqual(JSON.parse(render(coreJobsInput, context('pull_request', draft))), plan.core);
-  for (const id of readyScoped.filter(id => id.startsWith('core/') && present(id))) {
+  for (const id of readyScoped.filter(id => id.startsWith('core/'))) {
     assert.equal(workflows.core.jobs[id.slice(5)].if, condition(id), id);
   }
 });
@@ -883,7 +873,7 @@ test('ready-scoped jobs read only inputs inside their areas', () => {
   const { validate, core } = workflows;
   const tracked = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean);
   const files = new Set(tracked);
-  for (const id of readyScoped.filter(present)) {
+  for (const id of readyScoped) {
     assert.ok(Object.hasOwn(config.jobs, id), id);
     assert.ok(id.startsWith('core/') ? core.jobs[id.slice(5)] : validate.jobs[id], id);
   }
@@ -902,7 +892,7 @@ test('ready-scoped jobs read only inputs inside their areas', () => {
   // Steps an operator requests on a dispatch never run on a pull request.
   const dispatchOnly = step => /workflow_dispatch|verify_guest/.test(String(step.if ?? ''));
   const called = calledWorkflows(validate);
-  for (const id of readyScoped.filter(present)) {
+  for (const id of readyScoped) {
     const job = id.startsWith('core/') ? core.jobs[id.slice(5)] : validate.jobs[id];
     const inner = job.uses ? Object.values(called[job.uses.split('/').at(-1)].jobs) : [job];
     const steps = inner.flatMap(item => item.steps ?? []).filter(step => typeof step.run === 'string' && !dispatchOnly(step));
@@ -938,15 +928,21 @@ test('ready-scoped jobs read only inputs inside their areas', () => {
   assert.ok(copied.includes('qualification/promotions.json'));
   for (const path of ['Dockerfile', '.dockerignore', ...copied]) assert.ok(selects('container-images', path, { allowDocument: false }), `container-images reads ${path}`);
   // The lease suites run only check.sh, which works inside models/lease/ and
-  // checks the downloaded TLC release against a pinned checksum.
-  const lease = readyScoped.filter(id => id.startsWith('core/lease-') && present(id));
-  if (!lease.length) return;
+  // verifies the pinned upstream source archive before building TLC.
   const check = readFileSync(join(root, 'models/lease/check.sh'), 'utf8');
   assert.match(check, /^cd "\$\(dirname "\$0"\)"$/m);
   assert.doesNotMatch(check, /\.\.\//);
-  assert.match(check, /^sha=[0-9a-f]{64}$/m);
-  for (const id of lease) {
-    const runs = core.jobs[id.slice(5)].steps.filter(step => step.run).map(step => step.run);
-    assert.deepEqual(runs, [`models/lease/check.sh ${id.slice('core/lease-'.length)}`], id);
+  assert.match(check, /^revision=[0-9a-f]{40}$/m);
+  assert.match(check, /^source_sha=[0-9a-f]{64}$/m);
+  for (const id of readyScoped.filter(id => id.startsWith('core/lease-'))) {
+    const steps = core.jobs[id.slice(5)].steps;
+    const runs = steps.filter(step => step.run);
+    assert.equal(runs.length, 2, id);
+    assert.equal(runs[0].id, 'tlc', id);
+    assert.match(runs[0].run, /models\/lease\/check\.sh tlc-revision/, id);
+    assert.equal(runs[1].run, `models/lease/check.sh ${id.slice('core/lease-'.length)}`, id);
+    const cache = steps.find(step => step.uses?.startsWith('actions/cache@'));
+    assert.match(cache?.with.key, /steps\.tlc\.outputs\.revision/, id);
+    assert.match(cache?.with.key, /hashFiles\('models\/lease\/check\.sh'\)/, id);
   }
 });

@@ -32,6 +32,7 @@ fn samples() -> Golden {
         health: None,
         logical_cpus: 2,
         memory_bytes: 4096,
+        gpu_memory_bytes: None,
         reported_at: at,
     };
     let state = OrganisationState::Active;
@@ -50,6 +51,13 @@ fn samples() -> Golden {
     let mutations = [
         (
             Actor::Internal,
+            Mutation::AdvanceClock {
+                expected_at: at,
+                elapsed_seconds: 1,
+            },
+        ),
+        (
+            Actor::Internal,
             Mutation::Initialise {
                 installation_id: id,
                 node_id: id,
@@ -66,9 +74,13 @@ fn samples() -> Golden {
             },
         ),
         (
-            Actor::Internal,
+            Actor::Node(NodeActor {
+                node_id: id,
+                incarnation: 1,
+            }),
             Mutation::ReportInventory {
                 node_id: id,
+                incarnation: 1,
                 inventory: NodeInventory {
                     disk: Some(DiskInventory {
                         total_bytes: 4096,
@@ -80,6 +92,8 @@ fn samples() -> Golden {
                         kvm: Some(true),
                         apple_virtualization: None,
                         nested: None,
+                        windows_uefi: None,
+                        windows_vtpm: None,
                     }),
                     health: Some(NodeHealth {
                         healthy: true,
@@ -97,6 +111,7 @@ fn samples() -> Golden {
             Actor::Session(verifier),
             Mutation::EditNode {
                 node_id: id,
+                incarnation: 1,
                 name: name.clone(),
             },
         ),
@@ -229,10 +244,500 @@ fn samples() -> Golden {
         ),
         (Actor::Session(verifier), Mutation::SignOut),
     ];
+    let node = NodeActor {
+        node_id: id,
+        incarnation: 1,
+    };
+    let roles = NodeRoles {
+        control: true,
+        host: [HostRole::Vm].into_iter().collect(),
+    };
+    let budgets = NodeBudgets::default();
+    let ca = PublicControlCa::from_base64(include_str!("fixtures/control-ca-1.b64")).unwrap();
+    let issuer = ControlCaIssuer {
+        node_id: id,
+        ca_fingerprint: ca.fingerprint().to_owned(),
+    };
+    let public = PublicNodeIdentity {
+        certificate_fingerprint: Some("fingerprint".into()),
+        certificate_issuer: Some(issuer.clone()),
+        mesh_public_key: "public".into(),
+        enrolment_public_key: None,
+        endpoints: vec!["endpoint".into()],
+        revision: 1,
+    };
+    let cluster_mutations = [
+        (
+            Actor::Session(verifier),
+            Mutation::ConfigureNode {
+                tenancy: None,
+                node,
+                name: None,
+                roles: Some(roles.clone()),
+                budgets: Some(budgets),
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::SetNodeDefaults {
+                roles: roles.clone(),
+                budgets,
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::CreateJoinToken {
+                id,
+                verifier,
+                ttl_seconds: Some(900),
+                name: None,
+                roles: Some(roles.clone()),
+            },
+        ),
+        (Actor::Session(verifier), Mutation::RevokeJoinToken { id }),
+        (
+            Actor::Join(verifier),
+            Mutation::EnrolNode {
+                node_id: id,
+                previous_incarnation: None,
+                name: "fixture".into(),
+                inventory: inventory.clone(),
+                mesh_public_key: "public".into(),
+                enrolment_public_key: Some("enrolled-public-key".into()),
+                endpoints: vec!["endpoint".into()],
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::ActivateNode {
+                node,
+                certificate_fingerprint: "fingerprint".into(),
+                certificate_issuer: issuer.clone(),
+                control_ca: Some(ca.clone()),
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::PublishControlCa {
+                node,
+                ca: ca.clone(),
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::ReplaceNodeEnrolmentKey {
+                node,
+                previous_key: "enrolled-public-key".into(),
+                replacement_key: "other-public-key".into(),
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::RemoveNode { node, force: true },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::RotateNodeIdentity {
+                node,
+                identity: public,
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::Assign {
+                node,
+                expected_revision: 1,
+                workload_id: id,
+                request: PlacementRequest {
+                    organisation_id: Some(id),
+                    workload_kind: WorkloadKind::General,
+                    preemptible: false,
+                    bucket: Bucket::Permanent,
+                    architecture: "aarch64".into(),
+                    role: HostRole::Vm,
+                    resources: Resources {
+                        cpu_millicores: 100,
+                        ..Resources::default()
+                    },
+                    failover: false,
+                    required_node: Some(id),
+                    excluded_nodes: Default::default(),
+                },
+                slot: None,
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::SetPlacementHold {
+                node,
+                expected_revision: 2,
+                hold: PlacementHold {
+                    fenced: true,
+                    draining: false,
+                },
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::Unassign {
+                node,
+                expected_revision: 2,
+                workload_id: id,
+            },
+        ),
+    ];
+    let spec = EphemeralSpec {
+        kind: EphemeralKind::LinuxSandbox,
+        image: "fixture:1".into(),
+        image_source: ImageSource::Installation,
+        architecture: "aarch64".into(),
+        workload_kind: WorkloadKind::General,
+        resources: Resources {
+            cpu_millicores: 10,
+            ..Resources::default()
+        },
+        duration_seconds: 600,
+        access: Default::default(),
+        priority: 1,
+        preemptible: true,
+        queue_deadline: 500,
+    };
+    let ephemeral_mutations = [
+        (
+            Actor::Node(node),
+            Mutation::NoticeEphemeralPreemption {
+                trigger: EphemeralPreemption::Failover {
+                    node,
+                    workload_id: id,
+                    expected_revision: 3,
+                    request: PlacementRequest {
+                        architecture: "aarch64".into(),
+                        role: HostRole::Vm,
+                        bucket: Bucket::Permanent,
+                        resources: Resources {
+                            cpu_millicores: 100,
+                            ..Default::default()
+                        },
+                        failover: true,
+                        organisation_id: None,
+                        workload_kind: WorkloadKind::General,
+                        preemptible: false,
+                        required_node: Some(id),
+                        excluded_nodes: Default::default(),
+                    },
+                },
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::CancelEphemeralPreemption {
+                node,
+                workload_id: id,
+                hold_id: id,
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::SetEphemeralCeiling {
+                organisation_id: id,
+                policy: EphemeralPolicy::default(),
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::FailEphemeral {
+                project,
+                request_id: id,
+                generation: 7,
+                lease_id: id,
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::SetEphemeralPolicy {
+                scope: EphemeralScope::Project { project },
+                policy: EphemeralPolicy::default(),
+            },
+        ),
+        (
+            Actor::ProjectKey(verifier),
+            Mutation::SubmitEphemeral {
+                project,
+                request_id: id,
+                spec: spec.clone(),
+            },
+        ),
+        (
+            Actor::ProjectKey(verifier),
+            Mutation::CancelEphemeral {
+                project,
+                request_id: id,
+                generation: 7,
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::AdmitEphemeral {
+                expected: EphemeralAdmission {
+                    project,
+                    request_id: id,
+                    generation: 7,
+                    node,
+                    expected_revision: 3,
+                },
+                lease_id: id,
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::ReadyEphemeral {
+                project,
+                request_id: id,
+                generation: 7,
+                lease_id: id,
+            },
+        ),
+        (
+            Actor::ProjectKey(verifier),
+            Mutation::RenewEphemeral {
+                project,
+                request_id: id,
+                generation: 7,
+                deadline: expires_at,
+            },
+        ),
+        (
+            Actor::ProjectKey(verifier),
+            Mutation::ReleaseEphemeral {
+                project,
+                request_id: id,
+                generation: 7,
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::ExpireEphemeral {
+                project,
+                request_id: id,
+                generation: 7,
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::NoticeEphemeralPreemption {
+                trigger: EphemeralPreemption::HigherPriority {
+                    project,
+                    request_id: id,
+                    generation: 7,
+                },
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::FinishEphemeralPreemption {
+                project,
+                request_id: id,
+                generation: 7,
+                lease_id: id,
+                hold_id: id,
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::DestroyEphemeral {
+                project,
+                request_id: id,
+                generation: 7,
+                lease_id: id,
+            },
+        ),
+    ];
+    let relative = (
+        Actor::Internal,
+        Mutation::RelativeTime {
+            seconds: None,
+            mutation: Box::new(Mutation::SignIn {
+                account_id: id,
+                checked_version: version,
+                session_id: id,
+                verifier,
+                expires_at: 0,
+            }),
+        },
+    );
+    let vm_spec = PermanentSpec {
+        schema_version: 1,
+        name: "fixture-vm".into(),
+        workload: PermanentConfig::Vm(VmSpec {
+            architecture: "x86_64".into(),
+            resources: Resources {
+                cpu_millicores: 100,
+                ..Default::default()
+            },
+            boot: VmBoot::Linux {
+                image: ImageRef { id },
+            },
+            volumes: vec![VolumeRef { id }],
+            secrets: vec![SecretRef { id }],
+        }),
+    };
+    let service_spec = PermanentSpec {
+        schema_version: 1,
+        name: "fixture-service".into(),
+        workload: PermanentConfig::Service(ServiceSpec {
+            architecture: "aarch64".into(),
+            replicas: 3,
+            containers: vec![ServiceContainer {
+                name: "web".into(),
+                image: ImageRef { id },
+                resources: Resources {
+                    cpu_millicores: 100,
+                    ..Default::default()
+                },
+                ports: vec![ServicePort {
+                    name: "http".into(),
+                    port: 8080,
+                }],
+                health_check: Some(HealthCheck {
+                    port: "http".into(),
+                    interval_seconds: 10,
+                    timeout_seconds: 2,
+                    failure_threshold: 3,
+                }),
+                restart_policy: RestartPolicy::OnFailure,
+                volumes: vec![],
+                secrets: vec![],
+            }],
+        }),
+    };
+    let route_spec = PermanentSpec {
+        schema_version: 1,
+        name: "fixture-route".into(),
+        workload: PermanentConfig::Route(RouteSpec {
+            listener: RouteListener::Https {
+                hostname: "fixture.example".into(),
+            },
+            backend: RouteBackend::Service {
+                service_id: id,
+                port: "http".into(),
+            },
+            audience: RouteAudience::MeshOnly,
+        }),
+    };
+    let permanent_object = Object {
+        collection: Collection::Permanent {
+            project,
+            resource_kind: PermanentKind::Vm,
+        },
+        id,
+    };
+    let report = ReplicaReport {
+        permit_id: 1,
+        replica: 0,
+        generation: 1,
+        sequence: 2,
+        state: ReplicaState::Stopped,
+        exits: 1,
+        restarts: 0,
+        stop_evidence: Some(StopEvidence::ExitConfirmed),
+    };
+    let permanent_mutations = [
+        (
+            Actor::Node(node),
+            Mutation::FencePermanentExecution {
+                object: permanent_object,
+                replica: 0,
+                permit_id: 1,
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::CreatePermanent {
+                object: permanent_object,
+                spec: Box::new(vm_spec.clone()),
+                manager: PermanentManager::Direct,
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::EditPermanent {
+                object: permanent_object,
+                patch: serde_json::json!({"name":"edited"}),
+                manager: PermanentManager::Stack { id },
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::DeletePermanent {
+                object: permanent_object,
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::ManagePermanent {
+                object: permanent_object,
+                manager: PermanentManager::Stack { id },
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::PermitPermanentReport {
+                object: permanent_object,
+                replica: 0,
+                generation: 1,
+                node,
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::Assign {
+                node,
+                expected_revision: 3,
+                workload_id: permanent_assignment(permanent_object, 0),
+                request: PlacementRequest {
+                    organisation_id: Some(id),
+                    workload_kind: WorkloadKind::IsolatedService,
+                    preemptible: false,
+                    bucket: Bucket::Permanent,
+                    architecture: "aarch64".into(),
+                    role: HostRole::Container,
+                    resources: Resources {
+                        cpu_millicores: 200,
+                        ..Resources::default()
+                    },
+                    failover: false,
+                    required_node: Some(id),
+                    excluded_nodes: Default::default(),
+                },
+                slot: Some(PermanentSlot {
+                    object: permanent_object,
+                    replica: 0,
+                    generation: 1,
+                }),
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::ReportPermanent {
+                object: permanent_object,
+                report: report.clone(),
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::ConfirmPermanentRemoval {
+                object: permanent_object,
+            },
+        ),
+    ];
     let commands = mutations
         .into_iter()
+        .chain(cluster_mutations)
+        .chain(ephemeral_mutations)
+        .chain([relative])
+        .chain(permanent_mutations)
         .map(|(actor, mutation)| {
-            Command::V1(CommandV1 {
+            Command::V2(CommandV2 {
                 actor,
                 at,
                 operation: Some(Operation {
@@ -245,7 +750,64 @@ fn samples() -> Golden {
         })
         .collect();
 
+    let vm_variant = |architecture: &str, boot: VmBoot| {
+        let mut spec = vm_spec.clone();
+        let PermanentConfig::Vm(vm) = &mut spec.workload else {
+            unreachable!()
+        };
+        vm.architecture = architecture.into();
+        vm.boot = boot;
+        spec
+    };
+    let macos = vm_variant(
+        "aarch64",
+        VmBoot::Macos {
+            image: ImageRef { id },
+        },
+    );
+    let windows = vm_variant(
+        "x86_64",
+        VmBoot::Windows {
+            install_media: ImageRef { id },
+            uefi: true,
+            vtpm: true,
+        },
+    );
+    let permanent_resources = [vm_spec, macos, windows, service_spec, route_spec].map(|spec| {
+        Resource::Permanent(Box::new(PermanentResource {
+            id,
+            project,
+            spec,
+            version,
+            generation: 1,
+            state: PermanentState::Desired,
+            managed_by: PermanentManager::Stack { id },
+            drift: Some(PermanentManager::Direct),
+            observed: vec![report.clone()],
+            conditions: [
+                PermanentConditionType::ReferenceUnresolved.condition(),
+                PermanentConditionType::ManagementDrift.condition(),
+            ]
+            .into_iter()
+            .collect(),
+        }))
+    });
     let resources = [
+        Resource::NodeDefaults(NodeDefaults {
+            roles,
+            budgets,
+            version,
+        }),
+        Resource::JoinToken(JoinToken {
+            id,
+            name: Some("fixture".into()),
+            roles: None,
+            state: JoinTokenState::Used,
+            used_by: Some(id),
+            created_at: at,
+            expires_at,
+            version,
+        }),
         Resource::Installation(Installation {
             id,
             name: name.clone(),
@@ -253,6 +815,15 @@ fn samples() -> Golden {
             version,
         }),
         Resource::Node(Node {
+            cluster: Box::new(NodeCluster {
+                control_ca: Some(ca),
+                identity: PublicNodeIdentity {
+                    certificate_fingerprint: Some("fingerprint".into()),
+                    certificate_issuer: Some(issuer),
+                    ..PublicNodeIdentity::default()
+                },
+                ..NodeCluster::default()
+            }),
             id,
             name: name.clone(),
             created_at: at,
@@ -324,7 +895,21 @@ fn samples() -> Golden {
     ];
     let outcomes = resources
         .into_iter()
+        .chain(permanent_resources)
         .map(Applied::Resource)
+        .chain([EphemeralState::Waiting, EphemeralState::Admitted, EphemeralState::Ready, EphemeralState::Released, EphemeralState::Expired, EphemeralState::PreemptionNotice, EphemeralState::Preempted, EphemeralState::Destroyed, EphemeralState::Cancelled, EphemeralState::DeadlinePassed, EphemeralState::Refused].into_iter().map(|state| {
+            let lease = match state {
+                EphemeralState::Waiting | EphemeralState::Cancelled | EphemeralState::DeadlinePassed | EphemeralState::Refused => None,
+                _ => Some(EphemeralLease { id, node, admitted_at: at, deadline: at+600, max_deadline: at+3600,
+                    notice_deadline: (state == EphemeralState::PreemptionNotice).then_some(at+15),
+                    ended_as: match state { EphemeralState::Released | EphemeralState::Expired | EphemeralState::Preempted => Some(state), EphemeralState::Destroyed => Some(EphemeralState::Released), _ => None },
+                    notice_from: None,
+                    notice_hold: (state == EphemeralState::PreemptionNotice).then_some(id),
+                    fenced: false })
+            };
+            let value = serde_json::from_value(serde_json::json!({ "id": id, "generation": 7, "project": project, "spec": spec, "createdAt": at, "version": version, "state": state, "refusal": (state == EphemeralState::Refused).then_some(ErrorCode::EphemeralQuota), "lease": lease, "sequence": 0, "submittedTurn": 0 })).unwrap();
+            Applied::Resource(Resource::Ephemeral(Box::new(value)))
+        }))
         .chain([
             Applied::Session(Session {
                 id,
@@ -332,6 +917,14 @@ fn samples() -> Golden {
                 created_at: at,
                 expires_at,
             }),
+            Applied::EphemeralHold(Some(EphemeralHoldGrant { node_id: id, hold_id: id, expires_at: at + 60, notices: vec![EphemeralNotice { project, request_id: id, generation: 7, lease_id: id, node, hold_id: id, deadline: at + 15 }] })),
+            Applied::EphemeralHold(None),
+            Applied::PermanentPermit(ReportPermit { id: 1, reservation_revision: Some(2), node, generation: 1 }),
+            Applied::PermanentReceipt { version: 1 },
+            Applied::Recorded { version: 4 },
+            Applied::PermanentVersionConflict { version: 2 },
+            Applied::EphemeralPolicyChanged { waiting: 1, held: 2 },
+            Applied::Timed { outcome: Box::new(Applied::Empty), expires_at },
             Applied::Empty,
         ])
         .chain(ErrorCode::ALL.iter().copied().map(Applied::Rejected))
@@ -363,15 +956,15 @@ fn command_roundtrip() {
     );
     if std::env::var_os("CANAVERAL_UPDATE_GOLDEN").is_some() {
         std::fs::write(
-            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/command_v1.json"),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/command_v2.json"),
             &encoded,
         )
         .unwrap();
         return;
     }
-    let golden = include_str!("command_v1.json");
+    let golden = include_str!("command_v2.json");
     assert_eq!(encoded, golden);
     assert_eq!(serde_json::from_str::<Golden>(golden).unwrap(), fixture);
-    assert!(serde_json::from_str::<Command>(r#"{"version":"2","command":{}}"#).is_err());
+    assert!(serde_json::from_str::<Command>(r#"{"version":"1","command":{}}"#).is_err());
     assert!(serde_json::from_str::<Outcome>(r#"{"version":"2","outcome":{}}"#).is_err());
 }

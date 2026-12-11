@@ -48,7 +48,8 @@ impl ChangeSignal {
         self.0.send_replace(());
     }
 
-    fn subscribe(&self) -> watch::Receiver<()> {
+    /// Subscribe to committed store changes and re-read the relevant snapshot.
+    pub fn subscribe(&self) -> watch::Receiver<()> {
         self.0.subscribe()
     }
 }
@@ -379,7 +380,18 @@ async fn serve_watch<S: Store>(
     } = access?;
     let remain = async {
         if let Some(expires_at) = viewer.expires_at {
-            tokio::time::sleep(Duration::from_secs(expires_at.saturating_sub(now()))).await;
+            loop {
+                let Ok(clock) = state.read(Actor::Internal, QueryKind::Clock).await else {
+                    break;
+                };
+                let View::Clock(at) = clock.value else {
+                    break;
+                };
+                if at >= expires_at {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(expires_at - at)).await;
+            }
         } else {
             std::future::pending::<()>().await;
         }
@@ -579,7 +591,7 @@ mod tests {
         assert!(frame.is_some());
 
         let delivery = bounded_send(std::future::pending::<Result<(), ()>>());
-        let write = state.propose(CommandV1 {
+        let write = state.propose(CommandV2 {
             actor: Actor::Internal,
             at: now(),
             operation: None,

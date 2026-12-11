@@ -35,6 +35,15 @@ pub struct Deadline {
     pub complete_by: Instant,
 }
 
+impl Deadline {
+    pub(crate) fn valid(self) -> bool {
+        self.sent < self.due
+            && self.due <= self.initiate_by
+            && self.initiate_by < self.complete_by
+            && self.due.0 - self.sent.0 <= self.duration_ns
+    }
+}
+
 impl Timing {
     pub fn new(limits: TimingLimits) -> Result<Self, InvalidTiming> {
         let TimingLimits {
