@@ -56,7 +56,9 @@ impl BootstrapReplica {
         bind: Option<SocketAddr>,
     ) -> Result<Option<Self>, Failure> {
         let path = directory.join(BOOTSTRAP_FILE);
-        let provision = match load::<Provision>(&path)? {
+        let saved = load::<Provision>(&path)?;
+        let fresh = saved.is_none();
+        let provision = match saved {
             Some(provision) => provision,
             None if present(&directory.join("identity.json"))? || present(database)? => {
                 let marker = load::<serde_json::Value>(&directory.join("identity.json"))?;
@@ -77,27 +79,37 @@ impl BootstrapReplica {
                 if present(&directory.join(CA_FILE))? {
                     return Err(local("local control authority has no replica provisioning"));
                 }
-                let provision = Provision {
+                let Some(bind) = bind else {
+                    return Ok(None);
+                };
+                Provision {
                     marker: StoreMarker {
                         installation_id: Uuid::new_v4(),
                         node_id: Uuid::new_v4(),
                         epoch: EPOCH,
                     },
-                    bind: bind.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0))),
+                    bind,
                     node_key: STANDARD.encode(key()?.serialize_der()),
                     ready: false,
-                };
-                save(&path, &provision, false)?;
-                provision
+                }
             }
         };
-        if provision.marker.epoch != EPOCH
-            || bind.is_some_and(|address| address != provision.bind)
-            || provision.bind.ip().is_unspecified()
-        {
+        if provision.marker.epoch != EPOCH {
+            return Err(local("replication epoch conflicts with local provisioning"));
+        }
+        if bind.is_some_and(|address| address != provision.bind) {
             return Err(local(
-                "replication address or epoch conflicts with local provisioning",
+                "replication bind is fixed at creation; omit the setting or use the saved address",
             ));
+        }
+        // Existing replicas created with an ephemeral loopback port can reopen.
+        if provision.bind.ip().is_unspecified() || (fresh && provision.bind.port() == 0) {
+            return Err(local(
+                "replication bind requires a specific IP address and a nonzero port",
+            ));
+        }
+        if fresh {
+            save(&path, &provision, false)?;
         }
 
         let actor = NodeActor {

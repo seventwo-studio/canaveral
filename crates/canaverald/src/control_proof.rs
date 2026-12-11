@@ -168,7 +168,11 @@ fn ca_public_key(ca: &PublicControlCa) -> Result<Vec<u8>, Refusal> {
     if !tail.is_empty() || !parsed.is_ca() {
         return Err(Refusal::Invalid);
     }
-    Ok(parsed.public_key().subject_public_key.data.to_vec())
+    let raw_key = &parsed.public_key().subject_public_key.data;
+    if raw_key.len() != 65 || raw_key.first() != Some(&0x04) {
+        return Err(Refusal::Invalid);
+    }
+    Ok(raw_key.to_vec())
 }
 
 #[cfg(test)]
@@ -176,6 +180,16 @@ mod tests {
     use super::*;
     use base64::{engine::general_purpose::STANDARD, Engine};
     use rcgen::{KeyPair, SigningKey};
+
+    #[test]
+    fn rejects_ca_with_a_non_p256_public_key() {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut cert = rcgen::CertificateParams::default();
+        cert.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        let ca = cert.self_signed(&key).unwrap();
+        let ca = PublicControlCa::from_base64(&STANDARD.encode(ca.der())).unwrap();
+        assert_eq!(ca_public_key(&ca), Err(Refusal::Invalid));
+    }
 
     fn setup() -> (Vec<KeyPair>, Checkpoint) {
         let keys: Vec<_> = (0..4)

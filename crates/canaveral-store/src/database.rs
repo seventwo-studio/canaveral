@@ -862,8 +862,7 @@ fn migrate(
                 tx.execute("UPDATE identity SET raft_format = 6", [])
                     .map_err(open_sql)?;
             }
-            // Permanent resource records, report permits and their quota
-            // totals change the replicated values.
+            // Record the standalone or replicated store mode in the identity row.
             SCHEMA_VERSION => {
                 tx.execute_batch("ALTER TABLE identity ADD COLUMN replicated INTEGER NOT NULL DEFAULT 0 CHECK (replicated IN (0,1));")
                     .map_err(open_sql)?;

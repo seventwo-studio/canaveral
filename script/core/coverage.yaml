@@ -5378,6 +5378,7 @@ coverage:
           - canaverald::control_proof::tests::rejects_one_former_control_and_conflicting_same_position
           - canaverald::control_proof::tests::verifies_both_joint_majorities_and_refuses_a_skipped_joint_step
           - canaverald::control_proof::tests::refuses_sole_pin_expansion_and_preserves_anchor_on_a_fork
+          - canaverald::control_proof::tests::rejects_ca_with_a_non_p256_public_key
   - capabilities:
       - feature:replication-enrolment-identity
     checks:
@@ -5390,7 +5391,8 @@ coverage:
       - job: core/foundation
         tests:
           - durable::provisioned_replica_refuses_to_bootstrap_after_database_loss
-          - durable::acknowledged_cli_writes_survive_sigkill
+          - durable::fresh_daemon_is_standalone_and_expires_setup_credentials
+          - durable::unenrolled_host_only_startup_requires_enrolment
 unhosted:
   - capability: vm-native-kvm-boot
     reason: Requires approved Linux KVM hardware and pinned native QEMU and boot inputs

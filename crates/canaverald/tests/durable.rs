@@ -1,3 +1,8 @@
+use canaveral_domain::{
+    Actor, Applied, Command as StoreCommand, CommandV2, CredentialKind, Mutation, Query, QueryKind,
+    SetupGrant, Store, View,
+};
+use canaveral_store::{OpenOptions, SqliteStore};
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
 use std::{
@@ -846,18 +851,47 @@ fn verbose_version_reports_dashboard_embedding() {
 #[tokio::test]
 async fn provisioned_replica_refuses_to_bootstrap_after_database_loss() {
     let work = WorkingDirectory::new();
-    let mut daemon = Daemon::start(&work, 0).await;
     let state = work.path().join("state");
+    let provision_file = state.join("replica-bootstrap.json");
+    for bind in ["0.0.0.0:47123", "[::]:47123", "127.0.0.1:0"] {
+        assert_startup_refused(
+            Daemon::command(&work, 0).args(["--replication-bind", bind]),
+            "replication bind requires a specific IP address and a nonzero port",
+        )
+        .await;
+        assert!(!provision_file.exists());
+        assert!(!state.join("control-ca.json").exists());
+        assert!(!state.join("store/state.sqlite3").exists());
+    }
+    let bind = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let process = Daemon::command(&work, 0)
+        .args(["--replication-bind", &bind.to_string()])
+        .spawn()
+        .unwrap();
+    let mut daemon = Daemon::from_child(process).await;
     let marker = state.join("identity.json");
     let original = std::fs::read(&marker).unwrap();
     let provision: Value =
-        serde_json::from_slice(&std::fs::read(state.join("replica-bootstrap.json")).unwrap())
-            .unwrap();
+        serde_json::from_slice(&std::fs::read(&provision_file).unwrap()).unwrap();
     assert_eq!(provision["ready"], true);
+    assert_eq!(provision["bind"], bind.to_string());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&original).unwrap()["replicated"],
+        true
+    );
     assert!(daemon.setup_path().await.is_file());
     daemon.stop("-TERM").await;
 
-    let provision_file = state.join("replica-bootstrap.json");
+    assert_startup_refused(
+        Daemon::command(&work, 0).args(["--replication-bind", "127.0.0.1:0"]),
+        "replication bind is fixed at creation",
+    )
+    .await;
+    Daemon::start(&work, 0).await.stop("-TERM").await;
+
     let held = work.path().join("held-provision");
     std::fs::rename(&provision_file, &held).unwrap();
     let missing_provision = timeout(TIMEOUT, Daemon::command(&work, 0).output())
@@ -896,6 +930,105 @@ async fn provisioned_replica_refuses_to_bootstrap_after_database_loss() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("missing"));
     assert!(!database.exists());
     assert_eq!(std::fs::read(marker).unwrap(), original);
+}
+
+async fn assert_startup_refused(command: &mut Command, diagnostic: &str) {
+    let result = timeout(TIMEOUT, command.output()).await.unwrap().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(stderr.contains(diagnostic), "{stderr}");
+}
+
+#[tokio::test]
+async fn fresh_daemon_is_standalone_and_expires_setup_credentials() {
+    let work = WorkingDirectory::new();
+    let mut daemon = Daemon::start(&work, 0).await;
+    let setup_path = daemon.setup_path().await;
+    let state = work.path().join("state");
+    assert!(!state.join("replica-bootstrap.json").exists());
+    daemon.stop("-TERM").await;
+
+    assert_startup_refused(
+        Daemon::command(&work, 0).args(["--replication-bind", "127.0.0.1:47123"]),
+        "a standalone store cannot set a replication address",
+    )
+    .await;
+    assert!(!state.join("replica-bootstrap.json").exists());
+
+    // Install a short-lived setup grant so the running daemon can expire it.
+    let store = SqliteStore::open(&state.join("store/state.sqlite3"), OpenOptions::default())
+        .await
+        .unwrap();
+    assert!(store.ephemeral_clock_available().await.unwrap());
+    let clock = || Query {
+        actor: Actor::Internal,
+        at: 0,
+        kind: QueryKind::Clock,
+    };
+    let View::Clock(at) = store.read(clock()).await.unwrap().unwrap().value else {
+        panic!("clock view expected");
+    };
+    let kind = CredentialKind::Setup;
+    let token = format!(
+        "{}AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+        kind.prefix()
+    );
+    let verifier = kind.verifier(&token).unwrap();
+    let expires_at = at + 2;
+    let result = store
+        .propose(StoreCommand::V2(CommandV2 {
+            actor: Actor::Internal,
+            at,
+            if_match: None,
+            operation: None,
+            mutation: Mutation::RefreshOperatorSetup {
+                setup: SetupGrant {
+                    id: Uuid::new_v4(),
+                    verifier,
+                    expires_at,
+                },
+            },
+        }))
+        .await
+        .unwrap();
+    assert_eq!(result, Applied::Empty.into());
+    store.shutdown().await.unwrap();
+    std::fs::write(&setup_path, token).unwrap();
+
+    let daemon = Daemon::start(&work, 0).await;
+    timeout(TIMEOUT, async {
+        while setup_path.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("expired setup credential file was not removed");
+    daemon.stop("-TERM").await;
+
+    let store = SqliteStore::open(&state.join("store/state.sqlite3"), OpenOptions::default())
+        .await
+        .unwrap();
+    let View::Clock(at) = store.read(clock()).await.unwrap().unwrap().value else {
+        panic!("clock view expected");
+    };
+    assert!(at >= expires_at);
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unenrolled_host_only_startup_requires_enrolment() {
+    let work = WorkingDirectory::new();
+    assert_startup_refused(
+        Command::new(BIN)
+            .args(["serve", "--control", "false", "--host", "true", "--config"])
+            .arg(&work.config)
+            .arg("--state-dir")
+            .arg(work.path().join("state"))
+            .kill_on_drop(true),
+        "a host-only daemon must enrol before starting",
+    )
+    .await;
+    assert!(!work.path().join("state/store").exists());
 }
 
 #[tokio::test]

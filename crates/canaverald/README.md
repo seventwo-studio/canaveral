@@ -77,8 +77,8 @@ Use `serve --config PATH` or `CANAVERAL_CORE_CONFIG` to select the file.
 
 Both roles default to enabled. The host collects inventory without starting
 workloads and reports it using the local node identity. The control role
-serves the API. With the control role disabled there is no listener. This
-phase provides local role supervision on a single node.
+serves the API. A host-only daemon must enrol before starting. An enrolled
+host runs without a local control store or tenant API listener.
 
 The default listener is `http://127.0.0.1:8080`. Set both PEM paths for TLS.
 A non-loopback listener requires TLS. Set `--origin` to the exact address
@@ -201,12 +201,21 @@ To measure sequential read and write round trips on a warm connection, run
 
 ## Start a one-voter control replica
 
-On a fresh state directory, the control daemon writes its replication identity
-and keys before creating the store, and seals provisioning before serving.
-Restart uses those files. If provisioning or the provisioned database is
-missing, startup fails closed. The replication address defaults to loopback
-with an ephemeral port. Set `serve --replication-bind ADDRESS:PORT` to persist
-a fixed address at creation.
+A fresh control daemon uses a standalone store and advances the logical
+clock by default. To provision a one-voter replica, set
+`serve --replication-bind ADDRESS:PORT` (or `replication_bind` in the
+configuration file) on a fresh state directory. Use a specific IP address
+and a nonzero port. The daemon writes its replication identity and keys
+before creating the store and seals provisioning before serving.
+
+The bind is fixed at creation. On restart, omit it or repeat the saved
+address. Startup refuses missing replica provisioning, a missing provisioned
+database, and requests to open a standalone store with a replication bind.
+
+Replicated mode freezes the logical clock until same-term leader commands
+land ([#206](https://github.com/seventwo-studio/canaveral/issues/206)).
+Credentials, leases and holds do not expire, and clock-driven ephemeral
+maintenance pauses.
 
 ## Enrol an inventory-only member
 
