@@ -260,7 +260,8 @@ fn permanent_lifecycle_matrix_uses_real_apply_and_observation_authority() {
                 id: 1,
                 node: HOST,
                 generation: 2,
-                reservation_revision: assignment.map(|_| 2)
+                reservation_revision: assignment.map(|_| 2),
+                protection: PermanentProtection::Local
             })
         );
         let report = ReplicaReport {
@@ -1076,6 +1077,7 @@ fn permanent_invariant_check_detects_drifted_copies_and_orphans() {
                 reservation_revision: None,
                 node: HOST,
                 generation: 1,
+                protection: PermanentProtection::Local,
             }),
         )
         .unwrap();
@@ -1145,7 +1147,8 @@ fn generated_host_report_sequences_reject_stale_versions_without_changes() {
                 id: 1,
                 node: HOST,
                 generation: 1,
-                reservation_revision: None
+                reservation_revision: None,
+                protection: PermanentProtection::Local
             })
         );
         let mut last_sequence = 0;
@@ -1495,6 +1498,7 @@ fn node_removal_and_incarnation_changes_are_not_fence_evidence() {
         ),
     );
     let old = permit(&mut tx, route, HOST, 0, 1, 2);
+    let work = track_run(&mut tx, route, old, 9);
     assert_eq!(
         run(
             &mut tx,
@@ -1539,6 +1543,21 @@ fn node_removal_and_incarnation_changes_are_not_fence_evidence() {
     host.cluster.state = NodeState::Active;
     put_node(&mut tx, host);
     assert_eq!(
+        run(
+            &mut tx,
+            command(
+                Actor::Node(HOST),
+                10,
+                None,
+                Mutation::UpdatePermanentRun {
+                    work,
+                    update: PermanentRunUpdate::Cleaned,
+                },
+            ),
+        ),
+        Applied::Rejected(ErrorCode::StaleIncarnation)
+    );
+    assert_eq!(
         confirm(&mut tx, 6),
         Applied::Rejected(ErrorCode::PermanentBusy)
     );
@@ -1559,6 +1578,265 @@ fn node_removal_and_incarnation_changes_are_not_fence_evidence() {
         Applied::Empty
     );
     assert_eq!(confirm(&mut tx, 8), Applied::Empty);
+    assert_run_pruned(&tx, work);
+}
+
+fn track_run(
+    tx: &mut MemoryTransaction,
+    object: Object,
+    permit: ReportPermit,
+    seq: u64,
+) -> PermanentWork {
+    let work = PermanentWork {
+        object,
+        replica: 0,
+        permit,
+    };
+    assert_eq!(
+        run(
+            tx,
+            command(
+                Actor::Node(permit.node),
+                seq,
+                None,
+                Mutation::UpdatePermanentRun {
+                    work,
+                    update: PermanentRunUpdate::Track { retiring: false },
+                },
+            ),
+        ),
+        Applied::Empty
+    );
+    work
+}
+
+fn assert_run_pruned(tx: &MemoryTransaction, work: PermanentWork) {
+    assert_eq!(
+        tx.get(&RecordKey::PermanentRuns(work.object)).unwrap(),
+        None
+    );
+    let collection = Collection::PermanentRuns { node: work.node() };
+    assert_eq!(
+        tx.get(&RecordKey::Subject(Subject::Object(obj(
+            collection,
+            id(u128::from(work.permit.id)),
+        ))))
+        .unwrap(),
+        None
+    );
+}
+
+fn detached_cleanup_run(
+    tx: &mut MemoryTransaction,
+    owner: Actor,
+    route: Object,
+    node: NodeActor,
+    seq: u64,
+) -> PermanentWork {
+    resource_reply(run(
+        tx,
+        command(
+            owner,
+            seq,
+            None,
+            create(
+                route,
+                spec(PermanentKind::Route, 0),
+                PermanentManager::Direct,
+            ),
+        ),
+    ));
+    let grant = permit(tx, route, node, 0, 1, seq + 1);
+    let work = track_run(tx, route, grant, seq + 2);
+    assert_eq!(
+        run(
+            tx,
+            command(
+                Actor::Node(CONTROL),
+                seq + 3,
+                None,
+                Mutation::FencePermanentExecution {
+                    object: route,
+                    replica: 0,
+                    permit_id: grant.id,
+                },
+            ),
+        ),
+        Applied::Empty
+    );
+    resource_reply(run(
+        tx,
+        command(
+            owner,
+            seq + 4,
+            Some(1),
+            Mutation::DeletePermanent { object: route },
+        ),
+    ));
+    assert_eq!(
+        run(
+            tx,
+            command(
+                Actor::Node(CONTROL),
+                seq + 5,
+                None,
+                Mutation::ConfirmPermanentRemoval { object: route },
+            ),
+        ),
+        Applied::Empty
+    );
+    assert!(matches!(
+        read_as(
+            tx,
+            Actor::Node(node),
+            QueryKind::PermanentCleanupRun { work }
+        ),
+        Ok(View::PermanentCleanupRun { .. })
+    ));
+    work
+}
+
+#[test]
+fn node_removal_clears_only_its_detached_cleanup_runs() {
+    let (mut tx, operator, owner, project) = fixture_with_project();
+    route_hosts(&mut tx);
+    let work = detached_cleanup_run(
+        &mut tx,
+        owner,
+        object(project, PermanentKind::Route, 1002),
+        HOST,
+        1,
+    );
+    let other = detached_cleanup_run(
+        &mut tx,
+        owner,
+        object(project, PermanentKind::Route, 1003),
+        SECOND,
+        10,
+    );
+    let version = fixture_node(&tx, HOST).version;
+    assert_eq!(
+        run(
+            &mut tx,
+            command(
+                operator,
+                20,
+                Some(version),
+                Mutation::RemoveNode {
+                    node: HOST,
+                    force: false
+                }
+            ),
+        ),
+        Applied::Empty
+    );
+    assert_run_pruned(&tx, work);
+    assert!(matches!(
+        read_as(
+            &tx,
+            Actor::Node(SECOND),
+            QueryKind::PermanentCleanupRun { work: other }
+        ),
+        Ok(View::PermanentCleanupRun { .. })
+    ));
+}
+
+#[test]
+fn node_reenrolment_clears_previous_incarnation_cleanup_runs() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    route_hosts(&mut tx);
+    let work = detached_cleanup_run(
+        &mut tx,
+        owner,
+        object(project, PermanentKind::Route, 1002),
+        HOST,
+        1,
+    );
+    // Reproduce a removal recorded before removal pruned this index.
+    let mut node = fixture_node(&tx, HOST);
+    node.cluster.state = NodeState::Removed;
+    put_node(&mut tx, node);
+    let actor = token(&mut tx, 40, JoinTokenState::Available, 1000);
+    assert!(matches!(
+        run(&mut tx, command(actor, 10, None, join_claim(HOST.node_id, "new-host-key"))),
+        Applied::Resource(Resource::Node(node)) if node.cluster.incarnation == HOST.incarnation + 1
+    ));
+    assert_run_pruned(&tx, work);
+}
+
+#[test]
+fn removed_node_run_can_be_pruned_after_stop_proof() {
+    let (mut tx, operator, owner, project) = fixture_with_project();
+    route_hosts(&mut tx);
+    let route = object(project, PermanentKind::Route, 1002);
+    resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(
+                route,
+                spec(PermanentKind::Route, 0),
+                PermanentManager::Direct,
+            ),
+        ),
+    ));
+    let grant = permit(&mut tx, route, HOST, 0, 1, 2);
+    let work = track_run(&mut tx, route, grant, 3);
+    resource_reply(observe(
+        &mut tx,
+        route,
+        grant,
+        0,
+        1,
+        ReplicaState::Stopped,
+        4,
+    ));
+    let version = stored(&tx, route).version;
+    resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            5,
+            Some(version),
+            Mutation::DeletePermanent { object: route },
+        ),
+    ));
+    let confirm = |tx: &mut MemoryTransaction, seq| {
+        run(
+            tx,
+            command(
+                Actor::Node(CONTROL),
+                seq,
+                None,
+                Mutation::ConfirmPermanentRemoval { object: route },
+            ),
+        )
+    };
+    // Stop proof alone does not clear a run on a current, unfenced node.
+    assert_eq!(
+        confirm(&mut tx, 6),
+        Applied::Rejected(ErrorCode::PermanentBusy)
+    );
+    let version = fixture_node(&tx, HOST).version;
+    assert_eq!(
+        run(
+            &mut tx,
+            command(
+                operator,
+                7,
+                Some(version),
+                Mutation::RemoveNode {
+                    node: HOST,
+                    force: false
+                }
+            ),
+        ),
+        Applied::Empty
+    );
+    assert_eq!(confirm(&mut tx, 8), Applied::Empty);
+    assert_run_pruned(&tx, work);
 }
 
 #[test]
@@ -2779,6 +3057,7 @@ fn permanent_slot_can_claim_failover_reserve_after_fencing() {
     ));
     let workload_id = assign(&mut tx, vm, &intent, project, 2);
     let original = permit(&mut tx, vm, HOST, 0, 1, 3);
+    let work = track_run(&mut tx, vm, original, 7);
     assert!(matches!(fence_host(&mut tx, 4), Applied::Recorded { .. }));
 
     let mut replacement = fixture_node(&tx, SECOND);
@@ -2820,6 +3099,127 @@ fn permanent_slot_can_claim_failover_reserve_after_fencing() {
     assert_eq!(ledger.reservations[&workload_id].borrowed, reserve);
     let grant = permit(&mut tx, vm, SECOND, 0, 1, 6);
     assert_ne!(grant.id, original.id);
+    let View::PermanentExecution(view) = read_as(
+        &tx,
+        Actor::Node(SECOND),
+        QueryKind::PermanentExecution {
+            object: vm,
+            replica: 0,
+        },
+    )
+    .unwrap() else {
+        panic!("missing replacement execution");
+    };
+    assert!(view.runnable);
+    assert!(view.runs.is_empty());
+    assert_eq!(tx.get(&RecordKey::PermanentRuns(vm)).unwrap(), None);
+
+    let revision = mutation::node_ledger(&tx, HOST.node_id).unwrap().revision;
+    assert!(matches!(
+        run(
+            &mut tx,
+            command(
+                Actor::Node(CONTROL),
+                8,
+                None,
+                Mutation::SetPlacementHold {
+                    node: HOST,
+                    expected_revision: revision,
+                    hold: PlacementHold::default(),
+                },
+            ),
+        ),
+        Applied::Resource(Resource::Node(_))
+    ));
+    let scan = QueryKind::PermanentRunScan { after: None };
+    assert!(matches!(
+        read_as(&tx, Actor::Node(HOST), scan.clone()).unwrap(),
+        View::PermanentRunScan { work: Some(found), .. } if found == work
+    ));
+    let query = QueryKind::PermanentCleanupRun { work };
+    let View::PermanentCleanupRun {
+        run: cleanup,
+        revision,
+        ..
+    } = read_as(&tx, Actor::Node(HOST), query.clone()).unwrap()
+    else {
+        panic!("missing cleanup run");
+    };
+    assert_eq!(cleanup.work, work);
+    assert!(cleanup.retiring);
+    assert_eq!(
+        read_as(&tx, Actor::Node(SECOND), query),
+        Err(ErrorCode::PermanentReportAuthority)
+    );
+
+    let update = |tx: &mut MemoryTransaction, seq, version, update| {
+        run(
+            tx,
+            command(
+                Actor::Node(HOST),
+                seq,
+                version,
+                Mutation::UpdatePermanentRun { work, update },
+            ),
+        )
+    };
+    assert_eq!(
+        update(&mut tx, 9, None, PermanentRunUpdate::Cleaned),
+        Applied::Rejected(ErrorCode::PreconditionRequired)
+    );
+    assert_eq!(
+        update(
+            &mut tx,
+            10,
+            Some(revision),
+            PermanentRunUpdate::Observe(PermanentObservation {
+                sequence: 1,
+                exits: 0,
+                restarts: 0,
+                state: PermanentObservationState::Running { ready: true },
+                uncertain_if_live: false,
+            })
+        ),
+        Applied::PermanentReceipt {
+            version: revision + 1
+        }
+    );
+    assert_eq!(
+        update(&mut tx, 11, Some(revision), PermanentRunUpdate::Cleaned),
+        Applied::PermanentVersionConflict {
+            version: revision + 1
+        }
+    );
+    assert_eq!(
+        update(&mut tx, 12, Some(revision + 1), PermanentRunUpdate::Cleaned),
+        Applied::Rejected(ErrorCode::PermanentBusy)
+    );
+    assert_eq!(
+        update(
+            &mut tx,
+            13,
+            Some(revision + 1),
+            PermanentRunUpdate::Observe(PermanentObservation {
+                sequence: 2,
+                exits: 0,
+                restarts: 0,
+                state: PermanentObservationState::Absent,
+                uncertain_if_live: true,
+            })
+        ),
+        Applied::PermanentReceipt {
+            version: revision + 2
+        }
+    );
+    assert_eq!(
+        update(&mut tx, 14, Some(revision + 2), PermanentRunUpdate::Cleaned),
+        Applied::Empty
+    );
+    assert_run_pruned(&tx, work);
+    assert!(matches!(
+        read_as(&tx, Actor::Node(HOST), scan).unwrap(),
+        View::PermanentRunScan { work: None, .. }
+    ));
 }
 
 /// Receipts a node principal holds, and the encoded size in bytes of every
@@ -3034,4 +3434,140 @@ fn terminal_reports_record_each_fact_once_and_leave_budgets_free() {
         ),
         Applied::Resource(Resource::Node(_))
     ));
+}
+
+#[test]
+fn runnable_grant_requires_the_exact_declarative_reservation_revision() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    let vm = object(project, PermanentKind::Vm, 1050);
+    let intent = spec(PermanentKind::Vm, 10);
+    resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(vm, intent.clone(), PermanentManager::Direct),
+        ),
+    ));
+    let id = assign(&mut tx, vm, &intent, project, 2);
+    let key = RecordKey::PermanentReservation(id);
+    tx.put(
+        key,
+        Record::PermanentReservation(PermanentReservation {
+            object: vm,
+            replica: 0,
+            generation: 1,
+            node: HOST,
+        }),
+    )
+    .unwrap();
+    let grant = permit(&mut tx, vm, HOST, 0, 1, 3);
+    let query = QueryKind::PermanentExecution {
+        object: vm,
+        replica: 0,
+    };
+    let View::PermanentExecution(view) = read_as(&tx, Actor::Node(HOST), query.clone()).unwrap()
+    else {
+        panic!("no execution");
+    };
+    assert!(view.runnable);
+    tx.put(
+        RecordKey::AssignmentRevision(id),
+        Record::ExecutionRevision(grant.reservation_revision.unwrap() + 1),
+    )
+    .unwrap();
+    let View::PermanentExecution(view) = read_as(&tx, Actor::Node(HOST), query).unwrap() else {
+        panic!("no execution");
+    };
+    assert!(!view.runnable);
+}
+
+#[test]
+fn granting_refuses_wrong_reservation_generation_or_incarnation() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    let vm = object(project, PermanentKind::Vm, 1051);
+    let intent = spec(PermanentKind::Vm, 10);
+    resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(vm, intent.clone(), PermanentManager::Direct),
+        ),
+    ));
+    let id = assign(&mut tx, vm, &intent, project, 2);
+    let key = RecordKey::PermanentReservation(id);
+    for (offset, (generation, incarnation)) in [(2, HOST.incarnation), (1, HOST.incarnation + 1)]
+        .into_iter()
+        .enumerate()
+    {
+        tx.put(
+            key.clone(),
+            Record::PermanentReservation(PermanentReservation {
+                object: vm,
+                replica: 0,
+                generation,
+                node: NodeActor {
+                    incarnation,
+                    ..HOST
+                },
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            run(
+                &mut tx,
+                command(
+                    Actor::Node(CONTROL),
+                    3 + offset as u64,
+                    None,
+                    Mutation::PermitPermanentReport {
+                        object: vm,
+                        replica: 0,
+                        generation: 1,
+                        node: HOST
+                    }
+                )
+            ),
+            Applied::Rejected(ErrorCode::PermanentReportAuthority)
+        );
+    }
+}
+
+#[test]
+fn report_permit_captures_the_committed_protection_class() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    route_hosts(&mut tx);
+    let route = object(project, PermanentKind::Route, 1052);
+    resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(
+                route,
+                spec(PermanentKind::Route, 0),
+                PermanentManager::Direct,
+            ),
+        ),
+    ));
+    let protected = resource_reply(run(
+        &mut tx,
+        command(
+            Actor::Node(CONTROL),
+            2,
+            None,
+            Mutation::SetPermanentProtection {
+                object: route,
+                protection: PermanentProtection::FailoverProtected,
+            },
+        ),
+    ));
+    assert_eq!(protected.generation, 2);
+    let permit = permit(&mut tx, route, HOST, 0, protected.generation, 3);
+    assert_eq!(permit.protection, PermanentProtection::FailoverProtected);
+    assert_eq!(permit.generation, protected.generation);
 }

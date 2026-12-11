@@ -136,6 +136,25 @@ pub async fn serve<S: Store + 'static>(
     serve_with_diagnostics(listener, store, shutdown, None).await
 }
 
+/// Run HTTP and an injected workload engine on the same standalone node.
+pub async fn serve_with_workloads<S, D>(
+    listener: BoundListener,
+    store: Arc<S>,
+    shutdown: impl Future<Output = ()>,
+    diagnostics: Option<Diagnostics<S>>,
+    mut reconciler: crate::reconcile::Reconciler<D>,
+) -> Result<(), ServerError>
+where
+    S: Store + 'static,
+    D: crate::workload_host::WorkloadDriver,
+{
+    let signal = listener.change_signal();
+    tokio::select! {
+        result = serve_with_diagnostics(listener, Arc::clone(&store), shutdown, diagnostics) => result,
+        () = reconciler.run(&*store, &signal) => unreachable!("reconciliation runs until cancellation"),
+    }
+}
+
 /// Serve with local diagnostics supplied by the control process.
 pub async fn serve_with_diagnostics<S: Store + 'static>(
     listener: BoundListener,

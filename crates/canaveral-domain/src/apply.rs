@@ -28,8 +28,13 @@ pub enum RecordKey {
     PermanentPermit(Object, u16),
     PermanentPermitSequence,
     PermanentFence(NodeActor),
+    PermanentDrain(NodeActor),
+    PermanentRuns(Object),
+    PermanentRestart(Object, u16),
+    PermanentProtection(Object),
     PermanentExecutionFence(Version),
     AssignmentRevision(Uuid),
+    PermanentReservation(Uuid),
     EphemeralUsage(EphemeralScope),
     EphemeralService(EphemeralScope),
     EphemeralQueue,
@@ -131,10 +136,16 @@ fn receipt_budget(
     };
     Ok(match mutation {
         _ if terminal(reader, mutation)? => ReceiptBudget::Terminal(node),
-        Mutation::ReportPermanent { .. } => ReceiptBudget::Observation(node),
-        Mutation::Assign { .. } | Mutation::PermitPermanentReport { .. } => {
-            ReceiptBudget::Scheduler(node)
-        }
+        Mutation::ReportPermanent { .. }
+        | Mutation::UpdatePermanentRun {
+            update: PermanentRunUpdate::Observe(_),
+            ..
+        } => ReceiptBudget::Observation(node),
+        Mutation::Assign { .. }
+        | Mutation::AssignPermanent { .. }
+        | Mutation::PermitPermanentReport { .. }
+        | Mutation::SetPermanentProtection { .. }
+        | Mutation::UpdatePermanentRun { .. } => ReceiptBudget::Scheduler(node),
         _ if ephemeral::internal_command(mutation) => ReceiptBudget::Scheduler(node),
         _ => ReceiptBudget::Ordinary(principal),
     })
@@ -178,7 +189,19 @@ pub enum Record {
     LeaseCredential(LeaseCredential),
     EphemeralPolicy(EphemeralPolicy),
     PermanentUsage(EphemeralCapacity),
+    PermanentObject(Object),
+    PermanentReservation(PermanentReservation),
     PermanentPermit(ReportPermit),
+    PermanentRuns(Vec<PermanentRun>),
+    PermanentRestart(PermanentRestart),
+    PermanentWork(PermanentWork),
+    PermanentCleanupRun {
+        run: PermanentRun,
+        revision: Version,
+        #[serde(default)]
+        reported: bool,
+    },
+    PermanentProtection(PermanentProtection),
     ExecutionRevision(Version),
     EphemeralUsage(EphemeralUsage),
     EphemeralService(ephemeral::Service),
@@ -238,6 +261,18 @@ pub trait Reader {
         after: Option<Uuid>,
         limit: usize,
     ) -> StorageResult<Vec<(Object, Record)>>;
+
+    /// First index key after the cursor, without decoding its payload.
+    fn next_object_id(
+        &self,
+        collection: Collection,
+        after: Option<Uuid>,
+    ) -> StorageResult<Option<Uuid>> {
+        Ok(self
+            .objects(collection, after, 1)?
+            .first()
+            .map(|(object, _)| object.id))
+    }
 
     /// Exclusive retention floor and latest committed position. Empty is (0,0).
     fn change_bounds(&self) -> StorageResult<(Cursor, Cursor)>;
@@ -341,6 +376,8 @@ impl Collection {
     pub fn organisation(self) -> Option<Uuid> {
         match self {
             Self::Nodes
+            | Self::PermanentReconcile
+            | Self::PermanentRuns { .. }
             | Self::Organisations
             | Self::JoinTokens
             | Self::EphemeralWaiting
@@ -385,7 +422,9 @@ impl Collection {
     fn read_action(self) -> Action {
         match self {
             Self::Permanent { .. } => return Action::ReadPermanent,
-            Self::PermanentLive { .. } => return Action::Internal,
+            Self::PermanentLive { .. } | Self::PermanentRuns { .. } | Self::PermanentReconcile => {
+                return Action::Internal
+            }
             Self::Ephemeral { .. } => GET_EPHEMERAL,
             Self::EphemeralWaiting
             | Self::EphemeralHoldDeadline
@@ -409,7 +448,9 @@ impl Collection {
     fn list_action(self) -> Action {
         match self {
             Self::Permanent { .. } => return Action::ReadPermanent,
-            Self::PermanentLive { .. } => return Action::Internal,
+            Self::PermanentLive { .. } | Self::PermanentRuns { .. } | Self::PermanentReconcile => {
+                return Action::Internal
+            }
             Self::Ephemeral { .. } => LIST_EPHEMERAL,
             Self::EphemeralWaiting
             | Self::EphemeralHoldDeadline
@@ -735,7 +776,9 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
                                 Collection::Permanent { .. } | Collection::Ephemeral { .. } => {
                                     project_role.is_some()
                                 }
-                                Collection::PermanentLive { .. } => false,
+                                Collection::PermanentLive { .. }
+                                | Collection::PermanentReconcile
+                                | Collection::PermanentRuns { .. } => false,
                                 Collection::Nodes
                                 | Collection::JoinTokens
                                 | Collection::EphemeralWaiting
@@ -893,7 +936,15 @@ fn settle(tx: &impl Reader, command: &CommandV2) -> Decision<Settled> {
         check(tx, identity, access.action, access.target)?;
     }
     let operation = command.operation.as_ref();
-    if access.method.is_some() && operation.is_none() {
+    // Observations can use their execution sequence as their replay watermark.
+    let observation = matches!(
+        command.mutation,
+        Mutation::UpdatePermanentRun {
+            update: PermanentRunUpdate::Observe(_),
+            ..
+        }
+    );
+    if access.method.is_some() && operation.is_none() && !observation {
         return Err(ErrorCode::InvalidRequest.into());
     }
     let receipt_key = match (access.method, identity, operation) {
@@ -1277,6 +1328,69 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
             };
             View::AssignmentNode(target)
         }
+        QueryKind::PermanentReconcile { after, limit } => {
+            scheduler_control(reader, identity)?;
+            let limit = page_size(limit)?;
+            let rows = reader.objects(Collection::PermanentReconcile, after, limit)?;
+            let mut items = Vec::with_capacity(rows.len());
+            let mut next_after = None;
+            for (index, record) in rows {
+                let Record::PermanentObject(object) = record else {
+                    return Err(StoreError::Corrupt.into());
+                };
+                items.push(PermanentReconcileItem {
+                    object,
+                    replicas: permanent::row(reader, object)?.spec.replica_count(),
+                });
+                next_after = Some(index.id);
+            }
+            View::PermanentReconcile { items, next_after }
+        }
+        QueryKind::PermanentRunScan { after } => {
+            let Identity::Node(node) = identity else {
+                return Err(ErrorCode::Unauthenticated.into());
+            };
+            mutation::current_node(reader, node)?;
+            let entry = reader
+                .objects(Collection::PermanentRuns { node }, after, 1)?
+                .pop();
+            match entry {
+                Some((index, record)) => {
+                    let work = match record {
+                        Record::PermanentWork(work) => work,
+                        Record::PermanentCleanupRun { run, .. } => run.work,
+                        _ => return Err(StoreError::Corrupt.into()),
+                    };
+                    View::PermanentRunScan {
+                        work: Some(work),
+                        next_after: Some(index.id),
+                    }
+                }
+                None => View::PermanentRunScan {
+                    work: None,
+                    next_after: None,
+                },
+            }
+        }
+        QueryKind::PermanentCleanupRun { work } => {
+            permanent::cleanup_run_view(reader, identity, work)?
+        }
+        QueryKind::PermanentScanAfter { after, runs } => {
+            let collection = if runs {
+                let Identity::Node(node) = identity else {
+                    return Err(ErrorCode::Unauthenticated.into());
+                };
+                mutation::current_node(reader, node)?;
+                Collection::PermanentRuns { node }
+            } else {
+                scheduler_control(reader, identity)?;
+                Collection::PermanentReconcile
+            };
+            View::PermanentScanAfter(reader.next_object_id(collection, after)?)
+        }
+        QueryKind::PermanentExecution { object, replica } => View::PermanentExecution(Box::new(
+            permanent::execution(reader, identity, object, replica)?,
+        )),
         QueryKind::LocalCluster => {
             check(reader, identity, Action::Internal, Target::Public)?;
             let Some(Resource::Installation(installation)) =
@@ -1565,7 +1679,9 @@ fn list(
         | Collection::SetupCredentials { organisation_id } => {
             Some(WatchScope::Organisation { organisation_id })
         }
-        Collection::PermanentLive { .. } => None,
+        Collection::PermanentLive { .. }
+        | Collection::PermanentReconcile
+        | Collection::PermanentRuns { .. } => None,
         Collection::Permanent { project, .. }
         | Collection::ProjectMembers { project }
         | Collection::ProjectKeys { project } => Some(WatchScope::Project { project }),

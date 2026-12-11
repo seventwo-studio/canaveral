@@ -13,8 +13,10 @@ mod dashboard;
 mod diagnostics;
 mod host;
 mod limits;
+pub mod reconcile;
 mod transport;
 mod watch;
+pub mod workload_host;
 
 pub use api::{
     router, router_with_capability_channel, router_with_connector, ApiConfig, API_ROUTES,
@@ -33,7 +35,9 @@ pub use dashboard::embedded_digest;
 pub use diagnostics::Diagnostics;
 pub use host::{initialise, initialise_durable, inventory, Bootstrap, NodeIdentity};
 pub use limits::Limits;
-pub use transport::{serve, serve_with_diagnostics, BoundListener, ListenConfig};
+pub use transport::{
+    serve, serve_with_diagnostics, serve_with_workloads, BoundListener, ListenConfig,
+};
 pub use watch::ChangeSignal;
 
 use axum::{

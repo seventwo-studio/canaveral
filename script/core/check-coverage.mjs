@@ -121,6 +121,43 @@ export function replicationCapabilities() {
   };
 }
 
+export function workloadCapabilities() {
+  const variants = /^    ([A-Z][A-Za-z0-9_]*)[ \t]*[({,=]/gm;
+  const sources = [
+    [`${daemon}/workload_host.rs`, ['DriverState', 'DriverStep', 'OperationStatus']],
+    [`${daemon}/reconcile.rs`, ['ReconcileStep']],
+    [`${domain}/permanent.rs`, ['PermanentProtection', 'PermanentHold', 'PermanentResolution', 'PermanentRunUpdate', 'PermanentObservationState']],
+  ];
+  return {
+    limit: [...read(`${daemon}/reconcile.rs`).matchAll(/^pub const (MAX_\w+):/gm)].map(match => match[1]),
+    state: sources.flatMap(([file, declarations]) => declarations.flatMap(name =>
+      rustMembers(file, `pub enum ${name}`, variants).map(member => `${name}.${member}`))),
+    trait: rustMembers(`${daemon}/workload_host.rs`, 'pub trait WorkloadDriver\\b', /^    (?:async )?fn (\w+)\b/gm)
+      .map(method => `WorkloadDriver.${method}`),
+  };
+}
+
+const workloadEvidence = Object.fromEntries(Object.entries({
+  'local-reconcile-atomic-hold-resolution': 'rejected_absence_cannot_clear_a_retiring_hold',
+  'local-reconcile-observation-freshness': 'delayed_same_counter_sample_cannot_reverse_readiness',
+  'local-reconcile-replacement-after-exit': 'absent_restart_survives_kills_before_and_after_each_effect',
+  'local-reconcile-driver-evidence': 'driver_fixtures_refuse_unseen_permits_and_sealed_ids',
+  'local-reconcile-error-isolation': 'bad_replica_does_not_hide_healthy_siblings',
+  'local-reconcile-first-dispatch': 'kill_after_dispatch_marker_holds_the_original_create',
+  'local-reconcile-held-exit': 'confirmed_service_absence_honours_the_exited_containers_policy',
+  'local-reconcile-operator-clear-after-crash': 'durable_reconciliation_survives_sigkill_across_commit_dispatch_and_report',
+  'local-reconcile-bounded-error-scan': 'all_error_scan_waits_for_ticks_and_recovers',
+  'local-reconcile-committed-stop': 'committed_stop_without_drain_refuses_dispatch',
+  'local-reconcile-terminal-retirement': 'stopped_permit_cannot_dispatch_after_drain_is_cleared',
+  'local-reconcile-superseded-cleanup': 'superseded_permit_remains_in_cleanup_scan',
+  'local-reconcile-positive-stop-proof': 'timeouts_indeterminate_and_forgotten_execution_never_prove_stop',
+  'local-reconcile-protected-refusal': 'committed_protection_is_refused_before_any_host_call',
+  'local-reconcile-fair-scan': 'healthy_replicas_do_not_delay_a_full_reconcile_scan',
+  'local-reconcile-operator-issue': 'rejected_engine_counters_are_operator_readable',
+  'local-reconcile-durable-hold': 'local_reconciliation_holds_each_uncertain_effect_until_cleared',
+  'local-reconcile-crash-recovery': 'durable_reconciliation_survives_sigkill_across_commit_dispatch_and_report',
+}).map(([feature, test]) => [`feature:${feature}`, { job: foundation, test: `http::reconcile_cases::${test}` }]));
+
 export function deriveCapabilities(contract, cli) {
   const sources = {};
   const add = (kind, names) => {
@@ -144,6 +181,9 @@ export function deriveCapabilities(contract, cli) {
     .filter(([name]) => name.endsWith('State') || name === 'OwnerSetup')
     .flatMap(([name, schema]) => schema.enum?.map(value => `${name}.${value}`) ?? []));
   const variant = /^    ([A-Z][A-Za-z0-9_]*)[ \t]*[({,=]/gm;
+  const workload = workloadCapabilities();
+  add('state', workload.state);
+  add('limit', workload.limit);
   add('command', rustMembers(`${domain}/model.rs`, 'pub enum Mutation', variant));
   add('query', rustMembers(`${domain}/store.rs`, 'pub enum QueryKind', variant));
   add('watch-refusal', rustMembers(`${domain}/wire.rs`, 'pub enum WatchRefusal', variant));
@@ -154,13 +194,12 @@ export function deriveCapabilities(contract, cli) {
     [`${domain}/store.rs`, 'Store'],
     [`${domain}/apply.rs`, 'Reader'],
     [`${domain}/apply.rs`, 'Transaction'],
-    // Register the public driver and adapter traits as their packages land.
   ];
   const replicationSurface = replicationCapabilities();
   add('trait', traits.flatMap(([path, name]) =>
     rustMembers(path, `pub trait ${name}\\b`, /^    (?:async )?fn (\w+)\b/gm)
       .map(method => `${name}.${method}`),
-  ).concat(replicationSurface.trait));
+  ).concat(replicationSurface.trait, workload.trait));
   for (const [kind, names] of Object.entries(replicationSurface)) {
     if (kind !== 'trait') add(kind, names);
   }
@@ -351,7 +390,7 @@ export function checkScopes(validate, core, scopes = config, called = calledWork
   return issues;
 }
 
-export function checkRegistry({ map, sources, inventories, validate, core, selectedJob, scopes = config, runners = {} }) {
+export function checkRegistry({ map, sources, inventories, validate, core, selectedJob, scopes = config, requiredEvidence = {}, runners = {} }) {
   const issues = [...checkRunners(core, runners), ...checkScopes(validate, core, scopes)];
   const workflows = { ...validate.jobs };
   for (const [id, job] of Object.entries(core.jobs)) workflows[`${caller}/${id}`] = job;
@@ -444,6 +483,13 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
   const leaseScope = selectedJob ? leaseJobs.filter(job => job === selectedJob) : leaseJobs;
   for (const test of leaseScope.flatMap(job => [...(inventories[job]?.tests ?? [])])) {
     if (!mappedLeaseTests.has(test)) issues.push(`Missing coverage mapping for ${test}`);
+  }
+  for (const [capability, { job, test }] of Object.entries(requiredEvidence)) {
+    if (selectedJob && selectedJob !== job) continue;
+    if (!map.coverage.some(group => group.capabilities?.includes(capability)
+      && group.checks?.some(check => check.job === job && check.tests?.includes(test)))) {
+      issues.push(`${capability} requires ${test} in ${job}`);
+    }
   }
   if (issues.length) throw new Error([...new Set(issues)].join('\n'));
 }
@@ -652,6 +698,7 @@ async function main() {
     inventories,
     validate: readYaml('.github/workflows/validate.yaml'),
     core: readYaml('.github/workflows/core.yaml'),
+    requiredEvidence: workloadEvidence,
     selectedJob,
     runners: registeredRunners,
   });
