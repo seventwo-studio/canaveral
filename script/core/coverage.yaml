@@ -1036,6 +1036,7 @@ coverage:
         tests:
           - canaveral_store::replication::tests::tls_processes::trust_bundle_replacement_disconnects_removed_authority
           - canaveral_store::replication::tests::tls_processes::stalled_tls_handshake_leaves_capacity_for_a_valid_peer
+          - canaveral_store::replication::tests::tls_processes::tls_accept_times_out_a_silent_socket_after_waiting_idle
   - capabilities:
       - feature:replication-failover
       - feature:replication-seeded-faults

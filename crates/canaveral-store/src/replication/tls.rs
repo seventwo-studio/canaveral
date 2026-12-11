@@ -1,6 +1,6 @@
 use super::{
     invalid, refused, unavailable, Channel, Peer, PeerIdentity, ReceiveFrames, SendFrames, Task,
-    Transport, MAX_FRAME_BYTES,
+    Transport, DIAL_TIMEOUT, MAX_FRAME_BYTES,
 };
 use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
@@ -33,6 +33,8 @@ pub struct TlsTransport {
     credentials: Mutex<Credentials>,
     trust_revision: tokio::sync::watch::Sender<u64>,
     handshakes: Mutex<HashMap<IpAddr, usize>>,
+    #[cfg(test)]
+    unknown_issuer_rejections: std::sync::atomic::AtomicUsize,
     identity: PeerIdentity,
     expires: SystemTime,
 }
@@ -79,6 +81,8 @@ impl TlsTransport {
             credentials: Mutex::new(credentials),
             trust_revision,
             handshakes: Mutex::default(),
+            #[cfg(test)]
+            unknown_issuer_rejections: Default::default(),
             identity,
             expires,
         })
@@ -112,6 +116,12 @@ impl TlsTransport {
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
+    }
+
+    #[cfg(test)]
+    pub(super) fn unknown_issuer_rejections(&self) -> usize {
+        self.unknown_issuer_rejections
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -199,7 +209,22 @@ impl Transport for TlsTransport {
                 (credentials.server.clone(), self.trust_revision.subscribe())
             };
             socket.set_nodelay(true)?;
-            let stream = server.accept(socket).await.map_err(|_| refused())?;
+            let stream = tokio::time::timeout(DIAL_TIMEOUT, server.accept(socket))
+                .await
+                .map_err(|_| io::ErrorKind::TimedOut)?
+                .map_err(|_error| {
+                    #[cfg(test)]
+                    if matches!(
+                        _error.get_ref().and_then(|error| error.downcast_ref()),
+                        Some(rustls::Error::InvalidCertificate(
+                            rustls::CertificateError::UnknownIssuer
+                        ))
+                    ) {
+                        self.unknown_issuer_rejections
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    refused()
+                })?;
             let (_, tls) = stream.get_ref();
             let (identity, expires) = tls_identity(tls.peer_certificates(), tls.alpn_protocol())?;
             if !self.identity.same_group(identity) {
