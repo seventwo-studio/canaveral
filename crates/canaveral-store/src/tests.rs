@@ -463,6 +463,10 @@ async fn foreign_or_newer_store_refused() {
         (7, 4),
         (8, 5),
         (9, 6),
+        (35, 32),
+        (database::SCHEMA_VERSION, 32),
+        (10, 7),
+        (database::SCHEMA_VERSION, 7),
         (database::SCHEMA_VERSION, 6),
         (database::SCHEMA_VERSION, 5),
         (database::SCHEMA_VERSION, 1),
@@ -491,7 +495,7 @@ async fn foreign_or_newer_store_refused() {
             }
         );
         assert_eq!(error.to_string(), format!(
-            "store has schema {schema} and Raft format {found}, expected schema 10 and Raft format 7. Recreate the store in a fresh state directory."
+            "store has schema {schema} and Raft format {found}, expected schema 36 and Raft format 33. Recreate the store in a fresh state directory."
         ));
         assert!(before == fs::read(&path).unwrap());
     }
@@ -1475,9 +1479,10 @@ async fn ephemeral_queue_and_lease_survive_sqlite_restart() {
             .await
             .unwrap();
         assert!(
+            // Destroy is terminal, so it replies with the version it wrote.
             matches!(
                 outcome,
-                Outcome::V1(Applied::Resource(Resource::Ephemeral(_)))
+                Outcome::V1(Applied::Resource(Resource::Ephemeral(_)) | Applied::Recorded { .. })
             ),
             "{outcome:?}"
         );
@@ -2048,7 +2053,7 @@ async fn current_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 10 is newer than supported schema 2"
+        "store schema 36 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();
@@ -3164,8 +3169,8 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!((version, database::SCHEMA_VERSION), (10, 10));
-    // Schema 3 epoch, schema 4 bootstrap flag, then the lease-key Raft format.
+    assert_eq!((version, database::SCHEMA_VERSION), (36, 36));
+    // Schema 3 epoch, schema 4 bootstrap flag, then the combined permanent and lease-key Raft format.
     let (epoch, bootstrap_pending, raft_format): (i64, bool, u32) = db
         .query_row(
             "SELECT epoch, bootstrap_pending, raft_format FROM identity WHERE singleton = 1",
@@ -3175,7 +3180,7 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
         .unwrap();
     assert_eq!(
         (epoch, bootstrap_pending, raft_format),
-        (database::sql_index(marker.epoch).unwrap(), false, 7)
+        (database::sql_index(marker.epoch).unwrap(), false, 33)
     );
     for table in [
         "identity",
@@ -3221,8 +3226,8 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
 async fn current_format_refuses_earlier_stores_before_replay() {
     use rusqlite::params;
 
-    // Format 6 is the ephemeral queue's store; format 5 precedes it.
-    for (schema, format) in [(8u32, 5u32), (9, 6)] {
+    // Include the ephemeral queue, lease-key draft and permanent model.
+    for (schema, format) in [(8u32, 5u32), (9, 6), (10, 7), (35, 32)] {
         let directory = tempdir().unwrap();
         let path = directory.path().join("store.db");
         let id = Uuid::new_v4();
@@ -3253,9 +3258,9 @@ async fn current_format_refuses_earlier_stores_before_replay() {
             SqliteStore::open(&path, OpenOptions::default()).await.err(),
             Some(OpenError::UnsupportedRaftFormat {
                 found_schema: schema,
-                expected_schema: 10,
+                expected_schema: database::SCHEMA_VERSION,
                 found_format: format,
-                expected_format: 7,
+                expected_format: database::RAFT_FORMAT,
             })
         );
         assert!(fs::read(&path).unwrap() == before);

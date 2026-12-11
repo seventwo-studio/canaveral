@@ -403,10 +403,11 @@ test('the actual gate re-reads the pull request base on ready pull requests', as
   const tested = { merge: '3'.repeat(40), base: '1'.repeat(40), head: '2'.repeat(40) };
   const live = { base: tested.base, head: tested.head, ref: 'main', status: 200 };
   const server = createServer((request, response) => {
-    const path = request.url.replace('/repos/owner/repo/', '');
+    const path = request.url.split('?')[0].replace('/repos/owner/repo/', '');
     const body = path === `commits/${tested.merge}` ? { parents: [{ sha: tested.base }, { sha: tested.head }] }
       : path === 'pulls/7' ? { base: { ref: live.ref }, head: { sha: live.head } }
-        : path === `git/ref/heads/${live.ref}` ? { object: { sha: live.base } } : undefined;
+        : path === `git/ref/heads/${live.ref}` ? { object: { sha: live.base } }
+          : path === 'rules/branches/main' ? live.rules ?? [] : undefined;
     response.writeHead(body ? live.status : 404, { 'content-type': 'application/json' });
     response.end(JSON.stringify(body ?? {}));
   });
@@ -436,6 +437,10 @@ test('the actual gate re-reads the pull request base on ready pull requests', as
   assert.equal(moved.status, 1);
   assert.match(moved.output, /Base branch main moved/);
   assert.doesNotMatch(moved.output, /fixture|127\.0\.0\.1/);
+  live.rules = [{ type: 'merge_queue' }];
+  const queued = await runGate(env);
+  assert.equal(queued.status, 0);
+  assert.match(queued.output, /merge queue revalidates against the current base/);
   assert.equal((await runGate({ ...env, BASE_CHECK: 'false' })).status, 0);
   live.base = tested.base;
   live.status = 500;
@@ -662,7 +667,7 @@ test('core jobs from main run only when their own inputs change', () => {
   };
   assert.deepEqual(selectedCore(['crates/canaveral-vm/src/lib.rs']), ['apple-helper', 'linux-capabilities', 'vm-driver', 'vm-firecracker', 'vm-linux']);
   assert.deepEqual(selectedCore(['script/core/build-firecracker-fixture.sh']), ['apple-helper', 'linux-capabilities', 'vm-driver', 'vm-firecracker', 'vm-linux']);
-  assert.deepEqual(selectedCore(['crates/canaveral-capability/src/lib.rs']), ['capability-agent', 'capability-windows', 'foundation', 'linux-capabilities']);
+  assert.deepEqual(selectedCore(['crates/canaveral-capability/src/lib.rs']), ['capability-agent', 'capability-windows', 'foundation', 'installer', 'linux-capabilities']);
   assert.deepEqual(selectedCore(['crates/canaveral-mesh/src/relay.rs']), ['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']);
   assert.deepEqual(selectedCore(['script/test_mesh_linux.sh']), ['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']);
   assert.deepEqual(selectedCore(['script/core/linux-mesh-fixture.test.mjs']), ['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']);
@@ -928,13 +933,21 @@ test('ready-scoped jobs read only inputs inside their areas', () => {
   assert.ok(copied.includes('qualification/promotions.json'));
   for (const path of ['Dockerfile', '.dockerignore', ...copied]) assert.ok(selects('container-images', path, { allowDocument: false }), `container-images reads ${path}`);
   // The lease suites run only check.sh, which works inside models/lease/ and
-  // checks the downloaded TLC release against a pinned checksum.
+  // verifies the pinned upstream source archive before building TLC.
   const check = readFileSync(join(root, 'models/lease/check.sh'), 'utf8');
   assert.match(check, /^cd "\$\(dirname "\$0"\)"$/m);
   assert.doesNotMatch(check, /\.\.\//);
-  assert.match(check, /^sha=[0-9a-f]{64}$/m);
+  assert.match(check, /^revision=[0-9a-f]{40}$/m);
+  assert.match(check, /^source_sha=[0-9a-f]{64}$/m);
   for (const id of readyScoped.filter(id => id.startsWith('core/lease-'))) {
-    const runs = core.jobs[id.slice(5)].steps.filter(step => step.run).map(step => step.run);
-    assert.deepEqual(runs, [`models/lease/check.sh ${id.slice('core/lease-'.length)}`], id);
+    const steps = core.jobs[id.slice(5)].steps;
+    const runs = steps.filter(step => step.run);
+    assert.equal(runs.length, 2, id);
+    assert.equal(runs[0].id, 'tlc', id);
+    assert.match(runs[0].run, /models\/lease\/check\.sh tlc-revision/, id);
+    assert.equal(runs[1].run, `models/lease/check.sh ${id.slice('core/lease-'.length)}`, id);
+    const cache = steps.find(step => step.uses?.startsWith('actions/cache@'));
+    assert.match(cache?.with.key, /steps\.tlc\.outputs\.revision/, id);
+    assert.match(cache?.with.key, /hashFiles\('models\/lease\/check\.sh'\)/, id);
   }
 });

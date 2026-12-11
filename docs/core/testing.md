@@ -19,7 +19,7 @@ The foundation daemon and store currently target Linux and macOS.
 | Deterministic simulation | Run the same prepared commands against memory and SQLite with the same logical clock. Assert receipts, changes, retention, role transitions and restart invariants. Extend this layer for mesh and cluster partitions, delayed and reordered messages, and loss of a leader. | Core foundation and future package jobs |
 | Multi-process integration | Start the real `canaverald` executable on loopback with an ephemeral port and isolated state. Drive it with the real CLI and prove that acknowledged writes survive kill and restart. Wait for structured readiness and verify the restarted state independently. | Core foundation |
 | Browser end to end | Drive the built dashboard and generated SDK against the real daemon. Test sign-in, tenant selection, a mutation, watch recovery and same-origin assets in a browser. | Add with the core dashboard and SDK |
-| Installer | Use a fake root and service manager to verify install, repair, upgrade and rollback, permissions, bootstrap credential delivery and removal. Run the daemon separately to check the contract at the service boundary. | Add with the installer |
+| Installer | Use a fake root and service manager to verify install, repair, upgrade and rollback, permissions, bootstrap credential delivery and removal. Run the daemon separately to check the contract at the service boundary. | Core installer on Linux and macOS. Windows runs CLI feature gating and unsupported-platform checks. |
 | Model checking | Run bounded TLA+ configurations for node and lease protocols. Check invariants for fencing and forced recovery, and keep counterexamples as replayable regressions. | Core lease protocol model, Linux. Four jobs run the proof, projection, mutation and witness suites. |
 | Privileged Linux | Create a disposable network namespace and verify loopback inside it. Add mesh dataplane tests in isolated namespaces and KVM smoke tests on runners where the device is usable. | Core Linux capability job |
 | Hardware trials | Record real boot, guest isolation, host loss, suspend and resume, partition, failover timing and storage writer exclusion as specified in the architecture. | Explicit trials on real Linux and Apple hardware, recorded separately from CI coverage |
@@ -49,8 +49,8 @@ list their names. The jobs run in parallel.
 
 The lease protocol model runs proofs, projections, mutations and witnesses
 in four required Linux jobs, each with a 15-minute bound. Each job
-verifies the checksum of the cached TLC artifact before running its
-suite.
+uses a commit-keyed TLC cache. On a cache miss the runner verifies the
+pinned source archive checksum and builds TLC before running its suite.
 The coverage checker lists the model checks using the same shell
 dispatch as the hosted job, without starting TLC. It rejects missing
 configuration files, removed checks, and checks without a coverage
@@ -124,6 +124,12 @@ specific condition with a monotonic deadline and a diagnostic on failure.
 Keep retry loops, subprocess waits and network reads bounded. Use temporary
 roots and OS-assigned ports. Do not retry a failed assertion to get green CI.
 
+Paused Tokio time advances only while the runtime is idle. Poll under paused
+time with a sleep, never a `yield_now` loop: the loop keeps the runtime busy,
+so no timer fires, including the timeout meant to bound it. A long seeded
+simulation on paused time also needs a wall-clock bound that reports the seed
+and its last progress, as the replication membership liveness test has.
+
 Print every simulation seed before running it and add a small, fixed
 regression reproducing a failed seed. A seed reproduces the inputs. A
 process crash scheduled relative to a real timer can still land in a
@@ -191,6 +197,16 @@ Record hardware evidence outside CI in the map's `unhosted` list with a
 An ignored libtest native trial also belongs in the quarantine file's
 `extended` list, with its platform job if the central inventory cannot see it.
 
+Installer errors, platforms, operations, phases, result variants and the
+`Host` and `FixtureDaemon` trait methods are derived from the Rust
+declarations in [installer.coverage.mjs](../../script/core/installer.coverage.mjs).
+Installer flags come from the compiled Clap tree that the foundation run
+reports. The `core/installer` job runs on Linux and macOS and
+`core/installer-windows` checks feature gating and the unsupported-platform
+errors. Each ends with its own `--job` inventory, so every test mapped to it
+must run on each runner in its matrix. Real service-manager changes are
+listed under `unhosted`.
+
 ## Required CI and draft feedback
 
 Merge queue groups, pushes to main, release validation, nightly validation and
@@ -211,7 +227,7 @@ against the base it merged onto:
 | `browser-vm-image` | `tools/browser-image/`, the browser runtime sources and coordination manifests | Build-only disk image. Its guest boot is dispatch-only. |
 | `native-compile` (Linux, macOS) | `VirtualMachines/`, `tools/macos-image/`, coordination and the native build scripts | Build, packaging and a filtered Swift unit test lane. Its scripts and their discovered reads are in the `swift`, `typescript` and `sdk` areas. |
 | `container-images` | The Dockerfile stages behind the `orchestrator` and `dashboard` targets | Build-only, cache-only image build. Every file those stages copy selects it. |
-| `core/lease-proofs`, `-projection`, `-mutations`, `-witnesses` | `models/lease/` and a checksum-pinned TLC release | `check.sh` changes into `models/lease/` and reads nothing outside it. |
+| `core/lease-proofs`, `-projection`, `-mutations`, `-witnesses` | `models/lease/` and a checksum-pinned upstream TLC source archive | `check.sh` runs the model checks from `models/lease/` and builds TLC on a cache miss. |
 
 Everything else runs on every ready pull request: formatting, lint, the
 boundary and dependency checks, the coverage audit and tooling regressions in
@@ -224,8 +240,8 @@ the second is the event's head, and it compares that tree with its first
 parent, so the scope is the exact merge tree against the tested base. The
 event's `base.sha` is not used: GitHub remakes the merge commit when the base
 moves, and on 2026-12-10 run 48636343415 reported base `7d57a79a` for a merge
-commit made on `125f38a2`. The gate's freshness check pins that first parent
-to the live base tip. It reads no earlier
+commit made on `125f38a2`. The gate compares that first parent with the live
+base tip and checks for a merge queue if the base has moved. It reads no earlier
 run: no draft proof, checkpoint or carried job stands in for a job. A fork, the
 `ci:full` label, a rerun, an unverified merge checkout and any change the
 planner cannot classify select every job, as on a draft: a workflow or anything
@@ -269,12 +285,16 @@ Nightly and release validation call this workflow, so their calling jobs grant
 to start a called workflow that requests a permission its caller did not
 grant. The tooling suite checks every caller of every local reusable workflow,
 at every depth, against the permissions the callee requests.
-It fails if the base branch has moved past the tested base, if the head has
-moved, if the PR now targets another branch, or if the API cannot be read
-after two retries. Re-running the job re-reads the base but keeps the old
-merge commit. To test the current base, push, update the branch, or close
-and reopen the PR. A base that moves after the gate has finished is caught
-only by the repository's up-to-date rule.
+The gate fails if the head has moved, if the PR now targets another branch,
+or if it cannot re-read the tested merge commit, pull request or base tip
+after two retries. If the base has moved, the gate reads the target branch's
+active rules with the same token and retries. A confirmed merge queue lets
+the ready run pass the base freshness check because the full `merge_group`
+run validates against the current base. If the queue is absent or the rule
+lookup fails, the base-moved error still applies. Re-running the job re-reads
+the base but keeps the old merge commit. To test the current base, push,
+update the branch, or close and reopen the PR. A base move after the gate
+finishes is covered by the repository's up-to-date rule or merge queue.
 
 Each required job and each job inside a reusable workflow it calls must keep
 every step. `continue-on-error` is rejected at job and step level. A step may

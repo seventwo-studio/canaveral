@@ -905,6 +905,9 @@ coverage:
       - job: core/foundation
         tests:
           - canaveral_store::replication::tests::liveness::membership_transitions_stay_live_under_random_faults
+          - canaveral_store::replication::tests::liveness::a_restart_waits_out_a_stopped_nodes_timed_transport_hold
+          - canaveral_store::replication::tests::liveness::a_stalled_run_ends_its_process_with_its_progress
+          - canaveral_store::replication::tests::liveness::a_worker_ending_without_a_result_is_not_a_stall
   - capabilities:
       - feature:replication-leader-finishes-transition
     checks:
@@ -1036,6 +1039,7 @@ coverage:
         tests:
           - canaveral_store::replication::tests::tls_processes::trust_bundle_replacement_disconnects_removed_authority
           - canaveral_store::replication::tests::tls_processes::stalled_tls_handshake_leaves_capacity_for_a_valid_peer
+          - canaveral_store::replication::tests::tls_processes::tls_accept_times_out_a_silent_socket_after_waiting_idle
   - capabilities:
       - feature:replication-failover
       - feature:replication-seeded-faults
@@ -1117,6 +1121,8 @@ coverage:
         tests:
           - coverage-checker::missing derived capability fails
           - coverage-checker::snapshot receiver and compaction limits are derived from Rust
+          - coverage-checker::installer public surface is derived from Rust and CLI inventory
+          - coverage-checker::a registered platform job must keep every runner in its matrix
           - coverage-checker::replication traits, limits, membership and gate changes are derived from Rust
           - coverage-checker::missing or ignored test fails
           - coverage-checker::nonexistent hosted job fails
@@ -1930,6 +1936,7 @@ coverage:
         tests:
           - canaveral_domain::apply::cluster_tests::cluster_authority_matrix_and_indistinguishable_node_errors
           - canaveral_domain::apply::cluster_tests::assignment_lookup_and_fencing_reconcile_pruned_receipts
+          - canaveral_domain::apply::cluster_tests::one_principal_cannot_hold_back_another_principals_budget
           - canaveral_store::tests::plan_placement_loads_full_sqlite_snapshot
           - command_roundtrip::command_roundtrip
   - capabilities:
@@ -3137,6 +3144,341 @@ coverage:
           - canaveral_mesh::linux::program::tests::relay_expiry_mutation_has_no_unreachable_instructions
           - canaveral_mesh::linux::program::tests::renewal_commit_checks_kernel_clock_and_expected_state_before_update
   - capabilities:
+      - cli:install
+      - cli:uninstall
+    checks:
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+          - canaverald-bin::install_cli::tests::dispatch_preserves_the_explicit_install_and_removal_choices
+          - install_commands::installer_commands_are_advertised_only_when_enabled
+      - job: core/installer-windows
+        tests:
+          - install_commands::installer_commands_report_unsupported_without_touching_state
+          - install_commands::installer_commands_are_advertised_only_when_enabled
+  - capabilities:
+      - installer-cli:install --allow-state-format-change
+    checks:
+      - job: core/installer
+        tests:
+          - canaverald-bin::install_cli::tests::dispatch_preserves_the_explicit_install_and_removal_choices
+          - canaverald-bin::install_cli::tests::install_state_format_opt_in_is_explicit
+      - job: core/installer-windows
+        tests:
+          - canaverald-bin::install_cli::tests::dispatch_preserves_the_explicit_install_and_removal_choices
+  - capabilities:
+      - installer-cli:uninstall --purge
+      - installer-cli:uninstall --purge-all-state-without-confirmation
+    checks:
+      - job: core/installer
+        tests:
+          - canaverald-bin::install_cli::tests::dispatch_preserves_the_explicit_install_and_removal_choices
+          - canaverald-bin::install_cli::tests::uninstall_modes_are_mutually_exclusive_and_default_to_keep_state
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+      - job: core/installer-windows
+        tests:
+          - canaverald-bin::install_cli::tests::dispatch_preserves_the_explicit_install_and_removal_choices
+  - capabilities:
+      - installer-cli:--state-format-version
+      - feature:installer-status-contract
+      - trait:FixtureDaemon.start
+      - trait:FixtureDaemon.stop
+      - trait:FixtureDaemon.status
+      - trait:FixtureDaemon.state_format
+      - trait:FixtureDaemon.api_ready
+      - trait:FixtureDaemon.confirm
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::state_format_version_is_a_standalone_probe
+          - durable::system_install_contract
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+  - capabilities:
+      - feature:installer-feature-disabled-cli
+    checks:
+      - job: core/installer
+        tests:
+          - install_commands-no-installer::installer_commands_are_advertised_only_when_enabled
+          - install_commands-no-installer::installer_free_cli_rejects_both_service_commands
+      - job: core/installer-windows
+        tests:
+          - install_commands-no-installer::installer_free_binary_reports_unsupported_daemon_platform
+  - capabilities:
+      - installer-error:Unsupported
+      - trait:Host.preflight
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::unsupported_preflight_precedes_every_mutation
+          - canaveral_install::host::native::probe_tests::native_linux_preflight_without_systemd_is_read_only
+      - job: core/installer-windows
+        tests:
+          - install_commands::installer_commands_report_unsupported_without_touching_state
+          - canaveral_install::tests::native_entry_points_report_unsupported
+  - capabilities:
+      - installer-error:RootRequired
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::probe_tests::native_constructor_refuses_non_root
+  - capabilities:
+      - installer-error:Busy
+      - trait:Host.lock
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::private_file_lock_survives_parent_contention_and_rejects_symlink
+  - capabilities:
+      - installer-error:Invalid
+      - installer-error:Downgrade
+      - installer-error:VersionConflict
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::rejects_invalid_release_downgrade_and_version_conflict_without_mutation
+  - capabilities:
+      - installer-error:Foreign
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::foreign_service_refusal
+          - canaveral_install::tests::foreign_file_refusal
+          - canaveral_install::tests::foreign_account_and_systemd_drop_in_refusal
+          - canaveral_install::tests::incomplete_atomic_write_is_recovered_only_in_owned_namespace
+  - capabilities:
+      - installer-error:Command
+      - trait:Host.run_with_timeout
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::native_spawn_enforces_command_timeout
+          - canaveral_install::tests::upgrade_rolls_back_on_failed_health_check
+  - capabilities:
+      - installer-error:StateFormatChange
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::state_format_gate_refuses_before_stopping_and_allows_explicit_override
+  - capabilities:
+      - installer-error:ConfirmationRequired
+      - trait:Host.confirm
+      - installer-removal:ConfirmName
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::purge_requires_confirmation
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+  - capabilities:
+      - installer-error:Unhealthy
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::failed_first_activation_can_be_replaced
+  - capabilities:
+      - installer-error:Io
+      - installer-phase:Prepare
+      - installer-phase:Start
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::interrupted_install_retry
+          - canaveral_install::tests::interrupted_upgrade_and_purge_retry
+  - capabilities:
+      - installer-error:RolledBack
+      - installer-phase:Restore
+      - installer-phase:RestoreStart
+      - feature:installer-rollback
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::upgrade_rolls_back_on_failed_health_check
+          - canaveral_install::tests::interrupted_rollback_retries_to_the_previous_release
+  - capabilities:
+      - installer-operation:Install
+      - installer-change:Installed
+      - trait:Host.source_image
+      - feature:installer-bootstrap-file
+      - feature:installer-cli-result-format
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::fresh_install
+          - canaveral_install::tests::setup_credential_not_logged
+          - canaveral_install::host::native::tests::native_setup_file_rejects_hardlinks_and_symlinks
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+          - canaverald-bin::install_cli::tests::reports_each_install_result_without_serializing_credential_contents
+  - capabilities:
+      - installer-change:Verified
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::install_twice_is_noop
+  - capabilities:
+      - installer-change:Repaired
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::repairs_missing_files_and_stopped_service
+  - capabilities:
+      - installer-change:Upgraded
+      - feature:installer-state-format-compatibility
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::state_format_gate_refuses_before_stopping_and_allows_explicit_override
+          - canaveral_install::host::native::probe_tests::fake_binary_reports_its_schema_raft_and_snapshot_formats
+          - canaveral_install::state_format::tests::state_format_line_carries_schema_raft_and_snapshot
+          - canaveral_install::host::native::probe_tests::state_format_command_caps_both_output_streams_and_times_out
+  - capabilities:
+      - installer-operation:Remove
+      - installer-removal:KeepState
+      - installer-removal:DeleteAllState
+      - feature:installer-dedicated-group
+      - trait:Host.remove_file
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::uninstall_keeps_state
+          - canaveral_install::tests::purge_requires_confirmation
+          - canaveral_install::tests::dedicated_group_is_retained_with_state_and_purged_after_account
+          - canaveral_install::tests::interrupted_upgrade_and_purge_retry
+          - canaveral_install::tests::keep_state_uninstall_refuses_after_upgrade_definition_is_published
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+  - capabilities:
+      - installer-platform:Linux
+      - installer-platform:MacOs
+      - feature:installer-systemd-unit
+      - feature:installer-launchd-plist
+      - trait:Host.run
+      - trait:Host.create_link
+      - trait:Host.link_target
+      - trait:Host.create_directory
+      - trait:Host.set_directory
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::fresh_install
+          - canaveral_install::tests::service_definitions_lint_when_available
+          - canaveral_install::tests::systemd_allows_global_drop_ins_and_refuses_unit_and_alias_drop_ins
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+  - capabilities:
+      - feature:installer-macos-record-recovery
+      - trait:Host.new_marker
+      - trait:Host.plist_json
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::directory_plist::tests::captured_directory_services_xml_preserves_arrays_and_opaque_values
+          - canaveral_install::directory_plist::tests::rejects_ambiguous_directory_services_records
+          - canaveral_install::tests::incomplete_macos_identity_can_be_repaired_or_purged
+          - canaveral_install::tests::dedicated_group_is_retained_with_state_and_purged_after_account
+  - capabilities:
+      - feature:installer-macos-log-lifecycle
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::macos_logs_are_private_and_removed_with_service
+  - capabilities:
+      - trait:Host.entry
+      - trait:Host.read
+      - trait:Host.children
+      - trait:Host.atomic_write
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::native_atomic_writes_check_ancestors_and_do_not_reuse_scratch
+          - canaveral_install::tests::fresh_install
+          - canaveral_install::tests::foreign_file_refusal
+  - capabilities:
+      - trait:Host.remove_directory
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::native_purge_is_one_descriptor_walk_that_stays_on_its_mount
+          - canaveral_install::tests::interrupted_upgrade_and_purge_retry
+  - capabilities:
+      - trait:Host.copy_tree
+      - feature:installer-migration-backup
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::native_copy_tree_preserves_modes_and_copies_links_as_links
+          - canaveral_install::host::native::tests::native_copy_tree_refuses_hardlinks_to_foreign_files
+          - canaveral_install::tests::rollback_restores_state_saved_before_a_migrating_upgrade
+          - canaveral_install::tests::keep_state_uninstall_refuses_after_upgrade_definition_is_published
+          - canaveral_install::tests::interrupted_rollback_keeps_writes_made_after_the_restore
+          - canaveral_install::tests::interrupted_migrating_upgrade_converges_and_rolls_back_with_its_state
+  - capabilities:
+      - feature:installer-descriptor-relative-root-operations
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::native_operations_never_resolve_through_a_symlinked_or_writable_ancestor
+          - canaveral_install::host::native::tests::native_atomic_writes_check_ancestors_and_do_not_reuse_scratch
+          - canaveral_install::host::native::tests::native_purge_is_one_descriptor_walk_that_stays_on_its_mount
+          - canaveral_install::host::native::tests::native_copy_tree_preserves_modes_and_copies_links_as_links
+  - capabilities:
+      - feature:installer-verified-source-image
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::native_source_image_is_the_verified_running_executable
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+  - capabilities:
+      - feature:installer-boot-consistency
+      - feature:installer-interruption-recovery
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::interrupted_install_retry
+          - canaveral_install::tests::interrupted_upgrade_and_purge_retry
+          - canaveral_install::tests::interrupted_rollback_retries_to_the_previous_release
+          - canaveral_install::tests::interrupted_migrating_upgrade_converges_and_rolls_back_with_its_state
+  - capabilities:
+      - feature:installer-account-partial-recovery
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::interrupted_useradd_between_passwd_and_shadow_is_repaired
+          - canaveral_install::tests::interrupted_directory_import_is_recognised_only_with_its_journal
+          - canaveral_install::tests::incomplete_macos_identity_can_be_repaired_or_purged
+  - capabilities:
+      - trait:Host.run_as
+      - trait:Host.state_format
+      - trait:Host.setup_file
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::probe_tests::state_format_command_caps_both_output_streams_and_times_out
+          - canaveral_install::host::native::tests::native_setup_file_rejects_hardlinks_and_symlinks
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+  - capabilities:
+      - trait:Host.api_ready
+      - trait:Host.pause
+      - feature:installer-http-readiness-deadline
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::probe_tests::api_probe_rejects_trickling_response_after_deadline
+          - canaveral_install::host::native::probe_tests::api_probe_honors_deadline_when_peer_never_replies
+          - canaveral_install::host::native::probe_tests::api_probe_requires_a_complete_status_line_within_the_byte_limit
+          - canaveral_install::tests::upgrade_rolls_back_on_failed_health_check
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+  - capabilities:
       - feature:ci-change-scoping
     checks:
       - job: validate
@@ -3218,11 +3560,15 @@ coverage:
           - ci-scoping::only a pull request draft gate writes its checkpoint
   - capabilities:
       - feature:ci-current-base-gate
+      - feature:ci-merge-queue-base-freshness
     checks:
       - job: validate
         tests:
           - "ci-scoping::gate freshness: fresh merge commit"
           - "ci-scoping::gate freshness: base moved"
+          - "ci-scoping::gate freshness with a moved base: queue present"
+          - "ci-scoping::gate freshness with a moved base: queue absent"
+          - "ci-scoping::gate freshness with a moved base: queue lookup failed"
           - "ci-scoping::gate freshness: head moved"
           - "ci-scoping::gate freshness: base retargeted"
           - "ci-scoping::gate freshness: tested commit is not a merge"
@@ -3589,6 +3935,7 @@ coverage:
           - canaveral_agent::processes::tests::shutdown_returns_unresolved_cleanup
           - canaveral_agent::processes::tests::shutdown_spreads_failed_rounds_over_its_window
           - canaveral_agent::processes::tests::shutdown_collects_a_live_terminal_without_unresolved_cleanup
+          - canaveral_agent::processes::tests::shutdown_signals_terminal_before_closing_its_pty
           - canaveral_agent::processes::tests::sigchld_disposition_is_checked_and_established
           - canaveral_agent::processes::tests::failed_terminal_spawn_leaves_no_cleanup_entry
           - canaveral_agent::processes::tests::terminal_cleanup_during_unwind_with_no_session
@@ -4124,6 +4471,12 @@ coverage:
           - canaveral_store::replication::tests::replicated_clock_ticks_stay_closed_until_term_evidence_exists
 
   # Lease keys and the API-to-agent path
+  - capabilities:
+      - feature:lease-key-owner-access-revocation
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::lease_keys_and_open_sessions_follow_current_owner_access
   - capabilities:
       - api:issueLeaseKey
       - command:IssueLeaseKey
@@ -5840,7 +6193,358 @@ coverage:
           - canaveral_agent::files::managed_stage_tests::managed_stage_refuses_symlinks_and_writable_parents_before_sweeping
           - canaveral_agent::files::managed_stage_tests::managed_stage_expiry_removes_only_the_idle_transfer
 
+  - capabilities:
+      - api:listVms
+      - api:getVm
+      - api:createVm
+      - api:editVm
+      - api:deleteVm
+      - api:manageVm
+      - api:listServices
+      - api:getService
+      - api:createService
+      - api:editService
+      - api:deleteService
+      - api:manageService
+      - api:listRoutes
+      - api:getRoute
+      - api:createRoute
+      - api:editRoute
+      - api:deleteRoute
+      - api:manageRoute
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - contract_lint::contract_lint
+  - capabilities:
+      - cli:permanent
+      - cli:permanent create
+      - cli:permanent list
+      - cli:permanent show
+      - cli:permanent edit
+      - cli:permanent delete
+      - cli:permanent adopt
+      - cli:permanent release
+      - cli:permanent watch
+      - feature:permanent-cli-watch
+    checks:
+      - job: core/foundation
+        tests:
+          - http::permanent_cli_and_project_watch_use_the_same_resource_versions
+  - capabilities:
+      - command:CreatePermanent
+      - command:EditPermanent
+      - command:DeletePermanent
+      - command:ManagePermanent
+      - command:PermitPermanentReport
+      - command:ReportPermanent
+      - command:ConfirmPermanentRemoval
+      - error:permanent_busy
+      - error:permanent_management_conflict
+      - error:permanent_report_authority
+      - error:permanent_report_stale
+      - state:PermanentState.desired
+      - state:PermanentState.deleting
+      - state:PermanentReplicaState.starting
+      - state:PermanentReplicaState.ready
+      - state:PermanentReplicaState.not_ready
+      - state:PermanentReplicaState.stopped
+      - feature:permanent-typed-unresolved-references
+      - feature:permanent-tombstones
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_lifecycle_matrix_uses_real_apply_and_observation_authority
+          - canaveral_domain::apply::cluster_tests::permanent_tests::generated_host_report_sequences_reject_stale_versions_without_changes
+          - command_roundtrip::command_roundtrip
+          - http::permanent_cli_and_project_watch_use_the_same_resource_versions
+  - capabilities:
+      - error:permanent_quota
+      - feature:permanent-shared-quota
+      - feature:permanent-command-order
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::generated_permanent_intent_preserves_quota_versions_and_project_parents
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_and_ephemeral_compete_for_the_same_held_quota
+          - canaveral_domain::apply::cluster_tests::permanent_tests::independent_permanent_writes_have_the_same_state_when_permuted
+  - capabilities:
+      - feature:permanent-service-placement
+      - feature:permanent-windows-capabilities
+      - feature:permanent-macos-guest-cap
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::whole_service_replica_charges_one_reservation_and_isolation_overhead
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_macos_guest_uses_the_same_mac_only_two_guest_limit
+  - capabilities:
+      - feature:permanent-snapshot
+      - feature:permanent-format-gate
+      - state:PermanentReplicaState.uncertain
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::snapshot::permanent_snapshot_round_trips_observations_permits_and_tombstones
+          - canaveral_store::tests::current_format_refuses_earlier_stores_before_replay
+          - canaveral_store::tests::foreign_or_newer_store_refused
+          - canaveral_store::snapshot::install_refuses_an_image_in_the_earlier_format
+  - capabilities:
+      - feature:permanent-state-invariants
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_invariant_check_detects_drifted_copies_and_orphans
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_lifecycle_matrix_uses_real_apply_and_observation_authority
+  - capabilities:
+      - feature:permanent-list-watch-scale
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_project_list_and_watch_are_bounded_at_scale
+  - capabilities:
+      - feature:permanent-execution-identity
+      - feature:permanent-retiring-permit
+      - feature:permanent-durable-fence
+      - command:FencePermanentExecution
+      - feature:permanent-terminal-receipt-capacity
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::execution_evidence_does_not_transfer_between_permits
+          - canaveral_domain::apply::cluster_tests::permanent_tests::retiring_permit_cannot_observe_a_new_generation
+          - canaveral_domain::apply::cluster_tests::permanent_tests::node_removal_and_incarnation_changes_are_not_fence_evidence
+          - canaveral_domain::apply::cluster_tests::permanent_tests::routine_observations_leave_receipts_for_stop_and_release_needs_unassign
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permit_pins_its_compute_reservation_and_not_a_reused_one
+          - canaveral_domain::apply::cluster_tests::permanent_tests::terminal_reports_record_each_fact_once_and_leave_budgets_free
+  - capabilities:
+      - error:node_has_direct_reservations
+      - feature:shared-node-direct-reservation-exclusion
+      - feature:permanent-a4-tenancy-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::tenancy_cannot_share_a_node_that_runs_direct_containers
+  - capabilities:
+      - error:permanent_placement_stale
+      - feature:permanent-placement-slot-binding
+      - feature:permanent-placement-excluded-nodes
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::placement_commits_only_for_a_live_slot_at_its_generation
+  - capabilities:
+      - feature:permanent-failover-reserve-claim
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_slot_can_claim_failover_reserve_after_fencing
+  - capabilities:
+      - feature:permanent-forwarded-command-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::admission::tests::every_forwarded_mutation_has_a_rule_and_its_denials
+  - capabilities:
+      - feature:capacity-return-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::capacity_returns_commit_whatever_every_node_budget_holds
+  - capabilities:
+      - feature:permanent-safe-scaling
+      - feature:permanent-size-drain
+      - feature:permanent-report-wire-limit
+      - feature:permanent-management-drift-exclusion
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::scale_checks_only_retired_slots_and_placement_changes_check_live_slots
+          - canaveral_domain::apply::cluster_tests::permanent_tests::fenced_scale_down_clears_the_retired_replica_and_its_uncertainty
+          - canaveral_domain::apply::cluster_tests::permanent_tests::overlimit_components_can_drain_and_new_resources_check_max_size
+          - canaveral_domain::apply::cluster_tests::permanent_tests::report_sequence_stays_within_the_wire_limit
+          - canaveral_domain::apply::cluster_tests::permanent_tests::drift_allows_only_the_recorded_drifter_and_blocks_delete
+          - canaveral_domain::apply::cluster_tests::permanent_tests::service_limits_and_duplicate_ports_are_pinned
+          - canaveral_domain::apply::cluster_tests::permanent_tests::mac_hypervisor_capability_is_required_for_isolated_service
+  - capabilities:
+      - feature:permanent-merge-patch
+      - feature:permanent-key-receipts
+      - feature:permanent-additive-responses
+    checks:
+      - job: core/foundation
+        tests:
+          - http::permanent_partial_writes_require_versions_and_redact_write_only_receipts
+          - contract_lint::permanent_additive_responses_and_architecture_principle
+          - canaverald-bin::cli::permanent::tests::cli_requires_resource_id_and_validates_known_response_types
+  - capabilities:
+      - feature:permanent-budget-independent-operation-identity
+      - feature:permanent-terminal-progress-at-capacity
+      - feature:permanent-internal-target-privacy
+      - feature:permanent-same-incarnation-permit-replacement
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::node_receipt_conflicts_ignore_every_pair_of_accounting_classes
+          - canaveral_domain::apply::cluster_tests::permanent_tests::ready_and_stopped_share_operation_identity_in_both_directions
+          - canaveral_domain::apply::cluster_tests::permanent_tests::routine_observations_leave_receipts_for_stop_and_release_needs_unassign
+          - canaveral_domain::apply::cluster_tests::permanent_tests::internal_permanent_commands_refuse_authority_before_existence
+          - canaveral_domain::apply::cluster_tests::permanent_tests::same_host_replacement_rejects_stale_reports_and_foreign_stop_evidence
+  - capabilities:
+      - feature:permanent-cli-future-response-fields
+      - feature:permanent-cli-future-intent-preservation
+      - feature:permanent-cli-conflict-etag
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::cli::permanent::tests::all_permanent_cli_responses_accept_additive_fields_at_each_level
+          - canaverald-bin::cli::permanent::tests::cli_edit_preserves_future_intent_and_surfaces_the_conflict_etag
+  - capabilities:
+      - feature:vm-apple-macos-interrupted-launch-recovery
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::macos_recovers_the_gap_between_owner_and_run_writes]
+      - job: core/apple-helper
+        tests: [CanaveralVMHelperTests::ProtocolTests.testSlotProvisioningRecognizesInterruptedLaunchWrites]
+  - capabilities:
+      - error:VmErrorCode.MacOsRestoreTimedOut
+      - feature:vm-apple-macos-abandoned-preflight-cleanup
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+          - apple_driver::macos_configure_timeout_preserves_uncertain_containment
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testRestoreMetadataTimeoutRejectsLateCallback
+          - CanaveralVMHelperTests::ProtocolTests.testPreflightRemovesOnlyAbandonedPrivateRestoreStages
+  - capabilities:
+      - apple-message:Request.Install
+      - error:VmErrorCode.MacOsRestoreRequired
+      - error:VmErrorCode.MacOsRestoreUnverified
+      - error:VmErrorCode.MacOsRestoreUnsupported
+      - error:VmErrorCode.WrongGuestOs
+      - feature:vm-apple-macos-pinned-restore
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::apple_protocol_v2_frames
+          - contract::macos_restore_spec_roundtrips_with_legacy_boot_and_refuses_linux_routing
+          - apple_driver::prepare_refuses_unsupported_boot_specs_and_conflicting_owners
+          - apple_driver::macos_prepare_checks_shape_digest_and_host_before_writing
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testMacOSRestoreWireAndGenerationBoundInstall
+  - capabilities:
+      - state:VmState.Installing
+      - apple-state:installing
+      - apple-state:installed
+      - apple-state:install_failed
+      - apple-state:install_cancelled
+      - state:VmState.Installed
+      - state:VmState.InstallFailed
+      - state:VmState.InstallCancelled
+      - apple-refusal:installRequired
+      - apple-refusal:installFailed
+      - apple-refusal:installOutcomeUnavailable
+      - error:VmErrorCode.MacOsInstallRequired
+      - error:VmErrorCode.MacOsInstallFailed
+      - error:VmErrorCode.MacOsInstallOutcomeUnavailable
+      - feature:vm-apple-macos-install-fencing
+      - feature:vm-apple-macos-durable-terminal-outcome
+      - feature:vm-apple-macos-install-observed-halt
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+          - apple_driver::macos_install_is_armed_and_missing_state_never_releases_the_instance
+          - apple_driver::macos_stop_waits_for_a_late_generation_proof
+          - apple_driver::macos_install_outcome_replays_and_keeps_typed_failure_after_helper_loss
+          - canaveral_vm::apple::tests::terminal_install_outcome_requires_a_durable_rename
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::SupervisorTests.testInterruptedInstallRetainsWriterUntilCallback
+          - CanaveralVMHelperTests::SupervisorTests.testDetachDuringInstallCancelsAndWaitsForInstaller
+          - CanaveralVMHelperTests::SupervisorTests.testInstallHaltTimeoutFencesButPreservesUnknownOutcome
+          - CanaveralVMHelperTests::SupervisorTests.testSuccessfulInstallReplaysBeforeExplicitBoot
+          - CanaveralVMHelperTests::SupervisorTests.testFailedMacInstallDoesNotLookConfigured
+          - CanaveralVMHelperTests::SupervisorTests.testTerminalInstallWriteFailureHoldsProofUntilPersistenceRecovers
+          - CanaveralVMHelperTests::ProtocolTests.testNativeInstallerCancellationCancelsProgress
+          - CanaveralVMHelperTests::ProtocolTests.testInstallerCallbackWaitsForLaterFrameworkStop
+          - CanaveralVMHelperTests::ProtocolTests.testInstallerCallbackWithoutStopKeepsOutcomeUnknown
+          - CanaveralVMHelperTests::ProtocolTests.testPriorUncertainMacInstallHoldsItsMedia
+          - canaveral_vm::apple::native::tests::macos_requires_verification_of_the_slot_anchor_after_reboot
+  - capabilities:
+      - error:VmErrorCode.MacOsGuestLimitReached
+      - error:VmErrorCode.MacOsSlotJournalUnavailable
+      - apple-refusal:guestLimit
+      - feature:vm-apple-macos-host-slot-limit
+      - feature:vm-apple-macos-boot-local-watermark
+      - feature:vm-apple-macos-anchored-reboot-proof
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testMacOSSlotsCountAcrossInstallationsAndRejectStaleRelease
+          - CanaveralVMHelperTests::ProtocolTests.testMissingMacSlotJournalRefusesAnUnprovisionedHost
+          - CanaveralVMHelperTests::ProtocolTests.testMacSlotRecoveryRequiresAnUnstartedLeaseOrSameHostReboot
+          - CanaveralVMHelperTests::ProtocolTests.testMacSlotsRequireMatchingDaemonBootRecord
+          - CanaveralVMHelperTests::ProtocolTests.testLostJournalCannotOpenEmptySlotsWithTwoWritersAfterRestart
+          - CanaveralVMHelperTests::ProtocolTests.testRestoredOlderJournalRefusesThirdWriterAfterRestart
+          - CanaveralVMHelperTests::ProtocolTests.testRestoringBothSlotFilesHoldsWithEitherOneOrTwoLiveWriters
+          - CanaveralVMHelperTests::ProtocolTests.testLostWatermarkAndOlderBootFilesRefuseWithTwoWriters
+          - CanaveralVMHelperTests::ProtocolTests.testNewBootAndEmptyWriterCensusAllowFreshWatermark
+          - CanaveralVMHelperTests::ProtocolTests.testFreshWatermarkRefusesUnavailableWriterCensus
+          - CanaveralVMHelperTests::ProtocolTests.testWatermarkRefusesMismatchedJournalIdentityAtMatchingSequence
+          - CanaveralVMHelperTests::ProtocolTests.testLegacyWatermarkNeedsExplicitProvisioning
+          - CanaveralVMHelperTests::ProtocolTests.testSlotLockContentionReturnsTheBoundedRefusal
+          - CanaveralVMHelperTests::ProtocolTests.testRebootProofRequiresTheAnchoredOwnerSession
+          - CanaveralVMHelperTests::ProtocolTests.testReconcileFinishesInterruptedAttestationPublication
+  - capabilities:
+      - feature:vm-apple-macos-install-receipt-binding
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testInstalledMacReceiptBindsInstanceAndAuxiliaryFile
+  - capabilities:
+      - feature:vm-apple-macos-private-restore-inspection
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testRestoreInspectionUsesPinnedPrivateCopyAndRefusesWritableSource
+          - CanaveralVMHelperTests::ProtocolTests.testRestoreMetadataTimeoutRejectsLateCallback
+          - CanaveralVMHelperTests::ProtocolTests.testInstallerRefusesSwapOfInspectedStageParentOrFile
+          - CanaveralVMHelperTests::ProtocolTests.testInstallerRefusesNewDirectoryHoldingTheOriginalInode
+  - capabilities:
+      - feature:vm-apple-macos-restore-staging-policy
+      - error:VmErrorCode.MacOsRestoreCloneUnavailable
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+          - contract::macos_restore_spec_roundtrips_with_legacy_boot_and_refuses_linux_routing
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testCloneOnlyRefusalLeavesNoStageInPreflightOrConfigure
+          - CanaveralVMHelperTests::ProtocolTests.testRestoreStagingPolicyProbeAdvertisesCloneOnly
+  - capabilities:
+      - feature:interpreter-scanner-swift-imports
+    checks:
+      - job: legacy-validation
+        tests:
+          - interpreter-scanner::dependency scanner distinguishes Swift imports from embedded interpreter source
+  - capabilities:
+      - feature:vm-apple-stop-proof-during-relay-teardown
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::WatchdogProcessTests.testParentDeathWithOpenRelay
+          - CanaveralVMHelperTests::WatchdogProcessTests.testParentDeathWithHalfClosedRelay
+          - CanaveralVMHelperTests::WatchdogProcessTests.testParentDeathWithRelayClosedBeforeDeadline
+          - CanaveralVMHelperTests::SupervisorTests.testConcurrentStopWaitsForFrameworkProof
+      - job: core/vm-driver
+        tests: [apple_driver::stop_and_observe_recheck_generation_proof_when_helper_disconnects]
 unhosted:
+  - capability: vm-apple-native-macos-restore-and-fencing
+    reason: Requires an authorized physical Apple silicon Mac, an entitled helper, and operator-supplied licensed macOS restore media
   - capability: vm-native-kvm-boot
     reason: Requires approved Linux KVM hardware and pinned native QEMU and boot inputs
   - capability: vm-native-firmware-tap-cgroup
@@ -5873,6 +6577,10 @@ unhosted:
     reason: Requires authorized hosts and measured pre-wake inhibition and watchdog stop deadlines under driver or daemon stalls
   - capability: supervisor-native-replacement-worker-containment
     reason: Requires daemon wiring and approved host trials proving lingering workers cannot mutate an instance after binding replacement
+  - capability: installer-native-service-lifecycle
+    reason: Real account, launchd and systemd changes, boot persistence and power-loss recovery require an authorized disposable host.
+  - capability: installer-native-read-only-usr
+    reason: The live read-only mount trial requires a disposable Linux host with mount privileges.
   - capability: firecracker-native-arm64
     reason: The hosted job uses x86-64, and the same suite runs on ARM64 in the nested KVM lab
   - capability: firecracker-physical-host-reboot

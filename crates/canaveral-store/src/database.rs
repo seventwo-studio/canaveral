@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 10;
-pub(crate) const RAFT_FORMAT: u32 = 7;
+pub(crate) const SCHEMA_VERSION: u32 = 36;
+pub(crate) const RAFT_FORMAT: u32 = 33;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -794,7 +794,9 @@ fn migrate(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Exclusive)
         .map_err(open_sql)?;
-    for next in version + 1..=SCHEMA_VERSION {
+    // Schema IDs between 9 and the current format belong to other drafts.
+    // Existing stores must pass the format check before this initializer runs.
+    for next in (version + 1..=9).chain(std::iter::once(SCHEMA_VERSION)) {
         match next {
             1 => {
                 tx.execute_batch(include_str!("schema_v1.sql"))
@@ -841,8 +843,8 @@ fn migrate(
                 tx.execute("UPDATE identity SET raft_format = 6", [])
                     .map_err(open_sql)?;
             }
-            // Lease keys and their one-time claim receipts change the
-            // replicated values: Raft format 7.
+            // The permanent resource model and lease-key records together
+            // require a new replicated format.
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;

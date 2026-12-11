@@ -8,6 +8,7 @@ use canaveral_vm::{
     InstanceHandle, Limits, Network, Observation, Probe, Result, RunRef, StopOutcome,
     SupervisorToken, VmSpec, VmState,
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
@@ -33,6 +34,9 @@ enum Fault {
     DieAtHello,
     /// The helper refuses configuration, for example for a wrong token.
     RefuseConfigure(DriverError),
+    HangConfigure,
+    ProofThenDisconnect(bool),
+    LateMacStopProof,
 }
 
 struct Guest {
@@ -46,11 +50,14 @@ struct Guest {
     exited: bool,
     launch_cut: Option<LaunchCut>,
     stop_cut: Option<StopCut>,
+    proof: Option<Uuid>,
+    proof_checks_remaining: Option<usize>,
     fault: Option<Fault>,
     supervised: bool,
     started: bool,
     epoch: Option<u64>,
     configure_gate: Option<ConfigureGate>,
+    requires_install: bool,
 }
 
 struct ConfigureGate {
@@ -79,6 +86,9 @@ impl Channel for FakeChannel {
         }
         let refuse_configure = match (&frame.message, guest.fault) {
             (Request::Configure { .. }, Some(Fault::RefuseConfigure(error))) => Some(error),
+            (Request::Configure { .. }, Some(Fault::HangConfigure)) => {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             _ => None,
         };
         // The same token checks as the Swift helper: configuration binds the
@@ -95,11 +105,26 @@ impl Channel for FakeChannel {
             }
             Request::Arm { .. }
             | Request::Start { .. }
+            | Request::Install { .. }
             | Request::Pause { .. }
             | Request::Resume { .. }
             | Request::Stop { .. } => verify_supervisor(guest.supervisor_verifier, frame.owner),
             _ => Ok(()),
         };
+        if matches!(
+            &frame.message,
+            Request::Stop { .. } | Request::Observe { .. }
+        ) {
+            if let Some(Fault::ProofThenDisconnect(matches)) = guest.fault {
+                guest.proof = Some(if matches {
+                    guest.run.generation
+                } else {
+                    Uuid::nil()
+                });
+                guest.exited = true;
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+        }
         let reply = match frame.message {
             Request::Hello { versions } if versions.contains(&guest.protocol_version) => {
                 Reply::Hello {
@@ -121,9 +146,10 @@ impl Channel for FakeChannel {
                 run,
                 supervised,
                 supervisor_verifier,
-                ..
+                spec,
             } if run == guest.run => {
                 guest.supervisor_verifier = supervisor_verifier;
+                guest.requires_install = spec.boot.is_macos();
                 if let Some(gate) = guest.configure_gate.take() {
                     gate.entered.send(()).unwrap();
                     gate.resume.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -136,6 +162,8 @@ impl Channel for FakeChannel {
             Request::Start { run } | Request::Resume { run } if run == guest.run => {
                 if guest.supervised && guest.epoch.is_none() {
                     Reply::Error(DriverError::Refused(ErrorCode::DeadlineRequired))
+                } else if guest.requires_install {
+                    Reply::Error(DriverError::Refused(ErrorCode::MacOsInstallRequired))
                 } else {
                     guest.state = VmState::Running;
                     guest.started = true;
@@ -157,7 +185,26 @@ impl Channel for FakeChannel {
                     Reply::Ack
                 }
             }
+            Request::Install { run } if run == guest.run => {
+                if guest.epoch.is_none() {
+                    Reply::Error(DriverError::Refused(ErrorCode::DeadlineRequired))
+                } else {
+                    guest.state = VmState::Installing;
+                    Reply::Ack
+                }
+            }
             Request::Stop { run } if run == guest.run => {
+                if guest.fault == Some(Fault::LateMacStopProof) {
+                    guest.proof_checks_remaining = Some(3);
+                    return Ok(Frame {
+                        id: frame.id,
+                        session: None,
+                        owner: None,
+                        message: Reply::Error(DriverError::OutcomeUnknown(
+                            ErrorCode::CannotVerifyWorkloadStop,
+                        )),
+                    });
+                }
                 if guest.fault == Some(Fault::GarbleStop) {
                     return apple_protocol::read(&b"bad!"[..]);
                 }
@@ -241,11 +288,40 @@ struct FakeBackend {
     /// Generations whose discarded helper is still alive.
     lingering: Arc<Mutex<HashSet<Uuid>>>,
     admissions: Arc<Mutex<usize>>,
+    mac_preflights: Arc<Mutex<usize>>,
+    reject_restore: bool,
 }
 
 impl Backend for FakeBackend {
+    fn validate_macos_restore(&self, _: &VmSpec) -> Result<()> {
+        *self.mac_preflights.lock().unwrap() += 1;
+        if self.reject_restore {
+            Err(DriverError::Refused(ErrorCode::MacOsRestoreUnsupported))
+        } else {
+            Ok(())
+        }
+    }
     fn helper_exit_proves_containment(&self) -> bool {
         !self.helper_exit_unknown
+    }
+    fn stopped_proof(&self, run: &RunRef, _: &Path) -> Result<bool> {
+        Ok(self
+            .live
+            .lock()
+            .unwrap()
+            .get(&run.generation)
+            .is_some_and(|channel| {
+                let mut guest = channel.0.lock().unwrap();
+                // Model a late fsync deterministically, after the old
+                // implementation's immediate proof checks have passed.
+                if let Some(remaining) = guest.proof_checks_remaining {
+                    guest.proof_checks_remaining = remaining.checked_sub(1);
+                    if remaining == 0 {
+                        guest.proof = Some(run.generation);
+                    }
+                }
+                guest.proof == Some(run.generation)
+            }))
     }
     fn probe(&self) -> Result<Probe> {
         Ok(Probe {
@@ -279,11 +355,15 @@ impl Backend for FakeBackend {
             exited: cut == Some(LaunchCut::AfterIdentityBeforeExec),
             launch_cut: cut,
             stop_cut: None,
+            proof: None,
+            proof_checks_remaining: None,
+
             fault: self.launch_fault.lock().unwrap().take(),
             supervised: false,
             started: false,
             epoch: None,
             configure_gate: self.configure_gate.lock().unwrap().take(),
+            requires_install: false,
         };
         let channel = FakeChannel(Arc::new(Mutex::new(guest)));
         self.live
@@ -730,7 +810,7 @@ fn prepare_refuses_unsupported_boot_specs_and_conflicting_owners() {
     spec.boot = Boot::MacOs;
     assert_eq!(
         driver.prepare(id, &spec),
-        Err(DriverError::Refused(ErrorCode::UnsupportedBoot))
+        Err(DriverError::Refused(ErrorCode::MacOsRestoreRequired))
     );
     spec.boot = Boot::Efi;
     spec.vcpus = 0;
@@ -1031,4 +1111,373 @@ fn relaunch_waits_until_the_previous_helper_is_gone() {
     assert_eq!(*fixture.backend.admissions.lock().unwrap(), 2);
     assert_eq!(driver.force_stop(&next), Ok(StopOutcome::Stopped));
     driver.destroy(&instance).unwrap();
+}
+
+fn mac_spec(fixture: &TestFixture) -> VmSpec {
+    let path = fixture.root.path().join("fixture.ipsw");
+    fs::write(&path, b"deterministic fixture").unwrap();
+    let mut spec = fixture.spec(Uuid::nil());
+    spec.serial_log = false;
+    spec.boot = Boot::MacOsRestore {
+        restore: canaveral_vm::MacOsRestoreImage {
+            staging_policy: Default::default(),
+            path,
+            sha256: Sha256::digest(b"deterministic fixture").into(),
+        },
+    };
+    spec
+}
+
+#[test]
+fn macos_prepare_checks_shape_digest_and_host_before_writing() {
+    let mut fixture = TestFixture::new();
+    fixture.backend.reject_restore = true;
+    let driver = fixture.reopen();
+    let token = SupervisorToken::issue();
+    let scoped = driver.for_supervisor(&token);
+    let id = Uuid::new_v4();
+    let mut spec = mac_spec(&fixture);
+    assert_eq!(
+        driver.prepare(id, &spec),
+        Err(DriverError::Refused(ErrorCode::SupervisorTokenRequired))
+    );
+    spec.architecture = Architecture::X86_64;
+    assert_eq!(
+        scoped.prepare(id, &spec),
+        Err(DriverError::Refused(ErrorCode::WrongGuestOs))
+    );
+    spec.architecture = Architecture::Aarch64;
+    spec.serial_log = true;
+    assert_eq!(
+        scoped.prepare(id, &spec),
+        Err(DriverError::Refused(ErrorCode::UnsupportedOrInvalidVmSpec))
+    );
+    spec.serial_log = false;
+    let Boot::MacOsRestore { restore } = &spec.boot else {
+        unreachable!()
+    };
+    let path = restore.path.clone();
+    fs::write(&path, b"substituted").unwrap();
+    assert_eq!(
+        scoped.prepare(id, &spec),
+        Err(DriverError::Refused(ErrorCode::MacOsRestoreUnverified))
+    );
+    assert_eq!(*fixture.backend.mac_preflights.lock().unwrap(), 0);
+    fs::write(path, b"deterministic fixture").unwrap();
+    assert_eq!(
+        scoped.prepare(id, &spec),
+        Err(DriverError::Refused(ErrorCode::MacOsRestoreUnsupported))
+    );
+    assert_eq!(*fixture.backend.mac_preflights.lock().unwrap(), 1);
+    assert_eq!(fs::read_dir(fixture.root.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn macos_stop_waits_for_a_late_generation_proof() {
+    let fixture = TestFixture::new();
+    let driver = fixture.reopen();
+    let token = SupervisorToken::issue();
+    let scoped = driver.for_supervisor(&token);
+    let instance = scoped
+        .prepare(Uuid::new_v4(), &mac_spec(&fixture))
+        .unwrap()
+        .instance;
+    let run = scoped.start_paused(&instance).unwrap();
+    fixture.channel(&run).0.lock().unwrap().fault = Some(Fault::LateMacStopProof);
+    assert_eq!(scoped.force_stop(&run), Ok(StopOutcome::Stopped));
+    assert_eq!(scoped.observe(&instance).unwrap().state, VmState::Stopped);
+}
+
+#[test]
+fn macos_recovers_the_gap_between_owner_and_run_writes() {
+    use serde_json::{json, Value};
+
+    for (owner_first, first_launch) in [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let fixture = TestFixture::new();
+        let token = SupervisorToken::issue();
+        let driver = fixture.reopen();
+        let driver = driver.for_supervisor(&token);
+        let id = Uuid::new_v4();
+        let instance = driver.prepare(id, &mac_spec(&fixture)).unwrap().instance;
+        let directory = fixture.root.path().join(id.to_string());
+        let owner_path = directory.join("owner.json");
+        let run_path = directory.join("run.json");
+        let prior = (!first_launch).then(|| {
+            let run = driver.start_paused(&instance).unwrap();
+            assert_eq!(driver.force_stop(&run), Ok(StopOutcome::Stopped));
+            run
+        });
+        let generation = Uuid::new_v4();
+        let run = RunRef {
+            instance: instance.clone(),
+            generation,
+        };
+        let mut owner: Value = serde_json::from_slice(&fs::read(&owner_path).unwrap()).unwrap();
+        let record = owner["protected_owner_v1"].as_object_mut().unwrap();
+        if owner_first {
+            record.insert("macos_generation".into(), json!(generation));
+            record.insert(
+                "macos_launch".into(),
+                json!({
+                    "previous_generation": prior.as_ref().map(|run| run.generation),
+                }),
+            );
+        } else {
+            // Legacy driver: it overwrote the prior run before advancing owner.
+            record.remove("macos_launch");
+            let intent = json!({
+                "reference": run,
+                "state": "launch_unknown",
+                "supervised": true,
+                "macos": true,
+            });
+            fs::write(&run_path, serde_json::to_vec(&intent).unwrap()).unwrap();
+        }
+        fs::write(&owner_path, serde_json::to_vec(&owner).unwrap()).unwrap();
+        let reopened = fixture.reopen();
+        let restarted = reopened.for_supervisor(&token);
+        if owner_first && prior.is_some() {
+            let stopped = fs::read(&run_path).unwrap();
+            let mut older: Value = serde_json::from_slice(&stopped).unwrap();
+            older["framework_stop_confirmed"] = json!(false);
+            fs::write(&run_path, serde_json::to_vec(&older).unwrap()).unwrap();
+            assert_eq!(
+                restarted.observe(&instance).unwrap().state,
+                VmState::Unknown
+            );
+            assert!(restarted.force_stop(&run).is_err());
+            fs::write(&run_path, stopped).unwrap();
+        }
+        assert_eq!(
+            restarted.observe(&instance).unwrap(),
+            Observation::new(VmState::Stopped, Some(generation))
+        );
+        assert_eq!(restarted.force_stop(&run), Ok(StopOutcome::Stopped));
+        let settled: Value = serde_json::from_slice(&fs::read(&run_path).unwrap()).unwrap();
+        assert_eq!(settled["never_launched"], true);
+        assert_eq!(reopened.observe_macos_install(&run, &token).unwrap(), None);
+        let relaunched = restarted.start_paused(&instance).unwrap();
+        assert_ne!(relaunched.generation, generation);
+        assert_eq!(restarted.force_stop(&relaunched), Ok(StopOutcome::Stopped));
+        restarted.destroy(&instance).unwrap();
+    }
+}
+
+#[test]
+fn macos_configure_timeout_preserves_uncertain_containment() {
+    let fixture = TestFixture::new();
+    let token = SupervisorToken::issue();
+    let driver = fixture.reopen();
+    let driver = driver.for_supervisor(&token);
+    let instance = driver
+        .prepare(Uuid::new_v4(), &mac_spec(&fixture))
+        .unwrap()
+        .instance;
+    *fixture.backend.launch_fault.lock().unwrap() = Some(Fault::HangConfigure);
+    assert_eq!(
+        driver.start_paused(&instance),
+        Err(DriverError::OutcomeUnknown(ErrorCode::MacOsRestoreTimedOut))
+    );
+    assert!(driver.destroy(&instance).is_err());
+}
+
+#[test]
+fn macos_install_is_armed_and_missing_state_never_releases_the_instance() {
+    let fixture = TestFixture::new();
+    let driver = fixture.reopen();
+    let token = SupervisorToken::issue();
+    let scoped = driver.for_supervisor(&token);
+    let spec = mac_spec(&fixture);
+    let instance = scoped.prepare(Uuid::new_v4(), &spec).unwrap().instance;
+    let run = scoped.start_paused(&instance).unwrap();
+    assert_eq!(
+        driver.install_macos(&run, &token),
+        Err(DriverError::Refused(ErrorCode::DeadlineRequired))
+    );
+    let due = ContinuousInstant::from_elapsed(Duration::from_secs(30));
+    scoped.arm_deadline(&run, due, 1).unwrap();
+    assert_eq!(
+        scoped.resume(&run),
+        Err(DriverError::Refused(ErrorCode::MacOsInstallRequired))
+    );
+    let stale = RunRef {
+        generation: Uuid::new_v4(),
+        ..run.clone()
+    };
+    assert_eq!(
+        driver.install_macos(&stale, &token),
+        Err(DriverError::Refused(ErrorCode::StaleRun))
+    );
+    driver.install_macos(&run, &token).unwrap();
+    driver.install_macos(&run, &token).unwrap();
+    assert_eq!(
+        scoped.observe(&instance).unwrap().state,
+        VmState::Installing
+    );
+    assert_eq!(scoped.start_paused(&instance).unwrap(), run);
+
+    let entry = fixture
+        .backend
+        .live
+        .lock()
+        .unwrap()
+        .get(&run.generation)
+        .unwrap()
+        .clone();
+    entry.0.lock().unwrap().exited = true;
+    assert_eq!(scoped.observe(&instance).unwrap().state, VmState::Unknown);
+    assert!(scoped.destroy(&instance).is_err());
+    let path = fixture
+        .root
+        .path()
+        .join(instance.id.to_string())
+        .join("run.json");
+    let lease = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(
+        scoped.observe(&instance).unwrap(),
+        Observation::new(VmState::Unknown, Some(run.generation))
+    );
+    assert!(scoped.destroy(&instance).is_err());
+
+    fs::write(path, lease).unwrap();
+    let owner_path = fixture
+        .root
+        .path()
+        .join(instance.id.to_string())
+        .join("owner.json");
+    let ownership = fs::read(&owner_path).unwrap();
+    fs::remove_file(&owner_path).unwrap();
+    assert!(matches!(
+        scoped.observe(&instance),
+        Err(DriverError::OutcomeUnknown(_))
+    ));
+    assert!(scoped.destroy(&instance).is_err());
+    fs::write(owner_path, ownership).unwrap();
+    entry.0.lock().unwrap().proof = Some(stale.generation);
+    assert_eq!(scoped.observe(&instance).unwrap().state, VmState::Unknown);
+    entry.0.lock().unwrap().proof = Some(run.generation);
+    assert_eq!(scoped.observe(&instance).unwrap().state, VmState::Stopped);
+    scoped.destroy(&instance).unwrap();
+}
+
+#[test]
+fn macos_install_outcome_replays_and_keeps_typed_failure_after_helper_loss() {
+    let fixture = TestFixture::new();
+    let driver = fixture.reopen();
+    let token = SupervisorToken::issue();
+    let scoped = driver.for_supervisor(&token);
+    let spec = mac_spec(&fixture);
+    let instance = scoped.prepare(Uuid::new_v4(), &spec).unwrap().instance;
+    let run = scoped.start_paused(&instance).unwrap();
+    assert_eq!(driver.observe_macos_install(&run, &token).unwrap(), None);
+    let receipt = fixture
+        .root
+        .path()
+        .join(instance.id.to_string())
+        .join(format!("mac-install-{}.json", run.generation));
+    let initial = canaveral_vm::apple::MacOsInstallation {
+        generation: run.generation,
+        state: VmState::Installing,
+        reason: None,
+    };
+    fs::write(&receipt, serde_json::to_vec(&initial).unwrap()).unwrap();
+    let live = fixture
+        .backend
+        .live
+        .lock()
+        .unwrap()
+        .get(&run.generation)
+        .unwrap()
+        .clone();
+    live.0.lock().unwrap().state = VmState::Installing;
+    assert_eq!(
+        driver.observe_macos_install(&run, &token).unwrap(),
+        Some(initial)
+    );
+    fixture.backend.live.lock().unwrap().remove(&run.generation);
+    assert_eq!(
+        fixture.reopen().observe_macos_install(&run, &token),
+        Err(DriverError::OutcomeUnknown(
+            ErrorCode::MacOsInstallOutcomeUnavailable
+        ))
+    );
+    for (state, reason) in [
+        (VmState::InstallFailed, Some(ErrorCode::MacOsInstallFailed)),
+        (VmState::InstallCancelled, None),
+        (VmState::Installed, None),
+    ] {
+        let outcome = canaveral_vm::apple::MacOsInstallation {
+            generation: run.generation,
+            state,
+            reason,
+        };
+        fs::write(&receipt, serde_json::to_vec(&outcome).unwrap()).unwrap();
+        assert_eq!(
+            fixture
+                .reopen()
+                .observe_macos_install(&run, &token)
+                .unwrap(),
+            Some(outcome)
+        );
+    }
+    assert!(matches!(
+        driver.observe_macos_install(&run, &SupervisorToken::issue()),
+        Err(DriverError::Refused(ErrorCode::SupervisorTokenMismatch))
+    ));
+    fs::write(
+        receipt,
+        serde_json::to_vec(&canaveral_vm::apple::MacOsInstallation {
+            generation: Uuid::new_v4(),
+            state: VmState::Installed,
+            reason: None,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        driver.observe_macos_install(&run, &token),
+        Err(DriverError::OutcomeUnknown(_))
+    ));
+    assert_eq!(
+        fixture
+            .reopen()
+            .for_supervisor(&token)
+            .observe(&instance)
+            .unwrap()
+            .state,
+        VmState::Unknown
+    );
+}
+
+#[test]
+fn stop_and_observe_recheck_generation_proof_when_helper_disconnects() {
+    for stopping in [false, true] {
+        for matching in [false, true] {
+            let mut fixture = TestFixture::new();
+            fixture.backend.helper_exit_unknown = true;
+            let driver = fixture.reopen();
+            let id = Uuid::new_v4();
+            let prepared = driver.prepare(id, &fixture.spec(id)).unwrap();
+            let run = driver.start(&prepared.instance).unwrap();
+            fixture.channel(&run).0.lock().unwrap().fault =
+                Some(Fault::ProofThenDisconnect(matching));
+            let fresh = fixture.reopen();
+            let stopped = if stopping {
+                fresh
+                    .force_stop(&run)
+                    .map(|outcome| outcome == StopOutcome::Stopped)
+            } else {
+                fresh
+                    .observe(&run.instance)
+                    .map(|observation| observation.state == VmState::Stopped)
+            };
+            if matching {
+                assert_eq!(stopped, Ok(true));
+            } else {
+                assert!(matches!(stopped, Err(DriverError::OutcomeUnknown(_))));
+            }
+        }
+    }
 }

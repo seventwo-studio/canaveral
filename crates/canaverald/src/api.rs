@@ -131,6 +131,9 @@ impl<S: Store> State<S> {
 enum Endpoint {
     Installation,
     Diagnostics,
+    PermanentList(PermanentKind),
+    PermanentItem(PermanentKind),
+    PermanentManagement(PermanentKind),
     Nodes,
     Placement,
     EphemeralRequests,
@@ -175,14 +178,14 @@ enum Endpoint {
 }
 
 macro_rules! routes {
-    ($($method:ident $path:literal => $endpoint:ident),* $(,)?) => {
+    ($($method:ident $path:literal => $endpoint:ident $(($kind:path))?),* $(,)?) => {
         /// Method and path inventory, relative to /api/v1.
         pub const API_ROUTES: &[(&str, &str)] = &[$((stringify!($method), $path)),*];
 
         fn register<S: Store + 'static>() -> Router<Arc<State<S>>> {
             Router::new()$(.route($path, on(MethodFilter::$method,
                 |state, request| async move {
-                    let endpoint = Endpoint::$endpoint;
+                    let endpoint = Endpoint::$endpoint $(($kind))?;
                     dispatch(endpoint, Method::$method, state, request).await.map_err(|error| {
                         if endpoint.hides_unauthenticated() && error.0.status() == 401 {
                             ErrorCode::NotFound.into()
@@ -197,6 +200,24 @@ macro_rules! routes {
 }
 
 routes! {
+    GET "/organisations/{organisationId}/projects/{projectId}/vms" => PermanentList(PermanentKind::Vm),
+    GET "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}" => PermanentItem(PermanentKind::Vm),
+    PUT "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}" => PermanentItem(PermanentKind::Vm),
+    PATCH "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}" => PermanentItem(PermanentKind::Vm),
+    DELETE "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}" => PermanentItem(PermanentKind::Vm),
+    PUT "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}/management" => PermanentManagement(PermanentKind::Vm),
+    GET "/organisations/{organisationId}/projects/{projectId}/services" => PermanentList(PermanentKind::Service),
+    GET "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}" => PermanentItem(PermanentKind::Service),
+    PUT "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}" => PermanentItem(PermanentKind::Service),
+    PATCH "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}" => PermanentItem(PermanentKind::Service),
+    DELETE "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}" => PermanentItem(PermanentKind::Service),
+    PUT "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}/management" => PermanentManagement(PermanentKind::Service),
+    GET "/organisations/{organisationId}/projects/{projectId}/routes" => PermanentList(PermanentKind::Route),
+    GET "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}" => PermanentItem(PermanentKind::Route),
+    PUT "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}" => PermanentItem(PermanentKind::Route),
+    PATCH "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}" => PermanentItem(PermanentKind::Route),
+    DELETE "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}" => PermanentItem(PermanentKind::Route),
+    PUT "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/management" => PermanentManagement(PermanentKind::Route),
     GET "/installation" => Installation,
     GET "/installation/diagnostics" => Diagnostics,
     PATCH "/installation" => Installation,
@@ -449,6 +470,7 @@ struct Ids {
     node_id: Option<Uuid>,
     join_token_id: Option<Uuid>,
     request_id: Option<Uuid>,
+    resource_id: Option<Uuid>,
     organisation_id: Option<Uuid>,
     organisation_member_id: Option<Uuid>,
     setup_id: Option<Uuid>,
@@ -491,6 +513,12 @@ impl Endpoint {
 
     fn collection(self, ids: &Ids) -> ApiResult<Collection> {
         Ok(match self {
+            Self::PermanentList(resource_kind)
+            | Self::PermanentItem(resource_kind)
+            | Self::PermanentManagement(resource_kind) => Collection::Permanent {
+                project: ids.project()?,
+                resource_kind,
+            },
             Self::Node | Self::Nodes => Collection::Nodes,
             Self::JoinTokens => Collection::JoinTokens,
             Self::EphemeralRequest | Self::EphemeralRequests => Collection::Ephemeral {
@@ -520,6 +548,7 @@ impl Endpoint {
 
     fn object(self, ids: &Ids) -> ApiResult<Object> {
         let id = match self {
+            Self::PermanentItem(_) | Self::PermanentManagement(_) => ids.resource_id,
             Self::Node => ids.node_id,
             Self::EphemeralRequest => ids.request_id,
             Self::Organisation => ids.organisation_id,
@@ -609,7 +638,8 @@ async fn dispatch<S: Store + 'static>(
     let id = auth::single_header(&parts.headers, "operation-id", ErrorCode::InvalidRequest)?
         .and_then(|value| Uuid::parse_str(value).ok())
         .ok_or(ErrorCode::InvalidRequest)?;
-    let if_match = if expected == Method::PATCH
+    let if_match = if matches!(endpoint, Endpoint::PermanentManagement(_))
+        || expected == Method::PATCH
         || (expected == Method::DELETE && !matches!(endpoint, Endpoint::Logout))
     {
         version(&parts.headers)?
@@ -680,6 +710,21 @@ async fn dispatch<S: Store + 'static>(
             serde_json::json!({ "waitingOverLimit": waiting, "heldOverLimit": held }),
         )
         .into_response()),
+        Applied::PermanentVersionConflict { version } => {
+            let mut response = crate::ApiError(ErrorCode::VersionConflict).into_response();
+            set_etag(&mut response, version);
+            Ok(response)
+        }
+        Applied::PermanentReceipt { version } => {
+            let status = if expected == Method::PUT {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            let mut response = (status, Json(json!({ "version": version }))).into_response();
+            set_etag(&mut response, version);
+            Ok(response)
+        }
         Applied::Resource(resource) => {
             let status = if expected == Method::PUT
                 && !matches!(
@@ -687,6 +732,7 @@ async fn dispatch<S: Store + 'static>(
                     Endpoint::CancelEphemeral
                         | Endpoint::RenewEphemeral
                         | Endpoint::ReleaseEphemeral
+                        | Endpoint::PermanentManagement(_)
                 ) {
                 StatusCode::CREATED
             } else {
@@ -813,11 +859,15 @@ fn resource_response(status: StatusCode, resource: Resource) -> ApiResult<Respon
     let version = resource.version();
     let body = resource.api_body().map_err(|_| ErrorCode::Internal)?;
     let mut response = (status, Json(body)).into_response();
+    set_etag(&mut response, version);
+    Ok(response)
+}
+
+fn set_etag(response: &mut Response, version: Version) {
     response.headers_mut().insert(
         header::ETAG,
         HeaderValue::from_str(&format!("\"{version}\"")).expect("numeric version"),
     );
-    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -863,6 +913,7 @@ async fn get<S: Store>(
         Endpoint::Diagnostics => return diagnostics::get(state, actor).await,
         Endpoint::GrantCandidates => return grant_candidates(state, actor, ids, query).await,
         Endpoint::Nodes
+        | Endpoint::PermanentList(_)
         | Endpoint::EphemeralRequests
         | Endpoint::JoinTokens
         | Endpoint::Organisations

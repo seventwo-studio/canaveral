@@ -320,13 +320,17 @@ async fn generation_body(f: &Fixture, request_id: Uuid) -> Value {
 }
 
 async fn claim(server: &Server, f: &Fixture, lease_path: &str) -> Auth {
+    claim_as(server, f, lease_path, f.auth("project_key")).await
+}
+
+async fn claim_as(server: &Server, f: &Fixture, lease_path: &str, owner: &Auth) -> Auth {
     let path = format!("{lease_path}/key");
     let operation = Uuid::new_v4();
     let issued = server
         .send_id(
             Method::PUT,
             &path,
-            &Auth::key(&f.key),
+            owner,
             Some(claim_body(f, lease_path).await),
             None,
             operation,
@@ -339,7 +343,7 @@ async fn claim(server: &Server, f: &Fixture, lease_path: &str) -> Auth {
         .send(
             Method::PUT,
             &path,
-            &Auth::key(&f.key),
+            owner,
             Some(claim_body(f, lease_path).await),
             None,
         )
@@ -1087,34 +1091,46 @@ enum End {
     DisableOrganisation,
     ReleaseAndDisableOrganisation,
     StopClock,
+    RemoveMember,
+    DowngradeMember,
+    DeleteProjectKey,
 }
+
+const LEASE_ENDS: [End; 6] = [
+    End::Release,
+    End::Expire,
+    End::Preempt,
+    End::DisableOrganisation,
+    End::ReleaseAndDisableOrganisation,
+    End::StopClock,
+];
 
 #[tokio::test]
 async fn in_flight_streams_end_on_release_expiry_and_preemption() {
-    inflight_revocations(false).await;
+    inflight_revocations(false, &LEASE_ENDS).await;
 }
 
 #[tokio::test]
 async fn host_in_flight_streams_end_on_release_expiry_and_preemption() {
-    inflight_revocations(true).await;
+    inflight_revocations(true, &LEASE_ENDS).await;
 }
 
-async fn inflight_revocations(host: bool) {
-    for (index, end) in [
-        End::Release,
-        End::Expire,
-        End::Preempt,
-        End::DisableOrganisation,
-        End::ReleaseAndDisableOrganisation,
-        End::StopClock,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+#[tokio::test]
+async fn lease_keys_and_open_sessions_follow_current_owner_access() {
+    let ends = [
+        End::RemoveMember,
+        End::DowngradeMember,
+        End::DeleteProjectKey,
+    ];
+    inflight_revocations(false, &ends).await;
+    inflight_revocations(true, &ends).await;
+}
+
+async fn inflight_revocations(host: bool, ends: &[End]) {
+    for (index, &end) in ends.iter().enumerate() {
         eprintln!("lease revocation fixture {index} {end:?}");
         let f = Fixture::build().await;
         seed_ephemeral_matrix(&f, "submitEphemeral").await;
-        let (base, lease) = reserve(&f, 950, 951, 10).await;
         let (ready, mut ready_events) = mpsc::unbounded_channel();
         let (requested, mut requests) = mpsc::unbounded_channel();
         let changes = ChangeSignal::default();
@@ -1130,7 +1146,25 @@ async fn inflight_revocations(host: bool) {
             })
         };
         let mut server = start(f.s.clone(), f.node, connector, changes.clone()).await;
-        let key = claim(&server, &f, &base).await;
+        let (base, lease, owner) = if matches!(end, End::RemoveMember | End::DowngradeMember) {
+            let member = f.auth("member");
+            server
+                .send(
+                    Method::PUT,
+                    &format!("{}/ephemeral-requests/{}", f.project_path(), id(950)),
+                    member,
+                    Some(relative_submission()),
+                    None,
+                )
+                .await
+                .assert_status(201);
+            let (base, lease) = ready_lease(&f, id(950), id(951)).await;
+            (base, lease, member)
+        } else {
+            let (base, lease) = reserve(&f, 950, 951, 10).await;
+            (base, lease, f.auth("project_key"))
+        };
+        let key = claim_as(&server, &f, &base, owner).await;
         let advertisement = target(&server, &base, &key).await;
         assert_eq!(
             timeout(WAIT, ready_events.recv()).await.unwrap(),
@@ -1164,16 +1198,33 @@ async fn inflight_revocations(host: bool) {
         assert_eq!(response["problem"]["code"], error.code());
         assert!(matches!(timeout(WAIT, socket.next()).await.unwrap(),
             Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == close));
-        server
-            .send(
-                Method::GET,
-                &format!("{base}/capabilities"),
-                &key,
-                None,
-                None,
-            )
-            .await
-            .code(admission);
+        let path = format!("{base}/capabilities");
+        let advertisement = server.send(Method::GET, &path, &key, None, None).await;
+        advertisement.code(admission);
+        if matches!(
+            end,
+            End::RemoveMember | End::DowngradeMember | End::DeleteProjectKey
+        ) {
+            let missing = server
+                .send(Method::GET, &path, &Auth::default(), None, None)
+                .await;
+            advertisement.identical_missing(&missing);
+            server
+                .send(
+                    Method::PUT,
+                    &format!("{path}/files.stat"),
+                    &key,
+                    Some(json!(stat(Uuid::new_v4()))),
+                    None,
+                )
+                .await
+                .identical_missing(&missing);
+            assert!(matches!(
+                ws_protocol(&server, &base, &key, STREAM_PROTOCOL).await,
+                Err(tokio_tungstenite::tungstenite::Error::Http(reply))
+                    if reply.status().as_u16() == 404
+            ));
+        }
         join_peers(&tasks).await;
         timeout(WAIT, server.stop()).await.unwrap();
     }
@@ -1267,6 +1318,29 @@ async fn revoke(
             );
         }
         End::StopClock => server.stop_clock().await,
+        End::RemoveMember | End::DowngradeMember | End::DeleteProjectKey => {
+            let (method, path, body, status) = match end {
+                End::RemoveMember => (Method::DELETE, format!("members/{}", id(53)), None, 204),
+                End::DowngradeMember => (
+                    Method::PATCH,
+                    format!("members/{}", id(53)),
+                    Some(json!({"role": "viewer"})),
+                    200,
+                ),
+                End::DeleteProjectKey => (Method::DELETE, format!("keys/{}", id(70)), None, 204),
+                _ => unreachable!(),
+            };
+            server
+                .send(
+                    method,
+                    &format!("{}/{path}", f.project_path()),
+                    f.auth("project_owner"),
+                    body,
+                    Some(1),
+                )
+                .await
+                .assert_status(status);
+        }
     }
 }
 
