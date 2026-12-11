@@ -1,0 +1,41 @@
+{
+  "architecture": "x86_64",
+  "vcpus": 2,
+  "memory_mib": 4096,
+  "disk": {
+    "base": "/fixture/blank.raw",
+    "sha256": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  },
+  "boot": {
+    "Windows": {
+      "firmware": {
+        "code": {
+          "path": "/fixture/OVMF_CODE.fd",
+          "sha256": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+        },
+        "variables_template": {
+          "path": "/fixture/OVMF_VARS.fd",
+          "sha256": [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]
+        },
+        "secure_boot": true
+      },
+      "installer": {
+        "path": "/fixture/installer.iso",
+        "sha256": [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]
+      },
+      "drivers": {
+        "path": "/fixture/drivers.iso",
+        "sha256": [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4]
+      },
+      "answer": {
+        "path": "/fixture/answer.iso",
+        "sha256": [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5]
+      }
+    }
+  },
+  "network": {
+    "NamedAttachment": "fixture-tap"
+  },
+  "serial_log": false,
+  "agent_channel": false
+}

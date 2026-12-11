@@ -1240,6 +1240,9 @@ impl<B: Backend> Driver for AppleDriver<B> {
         Ok(owned)
     }
     fn prepare(&self, id: Uuid, spec: &VmSpec) -> Result<Prepared> {
+        if spec.boot.is_windows() {
+            return Err(DriverError::Refused(ErrorCode::WrongGuestOs));
+        }
         if spec.network == crate::Network::Isolated || !spec.additional_devices.is_empty() {
             return Err(DriverError::Refused(ErrorCode::UnsupportedOrInvalidVmSpec));
         }

@@ -1308,6 +1308,7 @@ coverage:
       - job: core/vm-linux
         tests:
           - linux_driver::driver conformance
+          - linux_driver::start retries unconfirmed QMP transition
           - linux_driver::durable startup failures
           - linux_driver::interrupted stop proof persistence
           - linux_driver::launcher death
@@ -6090,6 +6091,90 @@ coverage:
       - job: core/vm-firecracker
         tests: [firecracker_native::deadline_after_launcher_death]
   - capabilities:
+      - feature:vm-windows-boot-spec
+      - state:WindowsPhase.Install
+      - state:WindowsPhase.Run
+    checks:
+      - job: core/vm-driver
+        tests: [contract::windows_spec_roundtrips_and_rejects_unsupported_inputs, contract::complete_wire_vocabulary_roundtrips]
+      - job: core/vm-linux
+        tests: [linux_driver::Windows install phases and persistence]
+  - capabilities:
+      - feature:vm-windows-pinned-uefi-tpm-arguments
+    checks:
+      - job: core/vm-linux
+        tests: [canaveral_vm::qemu::windows::tests::exact_windows_boot_arguments, linux_driver::Windows install phases and persistence]
+  - capabilities:
+      - feature:vm-windows-verified-media-handoff
+      - error:VmErrorCode.WindowsFirmwareUnavailable
+      - error:VmErrorCode.WindowsHardwareUnavailable
+      - error:VmErrorCode.WindowsMediaUnverified
+      - error:VmErrorCode.SwtpmUnavailable
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::Windows host refusal and verified media handoff
+          - linux_driver::Windows verified media survives pathname replacement
+      - job: core/vm-driver
+        tests: [contract::complete_wire_vocabulary_roundtrips]
+  - capabilities:
+      - feature:vm-windows-install-completion
+      - error:VmErrorCode.WindowsInstallUnconfirmed
+      - error:VmErrorCode.WindowsInstallHaltUnverified
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::Windows install phases and persistence
+          - linux_driver::Windows completion recovers after a crash
+          - linux_driver::Windows completion recovers after an owner write failure
+          - linux_driver::Windows no install completion after exit acknowledgement
+      - job: core/vm-driver
+        tests: [contract::complete_wire_vocabulary_roundtrips]
+  - capabilities:
+      - feature:vm-windows-supervised-tpm
+      - feature:vm-windows-launch-journal-recovery
+      - feature:vm-windows-directory-recovery
+    checks:
+      - job: core/vm-linux
+        tests:
+          - "linux_driver::Windows QEMU, TPM and watchdog loss"
+          - linux_driver::Windows launch journal recovery
+          - linux_driver::Windows directory transaction recovery
+          - linux_driver::Windows deadline after launcher loss
+          - linux_driver::Windows real swtpm when available
+          - canaveral_vm::qemu::windows::tests::tpm_socket_requires_a_listener
+  - capabilities:
+      - feature:vm-windows-resume-with-slow-install-receipt
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::Windows deadline after launcher loss
+  - capabilities:
+      - feature:vm-windows-tpm-state-identity
+      - error:VmErrorCode.WindowsTpmStateUnverified
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::Windows TPM state identity
+          - linux_driver::Windows real swtpm when available
+      - job: core/vm-driver
+        tests: [contract::complete_wire_vocabulary_roundtrips]
+  - capabilities:
+      - feature:vm-windows-directory-identity
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::Windows stage substitution is refused
+          - linux_driver::Windows reap substitution is refused
+          - linux_driver::Windows directory transaction recovery
+  - capabilities:
+      - feature:vm-qmp-uncertain-startup-confirms-running
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::start unknown when paused after an uncertain cont
+          - linux_driver::start retries unconfirmed QMP transition
+  - capabilities:
       - query:BulkLease
       - feature:bulk-capability-lease-refusals-and-public-concealment
     checks:
@@ -7201,6 +7286,8 @@ unhosted:
     reason: Requires production VM disk wiring and approved Linux and Apple guest I/O trials
   - capability: vm-apple-native-macos-restore-and-fencing
     reason: Requires an authorized physical Apple silicon Mac, an entitled helper, and operator-supplied licensed macOS restore media
+  - capability: vm-windows-native-install-and-reboot
+    reason: Requires an approved x86-64 KVM host, pinned enrolled UEFI firmware and operator-supplied licensed Windows media
   - capability: vm-native-kvm-boot
     reason: Requires approved Linux KVM hardware and pinned native QEMU and boot inputs
   - capability: vm-native-firmware-tap-cgroup

@@ -290,6 +290,7 @@ fn complete_wire_vocabulary_roundtrips() {
     let golden = serde_json::from_str(include_str!("contract-v1.json")).unwrap();
     check::<VmState>(&golden, "vm_states");
     check::<StopOutcome>(&golden, "stop_outcomes");
+    check::<canaveral_vm::WindowsPhase>(&golden, "windows_phases");
     check::<ErrorCode>(&golden, "error_codes");
 }
 
@@ -331,4 +332,76 @@ fn macos_restore_spec_roundtrips_with_legacy_boot_and_refuses_linux_routing() {
     legacy["boot"] =
         json!({"MacOsRestore":{"restore":{"path":"/fixture/operator.ipsw","sha256":[42]}}});
     assert!(serde_json::from_value::<VmSpec>(legacy).is_err());
+}
+
+#[test]
+fn windows_spec_roundtrips_and_rejects_unsupported_inputs() {
+    use canaveral_vm::{Architecture, Boot, DriverError, ErrorCode, Network, VmSpec, WindowsPhase};
+    let fixture: Value = serde_json::from_str(include_str!("windows-boot-spec.json")).unwrap();
+    let spec: VmSpec = serde_json::from_value(fixture.clone()).unwrap();
+    assert_eq!(spec.validate_windows(), Ok(()));
+    assert_eq!(serde_json::to_value(&spec).unwrap(), fixture);
+    let mut defaults = fixture.clone();
+    defaults["boot"]["Windows"]["firmware"]
+        .as_object_mut()
+        .unwrap()
+        .remove("secure_boot");
+    let defaults: VmSpec = serde_json::from_value(defaults).unwrap();
+    let Boot::Windows(boot) = defaults.boot else {
+        panic!("Windows boot expected")
+    };
+    assert!(boot.firmware.secure_boot);
+    assert_eq!(
+        serde_json::to_value(WindowsPhase::Install).unwrap(),
+        json!("install")
+    );
+    assert_eq!(
+        serde_json::from_value::<WindowsPhase>(json!("run")).unwrap(),
+        WindowsPhase::Run
+    );
+
+    let mut invalid = spec.clone();
+    invalid.architecture = Architecture::Aarch64;
+    assert_eq!(
+        invalid.validate_windows(),
+        Err(DriverError::Refused(ErrorCode::WrongGuestOs))
+    );
+    for changed in [
+        VmSpec {
+            vcpus: 1,
+            ..spec.clone()
+        },
+        VmSpec {
+            memory_mib: 4095,
+            ..spec.clone()
+        },
+        VmSpec {
+            agent_channel: true,
+            ..spec.clone()
+        },
+        VmSpec {
+            serial_log: true,
+            ..spec.clone()
+        },
+        VmSpec {
+            network: Network::Isolated,
+            ..spec.clone()
+        },
+        VmSpec {
+            additional_devices: vec![canaveral_vm::AdditionalDevice::UsbController],
+            ..spec.clone()
+        },
+    ] {
+        assert_eq!(
+            changed.validate_windows(),
+            Err(DriverError::Refused(ErrorCode::UnsupportedOrInvalidVmSpec))
+        );
+    }
+    assert_eq!(
+        canaveral_vm::firecracker::select_engine(
+            &spec,
+            canaveral_vm::firecracker::SandboxBoundary::HostCredentials
+        ),
+        Err(DriverError::Refused(ErrorCode::WrongGuestOs))
+    );
 }
