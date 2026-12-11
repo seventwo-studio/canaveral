@@ -6653,6 +6653,7 @@ coverage:
       - job: core/foundation
         tests:
           - canaveral_domain::apply::cluster_tests::storage_tests::volume_observations_retain_ownership_and_the_confirmed_detach_releases_it
+          - canaveral_domain::apply::cluster_tests::storage_tests::ready_observation_preserves_an_undispatched_attachment_grant
           - canaveral_domain::apply::cluster_tests::storage_tests::volume_attachment_requires_exact_committed_dispatch_and_detach_proof
           - canaveral_store::snapshot::volume_dispatch_and_ledger_survive_restart_and_snapshot
   - capabilities:
