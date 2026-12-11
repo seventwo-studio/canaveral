@@ -3184,7 +3184,7 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
         .unwrap();
     assert_eq!(
         (epoch, bootstrap_pending, raft_format),
-        (database::sql_index(marker.epoch).unwrap(), false, 32)
+        (database::sql_index(marker.epoch).unwrap(), false, 34)
     );
     for table in [
         "identity",
