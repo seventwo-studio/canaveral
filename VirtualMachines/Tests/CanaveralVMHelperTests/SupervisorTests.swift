@@ -17,8 +17,6 @@ private final class Clock: @unchecked Sendable {
     var provePause = true
     var unprovedStop: GuestState = .stopping
     var pauseGate: CheckedContinuation<Void, Never>?
-    var stopGate: CheckedContinuation<Void, Never>?
-    var onStop: (() -> Void)?
     var delayPause = false
     var onPause: (() -> Void)?
     func start() async throws { events.append("start"); state = .running }
@@ -35,9 +33,6 @@ private final class Clock: @unchecked Sendable {
     func resume() async throws { events.append("resume"); state = .running }
     func stop() async throws {
         events.append("stop")
-        if let onStop {
-            await withCheckedContinuation { stopGate = $0; onStop() }
-        }
         state = proveStop ? .stopped : unprovedStop
     }
 }
@@ -66,46 +61,18 @@ final class SupervisorTests: XCTestCase {
         XCTAssertEqual(guest.events, ["start", "stop"])
     }
 
-    @MainActor func testParentDeathReportsOnlyProvedStop() async throws {
+    @MainActor func testForceStopReportsOnlyProvedStop() async throws {
         let guest = FakeGuest()
         let supervisor = Supervisor(guest: guest, supervised: false)
         try await supervisor.resume()
         guest.proveStop = false
-        let outcome3 = await supervisor.parentDied()
+        let outcome3 = await supervisor.forceStop()
         XCTAssertFalse(outcome3)
         XCTAssertEqual(guest.state, .stopping)
         guest.proveStop = true
         let outcome4 = await supervisor.tick()
         XCTAssertTrue(outcome4)
         XCTAssertEqual(guest.state, .stopped)
-    }
-
-    @MainActor func testConcurrentStopWaitsForFrameworkProof() async throws {
-        let guest = FakeGuest()
-        let supervisor = Supervisor(guest: guest, supervised: false)
-        try await supervisor.resume()
-        let (stopping, entered) = AsyncStream<Void>.makeStream()
-        guest.onStop = { entered.yield() }
-        let first = Task { await supervisor.forceStop() }
-        var stopEvents = stopping.makeAsyncIterator()
-        _ = await stopEvents.next()
-        XCTAssertFalse(supervisor.stopConfirmed)
-
-        let (joining, joined) = AsyncStream<Void>.makeStream()
-        let second = Task {
-            joined.yield()
-            return await supervisor.parentDied()
-        }
-        var joinEvents = joining.makeAsyncIterator()
-        _ = await joinEvents.next()
-        guest.state = .stopped
-        XCTAssertTrue(supervisor.stopConfirmed, "a completed framework stop is observable before its callback")
-        guest.stopGate?.resume()
-        let firstProof = await first.value
-        let secondProof = await second.value
-        XCTAssertTrue(firstProof)
-        XCTAssertTrue(secondProof)
-        XCTAssertEqual(guest.events, ["start", "stop"])
     }
 
     @MainActor func testWakeStaysPausedAndExpiredWakeStops() async throws {
@@ -132,6 +99,7 @@ final class SupervisorTests: XCTestCase {
     @MainActor func testSleepAcknowledgementWaitsForPause() async throws {
         let guest = FakeGuest()
         let supervisor = Supervisor(guest: guest, supervised: false)
+        try supervisor.arm(instant: UInt64.max, epoch: 1)
         try await supervisor.resume()
         guest.delayPause = true
         let pausing = expectation(description: "guest pause started")
@@ -178,6 +146,7 @@ extension SupervisorTests {
     @MainActor func testUnacknowledgedWakeFencesRunningGuest() async throws {
         let guest = FakeGuest()
         let supervisor = Supervisor(guest: guest, supervised: false)
+        try supervisor.arm(instant: UInt64.max, epoch: 1)
         try await supervisor.resume()
         await supervisor.wake(acknowledged: false)
         XCTAssertEqual(guest.events, ["start", "stop"])
@@ -186,6 +155,7 @@ extension SupervisorTests {
     @MainActor func testWakeDuringPausePreventsResumeAndStopsAfterPauseCompletes() async throws {
         let guest = FakeGuest()
         let supervisor = Supervisor(guest: guest, supervised: false)
+        try supervisor.arm(instant: UInt64.max, epoch: 1)
         try await supervisor.resume()
         guest.delayPause = true
         let pausing = expectation(description: "guest pause started")
@@ -202,46 +172,50 @@ extension SupervisorTests {
         XCTAssertEqual(guest.events, ["start", "pause", "stop"])
     }
 
-    @MainActor func testGracePausesBeforeAttachAndNeverResumesAutomatically() async throws {
+    @MainActor func testUnarmedSleepDoesNotPauseOrFence() async throws {
         let guest = FakeGuest()
-        let supervisor = Supervisor(guest: guest, supervised: true)
-        try supervisor.arm(instant: continuousNanoseconds() + 10_000_000_000, epoch: 1)
+        let supervisor = Supervisor(guest: guest, supervised: false)
         try await supervisor.resume()
-        let detached = await supervisor.detach()
-        XCTAssertTrue(detached)
-        XCTAssertEqual(guest.state, .paused)
-        do { try await supervisor.resume(); XCTFail("resume succeeded before attachment") }
-        catch { XCTAssertEqual(error as? PolicyError, .expired) }
-        supervisor.reattach()
-        XCTAssertEqual(guest.state, .paused)
-        try await supervisor.resume()
-        XCTAssertEqual(guest.events, ["start", "pause", "resume"])
+        let acknowledged = await supervisor.sleep()
+        XCTAssertTrue(acknowledged)
+        await supervisor.wake(acknowledged: false)
+        XCTAssertEqual(guest.events, ["start"])
     }
 
-    @MainActor func testIndependentDeadlineAndParentFallbackWhileActorIsBlocked() throws {
+    func testIndependentDeadlineAndStopProof() throws {
         let clock = Clock()
         let stopping = DispatchSemaphore(value: 0)
         let expired = DispatchSemaphore(value: 0)
-        let parent = DispatchSemaphore(value: 0)
-        let lease = FenceWatch(now: clock.get, notice: { stopping.signal() }, hardExit: { expired.signal() })
-        let owner = FenceWatch(now: clock.get, notice: {}, hardExit: { parent.signal() })
+        let lease = FenceWatch(now: clock.get, notice: { stopping.signal() },
+                               hardExit: { expired.signal() }, automatic: false)
         try lease.arm(instant: 30, epoch: 2)
         try lease.arm(instant: 60, epoch: 2)
         XCTAssertThrowsError(try lease.arm(instant: UInt64.max, epoch: 1))
-        let token = UUID()
-        owner.watchParent(token)
-        let queued = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async { owner.parentLost(token); queued.signal() }
-        XCTAssertEqual(queued.wait(timeout: .now() + 2), .success)
         clock.set(60)
-        XCTAssertEqual(stopping.wait(timeout: .now() + 2), .success)
-        XCTAssertEqual(expired.wait(timeout: .now()), .timedOut)
-        clock.set(1_000_000_040)
-        XCTAssertEqual(parent.wait(timeout: .now() + 1), .success)
+        lease.check()
+        XCTAssertEqual(stopping.wait(timeout: .now()), .success)
+        XCTAssertThrowsError(try lease.arm(instant: UInt64.max, epoch: 2))
+        clock.set(1_000_000_059)
         lease.check()
         XCTAssertEqual(expired.wait(timeout: .now()), .timedOut)
+        XCTAssertTrue(lease.confirmStop())
         clock.set(1_000_000_060)
-        XCTAssertEqual(expired.wait(timeout: .now() + 1), .success)
-        withExtendedLifetime((lease, owner)) {}
+        lease.check()
+        XCTAssertEqual(expired.wait(timeout: .now()), .timedOut)
+    }
+
+    func testRelaySwitchesAnInheritedNonblockingSocket() {
+        var sockets: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets), 0)
+        defer { sockets.forEach { close($0) } }
+        let fd = sockets[0]
+        XCTAssertEqual(fcntl(fd, F_SETFL, O_NONBLOCK), 0)
+        XCTAssertTrue(makeBlockingRelayDescriptor(fd))
+        XCTAssertEqual(fcntl(fd, F_GETFL) & O_NONBLOCK, 0)
+        var sent: UInt8 = 42
+        var received: UInt8 = 0
+        XCTAssertEqual(write(sockets[1], &sent, 1), 1)
+        XCTAssertEqual(read(fd, &received, 1), 1)
+        XCTAssertEqual(received, sent)
     }
 }

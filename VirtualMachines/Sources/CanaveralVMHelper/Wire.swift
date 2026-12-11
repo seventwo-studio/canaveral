@@ -14,6 +14,11 @@ struct Reference: Codable, Equatable {
 
 struct Request: Codable {
     let id: UInt64
+    /// The session from the attach acknowledgement. Every request over the
+    /// attach FIFOs must carry the current one.
+    let session: UUID?
+    /// The supervisor token on a protected run's attach, configuration and
+    /// mutations. Protocol version 2 only.
     let owner: [UUID]?
     let message: Message
     struct Message: Codable {
@@ -62,9 +67,10 @@ struct Reply: Codable {
     let message: Message
 
     struct Message: Codable {
-        enum Kind: String, Codable, CaseIterable { case hello, ack, observed, stopped, error, unknown }
+        enum Kind: String, Codable, CaseIterable { case hello, ack, attached, observed, stopped, error, unknown }
         enum Body {
             case hello(Version)
+            case attached(Attachment)
             case observed(Observation)
             case stopped(Stop)
             case error([String: String])
@@ -73,6 +79,7 @@ struct Reply: Codable {
             var kind: Kind {
                 switch self {
                 case .hello: .hello
+                case .attached: .attached
                 case .observed: .observed
                 case .stopped: .stopped
                 case .error: .error
@@ -82,6 +89,7 @@ struct Reply: Codable {
             }
         }
         struct Version: Codable { let version: UInt16 }
+        struct Attachment: Codable { let session: String }
         struct Observation: Codable { let state: String; let generation: String }
         struct Stop: Codable { let generation: String; let outcome: String }
 
@@ -94,6 +102,7 @@ struct Reply: Codable {
             let fields = try decoder.container(keyedBy: CodingKeys.self)
             switch try fields.decode(Kind.self, forKey: .kind) {
             case .hello: body = .hello(try fields.decode(Version.self, forKey: .body))
+            case .attached: body = .attached(try fields.decode(Attachment.self, forKey: .body))
             case .observed: body = .observed(try fields.decode(Observation.self, forKey: .body))
             case .stopped: body = .stopped(try fields.decode(Stop.self, forKey: .body))
             case .error: body = .error(try fields.decode([String: String].self, forKey: .body))
@@ -107,6 +116,7 @@ struct Reply: Codable {
             try fields.encode(body.kind, forKey: .kind)
             switch body {
             case .hello(let value): try fields.encode(value, forKey: .body)
+            case .attached(let value): try fields.encode(value, forKey: .body)
             case .observed(let value): try fields.encode(value, forKey: .body)
             case .stopped(let value): try fields.encode(value, forKey: .body)
             case .error(let value): try fields.encode(value, forKey: .body)
@@ -120,8 +130,12 @@ struct Reply: Codable {
     }
 }
 
-private enum WireError: Error { case truncated, invalid }
+enum WireError: Error { case truncated, invalid }
 private let maxFrame = 1024 * 1024
+/// Largest whole frame on the attach FIFOs, length prefix included: PIPE_BUF
+/// on macOS. A write of at most PIPE_BUF bytes to a FIFO is atomic, so a frame
+/// arrives whole or not at all and stale replies can be skipped frame by frame.
+let fifoFrameLimit = 512
 
 private func readExact(_ input: FileHandle, _ count: Int) throws -> Data? {
     var bytes = Data()
@@ -152,14 +166,27 @@ func serve(_ service: Service, input: FileHandle, output: FileHandle) async {
     } catch {}
 }
 
-struct FIFOWire {
+/// The attach channel as the request loop uses it. Tests substitute a
+/// scripted wire to place an invalidation exactly.
+protocol ControlWire: Sendable {
+    var valid: Bool { get }
+    func request() throws -> Data
+    func reply(_ data: Data) throws
+    func drain()
+}
+
+struct FIFOWire: ControlWire {
     let input: Int32
     let output: Int32
     let identities: [Rendezvous.FIFOIdentity]
     var directory = URL(fileURLWithPath: ".", isDirectory: true)
 
+    /// FIFOs carry no peer credentials, so the capability is the ticket plus
+    /// owner-only permissions: the directory and both FIFOs must stay owned by
+    /// this user with no group or other bits, and keep their recorded identity.
     var valid: Bool {
-        identities[0].matches(input, path: directory.appendingPathComponent("attach.in").path)
+        Rendezvous.privateDirectory(directory.path)
+            && identities[0].matches(input, path: directory.appendingPathComponent("attach.in").path)
             && identities[1].matches(output, path: directory.appendingPathComponent("attach.out").path)
     }
 
@@ -193,18 +220,21 @@ struct FIFOWire {
 
     func request() throws -> Data {
         let count = try read(4, allowIdle: true).reduce(0) { ($0 << 8) | Int($1) }
-        guard count > 0, count <= maxFrame else { throw WireError.invalid }
+        guard count > 0, count <= fifoFrameLimit - 4 else { throw WireError.invalid }
         return try read(count)
     }
 
     func reply(_ data: Data) throws {
-        guard !data.isEmpty, data.count <= maxFrame else { throw WireError.invalid }
+        guard !data.isEmpty, data.count <= fifoFrameLimit - 4 else { throw WireError.invalid }
         var length = UInt32(data.count).bigEndian
         var bytes = withUnsafeBytes(of: &length) { Data($0) }
         bytes.append(data)
         try bytes.withUnsafeMutableBytes { buffer in
+            // PIPE_BUF writes are all-or-nothing. Refuse an unexpected short
+            // write rather than sending the rest as a second write.
             try transfer(output, events: Int16(POLLOUT), buffer: buffer, allowIdle: false) {
-                Darwin.write(output, $0, $1)
+                let count = Darwin.write(output, $0, $1)
+                return count == $1 || count < 0 ? count : 0
             }
         }
     }
@@ -217,16 +247,20 @@ struct FIFOWire {
     }
 }
 
-func serveFIFO(_ service: Service, wire: FIFOWire) async {
+/// Serves attach requests while the FIFO identities and permissions hold.
+/// A broken frame or response revokes the current FIFO session. Guest
+/// execution and its lease are independent of this channel.
+func serveFIFO(_ service: Service, wire: some ControlWire) async {
     while wire.valid {
         do {
             let request = try wire.request()
-            try wire.reply(await service.handle(request))
+            try wire.reply(await service.handle(request, over: .fifo))
             if await service.terminal { exit(0) }
         } catch {
             await service.rejectBrokenAttachment()
             wire.drain()
         }
     }
+    await service.rejectBrokenAttachment()
 }
 

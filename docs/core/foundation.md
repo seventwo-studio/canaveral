@@ -1,5 +1,7 @@
 # Foundation contract
 
+Phase 1 node and capacity contracts are in [Cluster domain contract](cluster.md).
+
 Phase 0 runs one Canaveral node with both roles. The control role owns the API
 and state. The host role reports inventory. The installation ID and node ID
 are set once when the store is first initialised. An internal-only local-node
@@ -21,7 +23,7 @@ docs.
 | Edits and deletions | Send a strong, quoted version in `If-Match` on PATCH and resource DELETE. Missing is 428 and stale is 412. Sign-out revokes the current credential and takes no version. |
 | Retries | Send a client-chosen UUID in `Operation-Id` on each mutation. Keep the same ID and request on retry. |
 | Request timeout | The listener closes the connection without a response when headers do not arrive in time. Once the headers are complete, a late body or an operation that exceeds its deadline can return HTTP 408 `request_timeout`. Clients may retry the same request with the same operation ID. |
-| Time | UTC Unix seconds. A credential is expired at its expiry time. |
+| Time | Expiry uses logical seconds anchored to UTC at bootstrap. The installation clock can lag wall time. A credential expires when the logical clock reaches its expiry. |
 | Errors | `application/problem+json`. The stable codes are in `components.schemas.ErrorCode` and the domain's `ErrorCode`. A missing resource and an inaccessible resource return the same 404 body. A 403 can describe a forbidden action on a resource the caller can see. |
 
 Receipts are keyed by principal, HTTP method, normalised path and operation ID.
@@ -152,7 +154,7 @@ installation name and confirms whether the first-run credential remains usable.
 | Project owner | Read and use the project and manage its project members and keys. |
 | Project member | Read and use the project. |
 | Project viewer | Read the project. |
-| Project key | Read and watch its own project with `project:read`. Grants and keys are administrative objects visible only to project owners. An empty allowlist grants no access. |
+| Project key | Read and watch its own project with `project:read`. Create, edit and delete permanent resources with `permanent:write`. Grants and keys are administrative objects visible only to project owners. An empty allowlist grants no access. |
 | Node identity | Internal inventory reporting. No HTTP API access. |
 
 An account is an installation-wide sign-in and can hold memberships in several
@@ -201,7 +203,8 @@ the audit item without a note.
 When the operator takes ownership directly, it starts as `complete`.
 An operator replaces lost or expired first-owner setup with
 `PUT /organisations/{organisationId}/first-owner-setup`. Supply a new audit
-record ID, token and expiry with the usual operation ID. The response is 204
+record ID and token with the usual operation ID. An optional `ttlSeconds`
+sets the lifetime. The response is 204
 and the previous credential stops working. A new replacement operation after
 completion returns 409 `first_owner_setup_complete`. Authorised replays still
 return the recorded result. Organisation owners replace their members' pending
@@ -252,6 +255,7 @@ internal command.
 | `Store::propose(Command) -> StorageResult<Outcome>` | Replicate a prepared command. The returned outcome is the application result, including expected rejections. An infrastructure error after proposal leaves commit status uncertain. |
 | `Store::read(Query) -> ReadResult<Versioned<View>>` | Acquire a linearizable barrier before opening a consistent read snapshot. The wrapper carries the snapshot's change position. A resource carries its own version. |
 | `Store::changes(Scope, Cursor) -> ReadResult<Batch>` | Acquire the same barrier. Validate the actor, grant revision and cursor against the read snapshot. Return the last position scanned, which can advance with no visible records. |
+| `Store::ephemeral_clock_available() -> StorageResult<bool>` | Report whether this backend can commit clock ticks through the local driver. The daemon requires this for ephemeral submission, renewal and placement explanation. |
 
 Use the trait through a generic store parameter. The futures are `Send`.
 There are no Raft types in the interface. An adapter
@@ -274,13 +278,25 @@ hashing, randomness or asynchronous I/O. It orders all changes deterministically
 Store vote and log data durably before acknowledging. The memory backend uses
 the same apply, read and change functions under one lock.
 
-Maintenance runs inside apply, using a committed time watermark that cannot
-move backwards. Reads also respect that watermark. Each command removes at
-most 32 eligible entries from a FIFO ordered by insertion time. Receipts,
-sessions with their ID index, and setup verifier records become eligible 24
-hours after insertion. A session or setup credential stops authenticating at
-its own expiry, revocation or redemption even while its row awaits cleanup.
-This works on a quiet node as soon as the next command arrives. The permanent
+Maintenance runs on committed clock ticks. Bootstrap anchors the clock once.
+HTTP setup issuance accepts optional `ttlSeconds` up to 86,400, defaulting
+to 86,400. Session expiry is chosen by the server, join tokens already
+accept `ttlSeconds`, and project keys have no expiry. The server stamps
+expiry at apply using replicated time. Successful expiring responses include
+`Canaveral-Logical-Time`, `Canaveral-Expires-At` and
+`Canaveral-Remaining-Seconds` headers. Lists include the current logical
+time for interpreting the items. The CLI uses the server default for
+setup lifetimes.
+Later writes and reads use committed time and ignore caller timestamps. Each
+tick can prune up to 32 entries. Each receipt budget keeps its own queue,
+and the shared queue holds one visit per budget that holds receipts, plus
+session and setup entries. Ordinary receipts, sessions with their ID index,
+and setup verifier records become eligible 24 hours after insertion.
+Scheduler, observation and terminal receipts become eligible after five
+minutes. [Permanent resources](permanent.md#execution-and-receipt-invariants)
+states the budget rules and the storage bound. A
+session or setup credential stops authenticating at its expiry, revocation
+or redemption even while its row awaits cleanup. The permanent
 setup audit and resource tombstones are retained. The transaction's put
 operation removes keys physically when passed Record::Pruned, and persists
 Record::Tombstone as a reservation. The first implementation of the SQLite
@@ -290,7 +306,7 @@ Backend tests can enable the domain's `testing` feature and
 `await canaveral_domain::testing::store_conformance(&store)` with a fresh store.
 Use `store_conformance_at(&store, initial_time)` to choose the fixture clock.
 A real backend still needs restart, crash, durability and native acceptance
-tests. The version 1 command and outcome fixture in `tests/command_v1.json`
+tests. The version 2 command and version 1 outcome fixture in `tests/command_v2.json`
 guards the replicated wire format.
 
 ## Remaining phase 0 work

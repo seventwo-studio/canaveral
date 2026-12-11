@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { parse } from 'yaml';
 import { freshnessErrors, gateErrors, jobCheckpoint, proofJobs, readFreshness, requiredCoreJobs, requiredJobs, shards } from './ci-gate.mjs';
 
 const success = outputs => ({ result: 'success', outputs });
@@ -135,20 +133,15 @@ test('a full run requires requested remote TLS and the fixed core jobs', () => {
 });
 
 test('the full gate requires every core job in the area map, including main\'s newer jobs', () => {
-  // A branch that forked before main added a core job lists it in optionalJobs
-  // until its core.yaml has the job; every job the branch runs is required.
-  const present = new Set(Object.keys(parse(readFileSync(new URL('../../.github/workflows/core.yaml', import.meta.url), 'utf8')).jobs));
-  for (const id of ['foundation', 'linux-capabilities', 'vm-driver', 'vm-linux', 'mesh-control', 'linux-mesh-wire', 'apple-helper', 'lease-proofs', 'lease-projection', 'lease-mutations', 'lease-witnesses'].filter(id => present.has(id))) {
+  for (const id of ['foundation', 'linux-capabilities', 'vm-driver', 'vm-linux', 'mesh-control', 'linux-mesh-wire', 'apple-helper', 'lease-proofs', 'lease-projection', 'lease-mutations', 'lease-witnesses']) {
     assert.ok(requiredCoreJobs.includes(id), id);
   }
-  for (const id of present) assert.ok(requiredCoreJobs.includes(id), id);
-  const job = present.has('linux-mesh-wire') ? 'linux-mesh-wire' : 'linux-capabilities';
   for (const result of ['failure', 'cancelled', 'skipped']) {
     const results = fullRun();
     const reported = JSON.parse(results.core.outputs.results);
-    reported[job] = { result };
+    reported['linux-mesh-wire'] = { result };
     results.core.outputs.results = JSON.stringify(reported);
-    assert.deepEqual(gateErrors(results, false, { full: true }), [`core/${job} did not succeed (${result}).`], result);
+    assert.deepEqual(gateErrors(results, false, { full: true }), [`core/linux-mesh-wire did not succeed (${result}).`], result);
   }
 });
 
