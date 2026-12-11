@@ -391,8 +391,7 @@ impl Replication {
 
     async fn accept(self: Arc<Self>) {
         loop {
-            let channel =
-                deadline(self.clock(), DIAL_TIMEOUT, self.options.transport.accept()).await;
+            let channel = self.options.transport.accept().await;
             if let Ok(channel) = channel {
                 if deadline(self.clock(), RPC_TIMEOUT, self.authorize(channel.peer))
                     .await

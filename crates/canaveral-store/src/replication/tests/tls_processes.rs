@@ -24,9 +24,23 @@ const SEED: u64 = 94;
 const PREFIX: &str = "CANAVERAL_TLS_FIXTURE ";
 const LIMIT: Duration = Duration::from_secs(240);
 
+fn timing_seed() -> u64 {
+    std::env::var("CANAVERAL_TLS_TEST_TIMING_SEED").map_or(SEED, |seed| {
+        seed.parse()
+            .expect("invalid CANAVERAL_TLS_TEST_TIMING_SEED")
+    })
+}
+
 fn issuer() -> CertifiedIssuer<'static, KeyPair> {
+    named_issuer("Canaveral TLS fixture CA")
+}
+
+fn named_issuer(name: &str) -> CertifiedIssuer<'static, KeyPair> {
     let mut parameters = CertificateParams::default();
     parameters.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    parameters
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, name);
     CertifiedIssuer::self_signed(parameters, KeyPair::generate().unwrap()).unwrap()
 }
 
@@ -265,8 +279,8 @@ async fn tls_child() {
         node_id: identity.node_id,
         epoch: identity.epoch,
     };
-    let mut replication = ReplicationOptions::new(tls);
-    replication.timing_seed = SEED;
+    let mut replication = ReplicationOptions::new(tls.clone());
+    replication.timing_seed = timing_seed();
     replication.advertised_addresses = vec![address];
     replication.seed_peers =
         serde_json::from_str(&std::env::var("CANAVERAL_TLS_TEST_SEEDS").unwrap()).unwrap();
@@ -320,6 +334,7 @@ async fn tls_child() {
     while let Some(line) = lines.next_line().await.unwrap() {
         let request: Value = serde_json::from_str(&line).unwrap();
         let result = match request["action"].as_str().unwrap() {
+            "unknownIssuerRejections" => json!(tls.unknown_issuer_rejections()),
             "bootstrap" => {
                 bootstrap(&store).await;
                 json!({"ok":true})
@@ -525,7 +540,8 @@ async fn tls_trial(measure: bool, crash_seed: u64) {
             .await;
     }
     println!(
-        "seed {SEED}: {count} writes to three TLS processes {:?}",
+        "timing seed {}: {count} writes to three TLS processes {:?}",
+        timing_seed(),
         start.elapsed()
     );
 
@@ -674,16 +690,17 @@ async fn tls_trial(measure: bool, crash_seed: u64) {
         canonical,
         "seed {SEED}: follower canonical image"
     );
-    refuse_foreign_certificates(&fixture, &leader.peer).await;
+    refuse_foreign_certificates(&fixture, leader).await;
     wiped.close().await;
     second.close().await;
     third.close().await;
 }
 
-async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
+async fn refuse_foreign_certificates(fixture: &Fixture, leader: &mut Process) {
     use rustls::{pki_types::ServerName, ClientConfig};
     use tokio::{io::AsyncReadExt, net::TcpStream};
-    let rogue_ca = issuer();
+    let target = leader.peer.clone();
+    let rogue_ca = named_issuer("Untrusted TLS fixture CA");
     let outsider = PeerIdentity {
         node_id: Uuid::from_u128(900),
         ..target.identity
@@ -693,7 +710,7 @@ async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
     // The other two complete it: the installation check or, for the last
     // leaf, only membership refuses them, and the target closes the
     // connection without a reply.
-    let alert: &[io::ErrorKind] = &[
+    let unknown_issuer: &[io::ErrorKind] = &[
         io::ErrorKind::InvalidData,
         io::ErrorKind::ConnectionReset,
         io::ErrorKind::BrokenPipe,
@@ -703,8 +720,11 @@ async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
         io::ErrorKind::ConnectionReset,
         io::ErrorKind::BrokenPipe,
     ];
+    let rejected_before = leader
+        .ask(json!({"action":"unknownIssuerRejections"}))
+        .await;
     for (label, ca, identity, expected) in [
-        ("untrusted authority", &rogue_ca, outsider, alert),
+        ("untrusted authority", &rogue_ca, outsider, unknown_issuer),
         (
             "other installation",
             &fixture.issuer,
@@ -743,6 +763,28 @@ async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
             matches!(&result, Err(error) if expected.contains(&error.kind())),
             "seed {SEED}: {label}: expected one of {expected:?}, got {result:?}"
         );
+        if label == "untrusted authority" {
+            let rejected_after = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let count = leader
+                        .ask(json!({"action":"unknownIssuerRejections"}))
+                        .await;
+                    if count != rejected_before {
+                        break count;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("seed {SEED}: the server did not reject the probe's certificate issuer")
+            });
+            assert_eq!(
+                rejected_after,
+                json!(rejected_before.as_u64().unwrap() + 1),
+                "seed {SEED}: the server did not reject the probe's certificate issuer"
+            );
+        }
     }
 }
 
@@ -961,20 +1003,6 @@ async fn frames_in_flight_end_when_a_certificate_expires() {
     drop(peer);
 }
 
-struct StalledHandshakeClock;
-impl Clock for StalledHandshakeClock {
-    fn now(&self) -> Instant {
-        TokioClock.now()
-    }
-    fn sleep(&self, duration: Duration) -> Task<'_, ()> {
-        if duration == DIAL_TIMEOUT {
-            Box::pin(std::future::pending())
-        } else {
-            TokioClock.sleep(duration)
-        }
-    }
-}
-
 #[tokio::test]
 async fn stalled_tls_handshake_leaves_capacity_for_a_valid_peer() {
     use tokio::net::TcpStream;
@@ -988,18 +1016,18 @@ async fn stalled_tls_handshake_leaves_capacity_for_a_valid_peer() {
     };
     let (leaf, key) = certificate(&ca, identity(1));
     let address = "127.0.0.1:0".parse().unwrap();
-    let server = Arc::new(
-        TlsTransport::bind(address, roots(ca.der().clone()), vec![leaf], key)
-            .await
-            .unwrap(),
-    );
+    let mut server = TlsTransport::bind(address, roots(ca.der().clone()), vec![leaf], key)
+        .await
+        .unwrap();
+    // Keep the silent connection in its worker throughout the valid peer's dial.
+    server.handshake_timeout = TEST_TIMEOUT * 2;
+    let server = Arc::new(server);
     let endpoint = server.local_addr().unwrap();
     let (leaf, key) = certificate(&ca, identity(2));
     let client = TlsTransport::bind(address, roots(ca.der().clone()), vec![leaf], key)
         .await
         .unwrap();
-    let mut options = ReplicationOptions::new(server);
-    options.clock = Arc::new(StalledHandshakeClock);
+    let mut options = ReplicationOptions::new(server.clone());
     options.seed_peers = vec![Peer {
         identity: client.identity(),
         addresses: Vec::new(),
@@ -1015,6 +1043,13 @@ async fn stalled_tls_handshake_leaves_capacity_for_a_valid_peer() {
             .await
             .unwrap();
     let _stalled = TcpStream::connect(endpoint).await.unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while server.active_handshakes() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("silent connection did not reach the TLS handshake");
     let target = Peer {
         identity: identity(1),
         addresses: vec![endpoint],
@@ -1038,5 +1073,54 @@ async fn stalled_tls_handshake_leaves_capacity_for_a_valid_peer() {
         ),
         "seed {seed}"
     );
+    assert_eq!(server.active_handshakes(), 1, "silent handshake ended");
     store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tls_accept_times_out_a_silent_socket_after_waiting_idle() {
+    use tokio::{io::AsyncReadExt, net::TcpStream, time};
+
+    let ca = issuer();
+    let identity = PeerIdentity {
+        installation_id: Uuid::from_u128(223),
+        node_id: Uuid::from_u128(1),
+        epoch: 1,
+        incarnation: 1,
+    };
+    let (leaf, key) = certificate(&ca, identity);
+    let server = TlsTransport::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        roots(ca.der().clone()),
+        vec![leaf],
+        key,
+    )
+    .await
+    .unwrap();
+    let endpoint = server.local_addr().unwrap();
+    let (accepted, ()) = time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(server.accept(), async {
+            // Advance the idle wait without letting paused time skip over TCP I/O.
+            time::pause();
+            time::advance(DIAL_TIMEOUT * 2).await;
+            time::resume();
+            let mut stalled = TcpStream::connect(endpoint).await.unwrap();
+            let started = time::Instant::now();
+            while server.active_handshakes() == 0 {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                stalled.try_read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            time::pause();
+            time::advance(DIAL_TIMEOUT).await;
+            time::resume();
+            assert_eq!(stalled.read(&mut [0]).await.unwrap(), 0);
+            assert!(started.elapsed() >= DIAL_TIMEOUT);
+        })
+    })
+    .await
+    .expect("silent TLS handshake was not closed");
+    assert!(matches!(accepted, Err(error) if error.kind() == io::ErrorKind::TimedOut));
 }
