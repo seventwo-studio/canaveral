@@ -115,7 +115,8 @@
     "container": [
       "script/core/container-fixture.sh",
       "crates/host-installer/src/pins.json"
-    ]
+    ],
+    "image-cache": []
   },
   "cargo": {
     "rust": {
@@ -211,6 +212,11 @@
     "container": {
       "packages": [
         "canaveral-container"
+      ]
+    },
+    "image-cache": {
+      "packages": [
+        "canaveral-image-cache"
       ]
     }
   },
@@ -366,6 +372,9 @@
     ],
     "core/container-native": [
       "container"
+    ],
+    "core/storage-image": [
+      "image-cache"
     ]
   },
   "optionalJobs": {},

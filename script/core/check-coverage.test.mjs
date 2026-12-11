@@ -508,3 +508,22 @@ test('Firecracker setup records its commit and dirty state', {
     rmSync(root, { recursive: true });
   }
 });
+
+test('image cache derives its public surface and inventories the platform job', async () => {
+  const { derive, rustRuns } = await import('./image-cache.coverage.mjs');
+  const capabilities = new Map();
+  derive((kind, names) => capabilities.set(kind, names), rustMembers);
+  assert.deepEqual(capabilities.get('image-operation'), [
+    'create', 'open', 'retire', 'forget_project', 'inspect', 'fetch', 'pin', 'unpin', 'scrub', 'collect',
+  ]);
+  assert.ok(capabilities.get('image-state').includes('Quarantined'));
+  assert.ok(capabilities.get('image-error').includes('JournalBehind'));
+  assert.ok(capabilities.get('image-limit').includes('fetch_time'));
+  assert.deepEqual(capabilities.get('trait'), ['Origin.open']);
+  assert.deepEqual(rustRuns, [{
+    job: 'core/storage-image',
+    command: 'cargo test -p canaveral-image-cache --all-features --locked',
+    targets: ['canaveral_image_cache'],
+    platformJob: true,
+  }]);
+});
