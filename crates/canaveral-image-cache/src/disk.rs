@@ -436,6 +436,9 @@ impl Disk {
             OsStr::new(&name),
             OFlags::CREATE | OFlags::EXCL | OFlags::RDWR,
         )?;
+        if nonce == self.root {
+            boundary("reserve-created");
+        }
         let result = (|| {
             fs::fchmod(&file, PRIVATE)?;
             let binding = Binding {
@@ -518,7 +521,7 @@ impl Disk {
         Ok(())
     }
 
-    pub(crate) fn ensure_reserve(&self) -> Result<(), Error> {
+    pub(crate) fn ensure_reserve(&self, mark: Mark) -> Result<(), Error> {
         if let Some(file) = self.regular(OsStr::new(RESERVE))? {
             if self.owner(&file)?.nonce != self.root
                 || file.metadata()?.len() != CHECKPOINT_BYTES as u64
@@ -529,6 +532,23 @@ impl Disk {
         }
         let stage = self.root;
         let name = stage_name(stage);
+        self.check(Some(mark))?;
+        if let Some(file) = self.regular(OsStr::new(&name))? {
+            // Only the reserve uses the root UUID as its stage name.
+            // Creation can stop before the owner marker is installed.
+            if !valid_file(&file)? {
+                return Err(Error::Unowned);
+            }
+            let expected = Binding {
+                root: self.root,
+                nonce: stage,
+                file: FileId::from(&file.metadata()?),
+            };
+            if attr::<Binding>(&file, OWNER)?.is_some_and(|binding| binding != expected) {
+                return Err(Error::Unowned);
+            }
+            self.discard_stage(&name, &file)?;
+        }
         let (mut file, _) = self.create_stage(stage)?;
         let allocation = (|| {
             #[cfg(test)]
@@ -567,8 +587,8 @@ impl Disk {
         self.sync().map_err(|_| Error::RecoveryRequired)
     }
 
-    pub(crate) fn restore_reserve(&self) -> Result<(), Error> {
-        match self.ensure_reserve() {
+    pub(crate) fn restore_reserve(&self, mark: Mark) -> Result<(), Error> {
+        match self.ensure_reserve(mark) {
             Err(Error::DiskFull) => Ok(()),
             result => result,
         }

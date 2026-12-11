@@ -167,7 +167,7 @@ impl Cache {
         let journal = Journal::default();
         let mark = Self::initialize(&disk, &journal)?;
         disk.finish_initialization()?;
-        disk.ensure_reserve()?;
+        disk.ensure_reserve(mark)?;
         Ok(Self::new(disk, limits, mark, journal))
     }
 
@@ -261,7 +261,7 @@ impl Cache {
                 cache.finish_quarantine(entry)?;
             }
         }
-        cache.0.disk.restore_reserve()?;
+        cache.0.disk.restore_reserve(state.mark)?;
         let mut recovery = cache.inventory(&state)?;
         recovery.observations.extend(abandoned);
         drop(state);
@@ -577,6 +577,19 @@ impl Cache {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_fetch_admission<O: Origin>(
+        &self,
+        id: ImageId,
+        revision: Revision,
+        op: OperationId,
+        origin: Arc<O>,
+    ) -> Result<(), Error> {
+        let cancellation = Cancellation::default();
+        self.begin(id, revision, op, origin, [&cancellation; 2])
+            .map(|_| ())
+    }
+
+    #[cfg(test)]
     pub(crate) fn participants(&self, id: ImageId) -> usize {
         self.lock()
             .unwrap()
@@ -620,7 +633,10 @@ impl Cache {
             return Ok(None);
         }
         if !self.0.disk.has_reserve()? {
-            return Err(Error::DiskFull);
+            self.restore_after_relief(&mut state, Ok(()))?;
+            if !self.0.disk.has_reserve()? {
+                return Err(Error::DiskFull);
+            }
         }
         if revision.size > self.0.limits.fetch_bytes {
             return Err(Error::Oversize);
@@ -1082,7 +1098,7 @@ impl Cache {
         result: Result<(), Error>,
     ) -> Result<(), Error> {
         if !state.recovery_required {
-            if let Err(error) = self.0.disk.restore_reserve() {
+            if let Err(error) = self.0.disk.restore_reserve(state.mark) {
                 if error == Error::RecoveryRequired {
                     state.recovery_required = true;
                 }

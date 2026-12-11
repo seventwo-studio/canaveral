@@ -7174,6 +7174,9 @@ coverage:
           - canaveral_image_cache::tests::recovery_reclaims_abandoned_space_before_writing_and_can_spend_its_reserve
           - canaveral_image_cache::tests::collection_spends_and_restores_the_reserve
           - canaveral_image_cache::tests::degraded_open_refuses_fetch_until_collection_restores_the_reserve
+          - canaveral_image_cache::tests::degraded_fetch_restores_the_reserve_when_space_returns
+          - canaveral_image_cache::tests::reopen_reports_disk_full_when_recovery_publish_cannot_allocate
+          - canaveral_image_cache::tests::unmarked_reserve_stage_is_reclaimed_on_open_collect_and_unpin
           - canaveral_image_cache::tests::collection_recovers_after_crashes_while_spending_or_restoring_the_reserve
           - canaveral_image_cache::tests::collection_does_not_spend_its_reserve_on_flush_failure
           - canaveral_image_cache::tests::watermark_flush_failure_fences_before_checkpoint_rename

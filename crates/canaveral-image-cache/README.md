@@ -91,13 +91,16 @@ missing checkpoint without its pinned staging file produces `JournalBehind`.
 
 Recovery rechecks a bound Ready file before completing publication. It
 reclaims provably abandoned staging files before writing the recovery
-checkpoint. Recovery, collection and unpinning can release the metadata
-reserve and retry a failed allocation or write once. Flush failures are
+checkpoint. Reserve restoration can also reclaim an unmarked private file
+at the root's reserved staging name. Recovery, collection and unpinning can
+release the metadata reserve and retry a failed allocation or write once. Flush failures are
 returned without retry. The cache restores the reserve when space permits.
-If the reserve cannot be reallocated, the cache opens in degraded mode.
-New fetches return `DiskFull`, while collection and unpinning can still
-proceed and attempt to restore the reserve. `DiskFull` reports known space
-exhaustion. `RecoveryRequired` fences an open root when an intent
+If recovery finishes and the reserve cannot be reallocated, the cache opens
+in degraded mode. A required recovery checkpoint that cannot allocate
+space returns `DiskFull` from open. A new fetch makes one attempt to restore
+the reserve and returns `DiskFull` if space is still unavailable. Collection
+and unpinning can still proceed and attempt to restore the reserve. `DiskFull`
+reports known space exhaustion. `RecoveryRequired` fences an open root when an intent
 remains unresolved or a checkpoint outcome is uncertain. Drop the cache and
 call `open` to reconcile it before resuming work.
 

@@ -1735,9 +1735,20 @@ async fn degraded_open_refuses_fetch_until_collection_restores_the_reserve() {
     );
     assert!(!path.join(".images.reserve").exists());
     let (new_id, new_revision) = asset(2, CONTENT);
-    assert_eq!(
-        fetch_bytes(&cache, new_id, new_revision, 1, CONTENT).await,
-        Err(Error::DiskFull)
+    let origin = Arc::new(MemoryOrigin(BTreeMap::new()));
+    let mut attempted = false;
+    with_disk_fault(
+        move |point| {
+            assert_eq!(point, "reserve-allocate");
+            assert!(!std::mem::replace(&mut attempted, true));
+            Err(Error::DiskFull)
+        },
+        || {
+            assert_eq!(
+                cache.test_fetch_admission(new_id, new_revision, op(1), origin),
+                Err(Error::DiskFull)
+            )
+        },
     );
     let root = path.clone();
     with_disk_fault(
@@ -1756,10 +1767,104 @@ async fn degraded_open_refuses_fetch_until_collection_restores_the_reserve() {
 }
 
 #[tokio::test]
+async fn degraded_fetch_restores_the_reserve_when_space_returns() {
+    let (_temp, path) = fixture();
+    drop(Cache::create(&path, Limits::default()).unwrap());
+    let reserve = path.join(".images.reserve");
+    fs::remove_file(&reserve).unwrap();
+    let (cache, _) = with_disk_fault(
+        |point| {
+            assert_eq!(point, "reserve-allocate");
+            Err(Error::DiskFull)
+        },
+        || Cache::open(&path, Limits::default()).unwrap(),
+    );
+    assert!(!reserve.exists());
+    let (id, revision) = asset(1, CONTENT);
+    fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap();
+    assert!(reserve.exists());
+}
+
+#[tokio::test]
+async fn reopen_reports_disk_full_when_recovery_publish_cannot_allocate() {
+    let (_temp, path) = fixture();
+    drop(Cache::create(&path, Limits::default()).unwrap());
+    kill_at(&path, "fetch", "blob-renamed", 0);
+    let reserve = path.join(".images.reserve");
+    fs::remove_file(&reserve).unwrap();
+    let mut attempted = false;
+    let result = with_disk_fault(
+        move |point| {
+            assert_eq!(point, "checkpoint-before-stage");
+            assert!(!std::mem::replace(&mut attempted, true));
+            Err(Error::DiskFull)
+        },
+        || Cache::open(&path, Limits::default()),
+    );
+    assert!(matches!(result, Err(Error::DiskFull)));
+    assert!(!reserve.exists());
+    let (cache, _) = Cache::open(&path, Limits::default()).unwrap();
+    let (id, _) = asset(1, CONTENT);
+    assert_eq!(classification(&cache, id), Some(Classification::Unverified));
+    drop(
+        cache
+            .pin(id, EXECUTION, Exposure::Descriptor, op(2))
+            .unwrap(),
+    );
+    assert!(reserve.exists());
+}
+
+#[tokio::test]
+async fn unmarked_reserve_stage_is_reclaimed_on_open_collect_and_unpin() {
+    let (_temp, path) = fixture();
+    let cache = Cache::create(&path, Limits::default()).unwrap();
+    let (id, revision) = asset(1, CONTENT);
+    fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap();
+    drop(
+        cache
+            .pin(id, EXECUTION, Exposure::Descriptor, op(2))
+            .unwrap(),
+    );
+    drop(cache);
+
+    let mut marker = [0; 4096];
+    let len = rustix::fs::fgetxattr(
+        fs::File::open(&path).unwrap(),
+        "user.canaveral.image-root-v1",
+        &mut marker[..],
+    )
+    .unwrap();
+    let mark: serde_json::Value = serde_json::from_slice(&marker[..len]).unwrap();
+    let root = mark["root"].as_str().unwrap().parse().unwrap();
+    let stage = path.join(crate::disk::stage_name(root));
+    let reserve = path.join(".images.reserve");
+    let plant_stage = || {
+        fs::remove_file(&reserve).unwrap();
+        fs::File::create(&stage).unwrap();
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let assert_restored = || {
+        assert!(reserve.exists());
+        assert!(!stage.exists());
+    };
+
+    plant_stage();
+    let (cache, _) = Cache::open(&path, Limits::default()).unwrap();
+    assert_restored();
+    plant_stage();
+    cache.unpin(id, EXECUTION, op(3)).unwrap();
+    assert_restored();
+    plant_stage();
+    cache.collect(id, op(4), &floors(1, &[])).unwrap();
+    assert_restored();
+}
+
+#[tokio::test]
 async fn collection_recovers_after_crashes_while_spending_or_restoring_the_reserve() {
     for (point, present) in [
         ("owned-unlinked", true),
         ("reserve-released", true),
+        ("reserve-created", false),
         ("reserve-staged", false),
         ("reserve-renamed", false),
     ] {
