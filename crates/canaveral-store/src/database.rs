@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 18;
-pub(crate) const RAFT_FORMAT: u32 = 15;
+pub(crate) const SCHEMA_VERSION: u32 = 37;
+pub(crate) const RAFT_FORMAT: u32 = 34;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -48,6 +48,11 @@ struct Connections {
     append_flushed: tokio::sync::watch::Sender<Option<crate::raft::LogId>>,
     #[cfg(test)]
     size_probe_failures: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    size_probe_held: std::sync::atomic::AtomicBool,
+    /// Milliseconds by which apply holds the replies of membership entries.
+    #[cfg(test)]
+    membership_reply_delay: std::sync::atomic::AtomicU64,
 }
 
 pub(crate) struct Handle {
@@ -282,12 +287,35 @@ impl Database {
                 append_flushed: tokio::sync::watch::Sender::new(None),
                 #[cfg(test)]
                 size_probe_failures: Default::default(),
+                #[cfg(test)]
+                size_probe_held: Default::default(),
+                #[cfg(test)]
+                membership_reply_delay: Default::default(),
             }),
         })
     }
 
     pub(crate) fn marker(&self) -> StoreMarker {
         self.identity
+    }
+
+    /// Holds the apply replies of membership entries for `delay`, after
+    /// they commit and apply, so a caller's deadline can pass first.
+    #[cfg(test)]
+    pub(crate) fn delay_membership_replies(&self, delay: std::time::Duration) {
+        self.connections.membership_reply_delay.store(
+            u64::try_from(delay.as_millis()).unwrap(),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn membership_reply_delay(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.connections
+                .membership_reply_delay
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
     }
 
     pub(crate) fn snapshot_limits(&self) -> SnapshotLimits {
@@ -506,6 +534,11 @@ impl Database {
         &self.connections.size_probe_failures
     }
 
+    #[cfg(test)]
+    pub(crate) fn size_probe_held(&self) -> &std::sync::atomic::AtomicBool {
+        &self.connections.size_probe_held
+    }
+
     pub(crate) async fn health(
         &self,
     ) -> StorageResult<(Option<u64>, u32, u64, Option<u64>, Option<u64>)> {
@@ -639,8 +672,10 @@ fn inspect_existing(
     };
     if version < SCHEMA_VERSION || raft_format != RAFT_FORMAT {
         return Err(OpenError::UnsupportedRaftFormat {
-            found: raft_format,
-            supported: RAFT_FORMAT,
+            found_schema: version,
+            expected_schema: SCHEMA_VERSION,
+            found_format: raft_format,
+            expected_format: RAFT_FORMAT,
         });
     }
     let identity = read_identity(db, version)?;
@@ -759,7 +794,9 @@ fn migrate(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Exclusive)
         .map_err(open_sql)?;
-    for next in version + 1..=SCHEMA_VERSION {
+    // Schema IDs between 9 and the current format belong to other drafts.
+    // Existing stores must pass the format check before this initializer runs.
+    for next in (version + 1..=9).chain(std::iter::once(SCHEMA_VERSION)) {
         match next {
             1 => {
                 tx.execute_batch(include_str!("schema_v1.sql"))
@@ -783,7 +820,31 @@ fn migrate(
                 tx.execute("UPDATE identity SET raft_format = 1", [])
                     .map_err(open_sql)?;
             }
-            5..=17 => {}
+            5 => {}
+            6 => {
+                tx.execute("UPDATE identity SET raft_format = 3", [])
+                    .map_err(open_sql)?;
+            }
+            // Placement holds, assignment commands, the scheduler receipt queue
+            // and assignment tenancy change the replicated values: Raft format 4.
+            7 => {
+                tx.execute("UPDATE identity SET raft_format = 4", [])
+                    .map_err(open_sql)?;
+            }
+            // The ordinary reservation limit and stored failover provenance
+            // change how a committed assignment applies: Raft format 5.
+            8 => {
+                tx.execute("UPDATE identity SET raft_format = 5", [])
+                    .map_err(open_sql)?;
+            }
+            // Ephemeral requests, leases, quotas and the replicated clock change
+            // the replicated values: Raft format 6.
+            9 => {
+                tx.execute("UPDATE identity SET raft_format = 6", [])
+                    .map_err(open_sql)?;
+            }
+            // Permanent resource and execution records, report permits and quota
+            // totals change the replicated values.
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;

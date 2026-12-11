@@ -413,6 +413,7 @@ fn validate_report(
     actor: NodeActor,
     permit: ReportPermit,
     report: &ReplicaReport,
+    allow_duplicate_stop: bool,
 ) -> Decision<()> {
     let stopped = report.state == ReplicaState::Stopped;
     if report.generation != permit.generation
@@ -450,6 +451,9 @@ fn validate_report(
             return Err(ErrorCode::PermanentReportAuthority.into());
         }
     }
+    if allow_duplicate_stop && stopped && has_reported_stop(value, report) {
+        return Ok(());
+    }
     if value.observed.iter().any(|before| {
         before.replica == report.replica
             && before.permit_id == report.permit_id
@@ -461,6 +465,14 @@ fn validate_report(
         return Err(ErrorCode::PermanentReportStale.into());
     }
     Ok(())
+}
+
+fn has_reported_stop(value: &PermanentResource, report: &ReplicaReport) -> bool {
+    value.observed.iter().any(|before| {
+        before.replica == report.replica
+            && before.permit_id == report.permit_id
+            && before.state == ReplicaState::Stopped
+    })
 }
 
 fn project_report(value: &mut PermanentResource, report: ReplicaReport) {
@@ -627,6 +639,7 @@ fn accept_observation(
             work.node(),
             work.permit,
             &report,
+            false,
         )?;
         if changed {
             project_report(value, report);
@@ -780,6 +793,7 @@ fn update_run(
                     work.node(),
                     work.permit,
                     &report,
+                    false,
                 )?;
                 project_report(value, report);
                 report_changed = true;
@@ -965,6 +979,58 @@ fn publish(plan: &mut Plan, object: Object, mut value: PermanentResource) -> Dec
     plan.put(list_key, Record::Resource(resource.clone()));
     plan.upsert(Subject::Object(object), resource.clone());
     plan.outcome = Applied::Resource(resource);
+    Ok(())
+}
+
+/// Binds an `Assign` to the permanent slot it names, at commit. A slot
+/// identity is reserved only through its named slot, and only while the
+/// resource is desired, at the named generation, with the slot inside the
+/// replica count and the spec-derived fields matching placement on `node`
+/// now. Failover and exclusions are evaluated by the scheduler. Deletion,
+/// removal, an edit and a tenancy change all invalidate a
+/// placement computed before them.
+pub(super) fn bind_slot(
+    reader: &impl Reader,
+    node: &Node,
+    workload_id: Uuid,
+    request: &PlacementRequest,
+    slot: Option<&PermanentSlot>,
+) -> Decision<()> {
+    let Some(slot) = slot else {
+        if crate::permanent::is_permanent_slot(workload_id) {
+            return Err(ErrorCode::InvalidRequest.into());
+        }
+        return Ok(());
+    };
+    if !matches!(slot.object.collection, Collection::Permanent { .. })
+        || workload_id != permanent_assignment(slot.object, slot.replica)
+    {
+        return Err(ErrorCode::InvalidRequest.into());
+    }
+    let value = match reader.get(&RecordKey::Subject(Subject::Object(slot.object)))? {
+        Some(Record::Resource(Resource::Permanent(value))) => *value,
+        None | Some(Record::Tombstone) => {
+            return Err(ErrorCode::PermanentPlacementStale.into());
+        }
+        Some(_) => return Err(StoreError::Corrupt.into()),
+    };
+    let expected = value.spec.placement_for(value.project, node);
+    if value.state != PermanentState::Desired
+        || value.generation != slot.generation
+        || slot.replica >= value.spec.replica_count()
+        || !expected.is_some_and(|expected| {
+            expected.architecture == request.architecture
+                && expected.role == request.role
+                && expected.bucket == request.bucket
+                && expected.resources == request.resources
+                && expected.organisation_id == request.organisation_id
+                && expected.workload_kind == request.workload_kind
+                && expected.preemptible == request.preemptible
+                && expected.required_node == request.required_node
+        })
+    {
+        return Err(ErrorCode::PermanentPlacementStale.into());
+    }
     Ok(())
 }
 
@@ -1239,7 +1305,12 @@ pub(super) fn prepare(
         }
         ReportPermanent { report, .. } => {
             let (actor, permit) = report_authority.ok_or(StoreError::Corrupt)?;
-            validate_report(reader, object, &value, actor, permit, report)?;
+            validate_report(reader, object, &value, actor, permit, report, true)?;
+            if report.state == ReplicaState::Stopped && has_reported_stop(&value, report) {
+                return Ok(Plan::new(Applied::Resource(Resource::Permanent(Box::new(
+                    value,
+                )))));
+            }
             project_report(&mut value, report.clone());
         }
         FencePermanentExecution {
@@ -1249,6 +1320,14 @@ pub(super) fn prepare(
                 .ok_or(ErrorCode::PermanentReportAuthority)?;
             if permit.id != *permit_id {
                 return Err(ErrorCode::PermanentReportAuthority.into());
+            }
+            if execution_revision(reader, RecordKey::PermanentFence(permit.node))? >= permit.id
+                || reader
+                    .get(&RecordKey::PermanentExecutionFence(permit.id))?
+                    .is_some()
+            {
+                // Already fenced: the fact is recorded, nothing to write.
+                return Ok(plan);
             }
             plan.put(
                 RecordKey::PermanentExecutionFence(permit.id),
@@ -1310,4 +1389,219 @@ fn merge_patch(value: &mut serde_json::Value, patch: &serde_json::Value) {
             merge_patch(target.entry(name).or_insert(serde_json::Value::Null), value);
         }
     }
+}
+
+/// Checks the permanent state against its invariants: the live-list copy and
+/// the quota totals agree with the resources, permits, observations and
+/// execution fences name live slots and issued permit IDs, retired slots hold
+/// no assignment, every assignment carries the ledger revision it was placed
+/// at, and no shared node holds a direct reservation (A4). Domain tests,
+/// and the in-memory store in test and fixture builds, run it after every
+/// applied command, with the ephemeral check.
+#[cfg(any(test, feature = "testing"))]
+pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(), String> {
+    use crate::MAX_SERVICE_REPLICAS;
+    use std::collections::BTreeMap;
+    let fail = |what: String| Err::<(), String>(what);
+    let rows = tx.rows();
+    let sequence = match rows.get(&RecordKey::PermanentPermitSequence) {
+        None => 0,
+        Some(Record::ExecutionRevision(id)) => *id,
+        Some(row) => return fail(format!("permit sequence holds {row:?}")),
+    };
+    let mut resources = BTreeMap::new();
+    let mut tombstones = Vec::new();
+    let mut live = BTreeMap::new();
+    let mut usages = BTreeMap::new();
+    let mut permits = BTreeMap::new();
+    let mut fences = Vec::new();
+    let mut assignments = BTreeMap::new();
+    let mut revisions = BTreeMap::new();
+    for (key, row) in rows {
+        match (key, row) {
+            (RecordKey::Subject(Subject::Object(object)), row) => match object.collection {
+                Collection::Permanent { .. } => match row {
+                    Record::Resource(Resource::Permanent(value)) => {
+                        resources.insert(*object, (**value).clone());
+                    }
+                    Record::Tombstone => tombstones.push(*object),
+                    other => return fail(format!("permanent {object:?} holds {other:?}")),
+                },
+                Collection::PermanentLive {
+                    project,
+                    resource_kind,
+                } => {
+                    let Record::Resource(Resource::Permanent(value)) = row else {
+                        return fail(format!("live row {object:?} holds {row:?}"));
+                    };
+                    let canonical = obj(
+                        Collection::Permanent {
+                            project,
+                            resource_kind,
+                        },
+                        object.id,
+                    );
+                    live.insert(canonical, (**value).clone());
+                }
+                _ => {}
+            },
+            (RecordKey::PermanentUsage(scope), Record::PermanentUsage(value)) => {
+                usages.insert(*scope, *value);
+            }
+            (RecordKey::PermanentPermit(object, replica), Record::PermanentPermit(permit)) => {
+                permits.insert((*object, *replica), *permit);
+            }
+            (RecordKey::PermanentExecutionFence(id), Record::ExecutionRevision(through)) => {
+                fences.push((*id, *through));
+            }
+            (RecordKey::PermanentFence(node), Record::ExecutionRevision(through)) => {
+                if *through > sequence {
+                    return fail(format!("fence of {node:?} at {through} passes {sequence}"));
+                }
+            }
+            (RecordKey::AssignmentNode(workload), Record::AssignmentNode(node)) => {
+                assignments.insert(*workload, *node);
+            }
+            (RecordKey::AssignmentRevision(workload), Record::ExecutionRevision(revision)) => {
+                revisions.insert(*workload, *revision);
+            }
+            (
+                RecordKey::PermanentUsage(_)
+                | RecordKey::PermanentPermit(..)
+                | RecordKey::PermanentExecutionFence(_)
+                | RecordKey::PermanentFence(_)
+                | RecordKey::AssignmentRevision(_),
+                row,
+            ) => return fail(format!("{key:?} holds {row:?}")),
+            _ => {}
+        }
+    }
+    if live != resources {
+        return fail("the live list differs from the permanent resources".into());
+    }
+    let mut expected = BTreeMap::new();
+    for value in resources.values() {
+        for scope in EphemeralScope::for_project(value.project) {
+            let total = expected
+                .entry(scope)
+                .or_insert_with(EphemeralCapacity::default);
+            *total = combine(*total, value.spec.charge());
+        }
+    }
+    expected.retain(|_, total: &mut EphemeralCapacity| total.count != 0);
+    if usages != expected {
+        return fail(format!(
+            "permanent usage {usages:?} differs from intent {expected:?}"
+        ));
+    }
+    for (object, value) in &resources {
+        let count = value.spec.replica_count();
+        if value.generation == 0 || value.generation > MAX_API_INTEGER {
+            return fail(format!("{object:?} has generation {}", value.generation));
+        }
+        if value
+            .observed
+            .windows(2)
+            .any(|pair| pair[0].replica >= pair[1].replica)
+        {
+            return fail(format!("{object:?} observations are not ordered by slot"));
+        }
+        for report in &value.observed {
+            if report.replica >= count
+                || report.permit_id == 0
+                || report.permit_id > sequence
+                || report.generation > value.generation
+            {
+                return fail(format!("{object:?} keeps an impossible report {report:?}"));
+            }
+            if permits
+                .get(&(*object, report.replica))
+                .is_some_and(|permit| permit.id != report.permit_id)
+            {
+                return fail(format!(
+                    "{object:?} report {report:?} names a replaced permit"
+                ));
+            }
+        }
+        for replica in (count..=MAX_SERVICE_REPLICAS).filter(|_| !assignments.is_empty()) {
+            if assignments.contains_key(&permanent_assignment(*object, replica)) {
+                return fail(format!(
+                    "{object:?} retired slot {replica} is still assigned"
+                ));
+            }
+        }
+    }
+    for object in &tombstones {
+        for replica in (0..=MAX_SERVICE_REPLICAS).filter(|_| !assignments.is_empty()) {
+            if assignments.contains_key(&permanent_assignment(*object, replica)) {
+                return fail(format!(
+                    "removed {object:?} slot {replica} is still assigned"
+                ));
+            }
+        }
+    }
+    let mut ids = BTreeSet::new();
+    for ((object, replica), permit) in &permits {
+        let Some(value) = resources.get(object) else {
+            return fail(format!("permit for missing {object:?}"));
+        };
+        if *replica >= value.spec.replica_count()
+            || permit.id == 0
+            || permit.id > sequence
+            || permit.generation > value.generation
+            || !ids.insert(permit.id)
+        {
+            return fail(format!("{object:?} slot {replica} holds {permit:?}"));
+        }
+    }
+    for (id, through) in fences {
+        if id != through || !ids.contains(&id) {
+            return fail(format!("execution fence {id} names no current permit"));
+        }
+    }
+    let assigned: BTreeSet<_> = assignments.keys().copied().collect();
+    let revised: BTreeSet<_> = revisions.keys().copied().collect();
+    if assigned != revised {
+        return fail("assignment index and assignment revisions differ".into());
+    }
+    for (workload, node) in &assignments {
+        let ledger = match rows.get(&RecordKey::CapacityLedger(*node)) {
+            Some(Record::CapacityLedger(ledger)) => ledger,
+            other => return fail(format!("assignment {workload} names a node with {other:?}")),
+        };
+        if !ledger.reservations.contains_key(workload) || revisions[workload] > ledger.revision {
+            return fail(format!(
+                "assignment {workload} at {} is not reserved on {node}",
+                revisions[workload]
+            ));
+        }
+    }
+    for (key, row) in rows {
+        let (
+            RecordKey::Subject(Subject::Object(Object {
+                collection: Collection::Nodes,
+                id,
+            })),
+            Record::Resource(Resource::Node(node)),
+        ) = (key, row)
+        else {
+            continue;
+        };
+        if node.cluster.tenancy != NodeTenancy::Shared {
+            continue;
+        }
+        if let Some(Record::CapacityLedger(ledger)) = rows.get(&RecordKey::CapacityLedger(*id)) {
+            if let Some(workload) = ledger
+                .reservations
+                .values()
+                .find(|request| crate::scheduler::runs_direct(request.role, request.workload_kind))
+            {
+                return fail(format!(
+                    "shared node {id} holds direct reservation {}",
+                    workload.workload_id
+                ));
+            }
+        }
+    }
+    Ok(())
 }

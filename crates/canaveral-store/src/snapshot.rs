@@ -5,7 +5,8 @@ use crate::{
     StoreMarker,
 };
 use canaveral_domain::{
-    ChangeRecord, Record, RecordKey, Resource, Subject, Transaction, PHASE_ZERO_CHANGE_RETENTION,
+    ChangeRecord, Record, RecordKey, Resource, Subject, Transaction, MAX_NODE_RESERVATIONS,
+    PHASE_ZERO_CHANGE_RETENTION,
 };
 use openraft::type_config::alias::{SnapshotMetaOf, SnapshotOf};
 use rusqlite::{params, Connection};
@@ -21,7 +22,12 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAGIC: &[u8; 8] = b"CNVSNP03";
+/// Format 3 stores failover provenance on each reservation and validates the
+/// node reservation limit by it. Format 2 images, written before that rule,
+/// are refused rather than installed under it. Format 5 adds permanent
+/// resource records, report permits and their quota totals; format 4 images
+/// lack them and are refused. Format 29 includes permanent execution state.
+const MAGIC: &[u8; 8] = b"CNVSNP29";
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;
@@ -202,7 +208,6 @@ pub(crate) enum Builder {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Header {
-    raft_format: u32,
     installation: Uuid,
     epoch: u64,
     pub(crate) meta: Meta,
@@ -309,11 +314,7 @@ fn scan_header(input: &mut io::Take<BufReader<&mut File>>, limit: u64) -> io::Re
     if &magic != MAGIC {
         return Err(invalid("unsupported snapshot format"));
     }
-    let header: Header = read_frame(input, limit)?;
-    if header.raft_format != crate::database::RAFT_FORMAT {
-        return Err(invalid("incompatible snapshot store format"));
-    }
-    Ok(header)
+    read_frame(input, limit)
 }
 
 pub(crate) fn validate(
@@ -405,7 +406,6 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
                 )
                 .map_err(sql)?;
             let header = Header {
-                raft_format: crate::database::RAFT_FORMAT,
                 installation: identity.installation_id,
                 epoch: identity.epoch,
                 meta: Meta {
@@ -760,6 +760,23 @@ fn visit(
                 {
                     return Err(invalid("snapshot installation row does not match header"));
                 }
+                // Admission never writes more ordinary reservations than the
+                // limit, so a snapshot cannot add them. Failover claims are
+                // exempt; their stored provenance must have a claim's shape, so
+                // an ordinary reservation cannot be relabelled to escape the
+                // count.
+                if let Record::CapacityLedger(ledger) = value {
+                    if ledger.reservations.iter().any(|(workload, reservation)| {
+                        *workload != reservation.workload_id || reservation.check_shape().is_err()
+                    }) {
+                        return Err(invalid("snapshot ledger holds an invalid reservation"));
+                    }
+                    if ledger.ordinary_reservations() > MAX_NODE_RESERVATIONS {
+                        return Err(invalid(
+                            "snapshot ledger exceeds the node reservation limit",
+                        ));
+                    }
+                }
                 previous_key = encoded;
                 records += 1;
             }
@@ -811,16 +828,26 @@ fn format_version_is_checked_independently_of_checksum() {
         0x6C40_DF5F_0B49_7347
     );
 
-    let mut legacy = tempfile::tempfile().unwrap();
-    legacy.write_all(b"CNVSNP01").unwrap();
-    finish(&mut legacy, || Ok(())).unwrap();
-    assert_eq!(
-        validate(&mut legacy, identity, crate::SnapshotLimits::default())
-            .err()
-            .unwrap()
-            .to_string(),
-        "unsupported snapshot format"
-    );
+    for earlier in [
+        b"CNVSNP01",
+        b"CNVSNP02",
+        b"CNVSNP03",
+        b"CNVSNP04",
+        b"CNVSNP05",
+        b"CNVSNP27",
+        b"CNVSNP28",
+    ] {
+        let mut legacy = tempfile::tempfile().unwrap();
+        legacy.write_all(earlier).unwrap();
+        finish(&mut legacy, || Ok(())).unwrap();
+        assert_eq!(
+            validate(&mut legacy, identity, crate::SnapshotLimits::default())
+                .err()
+                .unwrap()
+                .to_string(),
+            "unsupported snapshot format"
+        );
+    }
 }
 
 #[test]
@@ -875,27 +902,6 @@ async fn preflight_rejects_malformed_bodies_with_valid_checksums() {
         })
         .await
         .unwrap();
-
-    let mut incompatible = tempfile::tempfile().unwrap();
-    incompatible.write_all(MAGIC).unwrap();
-    let wrong = Header {
-        raft_format: crate::database::RAFT_FORMAT - 1,
-        meta: header.meta.clone(),
-        ..header
-    };
-    write_frame(&mut incompatible, &[&encode(&wrong).unwrap()]).unwrap();
-    for row in records.iter().chain(&changes) {
-        write_frame(&mut incompatible, &[row]).unwrap();
-    }
-    finish(&mut incompatible, || Ok(())).unwrap();
-    assert_eq!(
-        install(&store.database, image.meta.clone(), incompatible)
-            .await
-            .unwrap_err()
-            .to_string(),
-        "incompatible snapshot store format"
-    );
-    assert_eq!(store.health().await.unwrap().last_applied, before);
 
     for (record_rows, change_rows, expected) in [
         (
@@ -1031,6 +1037,55 @@ async fn builds_above_the_old_snapshot_and_frame_caps() {
 }
 
 #[tokio::test]
+async fn install_refuses_an_image_in_the_earlier_format() {
+    use crate::{
+        tests::{bootstrap, create},
+        SqliteStore,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let source = create(&dir.path().join("store.db")).await;
+    bootstrap(&source).await;
+    let mut built = build(&source.database).await.unwrap();
+    // The same body under a given format identifier, with a valid footer.
+    let reframe = |file: &mut File, magic: &[u8; 8]| {
+        file.rewind().unwrap();
+        let mut image = tempfile::tempfile().unwrap();
+        io::copy(file, &mut image).unwrap();
+        let body = image.metadata().unwrap().len() - FOOTER;
+        image.set_len(body).unwrap();
+        image.rewind().unwrap();
+        image.write_all(magic).unwrap();
+        image.seek(SeekFrom::Start(body)).unwrap();
+        finish(&mut image, || Ok(())).unwrap();
+        image.rewind().unwrap();
+        image
+    };
+    let receiver_dir = tempfile::tempdir().unwrap();
+    let receiver = SqliteStore::create_empty_member(
+        receiver_dir.path().join("store.db"),
+        StoreMarker {
+            node_id: Uuid::new_v4(),
+            ..source.marker()
+        },
+    )
+    .await
+    .unwrap();
+    let earlier = reframe(&mut built.snapshot, b"CNVSNP05");
+    let error = install(&receiver.database, built.meta.clone(), earlier)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "unsupported snapshot format");
+    assert_eq!(receiver.health().await.unwrap().last_applied, None);
+    assert!(current(&receiver.database).await.unwrap().is_none());
+    // Only the identifier made the difference.
+    let same = reframe(&mut built.snapshot, MAGIC);
+    install(&receiver.database, built.meta, same).await.unwrap();
+    assert!(current(&receiver.database).await.unwrap().is_some());
+    receiver.shutdown().await.unwrap();
+    source.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
     use crate::tests::{
         assert_same_snapshot, bootstrap, command, copy_snapshot, create, operator,
@@ -1114,6 +1169,8 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
                 trigger: EphemeralPreemption::HigherPriority {
                     project,
                     request_id: waiting_id,
+                    // The project's second request: the seeded one is first.
+                    generation: 2,
                 },
             },
         ),
@@ -1136,8 +1193,7 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
     }
     let mut image = build(&source.database).await.unwrap();
     let limits = crate::SnapshotLimits::default();
-    let (mut header, size) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
-    assert_eq!(header.raft_format, crate::database::RAFT_FORMAT);
+    let (header, size) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
     let mut entries = Vec::new();
     let mut present = std::collections::BTreeSet::new();
     visit(
@@ -1155,6 +1211,11 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
                     }
                     (RecordKey::EphemeralShapeId { .. }, Record::EphemeralShapeId(_)) => {
                         Some("shape-id")
+                    }
+                    (RecordKey::EphemeralGeneration(_), Record::EphemeralGeneration(n))
+                        if *n >= 1 =>
+                    {
+                        Some("generation")
                     }
                     (RecordKey::EphemeralService(_), _) => Some("service"),
                     (RecordKey::EphemeralPolicy(_), _) => Some("policy"),
@@ -1217,6 +1278,7 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
             "usage",
             "shape-count",
             "shape-id",
+            "generation",
             "service",
             "policy",
             "ceiling",
@@ -1275,9 +1337,9 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
         })
         .await
         .unwrap();
-    header.raft_format = 8;
+    // The same populated body under the previous snapshot format.
     let mut wrong = tempfile::tempfile().unwrap();
-    wrong.write_all(MAGIC).unwrap();
+    wrong.write_all(b"CNVSNP04").unwrap();
     write_frame(&mut wrong, &[&encode(&header).unwrap()]).unwrap();
     for row in entries {
         write_frame(&mut wrong, &[&row]).unwrap();
@@ -1288,7 +1350,7 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
             .await
             .unwrap_err()
             .to_string(),
-        "incompatible snapshot store format"
+        "unsupported snapshot format"
     );
     let mut unchanged = current(&receiver.database).await.unwrap().unwrap();
     assert_same_snapshot(&mut image.snapshot, &mut unchanged.snapshot);
@@ -1660,9 +1722,12 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
         }
     }
     let mut image = build(&source.database).await.unwrap();
+    let mut magic = [0; 8];
+    image.snapshot.rewind().unwrap();
+    image.snapshot.read_exact(&mut magic).unwrap();
+    assert_eq!(&magic, b"CNVSNP29");
     let limits = crate::SnapshotLimits::default();
     let (header, bytes) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
-    assert_eq!(header.raft_format, 15);
     let mut present = std::collections::BTreeSet::new();
     visit(
         &header,

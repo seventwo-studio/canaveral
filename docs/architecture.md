@@ -193,7 +193,7 @@ and they are handled separately:
 | Control nodes | A host-only node is lost | A control node is lost |
 | --- | --- | --- |
 | 1 | Automatic failover of its workloads | Nothing can be decided until it returns. Other nodes keep running what they run, except that failover-protected workloads stop about 90 seconds after their last [lease](#leases-and-timing) renewal and start again on its return. If it never returns, the cluster state is restored from backup. |
-| 2 | Automatic while both control nodes are up | No majority is left. Nodes that can reach a surviving control node keep running what they run. The survivor proposes a [recovery](#recovery-by-approval) and waits for the operator to approve it. |
+| 2 | Automatic while both control nodes can form a majority | No majority is left. A host that reaches a control node reporting no majority keeps running unless that voter holds a durable pin for the host's own pending loss. In that case the host stops at its deadline and its workloads stay down until the majority returns or the operator approves [recovery](#recovery-by-approval). The survivor proposes recovery and waits for approval. |
 | 3 or more | Automatic while a majority remains | Automatic while a majority remains. |
 
 A two-machine installation that wants failover without approval adds a
@@ -273,34 +273,6 @@ The only exceptions are the ones this document names: an operator who lists
 a live machine as down, a machine frozen without warning, and what a
 workload sends straight to the internet.
 
-**The design intent.** These are the ideas the lease protocol is built from.
-They are not yet the protocol.
-
-- **Only a leader with a current majority renews.** A control node that has
-  lost its majority renews nothing.
-- **The node's clock runs out first.** The node counts from when it sent the
-  heartbeat, the control role from when it received it, and the control role
-  adds a margin that covers clock drift and the fixed time a forced stop
-  takes. Both use a clock that keeps counting while the machine sleeps.
-- **A new leader waits.** A leader records a node as lost only after it has
-  led with a majority, without a gap, for a full lease period plus the
-  margin. A leader that was just elected or just regained its majority
-  starts counting again.
-- **No majority, no stopping** (D31). A control node that cannot reach a
-  majority answers a heartbeat with a short promise to stay out of any
-  majority for a while. A node that holds, at the same moment, unexpired
-  promises from at least half of the control nodes knows that no majority
-  can be acting, so nothing can be replacing its workloads, and it keeps
-  running for as long as it keeps receiving them. Requiring half is a
-  derived tightening of D31, which spoke of one control node; with two
-  control nodes it is the same thing.
-- **Armed only where it matters.** Self-stop applies to workloads marked as
-  protected by failover, in an installation with at least one other node. A
-  single machine never stops its own workloads because its daemon restarted.
-- **Planned maintenance extends leases.** A maintenance lease is committed in
-  the cluster state and acknowledged by the nodes before the control node
-  goes down, and no node is recorded as lost before it ends.
-
 **The protocol is a checked model, not this prose.** Three independent
 reviews of earlier wordings of these rules each found a sequence of events
 that broke the guarantee. Prose is therefore not accepted as the
@@ -330,24 +302,113 @@ cases, each of which a review raised:
 7. A node that ran out of lease, gets a new one, and has not yet applied a
    revocation it missed.
 
-What the intent means in practice, once the model confirms it:
+**Derived protocol and verification status.** The
+[lease model](../models/lease/README.md) checks the following under its stated
+finite bounds. D30 and D31 remain the timing and cut-off decisions.
 
-- **One control node, and it goes down unplanned.** No other node can tell
-  that from its own isolation. Each stops its protected workloads about 90
-  seconds after its last renewal and starts them again when the control node
-  returns. An installation that protects workloads should run three control
-  nodes.
-- **Two control nodes, and they lose each other or one dies.** A node that
-  keeps receiving promises from either of them keeps running, because one
-  promise is half of two. A node that reaches neither stops its protected
-  workloads.
-- **Three or more.** A node on the majority side carries on as normal. A node
-  on a minority side stops its protected workloads, and the majority replaces
-  them.
+- **Only a leader with a current majority renews.** Design requirement:
+  a control node that loses its majority stops renewing leases. It signs
+  a grant only for a renewal entry it appended in its own term, that a
+  majority stored and that it committed and applied, and only with
+  contact to a majority confirmed after the renewal's heartbeat arrived
+  and within a freshness bound. Checked on bounded schedules: the leader
+  never signs an inherited grant entry (signing one breaks the check),
+  and it signs only when a majority acknowledged a round sent at its
+  current clock reading, so a leader whose contact predates that reading
+  sends no grant and removing the guard sends one. The model sends a
+  grant only on applying a committed entry whose stamp is a heartbeat
+  the leader received; that ordering is part of the model's structure,
+  not a separate mutation check. The ordinary-renewal model checks the
+  own-term rule exhaustively within its bounds, with commit and apply as
+  inputs. **Not checked:** freshness finer than one clock reading (a cut
+  within that reading is not distinguished, and a witness shows the
+  isolated leader signing), the freshness bound itself, discarding
+  acknowledgements after an observed loss of contact, and freshness in
+  the ordinary-renewal model. The signing contract makes these
+  implementation requirements with tests. The guarantee is shown not to
+  rest on freshness in two checked cases only: the stale-contact
+  schedule with the guard removed, where the isolated grant is
+  delivered, and the same-reading cut, where the guard passes despite
+  isolation. In both, deadlines run from the heartbeat's send time.
+- **Armed only where it matters.** Self-stop applies only to
+  failover-protected workloads in an installation with at least one other
+  node. A single machine never stops its workloads because its daemon restarted.
+- **Pending Raft refinement.** Renewal and loss are immutable log entries.
+  A renewal binds a heartbeat the leader has already received. The host
+  uses the original send time and rejects authority for a previous
+  incarnation or epoch. An inherited entry applies with the committed log
+  prefix; an inherited grant records its cut-off but is never signed.
+- **No majority, no stopping (D31).** A voter without fresh proof of
+  majority contact can promise to a host. Half the voters in one list
+  must answer the same challenge for that host to continue an already
+  running workload. One promise suffices with two voters and is
+  insufficient with three. A promise cannot start a stopped workload.
+  Before replying, the voter durably reserves the host through the
+  promised deadline and forced-stop tail. It cannot store a loss for
+  that host while the reservation is live.
+- **Durable pins.** A voter storing a loss pins its log index and the host
+  being declared lost before acknowledging the write. It cannot promise
+  to that host until it applies the committed entry at that index. Time,
+  restart, and a local log overwrite do not release the pin. It can still
+  promise to other hosts. If the target reaches only voters that cannot
+  give it a blocking set because of its own pin, it stops at its deadline
+  and its workloads stay down until a majority returns or recovery is
+  approved.
+- **Replication can wait.** A loss may have to wait for a voter's existing
+  reservation on the target host. That voter can issue further promises
+  while it lacks fresh majority evidence. The loss and later entries
+  behind it can stall if an accepting majority cannot be assembled. A
+  voter that receives continuous fresh majority evidence drains its last
+  reservation without issuing another. Quorum probes can check a matching
+  prefix without storing the deferred loss. Continued replication also
+  needs a stable leader and delivery.
+- **Proven by finite induction in the reservation abstraction.** Joint
+  decisions require separate majorities of both lists. A host may learn the
+  new list before finalisation. An old-list
+  promise cannot count towards its new-list threshold. An old majority
+  must seal its old promise authority before the new list acts alone.
+  An unsealed removed voter can still answer a stale host.
+- **Pending Raft refinement.** Before proposing a fresh loss, the leader
+  waits from the later of its local applied grant cutoff and its
+  installation, within bounds for drift, wake error, watchdog latency
+  and forced stop. Committing and applying an inherited decision does
+  not rerun this wait. Maintenance-grant installation and missed
+  revocation catch-up remain to be checked in the composed protocol.
+- **Assumed.** Authenticated messages, a durable serialized control log,
+  monotonic controller clocks that keep counting across process restart,
+  and a supervisor that can stop protected execution within its configured
+  time even when the daemon hangs. Real clocks and watchdog behaviour have
+  to meet these assumptions before the default timings can be used.
+- **Proven by finite induction in separate timing layers.** The
+  ordinary proposal wait and the promise reservation each cover the
+  forced-stop tail under their configured clock and supervisor bounds.
+  Their composition with the Raft wire model is pending.
+- **Pending.** The Raft refinement does not cover all membership and
+  crash schedules. Timed recovery is inductive for the checked fixed
+  rosters. Cross-epoch return is witnessed in a bounded recovery
+  schedule and still needs a refinement for actual Raft admission.
+  Native storage exclusion, mesh enforcement and wake behaviour still
+  need acceptance on real machines.
 
-A node that reaches no control node does not rely on what its fellow hosts
-can see. Phase 1 builds the strict rule above, and the gentler one is weighed
-only after the phase 1 proofs (A11).
+In practice, subject to the model and native acceptance gates:
+
+- **One control node.** If it goes down unexpectedly, hosts cannot distinguish
+  its failure from their own isolation. They stop protected workloads about
+  90 seconds after their last renewal and can start them again when the
+  control node returns. An installation that protects workloads should run
+  three control nodes.
+- **Two control nodes.** If they lose contact or one goes down, a host can
+  keep an already-running protected workload running with a valid promise
+  from either voter. A host that reaches neither stops at its deadline.
+  The pending-loss case follows the durable-pin rule above.
+- **Three or more control nodes.** Hosts that can renew through the majority
+  carry on. A host on an isolated minority side stops its protected workloads
+  when it can obtain neither a renewal nor the required set of promises.
+  The majority can replace them after the loss and fencing requirements are met.
+
+A host that reaches no control node follows its own lease deadline. The
+alternative of relying on what peer hosts can see is deferred until after
+the phase 1 proofs (A11).
 
 ### Recovery by approval
 
@@ -422,8 +483,10 @@ Macs and Linux, with timestamps from both sides:
    was replaced.
 6. A leader change and a change of control membership inside one lease
    period: no node is recorded as lost early.
-7. Two control nodes split from each other: both keep running and nothing is
-   failed over. One is then powered off, recovery is approved on the other,
+7. Two control nodes split from each other with no pending loss pin: both
+   keep running and nothing is failed over. Repeat with a pin to show
+   that only the affected host has to stop. One control node is then
+   powered off, recovery is approved on the other,
    and when the first is switched on again it rejoins by itself and no
    duplicate remains.
 8. Two of four control nodes lost and recovery started on both survivors: at
@@ -576,7 +639,9 @@ memory.
   pools. The operator may let permanent workloads that are failing over take
   a stated part of a node's ephemeral budget, which is what preemptible
   environments make room for. Without a reserve, a failover needs free
-  permanent budget on the target node.
+  permanent budget on the target node. Only preemptible environments may
+  occupy the reserve, so a failover is never blocked until a non-preemptible
+  environment's deadline.
 
 CPU architecture is a hard placement constraint: a workload runs only on a
 node whose architecture matches its image. GPU and unified memory are
@@ -913,7 +978,7 @@ order of the later phases is derived and may change.
 | Phase | Result | Proven by |
 | --- | --- | --- |
 | 0. Foundation | The Rust daemon with both roles on one node, the API, organisations, projects and keys, the dashboard on the API, the install command | One Mac and one Linux machine each run a complete single-node installation |
-| 1. Cluster | A checked model of the lease protocol, then joining, replicated state, the mesh, roles and budgets, the scheduler, node loss detection, fencing and failover decisions including two-node approval | One simple workload kind (a stateless Linux VM, under QEMU on Linux and Apple virtualisation on Macs) placed, moved and failed over, passing every item in [what phase 1 must prove](#what-phase-1-must-prove) |
+| 1. Cluster | The checked lease model and its recovery-epoch extension, then joining, replicated state, the mesh, roles and budgets, the scheduler, node loss detection, fencing and failover decisions including two-node approval | One simple workload kind (a stateless Linux VM, under QEMU on Linux and Apple virtualisation on Macs) placed, moved and failed over, passing every item in [what phase 1 must prove](#what-phase-1-must-prove) |
 | 2. Ephemeral | The queue, quotas, leases, preemption, the guest agent and capabilities; sandboxes, mobile devices, desktops, browsers | Each kind leased by an agent on real hardware |
 | 3. Permanent | macOS and Windows VMs, containers and services, stack files, workload networks, ingress and tunnel providers | A multi-container service reachable at a public hostname |
 | 4. Storage | Volumes (local, remote, replicated), images, buckets, databases, shares, backup; failover for stateful workloads | A VM on one node with a replicated volume on two others survives the loss of its compute node or of one storage node, with the old writer excluded |
@@ -1010,7 +1075,7 @@ it differed from the offered options.
 | D28 | Sandbox monitor | Firecracker. |
 | D29 | Containers | containerd with runc. |
 | D30 | Failover timing | About two minutes, adjustable: suspect after 15 seconds of silence, lost after 90. |
-| D31 | A cut-off node | Stops its failover-protected workloads at the deadline. A node that can still reach a control node reporting no majority keeps running. |
+| D31 | A cut-off node | **Amended 2026-12-06.** Stops its failover-protected workloads at the deadline. A node that can reach a control node reporting no majority keeps running unless its own pending loss is pinned and it cannot collect enough promises. It then stops at its deadline and its workloads stay down until a majority returns or the operator approves recovery. Pins are per target host so unrelated hosts retain minority continuation without letting a new promise conflict with an unresolved Raft loss. Superseded wording: “A node that can still reach a control node reporting no majority keeps running.” |
 | D32 | A returning node | Rejoins automatically. Its out-of-date cluster state is discarded; its old volume copies are kept as stale copies until resynchronised or discarded by the operator. |
 | D33 | Features built in 0.9 | Asked which of four built features stay (warm pools and snapshots; recording, live view and tunnels; events, usage and alerts; the qualification-record system): "Forget about it just focus on getting working vms and containers, simulators and browsers." |
 | D34 | Certificate authority custody (6 December 2026) | One CA per control node. Its private key stays local. Replicate public CA certificates in a trust bundle and drop a CA in the same commit as removal or loss of its control role. Record the issuer at activation and issue short-lived node certificates. This leaves former control nodes without a trusted signing key once peers apply the update. Peers need the updated bundle before accepting certificates from a new CA. |

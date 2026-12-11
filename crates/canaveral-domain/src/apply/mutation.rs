@@ -183,6 +183,7 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         CancelEphemeral {
             project,
             request_id,
+            ..
         } => (
             CANCEL_EPHEMERAL,
             Target::Project(project),
@@ -200,6 +201,7 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         ReleaseEphemeral {
             project,
             request_id,
+            ..
         } => (
             RELEASE_EPHEMERAL,
             Target::Project(project),

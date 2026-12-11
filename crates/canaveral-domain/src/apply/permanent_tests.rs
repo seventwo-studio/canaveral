@@ -59,6 +59,13 @@ fn read_resource(tx: &impl Reader, actor: Actor, object: Object) -> Result<View,
     read_as(tx, actor, QueryKind::Get(Subject::Object(object)))
 }
 
+fn stored(tx: &impl Reader, object: Object) -> PermanentResource {
+    let Ok(Resource::Permanent(value)) = required(tx, object) else {
+        panic!("missing permanent {object:?}");
+    };
+    *value
+}
+
 fn resource_reply(outcome: Applied) -> PermanentResource {
     let Applied::Resource(Resource::Permanent(value)) = outcome else {
         panic!("expected permanent resource, got {outcome:?}");
@@ -122,6 +129,11 @@ fn assign(
                 expected_revision: ledger.revision,
                 workload_id,
                 request,
+                slot: Some(PermanentSlot {
+                    object,
+                    replica: 0,
+                    generation: stored(tx, object).generation,
+                }),
             },
         ),
     );
@@ -399,7 +411,7 @@ fn permanent_lifecycle_matrix_uses_real_apply_and_observation_authority() {
             ),
             Applied::Rejected(ErrorCode::PermanentBusy)
         );
-        let stopped = resource_reply(run(
+        let stop = run(
             &mut tx,
             command(
                 Actor::Node(HOST),
@@ -412,7 +424,8 @@ fn permanent_lifecycle_matrix_uses_real_apply_and_observation_authority() {
                     ..report
                 }),
             ),
-        ));
+        );
+        let stopped = resource_reply(expand(&tx, object, stop));
         assert!(stopped.version > deleting.version);
         if let Some(workload_id) = assignment {
             let removed = run(
@@ -759,6 +772,9 @@ impl Reader for Counted<'_> {
 
 #[test]
 fn permanent_project_list_and_watch_are_bounded_at_scale() {
+    // Checking the whole state after each of 10,000 creates is quadratic;
+    // the state is checked once after the last create instead.
+    skip_ephemeral_invariants();
     let (mut tx, _) = fixture();
     let mut last = None;
     for member in 5..55 {
@@ -794,6 +810,7 @@ fn permanent_project_list_and_watch_are_bounded_at_scale() {
         }
     }
     let (owner, project) = last.unwrap();
+    assert_invariants(&tx, &"the last create");
     let reader = Counted {
         rows: &tx,
         object_rows: Cell::new(0),
@@ -1010,6 +1027,85 @@ fn independent_permanent_writes_have_the_same_state_when_permuted() {
 }
 
 #[test]
+fn permanent_invariant_check_detects_drifted_copies_and_orphans() {
+    let (base, _, owner, project) = fixture_with_project();
+    let object = object(project, PermanentKind::Vm, 30);
+    let mut tx = base.clone();
+    let created = resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(
+                object,
+                spec(PermanentKind::Vm, 25),
+                PermanentManager::Direct,
+            ),
+        ),
+    ));
+    assert_eq!(permanent::check_invariants(&tx), Ok(()));
+    let broken = |change: &dyn Fn(&mut MemoryTransaction)| {
+        let mut copy = tx.clone();
+        change(&mut copy);
+        permanent::check_invariants(&copy).unwrap_err()
+    };
+    // The quota total no longer matches the intent it charges.
+    broken(&|tx| {
+        tx.put(
+            RecordKey::PermanentUsage(EphemeralScope::Project { project }),
+            Record::Pruned,
+        )
+        .unwrap();
+    });
+    // The canonical record moved on without its live-list copy.
+    broken(&|tx| {
+        let mut changed = created.clone();
+        changed.version += 1;
+        tx.put(
+            RecordKey::Subject(Subject::Object(object)),
+            Record::Resource(Resource::Permanent(Box::new(changed))),
+        )
+        .unwrap();
+    });
+    // A permit for a slot the resource does not have.
+    broken(&|tx| {
+        tx.put(
+            RecordKey::PermanentPermit(object, 1),
+            Record::PermanentPermit(ReportPermit {
+                id: 1,
+                reservation_revision: None,
+                node: HOST,
+                generation: 1,
+                protection: PermanentProtection::Local,
+            }),
+        )
+        .unwrap();
+        tx.put(
+            RecordKey::PermanentPermitSequence,
+            Record::ExecutionRevision(1),
+        )
+        .unwrap();
+    });
+    // An execution fence naming no current permit.
+    broken(&|tx| {
+        tx.put(
+            RecordKey::PermanentExecutionFence(9),
+            Record::ExecutionRevision(9),
+        )
+        .unwrap();
+    });
+    // An assignment without the revision it was placed at.
+    broken(&|tx| {
+        tx.put(
+            RecordKey::AssignmentNode(permanent_assignment(object, 0)),
+            Record::AssignmentNode(HOST.node_id),
+        )
+        .unwrap();
+    });
+}
+
+#[test]
 fn generated_host_report_sequences_reject_stale_versions_without_changes() {
     for seed in permanent_seeds([481, 482, 483]) {
         eprintln!("permanent observation seed {seed}");
@@ -1194,7 +1290,7 @@ fn observe(
     state: ReplicaState,
     op: u64,
 ) -> Applied {
-    run(
+    let result = run(
         tx,
         command(
             Actor::Node(permit.node),
@@ -1215,7 +1311,19 @@ fn observe(
                 },
             },
         ),
-    )
+    );
+    expand(tx, object, result)
+}
+
+/// A stop report replies with a fixed-size outcome. Expand it to the stored
+/// resource, at exactly the recorded version, so a test can read its state.
+fn expand(tx: &MemoryTransaction, object: Object, result: Applied) -> Applied {
+    let Applied::Recorded { version } = result else {
+        return result;
+    };
+    let value = stored(tx, object);
+    assert_eq!(value.version, version, "recorded version");
+    Applied::Resource(Resource::Permanent(Box::new(value)))
 }
 
 fn route_hosts(tx: &mut MemoryTransaction) {
@@ -1483,18 +1591,14 @@ fn routine_observations_leave_receipts_for_stop_and_release_needs_unassign() {
             seq + 3,
         ));
     }
-    // Saturate every metered node budget without creating 60,000 fixture rows.
+    // Saturate every metered node budget.
     for node in [HOST, CONTROL] {
         for budget in [
             ReceiptBudget::Ordinary(ReceiptPrincipal::Node(node)),
             ReceiptBudget::Scheduler(node),
             ReceiptBudget::Observation(node),
         ] {
-            tx.put(
-                RecordKey::ReceiptCount(budget),
-                Record::ReceiptCount(maintenance::quota(budget).unwrap()),
-            )
-            .unwrap();
+            fill_budget(&mut tx, budget, AT + 260);
         }
     }
     assert_eq!(
@@ -1563,17 +1667,153 @@ fn routine_observations_leave_receipts_for_stop_and_release_needs_unassign() {
             },
         ),
     );
-    assert_eq!(maintenance::quota(ReceiptBudget::Terminal), None);
-    assert_eq!(
-        tx.get(&RecordKey::ReceiptCount(ReceiptBudget::Terminal))
-            .unwrap(),
-        None
-    );
+    assert_eq!(maintenance::quota(ReceiptBudget::Terminal(CONTROL)), None);
     assert_eq!(confirm(&mut tx, 264), Applied::Empty);
 }
 
 #[test]
-fn permit_pins_compute_reservation_across_tenancy_changes_but_not_reuse() {
+fn tenancy_cannot_share_a_node_that_runs_direct_containers() {
+    let (mut tx, operator, owner, project) = fixture_with_project();
+    let mut host = fixture_node(&tx, HOST);
+    host.cluster.roles.host.insert(HostRole::Container);
+    host.cluster.tenancy = NodeTenancy::Dedicated {
+        organisation_id: project.organisation_id,
+    };
+    put_node(&mut tx, host.clone());
+    let other = ProjectScope {
+        organisation_id: id(140),
+        project_id: id(141),
+    };
+    put_tenant(&mut tx, other, &[]);
+    let service = object(project, PermanentKind::Service, 1004);
+    let spec = spec(PermanentKind::Service, 10);
+    run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(service, spec.clone(), PermanentManager::Direct),
+        ),
+    );
+    let workload_id = assign(&mut tx, service, &spec, project, 2);
+    let grant = permit(&mut tx, service, HOST, 0, 1, 3);
+    let configure = |tx: &mut MemoryTransaction, op, tenancy| {
+        let version = fixture_node(tx, HOST).version;
+        run(
+            tx,
+            command(
+                operator,
+                op,
+                Some(version),
+                Mutation::ConfigureNode {
+                    node: HOST,
+                    name: None,
+                    roles: None,
+                    budgets: None,
+                    tenancy: Some(tenancy),
+                },
+            ),
+        )
+    };
+    // A4: the service's containers run outside any VM, so sharing the node
+    // would put another organisation beside them. The operator drains first.
+    assert_eq!(
+        configure(&mut tx, 4, NodeTenancy::Shared),
+        Applied::Rejected(ErrorCode::NodeHasDirectReservations)
+    );
+    // Handing the node to another organisation is refused too.
+    assert_eq!(
+        configure(
+            &mut tx,
+            5,
+            NodeTenancy::Dedicated {
+                organisation_id: other.organisation_id,
+            },
+        ),
+        Applied::Rejected(ErrorCode::NodeHasReservations)
+    );
+    assert_eq!(
+        fixture_node(&tx, HOST).cluster.tenancy,
+        host.cluster.tenancy
+    );
+    // The permit keeps reporting from its still dedicated node.
+    resource_reply(observe(
+        &mut tx,
+        service,
+        grant,
+        0,
+        1,
+        ReplicaState::Ready,
+        6,
+    ));
+    // No placement puts a direct container on a shared node either.
+    let mut second = fixture_node(&tx, SECOND);
+    second.cluster.roles.host.insert(HostRole::Container);
+    put_node(&mut tx, second.clone());
+    let mut direct = spec.placement_for(project, &host).unwrap();
+    direct.required_node = Some(SECOND.node_id);
+    assert_eq!(direct.workload_kind, WorkloadKind::General);
+    let second_revision = mutation::node_ledger(&tx, SECOND.node_id).unwrap().revision;
+    assert_eq!(
+        run(
+            &mut tx,
+            command(
+                Actor::Node(CONTROL),
+                7,
+                None,
+                Mutation::Assign {
+                    node: SECOND,
+                    expected_revision: second_revision,
+                    workload_id: id(1_005),
+                    request: direct,
+                    slot: None,
+                },
+            ),
+        ),
+        Applied::Rejected(ErrorCode::NodeTenancyMismatch)
+    );
+    // A shared node holding a direct reservation breaks the state invariant.
+    let mut bypass = tx.clone();
+    let mut shared = host.clone();
+    shared.cluster.tenancy = NodeTenancy::Shared;
+    put_node(&mut bypass, shared);
+    assert!(crate::apply::permanent::check_invariants(&bypass)
+        .unwrap_err()
+        .contains("holds direct reservation"));
+    // Once the replica has stopped and its reservation is gone, the node
+    // can be shared.
+    resource_reply(observe(
+        &mut tx,
+        service,
+        grant,
+        0,
+        2,
+        ReplicaState::Stopped,
+        8,
+    ));
+    let host_revision = mutation::node_ledger(&tx, HOST.node_id).unwrap().revision;
+    run(
+        &mut tx,
+        command(
+            Actor::Node(CONTROL),
+            9,
+            None,
+            Mutation::Unassign {
+                node: HOST,
+                expected_revision: host_revision,
+                workload_id,
+            },
+        ),
+    );
+    assert!(matches!(
+        configure(&mut tx, 10, NodeTenancy::Shared),
+        Applied::Resource(Resource::Node(_))
+    ));
+}
+
+#[test]
+fn permit_pins_its_compute_reservation_and_not_a_reused_one() {
     let (mut tx, _, owner, project) = fixture_with_project();
     let mut host = fixture_node(&tx, HOST);
     host.cluster.roles.host.insert(HostRole::Container);
@@ -1594,9 +1834,6 @@ fn permit_pins_compute_reservation_across_tenancy_changes_but_not_reuse() {
     );
     let workload_id = assign(&mut tx, service, &spec, project, 2);
     let grant = permit(&mut tx, service, HOST, 0, 1, 3);
-    let mut changed = host.clone();
-    changed.cluster.tenancy = NodeTenancy::Shared;
-    put_node(&mut tx, changed);
     resource_reply(observe(
         &mut tx,
         service,
@@ -1606,7 +1843,6 @@ fn permit_pins_compute_reservation_across_tenancy_changes_but_not_reuse() {
         ReplicaState::Ready,
         4,
     ));
-    put_node(&mut tx, host);
     run(
         &mut tx,
         command(
@@ -2008,6 +2244,11 @@ fn fenced_scale_down_clears_the_retired_replica_and_its_uncertainty() {
                 expected_revision: 1,
                 workload_id: permanent_assignment(service, 1),
                 request: intent.placement_for(project, &host).unwrap(),
+                slot: Some(PermanentSlot {
+                    object: service,
+                    replica: 1,
+                    generation: 1,
+                }),
             },
         ),
     );
@@ -2111,7 +2352,9 @@ fn same_host_replacement_rejects_stale_reports_and_foreign_stop_evidence() {
     else {
         panic!("route missing");
     };
-    // Inject persisted evidence independently of replacement's observation clearing.
+    // Inject persisted evidence independently of replacement's observation
+    // clearing. The invariant check refuses this state, which is the point.
+    skip_ephemeral_invariants();
     current.observed = stopped.observed;
     tx.put(
         RecordKey::Subject(Subject::Object(route)),
@@ -2318,7 +2561,10 @@ fn node_receipt_conflicts_ignore_every_pair_of_accounting_classes() {
                 ReceiptBudget::Observation(CONTROL),
                 report(ReplicaState::Ready),
             ),
-            (ReceiptBudget::Terminal, report(ReplicaState::Stopped)),
+            (
+                ReceiptBudget::Terminal(CONTROL),
+                report(ReplicaState::Stopped),
+            ),
         ]
     };
     let route = object(fixture_with_project().3, PermanentKind::Route, 1014);
@@ -2328,7 +2574,7 @@ fn node_receipt_conflicts_ignore_every_pair_of_accounting_classes() {
                 continue;
             }
             let (mut tx, _, _, _) = fixture_with_project();
-            assert_eq!(receipt_budget(principal, &mutation), incoming);
+            assert_eq!(receipt_budget(&tx, principal, &mutation).unwrap(), incoming);
             let caller = command(Actor::Node(CONTROL), 2, None, mutation.clone());
             let access = mutation_access(&mutation).unwrap_or_else(|_| panic!("missing scope"));
             // Ready and Stopped exercise a shared scope directly. Seed the
@@ -2348,19 +2594,8 @@ fn node_receipt_conflicts_ignore_every_pair_of_accounting_classes() {
                 },
             )
             .unwrap();
-            if maintenance::quota(prior).is_some() {
-                tx.put(RecordKey::ReceiptCount(prior), Record::ReceiptCount(1))
-                    .unwrap();
-            }
-            maintenance::schedule(
-                &mut tx,
-                vec![PruneTarget::Receipt {
-                    key: key.clone(),
-                    budget: prior,
-                }],
-                AT,
-            )
-            .unwrap();
+            let visit = maintenance::record(&mut tx, key.clone(), prior, AT).unwrap();
+            maintenance::schedule(&mut tx, visit.into_iter().collect(), AT).unwrap();
             assert_eq!(
                 run(&mut tx, caller),
                 Applied::Rejected(ErrorCode::OperationConflict)
@@ -2370,6 +2605,438 @@ fn node_receipt_conflicts_ignore_every_pair_of_accounting_classes() {
             assert_eq!(maintenance::count(&tx, prior).unwrap(), 0);
         }
     }
+}
+
+#[test]
+fn placement_commits_only_for_a_live_slot_at_its_generation() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    let vm = object(project, PermanentKind::Vm, 1_020);
+    let intent = spec(PermanentKind::Vm, 10);
+    run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(vm, intent.clone(), PermanentManager::Direct),
+        ),
+    );
+    let host = fixture_node(&tx, HOST);
+    let request = intent.placement_for(project, &host).unwrap();
+    let place = |tx: &mut MemoryTransaction,
+                 op: u64,
+                 replica: u16,
+                 slot: Option<PermanentSlot>,
+                 request: PlacementRequest| {
+        let revision = mutation::node_ledger(tx, HOST.node_id).unwrap().revision;
+        run(
+            tx,
+            command(
+                Actor::Node(CONTROL),
+                op,
+                None,
+                Mutation::Assign {
+                    node: HOST,
+                    expected_revision: revision,
+                    workload_id: permanent_assignment(vm, replica),
+                    request,
+                    slot,
+                },
+            ),
+        )
+    };
+    let slot = |replica, generation| {
+        Some(PermanentSlot {
+            object: vm,
+            replica,
+            generation,
+        })
+    };
+    // A slot identity is reserved only through the slot it belongs to.
+    assert_eq!(
+        place(&mut tx, 2, 0, None, request.clone()),
+        Applied::Rejected(ErrorCode::InvalidRequest)
+    );
+    assert_eq!(
+        place(&mut tx, 3, 1, slot(0, 1), request.clone()),
+        Applied::Rejected(ErrorCode::InvalidRequest)
+    );
+    // Outside the replica count, or with a request other than the spec's
+    // placement on this node now, the slot is not live.
+    assert_eq!(
+        place(&mut tx, 4, 1, slot(1, 1), request.clone()),
+        Applied::Rejected(ErrorCode::PermanentPlacementStale)
+    );
+    let mut larger = request.clone();
+    larger.resources.cpu_millicores += 1;
+    assert_eq!(
+        place(&mut tx, 5, 0, slot(0, 1), larger),
+        Applied::Rejected(ErrorCode::PermanentPlacementStale)
+    );
+    // An edit moves the slot to a new generation: a placement computed
+    // before it is refused, one for the new generation commits.
+    let version = stored(&tx, vm).version;
+    let edited = resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            6,
+            Some(version),
+            patch_spec(vm, serde_json::json!({"name": "renamed"})),
+        ),
+    ));
+    assert_eq!(edited.generation, 2);
+    assert_eq!(
+        place(&mut tx, 7, 0, slot(0, 1), request.clone()),
+        Applied::Rejected(ErrorCode::PermanentPlacementStale)
+    );
+    let mut excluded = request.clone();
+    excluded.excluded_nodes.insert(HOST.node_id);
+    assert_eq!(
+        place(&mut tx, 8, 0, slot(0, 2), excluded),
+        Applied::Rejected(ErrorCode::NodeExcluded)
+    );
+    let mut excluded = request.clone();
+    excluded.excluded_nodes.insert(SECOND.node_id);
+    assert!(matches!(
+        place(&mut tx, 9, 0, slot(0, 2), excluded),
+        Applied::Resource(Resource::Node(_))
+    ));
+    let revision = mutation::node_ledger(&tx, HOST.node_id).unwrap().revision;
+    assert!(matches!(
+        run(
+            &mut tx,
+            command(
+                Actor::Node(CONTROL),
+                10,
+                None,
+                Mutation::Unassign {
+                    node: HOST,
+                    expected_revision: revision,
+                    workload_id: permanent_assignment(vm, 0),
+                },
+            ),
+        ),
+        Applied::Recorded { .. }
+    ));
+    // Deletion invalidates every pending placement for the resource.
+    let version = stored(&tx, vm).version;
+    run(
+        &mut tx,
+        command(
+            owner,
+            11,
+            Some(version),
+            Mutation::DeletePermanent { object: vm },
+        ),
+    );
+    assert_eq!(
+        place(&mut tx, 12, 0, slot(0, 2), request.clone()),
+        Applied::Rejected(ErrorCode::PermanentPlacementStale)
+    );
+    // So does confirmed removal, after the tenant's quota was returned: the
+    // tombstoned slot is never reserved again.
+    assert_eq!(
+        run(
+            &mut tx,
+            command(
+                Actor::Node(CONTROL),
+                13,
+                None,
+                Mutation::ConfirmPermanentRemoval { object: vm },
+            ),
+        ),
+        Applied::Empty
+    );
+    for scope in EphemeralScope::for_project(project) {
+        assert_eq!(tx.get(&RecordKey::PermanentUsage(scope)).unwrap(), None);
+    }
+    assert_eq!(
+        place(&mut tx, 14, 0, slot(0, 2), request),
+        Applied::Rejected(ErrorCode::PermanentPlacementStale)
+    );
+    assert!(mutation::node_ledger(&tx, HOST.node_id)
+        .unwrap()
+        .reservations
+        .is_empty());
+    assert_eq!(
+        tx.get(&RecordKey::AssignmentNode(permanent_assignment(vm, 0)))
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn permanent_slot_can_claim_failover_reserve_after_fencing() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    let vm = object(project, PermanentKind::Vm, 1_021);
+    let intent = spec(PermanentKind::Vm, 10);
+    resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(vm, intent.clone(), PermanentManager::Direct),
+        ),
+    ));
+    let workload_id = assign(&mut tx, vm, &intent, project, 2);
+    let original = permit(&mut tx, vm, HOST, 0, 1, 3);
+    assert!(matches!(fence_host(&mut tx, 4), Applied::Recorded { .. }));
+
+    let mut replacement = fixture_node(&tx, SECOND);
+    let reserve = amounts([10, 0, 0, 0]);
+    replacement.cluster.budgets = NodeBudgets {
+        permanent: Resources::default(),
+        ephemeral: reserve,
+        headroom: Resources::default(),
+        failover_reserve: Some(reserve),
+    };
+    put_node(&mut tx, replacement.clone());
+    let mut request = intent.placement_for(project, &replacement).unwrap();
+    request.failover = true;
+    let ledger = mutation::node_ledger(&tx, SECOND.node_id).unwrap();
+    assert!(matches!(
+        run(
+            &mut tx,
+            command(
+                Actor::Node(CONTROL),
+                5,
+                None,
+                Mutation::Assign {
+                    node: SECOND,
+                    expected_revision: ledger.revision,
+                    workload_id,
+                    request,
+                    slot: Some(PermanentSlot {
+                        object: vm,
+                        replica: 0,
+                        generation: 1
+                    }),
+                },
+            ),
+        ),
+        Applied::Resource(Resource::Node(_))
+    ));
+    let ledger = mutation::node_ledger(&tx, SECOND.node_id).unwrap();
+    assert!(ledger.reservations[&workload_id].failover);
+    assert_eq!(ledger.reservations[&workload_id].borrowed, reserve);
+    let grant = permit(&mut tx, vm, SECOND, 0, 1, 6);
+    assert_ne!(grant.id, original.id);
+}
+
+/// Receipts a node principal holds, and the encoded size in bytes of every
+/// row that stores or accounts for them.
+fn receipt_storage(tx: &MemoryTransaction, node: NodeActor) -> (usize, usize) {
+    let principal = ReceiptPrincipal::Node(node);
+    let owned = |budget: &ReceiptBudget| match budget {
+        ReceiptBudget::Ordinary(owner) => *owner == principal,
+        ReceiptBudget::Scheduler(owner)
+        | ReceiptBudget::Observation(owner)
+        | ReceiptBudget::Terminal(owner) => *owner == node,
+    };
+    let mut count = 0;
+    let mut bytes = 0;
+    for (key, row) in tx.rows() {
+        let counted = match key {
+            RecordKey::Receipt(receipt) if receipt.principal == principal => {
+                count += 1;
+                true
+            }
+            RecordKey::BudgetReceipt(budget, _) | RecordKey::ReceiptQueue(budget) => owned(budget),
+            _ => false,
+        };
+        if counted {
+            bytes +=
+                serde_json::to_vec(key).unwrap().len() + serde_json::to_vec(row).unwrap().len();
+        }
+    }
+    (count, bytes)
+}
+
+/// The documented ceiling on the encoded rows of one terminal receipt.
+const TERMINAL_RECEIPT_BYTES: usize = 2_048;
+
+#[test]
+fn terminal_reports_record_each_fact_once_and_leave_budgets_free() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    let vm = object(project, PermanentKind::Vm, 1_021);
+    let intent = spec(PermanentKind::Vm, 10);
+    run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(vm, intent.clone(), PermanentManager::Direct),
+        ),
+    );
+    let workload_id = assign(&mut tx, vm, &intent, project, 2);
+    let grant = permit(&mut tx, vm, HOST, 0, 1, 3);
+    let report = |sequence, permit_id, evidence| Mutation::ReportPermanent {
+        object: vm,
+        report: ReplicaReport {
+            permit_id,
+            replica: 0,
+            sequence,
+            generation: 1,
+            state: ReplicaState::Stopped,
+            exits: 0,
+            restarts: 0,
+            stop_evidence: evidence,
+        },
+    };
+    let stop = |sequence| report(sequence, grant.id, Some(StopEvidence::AbsenceConfirmed));
+    let fence = Mutation::FencePermanentExecution {
+        object: vm,
+        replica: 0,
+        permit_id: grant.id,
+    };
+    // The first stop and the first fence complete without quota, each with
+    // one fixed-size receipt.
+    let first = run(&mut tx, command(Actor::Node(HOST), 4, None, stop(1)));
+    assert_eq!(
+        first,
+        Applied::Recorded {
+            version: stored(&tx, vm).version
+        }
+    );
+    assert_eq!(
+        run(
+            &mut tx,
+            command(Actor::Node(CONTROL), 5, None, fence.clone())
+        ),
+        Applied::Empty
+    );
+    // The receipt is a fixed-size record: it names a version, not the resource.
+    let access = mutation_access(&stop(1)).unwrap_or_else(|_| panic!("missing scope"));
+    let receipt = RecordKey::Receipt(ReceiptKey {
+        principal: ReceiptPrincipal::Node(HOST),
+        method: access.method.unwrap().into(),
+        path: access.path,
+        operation_id: id(4),
+    });
+    assert!(matches!(
+        tx.get(&receipt).unwrap(),
+        Some(Record::Receipt { outcome, .. }) if outcome == first.clone().into()
+    ));
+    let terminal_host = ReceiptBudget::Terminal(HOST);
+    let terminal_control = ReceiptBudget::Terminal(CONTROL);
+    assert_eq!(maintenance::count(&tx, terminal_host).unwrap(), 1);
+    assert_eq!(maintenance::count(&tx, terminal_control).unwrap(), 1);
+    let host_storage = receipt_storage(&tx, HOST);
+    let control_storage = receipt_storage(&tx, CONTROL);
+    let resource = stored(&tx, vm);
+    // Redundant stops with fresh operation IDs and rising sequences, refused
+    // stops, redundant fences and refused releases write nothing.
+    let mut op = 100;
+    for n in 0..2_000 {
+        let mut send = |actor: NodeActor, mutation: Mutation| {
+            op += 1;
+            run(&mut tx, command(Actor::Node(actor), op, None, mutation))
+        };
+        assert_eq!(
+            send(HOST, stop(2 + n)),
+            Applied::Recorded {
+                version: resource.version
+            }
+        );
+        assert_eq!(
+            send(
+                HOST,
+                report(2 + n, grant.id + 1, Some(StopEvidence::AbsenceConfirmed))
+            ),
+            Applied::Rejected(ErrorCode::PermanentReportAuthority)
+        );
+        assert_eq!(
+            send(HOST, report(2 + n, grant.id, None)),
+            Applied::Rejected(ErrorCode::InvalidRequest)
+        );
+        assert_eq!(send(CONTROL, fence.clone()), Applied::Empty);
+        assert_eq!(
+            send(
+                CONTROL,
+                Mutation::Unassign {
+                    node: HOST,
+                    expected_revision: 1_000 + n,
+                    workload_id,
+                },
+            ),
+            Applied::Rejected(ErrorCode::VersionConflict)
+        );
+        // Storage never grows: the first receipts only age out.
+        for (node, first) in [(HOST, host_storage), (CONTROL, control_storage)] {
+            let now = receipt_storage(&tx, node);
+            assert!(
+                now.0 <= first.0 && now.1 <= first.1,
+                "{n}: {now:?} after {first:?}"
+            );
+        }
+    }
+    assert_eq!(stored(&tx, vm), resource);
+    assert!(host_storage.1 <= host_storage.0 * TERMINAL_RECEIPT_BYTES);
+    assert!(control_storage.1 <= control_storage.0 * TERMINAL_RECEIPT_BYTES);
+    // The release is a new fact: it completes once.
+    let revision = mutation::node_ledger(&tx, HOST.node_id).unwrap().revision;
+    let release = Mutation::Unassign {
+        node: HOST,
+        expected_revision: revision,
+        workload_id,
+    };
+    let released = maintenance::count(&tx, terminal_control).unwrap();
+    op += 1;
+    assert!(matches!(
+        run(
+            &mut tx,
+            command(Actor::Node(CONTROL), op, None, release.clone())
+        ),
+        Applied::Recorded { .. }
+    ));
+    op += 1;
+    assert_eq!(
+        run(&mut tx, command(Actor::Node(CONTROL), op, None, release)),
+        Applied::Rejected(ErrorCode::VersionConflict)
+    );
+    assert_eq!(
+        maintenance::count(&tx, terminal_control).unwrap(),
+        released + 1
+    );
+    // The scheduler budget recovers on its own window: a full budget admits
+    // again as soon as its oldest receipt leaves the window.
+    let now = maintenance::clock(&tx).unwrap().at;
+    fill_budget(&mut tx, ReceiptBudget::Scheduler(CONTROL), now);
+    let host = fixture_node(&tx, HOST);
+    let place = |op, at| {
+        let mut command = command(
+            Actor::Node(CONTROL),
+            op,
+            None,
+            Mutation::Assign {
+                node: HOST,
+                expected_revision: revision + 1,
+                workload_id,
+                request: intent.placement_for(project, &host).unwrap(),
+                slot: Some(PermanentSlot {
+                    object: vm,
+                    replica: 0,
+                    generation: 1,
+                }),
+            },
+        );
+        command.at = at;
+        command
+    };
+    assert_eq!(
+        run(&mut tx, place(op + 1, now)),
+        Applied::Rejected(ErrorCode::ReceiptQuotaExceeded)
+    );
+    assert!(matches!(
+        run(
+            &mut tx,
+            place(op + 2, now + maintenance::SCHEDULER_RECEIPT_WINDOW)
+        ),
+        Applied::Resource(Resource::Node(_))
+    ));
 }
 
 #[test]

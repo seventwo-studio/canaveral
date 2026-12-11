@@ -47,6 +47,15 @@ impl NodeTenancy {
     }
 }
 
+/// A reservation that runs its containers directly on the host, outside an
+/// organisation VM. Architecture default A4 allows that only on a node
+/// dedicated to the workload's organisation: no shared node ever holds one.
+/// Ephemeral placements never run direct containers, since every ephemeral
+/// kind maps to a VM, device or browser role.
+pub(crate) fn runs_direct(role: HostRole, workload: WorkloadKind) -> bool {
+    role == HostRole::Container && workload == WorkloadKind::General
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlacementRequest {
@@ -76,7 +85,6 @@ impl PlacementRequest {
             || self.resources == Resources::default()
             || self.resources != self.resources.min_wire_limit()
             || self.excluded_nodes.len() > 64
-            || (self.failover && self.bucket != Bucket::Permanent)
             || (self.preemptible && self.bucket != Bucket::Ephemeral)
             || (self.workload_kind == WorkloadKind::MacosGuest && self.role != HostRole::Vm)
             || (matches!(
@@ -91,7 +99,11 @@ impl PlacementRequest {
         {
             return Err(ErrorCode::InvalidRequest);
         }
-        Ok(())
+        crate::ReservationRequest::check_failover_claim(
+            self.failover,
+            self.bucket,
+            self.preemptible,
+        )
     }
 }
 
@@ -273,8 +285,13 @@ pub(crate) fn allocation(
     if !node.cluster.roles.host.contains(&request.role) {
         return Err(ErrorCode::NoRole.into());
     }
+    if node.cluster.tenancy == NodeTenancy::Shared
+        && runs_direct(request.role, request.workload_kind)
+    {
+        return Err(ErrorCode::NodeTenancyMismatch.into());
+    }
 
-    ledger.check_reservation_limit()?;
+    ledger.check_reservation_limit(request.failover)?;
     let budgets = node.cluster.budgets;
     let capacity = node.inventory.capacity();
     let (permanent, ephemeral, borrowed) = ledger.usage();
@@ -329,18 +346,12 @@ pub(crate) fn allocation(
             Resources::default()
         }
         Bucket::Ephemeral => {
-            // The one admission call site for the pending owner decision.
             let free = ephemeral_admission_limit(
-                ReservePolicy::Shared,
                 request.preemptible,
                 free_ephemeral,
                 budgets.ephemeral,
                 budgets.failover_reserve.unwrap_or_default(),
-                || {
-                    ephemeral
-                        .saturating_subtract(borrowed)
-                        .saturating_subtract(ledger.preemptible_usage())
-                },
+                || ledger.non_preemptible_usage(),
             );
             if let Some(reason) = needed.shortage(free) {
                 return Err(reason.into());
@@ -395,30 +406,27 @@ impl From<ErrorCode> for AdmissionRefusal {
     }
 }
 
-#[derive(Clone, Copy)]
-enum ReservePolicy {
-    Shared,
-    // Pending owner decision. Change only the policy at the admission call site.
-    #[allow(dead_code)]
-    PreemptibleOnly,
-}
-
+/// Only preemptible environments may occupy the failover reserve (owner
+/// decision, 10 December 2026). A non-preemptible environment keeps its
+/// allocation until its deadline, so admitting it into the reserve could
+/// block a failover until then. Non-preemptible usage is capped at the
+/// ephemeral budget minus the reserve. Preemptible environments may use any
+/// free ephemeral budget, and a failover preempts them to claim the reserve.
 fn ephemeral_admission_limit(
-    policy: ReservePolicy,
     preemptible: bool,
     free: Resources,
     budget: Resources,
     reserve: Resources,
     non_preemptible_usage: impl FnOnce() -> Resources,
 ) -> Resources {
-    match policy {
-        ReservePolicy::PreemptibleOnly if !preemptible => free.component_min(
-            budget
-                .saturating_subtract(reserve)
-                .saturating_subtract(non_preemptible_usage()),
-        ),
-        _ => free,
+    if preemptible {
+        return free;
     }
+    free.component_min(
+        budget
+            .saturating_subtract(reserve)
+            .saturating_subtract(non_preemptible_usage()),
+    )
 }
 
 #[cfg(test)]
@@ -426,17 +434,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn both_ephemeral_reserve_policies() {
+    fn only_preemptible_environments_occupy_the_failover_reserve() {
         let cpu = |count| Resources {
             cpu_millicores: count,
             ..Resources::default()
         };
-        let limit = |policy, preemptible| {
-            ephemeral_admission_limit(policy, preemptible, cpu(80), cpu(100), cpu(40), || cpu(20))
+        // Ephemeral budget 100 with a reserve of 40.
+        let limit = |preemptible, free, non_preemptible| {
+            ephemeral_admission_limit(preemptible, cpu(free), cpu(100), cpu(40), || {
+                cpu(non_preemptible)
+            })
         };
-        assert_eq!(limit(ReservePolicy::Shared, false), cpu(80));
-        assert_eq!(limit(ReservePolicy::Shared, true), cpu(80));
-        assert_eq!(limit(ReservePolicy::PreemptibleOnly, false), cpu(40));
-        assert_eq!(limit(ReservePolicy::PreemptibleOnly, true), cpu(80));
+        assert_eq!(limit(false, 80, 20), cpu(40));
+        assert_eq!(limit(false, 40, 60), cpu(0));
+        assert_eq!(limit(false, 30, 20), cpu(30));
+        assert_eq!(limit(true, 80, 20), cpu(80));
+        assert_eq!(limit(true, 40, 60), cpu(40));
     }
 }

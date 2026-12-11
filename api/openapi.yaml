@@ -941,6 +941,7 @@ paths:
       operationId: cancelEphemeral
       x-domain-binding: Mutation::CancelEphemeral
       summary: Cancel a waiting ephemeral request
+      description: Before the queue deadline the request becomes cancelled. At or after the deadline, compared with the committed logical clock at apply, it becomes deadline_passed instead. Either way it stops charging waiting quota.
       x-authorization:
         - action: use_ephemeral
           actors: [project_owner, member, project_key]
@@ -954,6 +955,11 @@ paths:
         - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
         - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
         - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EphemeralGeneration'}
       responses:
         "200":
           description: Success
@@ -987,6 +993,7 @@ paths:
       operationId: renewEphemeral
       x-domain-binding: Mutation::RenewEphemeral
       summary: Renew an ephemeral lease
+      description: ttlSeconds is the remaining time from the committed logical clock at apply. A lease whose deadline has been reached cannot be renewed.
       x-authorization:
         - action: use_ephemeral
           actors: [project_owner, member, project_key]
@@ -1038,6 +1045,7 @@ paths:
       operationId: releaseEphemeral
       x-domain-binding: Mutation::ReleaseEphemeral
       summary: Release an ephemeral lease
+      description: Before the lease deadline the lease becomes released. At or after the deadline, compared with the committed logical clock at apply, it becomes expired instead. Quota and capacity return when the host confirms destruction.
       x-authorization:
         - action: use_ephemeral
           actors: [project_owner, member, project_key]
@@ -1051,6 +1059,11 @@ paths:
         - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
         - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
         - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EphemeralGeneration'}
       responses:
         "200":
           description: Success
@@ -3390,7 +3403,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [permanent_quota, permanent_busy, permanent_management_conflict, permanent_report_authority, permanent_report_stale, ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active]
+                    enum: [permanent_quota, permanent_busy, permanent_management_conflict, permanent_report_authority, permanent_report_stale, permanent_placement_stale, ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_has_direct_reservations, node_identity_in_use, role_has_reservations, node_not_active, failover_reserve_occupied]
     Problem410:
       description: Cursor expired
       content:
@@ -3510,7 +3523,10 @@ components:
                   code:
                     enum: [internal]
     Problem503:
-      description: The store or ephemeral clock is unavailable.
+      description: >-
+        The store or ephemeral clock is unavailable, or the node holds no
+        voter's authority for the write (`voter_required`). Retry with
+        backoff; for `voter_required`, send the request to a control voter.
       content:
         application/problem+json:
           schema:
@@ -3520,7 +3536,7 @@ components:
                   status:
                     const: 503
                   code:
-                    enum: [unavailable, ephemeral_clock_unavailable]
+                    enum: [unavailable, ephemeral_clock_unavailable, voter_required]
   schemas:
     ImageRef:
       type: object
@@ -4032,9 +4048,10 @@ components:
       description: Durable request. A refused submission returns this resource with a refusal reason.
       type: object
       additionalProperties: false
-      required: [id, project, spec, createdAt, version, state, refusal, lease]
+      required: [id, generation, project, spec, createdAt, version, state, refusal, lease]
       properties:
         id: {$ref: '#/components/schemas/Id'}
+        generation: {$ref: '#/components/schemas/EphemeralGenerationNumber'}
         project: {$ref: '#/components/schemas/ProjectScope'}
         spec: {$ref: '#/components/schemas/EphemeralSpec'}
         createdAt: {$ref: '#/components/schemas/Timestamp'}
@@ -4060,9 +4077,25 @@ components:
     EphemeralRenew:
       type: object
       additionalProperties: false
-      required: [ttlSeconds]
+      required: [ttlSeconds, generation]
       properties:
         ttlSeconds: {type: integer, minimum: 1, maximum: 86400, description: New remaining lease duration at apply time. Must extend the deadline within its lifetime limit.}
+        generation: {$ref: '#/components/schemas/EphemeralGenerationNumber'}
+    EphemeralGeneration:
+      description: Names the request generation the command acts on.
+      type: object
+      additionalProperties: false
+      required: [generation]
+      properties:
+        generation: {$ref: '#/components/schemas/EphemeralGenerationNumber'}
+    EphemeralGenerationNumber:
+      description: >-
+        Identifies one request among all the project has submitted under any request ID.
+        Generations start at 1 and are never reused. A cancel, renew or release naming another
+        generation than the request's current one returns ephemeral_transition and changes nothing.
+      type: integer
+      minimum: 1
+      maximum: 9007199254740991
     EphemeralPage:
       type: object
       additionalProperties: false
@@ -4234,7 +4267,7 @@ components:
           type: integer
           const: 1024
           readOnly: true
-          description: Maximum number of simultaneous reservations on this node.
+          description: Maximum number of simultaneous ordinary reservations on this node, which is every reservation except failover claims. Failover claims do not count toward it and are never refused by it; they remain subject to capacity, the failover reserve and the other admission checks.
         tenancy: {$ref: "#/components/schemas/NodeTenancy"}
     NodeTenancy:
       oneOf:
@@ -4257,7 +4290,9 @@ components:
         name: {"$ref":"#/components/schemas/Name"}
         roles: {"$ref":"#/components/schemas/NodeRoles"}
         budgets: {"$ref":"#/components/schemas/NodeBudgets"}
-        tenancy: {$ref: "#/components/schemas/NodeTenancy"}
+        tenancy:
+          description: A node dedicated to one organisation runs that organisation's containers directly. It can become shared only once no such direct reservation remains, otherwise the change returns node_has_direct_reservations; drain the node first. It cannot be dedicated to another organisation while any reservation of a different organisation remains (node_has_reservations).
+          $ref: "#/components/schemas/NodeTenancy"
       minProperties: 1
     NodeDefaults:
       type: "object"
@@ -4380,6 +4415,7 @@ components:
         - stale_incarnation
         - last_control_node
         - node_has_reservations
+        - node_has_direct_reservations
         - node_not_active
         - no_eligible_node
         - node_affinity_mismatch
@@ -4398,6 +4434,7 @@ components:
         - insufficient_disk
         - insufficient_gpu_memory
         - insufficient_failover_reserve
+        - failover_reserve_occupied
         - budget_cpu_exceeded
         - budget_memory_exceeded
         - budget_disk_exceeded
@@ -4408,6 +4445,7 @@ components:
         - permanent_management_conflict
         - permanent_report_authority
         - permanent_report_stale
+        - permanent_placement_stale
         - ephemeral_intent_conflict
         - ephemeral_transition
         - ephemeral_quota
@@ -4417,6 +4455,7 @@ components:
         - ephemeral_admission_changed
         - internal
         - unavailable
+        - voter_required
     EnrolmentProblem:
       description: Internal refusal when an issuing control node or CA fingerprint does not match the trust bundle.
       allOf:

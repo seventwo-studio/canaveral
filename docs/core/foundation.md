@@ -288,9 +288,13 @@ expiry at apply using replicated time. Successful expiring responses include
 time for interpreting the items. The CLI uses the server default for
 setup lifetimes.
 Later writes and reads use committed time and ignore caller timestamps. Each
-tick can prune up to 32 entries in each queue. Ordinary receipts, sessions
-with their ID index, and setup verifier records become eligible 24 hours
-after insertion. Scheduler receipts become eligible after five minutes. A
+tick can prune up to 32 entries. Each receipt budget keeps its own queue,
+and the shared queue holds one visit per budget that holds receipts, plus
+session and setup entries. Ordinary receipts, sessions with their ID index,
+and setup verifier records become eligible 24 hours after insertion.
+Scheduler, observation and terminal receipts become eligible after five
+minutes. [Permanent resources](permanent.md#execution-and-receipt-invariants)
+states the budget rules and the storage bound. A
 session or setup credential stops authenticating at its expiry, revocation
 or redemption even while its row awaits cleanup. The permanent
 setup audit and resource tombstones are retained. The transaction's put

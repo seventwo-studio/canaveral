@@ -69,13 +69,12 @@ fn uncovered_operations() -> &'static BTreeSet<String> {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .map(|entry| {
+            .filter_map(|entry| {
                 entry["capability"]
                     .as_str()
                     .unwrap()
                     .strip_prefix("api:")
-                    .unwrap()
-                    .to_owned()
+                    .map(str::to_owned)
             })
             .collect()
     })
@@ -293,6 +292,7 @@ impl Server {
                         snapshot_size_bytes: None,
                         snapshot_install_limit_bytes: 0,
                         snapshot_approaching_limit: false,
+                        pending_transition: None,
                     })
                 })
             },
@@ -925,6 +925,17 @@ fn ephemeral_request_id(actor: &str) -> Uuid {
     })
 }
 
+/// The seed submits one request per role in this order, so each role's
+/// request has the project's generation at its position, counting from 1.
+fn ephemeral_generation(actor: &str) -> u64 {
+    match actor {
+        "member" => 2,
+        "project_key" => 3,
+        "multi_org_member" => 4,
+        _ => 1,
+    }
+}
+
 async fn seed_ephemeral_matrix(f: &Fixture, operation: &str) {
     if !matches!(
         operation,
@@ -1236,7 +1247,12 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
             spec["queueTtlSeconds"] = json!(1800);
             Some(spec)
         }
-        "renewEphemeral" => Some(json!({"ttlSeconds": 4000})),
+        "renewEphemeral" => {
+            Some(json!({"ttlSeconds": 4000, "generation": ephemeral_generation(actor)}))
+        }
+        "cancelEphemeral" | "releaseEphemeral" => {
+            Some(json!({"generation": ephemeral_generation(actor)}))
+        }
         "setOrganisationEphemeralPolicy"
         | "setProjectEphemeralPolicy"
         | "setOrganisationEphemeralCeiling" => Some(json!(EphemeralPolicy::default())),
@@ -3341,6 +3357,9 @@ struct ObservedStore {
     refuse_watch: bool,
     delay_installation: bool,
     installation_error: Option<StoreError>,
+    /// Whether the store can advance the ephemeral clock. Off by default, as
+    /// for a member of a multi-voter installation.
+    clock: std::sync::atomic::AtomicBool,
 }
 
 impl ObservedStore {
@@ -3351,11 +3370,16 @@ impl ObservedStore {
             refuse_watch: false,
             delay_installation: false,
             installation_error: None,
+            clock: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
 
 impl Store for ObservedStore {
+    async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
+        Ok(self.clock.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     async fn read(&self, query: Query) -> ReadResult<Versioned<View>> {
         if self.refuse_watch && matches!(query.kind, QueryKind::WatchCheckpoint(_)) {
             return Err(StoreError::Unavailable);
@@ -3906,6 +3930,9 @@ async fn edit_node_budget_refusal_matches_contract() {
         before.json()["cluster"]["reservationLimit"],
         MAX_NODE_RESERVATIONS
     );
+    assert!(before.json()["cluster"]
+        .get("failoverReservationSlots")
+        .is_none());
     let version = before.json()["version"].as_u64().unwrap();
     let zero = Resources::default();
     let cases = [
@@ -4303,19 +4330,47 @@ async fn relative_lifetimes_after_downtime() {
     put!(&renew_path, &key_auth, json!({"deadline": time() + 300}))
         .await
         .code(ErrorCode::InvalidRequest);
-    let renewed = put!(&renew_path, &key_auth, json!({"ttlSeconds": 900})).await;
+    let generation = waiting.json()["generation"].clone();
+    assert_eq!(generation, 1);
+    put!(&renew_path, &key_auth, json!({"ttlSeconds": 900}))
+        .await
+        .code(ErrorCode::InvalidRequest);
+    put!(
+        &renew_path,
+        &key_auth,
+        json!({"ttlSeconds": 900, "generation": 2})
+    )
+    .await
+    .code(ErrorCode::EphemeralTransition);
+    let renewed = put!(
+        &renew_path,
+        &key_auth,
+        json!({"ttlSeconds": 900, "generation": generation})
+    )
+    .await;
     assert_eq!(renewed.status, 200);
     assert_timing(&renewed, at + 5, 900);
     assert_eq!(renewed.json()["lease"]["deadline"], at + 905);
     server.stop().await;
 }
 
+fn relative_submission() -> Value {
+    let mut request = json!(ephemeral_spec());
+    request.as_object_mut().unwrap().remove("queueDeadline");
+    request["queueTtlSeconds"] = json!(720);
+    request
+}
+
 #[tokio::test]
 async fn ephemeral_api_refuses_new_work_without_a_clock_driver() {
     let fixture = Fixture::build().await;
+    seed_ephemeral_matrix(&fixture, "renewEphemeral").await;
     let server = Server::start_with(
         Arc::new(ObservedStore::new(&fixture)),
-        ListenConfig::default(),
+        ListenConfig {
+            bind: ([127, 0, 0, 1], 0).into(),
+            ..ListenConfig::default()
+        },
     )
     .await;
     let path = format!("{}/ephemeral-requests/{}", fixture.project_path(), id(1012));
@@ -4324,17 +4379,35 @@ async fn ephemeral_api_refuses_new_work_without_a_clock_driver() {
             Method::PUT,
             &path,
             fixture.auth("project_owner"),
-            Some(json!({})),
+            Some(relative_submission()),
+            None,
+        )
+        .await
+        .code(ErrorCode::EphemeralClockUnavailable);
+    let held = format!(
+        "{}/ephemeral-requests/{}",
+        fixture.project_path(),
+        ephemeral_request_id("project_owner")
+    );
+    server
+        .send(
+            Method::PUT,
+            &format!("{held}/renew"),
+            fixture.auth("project_owner"),
+            Some(json!({
+                "ttlSeconds": 900,
+                "generation": ephemeral_generation("project_owner"),
+            })),
             None,
         )
         .await
         .code(ErrorCode::EphemeralClockUnavailable);
     server
         .send(
-            Method::PUT,
-            &format!("{path}/renew"),
+            Method::GET,
+            &format!("{held}/placement"),
             fixture.auth("project_owner"),
-            Some(json!({"ttlSeconds": 120})),
+            None,
             None,
         )
         .await
@@ -4575,6 +4648,129 @@ async fn permanent_partial_writes_require_versions_and_redact_write_only_receipt
         .await
         .code(ErrorCode::InvalidRequest);
 
+    server.stop().await;
+}
+
+/// A submission or renewal that committed before the clock froze replays its
+/// receipt under the same operation ID. Only new work waits for the clock.
+#[tokio::test]
+async fn ephemeral_api_replays_committed_work_while_the_clock_is_frozen() {
+    let fixture = Fixture::build().await;
+    seed_ephemeral_matrix(&fixture, "renewEphemeral").await;
+    let store = Arc::new(ObservedStore::new(&fixture));
+    store.clock.store(true, std::sync::atomic::Ordering::SeqCst);
+    let server = Server::start_with(
+        Arc::clone(&store),
+        ListenConfig {
+            bind: ([127, 0, 0, 1], 0).into(),
+            ..ListenConfig::default()
+        },
+    )
+    .await;
+    let auth = fixture.auth("project_owner");
+    let held = format!(
+        "{}/ephemeral-requests/{}",
+        fixture.project_path(),
+        ephemeral_request_id("project_owner")
+    );
+    let renew = format!("{held}/renew");
+    let renewal = json!({
+        "ttlSeconds": 900,
+        "generation": ephemeral_generation("project_owner"),
+    });
+    let submit = format!("{}/ephemeral-requests/{}", fixture.project_path(), id(1013));
+    let (renew_op, submit_op) = (id(1014), id(1015));
+
+    // Both commit, and their responses are lost.
+    let renewed = server
+        .send_id(
+            Method::PUT,
+            &renew,
+            auth,
+            Some(renewal.clone()),
+            None,
+            renew_op,
+        )
+        .await;
+    renewed.assert_status(200);
+    let submitted = server
+        .send_id(
+            Method::PUT,
+            &submit,
+            auth,
+            Some(relative_submission()),
+            None,
+            submit_op,
+        )
+        .await;
+    submitted.assert_status(201);
+
+    // The installation enters the clock freeze, and the client retries.
+    store
+        .clock
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let replayed = server
+        .send_id(
+            Method::PUT,
+            &renew,
+            auth,
+            Some(renewal.clone()),
+            None,
+            renew_op,
+        )
+        .await;
+    replayed.assert_status(200);
+    assert_eq!(replayed.json(), renewed.json());
+    let replayed = server
+        .send_id(
+            Method::PUT,
+            &submit,
+            auth,
+            Some(relative_submission()),
+            None,
+            submit_op,
+        )
+        .await;
+    replayed.assert_status(201);
+    assert_eq!(replayed.json(), submitted.json());
+
+    // The receipt also decides a conflicting reuse of the operation ID.
+    let mut longer = renewal.clone();
+    longer["ttlSeconds"] = json!(1_200);
+    server
+        .send_id(Method::PUT, &renew, auth, Some(longer), None, renew_op)
+        .await
+        .code(ErrorCode::OperationConflict);
+    // New work under a new operation ID is refused until the clock returns.
+    server
+        .send(Method::PUT, &renew, auth, Some(renewal), None)
+        .await
+        .code(ErrorCode::EphemeralClockUnavailable);
+    server
+        .send(
+            Method::PUT,
+            &format!("{}/ephemeral-requests/{}", fixture.project_path(), id(1016)),
+            auth,
+            Some(relative_submission()),
+            None,
+        )
+        .await
+        .code(ErrorCode::EphemeralClockUnavailable);
+    // A caller cannot read another principal's receipt.
+    server
+        .send_id(
+            Method::PUT,
+            &renew,
+            fixture.auth("member"),
+            Some(json!({
+                "ttlSeconds": 900,
+                "generation": ephemeral_generation("project_owner"),
+            })),
+            None,
+            renew_op,
+        )
+        .await
+        .code(ErrorCode::EphemeralClockUnavailable);
     server.stop().await;
 }
 

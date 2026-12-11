@@ -597,6 +597,10 @@ pub enum Mutation {
         expected_revision: Version,
         workload_id: Uuid,
         request: PlacementRequest,
+        /// The permanent slot this placement is for. Required exactly when
+        /// `workload_id` is a permanent slot identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slot: Option<crate::PermanentSlot>,
     },
     SetPlacementHold {
         node: NodeActor,
@@ -715,6 +719,7 @@ pub enum Mutation {
     CancelEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
     },
     AdmitEphemeral {
         expected: EphemeralAdmission,
@@ -723,41 +728,55 @@ pub enum Mutation {
     ReadyEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         lease_id: Uuid,
     },
     RenewEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         deadline: Timestamp,
     },
     ReleaseEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
     },
     ExpireEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
     },
     NoticeEphemeralPreemption {
         trigger: EphemeralPreemption,
     },
+    /// Withdraws the failover hold `hold_id` on `node`. A hold that has
+    /// already gone leaves the node alone, even if a later hold for the same
+    /// workload stands there.
     CancelEphemeralPreemption {
         node: NodeActor,
         workload_id: Uuid,
+        hold_id: Uuid,
     },
+    /// Ends the lease under the notice that hold `hold_id` issued, and only
+    /// while that notice is still the current one.
     FinishEphemeralPreemption {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         lease_id: Uuid,
+        hold_id: Uuid,
     },
     FailEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         lease_id: Uuid,
     },
     DestroyEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         lease_id: Uuid,
     },
 }
@@ -791,12 +810,20 @@ pub enum Command {
 pub enum Applied {
     Resource(Resource),
     Session(Session),
-    EphemeralNotices(Vec<crate::EphemeralNotice>),
+    /// The hold a preemption command took or found for its trigger, or none
+    /// when the trigger fits without one or no node can be freed for it.
+    EphemeralHold(Option<crate::EphemeralHoldGrant>),
     PermanentPermit(crate::ReportPermit),
     PermanentReceipt {
         version: Version,
     },
     PermanentVersionConflict {
+        version: Version,
+    },
+    /// A terminal command's fixed-size outcome: the version of the resource
+    /// its write produced, or the current version when the fact was already
+    /// recorded.
+    Recorded {
         version: Version,
     },
     Timed {
@@ -863,6 +890,7 @@ errors! {
     StaleIncarnation => ("stale_incarnation", 409, "Node incarnation changed"),
     LastControlNode => ("last_control_node", 409, "At least one control node is required"),
     NodeHasReservations => ("node_has_reservations", 409, "Node still has reservations"),
+    NodeHasDirectReservations => ("node_has_direct_reservations", 409, "Node still runs containers outside an organisation VM"),
     NodeNotActive => ("node_not_active", 409, "Node is not active"),
     NoRole => ("no_role", 409, "Node lacks the requested role"),
     ArchitectureMismatch => ("architecture_mismatch", 409, "Node architecture does not match"),
@@ -881,6 +909,7 @@ errors! {
     PreemptionRequired => ("preemption_required", 409, "Placement requires preempting ephemeral reservations"),
     NodeDraining => ("node_draining", 409, "Node is draining"),
     InsufficientFailoverReserve => ("insufficient_failover_reserve", 409, "Insufficient failover reserve"),
+    FailoverReserveOccupied => ("failover_reserve_occupied", 409, "Non-preemptible usage would occupy the failover reserve"),
     BudgetCpuExceeded => ("budget_cpu_exceeded", 422, "Budget and headroom exceed node CPU"),
     BudgetMemoryExceeded => ("budget_memory_exceeded", 422, "Budget and headroom exceed node memory"),
     BudgetDiskExceeded => ("budget_disk_exceeded", 422, "Budget and headroom exceed node disk"),
@@ -891,6 +920,7 @@ errors! {
     PermanentManagementConflict => ("permanent_management_conflict", 409, "Resource management must be resolved first"),
     PermanentReportAuthority => ("permanent_report_authority", 409, "Node has no current observation authority"),
     PermanentReportStale => ("permanent_report_stale", 409, "Observation is outside the current generation or order"),
+    PermanentPlacementStale => ("permanent_placement_stale", 409, "Placement no longer matches the live slot, generation or spec"),
     EphemeralIntentConflict => ("ephemeral_intent_conflict", 409, "Request ID already has a different intent"),
     EphemeralTransition => ("ephemeral_transition", 409, "Request or lease transition is invalid"),
     EphemeralQuota => ("ephemeral_quota", 409, "Ephemeral quota exceeded"),
@@ -900,6 +930,7 @@ errors! {
     EphemeralAdmissionChanged => ("ephemeral_admission_changed", 409, "Fair admission candidate or revision changed"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
+    VoterRequired => ("voter_required", 503, "Send the request to a control voter"),
 }
 
 /// Safe RFC 9457 body. Adapters return the same representation for all 404s.
