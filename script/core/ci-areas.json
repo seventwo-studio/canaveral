@@ -116,7 +116,8 @@
       "script/core/container-fixture.sh",
       "crates/host-installer/src/pins.json"
     ],
-    "image-cache": []
+    "image-cache": [],
+    "project-network": []
   },
   "cargo": {
     "rust": {
@@ -217,6 +218,11 @@
     "image-cache": {
       "packages": [
         "canaveral-image-cache"
+      ]
+    },
+    "project-network": {
+      "packages": [
+        "canaveral-network"
       ]
     }
   },
@@ -375,6 +381,12 @@
     ],
     "core/storage-image": [
       "image-cache"
+    ],
+    "core/project-network": [
+      "project-network"
+    ],
+    "core/project-network-native": [
+      "project-network"
     ]
   },
   "optionalJobs": {},
@@ -431,6 +443,8 @@
     "crates/canaveral-domain/tests/command_v2.json",
     "crates/canaveral-domain/tests/fixtures/control-ca-1.b64",
     "crates/canaveral-domain/tests/fixtures/control-ca-2.b64",
+    "crates/canaveral-network/Cargo.toml",
+    "crates/canaveral-network/tests/project_network_native.rs",
     "crates/canaveral-supervisor/tests/supervision/goldens/heartbeat.json",
     "crates/canaveral-vm/Cargo.toml",
     "crates/canaveral-vm/src/apple.rs",
