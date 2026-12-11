@@ -19,7 +19,7 @@ The foundation daemon and store currently target Linux and macOS.
 | Deterministic simulation | Run the same prepared commands against memory and SQLite with the same logical clock. Assert receipts, changes, retention, role transitions and restart invariants. Extend this layer for mesh and cluster partitions, delayed and reordered messages, and loss of a leader. | Core foundation and future package jobs |
 | Multi-process integration | Start the real `canaverald` executable on loopback with an ephemeral port and isolated state. Drive it with the real CLI and prove that acknowledged writes survive kill and restart. Wait for structured readiness and verify the restarted state independently. | Core foundation |
 | Browser end to end | Drive the built dashboard and generated SDK against the real daemon. Test sign-in, tenant selection, a mutation, watch recovery and same-origin assets in a browser. | Add with the core dashboard and SDK |
-| Installer | Use a fake root and service manager to verify install, repair, upgrade and rollback, permissions, bootstrap credential delivery and removal. Run the daemon separately to check the contract at the service boundary. | Add with the installer |
+| Installer | Use a fake root and service manager to verify install, repair, upgrade and rollback, permissions, bootstrap credential delivery and removal. Run the daemon separately to check the contract at the service boundary. | Core installer on Linux and macOS. Windows runs CLI feature gating and unsupported-platform checks. |
 | Model checking | Run bounded TLA+ configurations for node and lease protocols. Check invariants for fencing and forced recovery, and keep counterexamples as replayable regressions. | Core lease protocol model, Linux. Four jobs run the proof, projection, mutation and witness suites. |
 | Privileged Linux | Create a disposable network namespace and verify loopback inside it. Add mesh dataplane tests in isolated namespaces and KVM smoke tests on runners where the device is usable. | Core Linux capability job |
 | Hardware trials | Record real boot, guest isolation, host loss, suspend and resume, partition, failover timing and storage writer exclusion as specified in the architecture. | Explicit trials on real Linux and Apple hardware, recorded separately from CI coverage |
@@ -124,6 +124,12 @@ specific condition with a monotonic deadline and a diagnostic on failure.
 Keep retry loops, subprocess waits and network reads bounded. Use temporary
 roots and OS-assigned ports. Do not retry a failed assertion to get green CI.
 
+Paused Tokio time advances only while the runtime is idle. Poll under paused
+time with a sleep, never a `yield_now` loop: the loop keeps the runtime busy,
+so no timer fires, including the timeout meant to bound it. A long seeded
+simulation on paused time also needs a wall-clock bound that reports the seed
+and its last progress, as the replication membership liveness test has.
+
 Print every simulation seed before running it and add a small, fixed
 regression reproducing a failed seed. A seed reproduces the inputs. A
 process crash scheduled relative to a real timer can still land in a
@@ -190,6 +196,16 @@ Record hardware evidence outside CI in the map's `unhosted` list with a
 `capability` and `reason`. These entries are excluded from coverage totals.
 An ignored libtest native trial also belongs in the quarantine file's
 `extended` list, with its platform job if the central inventory cannot see it.
+
+Installer errors, platforms, operations, phases, result variants and the
+`Host` and `FixtureDaemon` trait methods are derived from the Rust
+declarations in [installer.coverage.mjs](../../script/core/installer.coverage.mjs).
+Installer flags come from the compiled Clap tree that the foundation run
+reports. The `core/installer` job runs on Linux and macOS and
+`core/installer-windows` checks feature gating and the unsupported-platform
+errors. Each ends with its own `--job` inventory, so every test mapped to it
+must run on each runner in its matrix. Real service-manager changes are
+listed under `unhosted`.
 
 ## Required CI and draft feedback
 
