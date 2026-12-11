@@ -454,26 +454,28 @@ LEASE_TRACE=1 models/lease/check.sh one InheritedMinority RaftLease timed-pin Gu
 models/lease/check.sh one HigherTermOnly RaftLease none NoTermRiseWithoutVote NoTermRiseWithoutVote
 ```
 
-The runner fetches [TLA+ v1.8.0](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0)
-by binary asset ID [862888427](https://api.github.com/repos/tlaplus/tlaplus/releases/assets/862888427),
-with its published SHA-256
-`0ea00a9703ec46b0e15ed14338cfb423f63a30a156896e417dc85424f1a7b503`.
-The actual build reports TLC `2026.12.10.234943`, revision
-`3302db96234a417748a8135db958ac3209622bcb`. The mutable nightly
-tag is not used. Re-uploading a binary creates a different asset ID.
-If the original asset is deleted, bootstrap fails closed. The JAR's
-`License.txt` identifies the TLA+ tools license as MIT, and bundled
-dependencies carry their own licenses. CI uses a job-local temporary
-cache and verifies the digest before installing or opening a JAR.
+On a cache miss the runner downloads the [source archive](https://codeload.github.com/tlaplus/tlaplus/tar.gz/6926ea7990abf2fbc3f549680b6d9e42c4b1426d)
+for [TLA+ commit `6926ea7990abf2fbc3f549680b6d9e42c4b1426d`](https://github.com/tlaplus/tlaplus/commit/6926ea7990abf2fbc3f549680b6d9e42c4b1426d).
+It verifies SHA-256
+`e4dfb8e3fdb7b1a967d71081b9cb5478eb15835bcc4dc1a95be25afd82ffa9b1`
+before extracting the source. Upstream's Ant `compile compile-test dist`
+sequence builds `tla2tools.jar` offline using dependencies from the archive. The
+runner caches the JAR by commit. The JAR's `License.txt` identifies the
+TLA+ tools license as MIT, and bundled dependencies carry their own licenses.
+
+To repin, download the source archive for the new full commit SHA,
+compute its SHA-256, update both values in `check.sh` and here, and run
+all four CI suites from an empty cache.
 
 ```sh
-lease_home=$(mktemp -d)
-trap 'rm -rf "$lease_home"' EXIT
-HOME="$lease_home" LEASE_CACHE_DIR="$lease_home/cache" models/lease/check.sh fast
-HOME="$lease_home" LEASE_CACHE_DIR="$lease_home/cache" models/lease/check.sh full
+lease_cache=$(mktemp -d)
+trap 'rm -rf "$lease_cache"' EXIT
+LEASE_CACHE_DIR="$lease_cache" models/lease/check.sh fast
+LEASE_CACHE_DIR="$lease_cache" models/lease/check.sh full
 ```
 
-Use Java 21 and curl. The runner defaults to two workers and a 1 GiB
+Use Java 21 and have curl, tar and Apache Ant available for a cold cache.
+The runner defaults to two workers and a 1 GiB
 heap. Full runs `proofs` and then `projection`: unmutated configurations
 expected to pass, including the unrestricted one- and two-voter step
 checks. Mutations check intentionally broken guards; a few diagnostic
