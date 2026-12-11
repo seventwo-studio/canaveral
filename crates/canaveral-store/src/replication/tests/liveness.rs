@@ -20,10 +20,20 @@
 //! `CANAVERAL_LIVENESS_SEEDS` sets how many seeds run; otherwise the run
 //! starts from a time-derived seed and stops after its time budget. A failure
 //! prints the seed and the shape.
+//!
+//! Each seed runs on its own paused-time runtime and thread, under a
+//! wall-clock bound as well as the paused-time one. Paused time advances only
+//! while the runtime is idle, so a busy loop or a blocked thread would hold
+//! the paused-time bound off forever; the wall-clock bound then fails the
+//! test with the seed and the last recorded progress.
 
 use super::*;
 use canaveral_domain::Applied;
-use std::time::Instant as WallClock;
+use std::{
+    panic::AssertUnwindSafe,
+    sync::{mpsc as channel, Mutex},
+    time::Instant as WallClock,
+};
 
 /// The wall-clock budget of one run in CI.
 const BUDGET: Duration = Duration::from_secs(40);
@@ -31,6 +41,8 @@ const BUDGET: Duration = Duration::from_secs(40);
 const MIN_SEEDS: u64 = 6;
 /// The paused-time bound on one seed.
 const SEED_TIMEOUT: Duration = Duration::from_secs(600);
+/// The wall-clock bound on one seed, which takes one or two seconds.
+const SEED_WALL_LIMIT: Duration = Duration::from_secs(90);
 /// The paused-time bound on completing the transition after healing.
 const COMPLETION: Duration = Duration::from_secs(120);
 
@@ -123,8 +135,8 @@ fn majority(set: &[usize]) -> usize {
     set.len() / 2 + 1
 }
 
-#[tokio::test(start_paused = true)]
-async fn membership_transitions_stay_live_under_random_faults() {
+#[test]
+fn membership_transitions_stay_live_under_random_faults() {
     let pinned = std::env::var("CANAVERAL_LIVENESS_SEED")
         .ok()
         .map(|seed| seed.parse::<u64>().expect("a u64 liveness seed"));
@@ -155,9 +167,7 @@ async fn membership_transitions_stay_live_under_random_faults() {
         let reporter = Reporter { seed, shape };
         println!("membership liveness: seed {seed} {shape:?} starts");
         let ran = WallClock::now();
-        tokio::time::timeout(SEED_TIMEOUT, run(seed, shape))
-            .await
-            .unwrap_or_else(|_| panic!("seed {seed}: the run did not finish"));
+        run_bounded(seed, shape, SEED_WALL_LIMIT);
         println!(
             "membership liveness: seed {seed} {shape:?} passed in {:?}",
             ran.elapsed()
@@ -170,6 +180,109 @@ async fn membership_transitions_stay_live_under_random_faults() {
         seed - first,
         started.elapsed()
     );
+}
+
+/// The last step a seed reached, with the membership it last observed.
+type Progress = Arc<Mutex<String>>;
+
+/// Runs one seed on its own paused-time runtime and thread.
+fn run_bounded(seed: u64, shape: Shape, wall_limit: Duration) {
+    bounded(
+        &format!("seed {seed} {shape:?}"),
+        wall_limit,
+        move |progress| run(seed, shape, progress),
+    );
+}
+
+/// Runs `make`'s future on a paused-time runtime of its own thread. Panics
+/// with `label` and the last progress when the future panics, exceeds the
+/// paused-time bound or holds no result after `wall_limit` of wall time. A
+/// stalled thread is left behind; the test binary ends it on exit.
+fn bounded<F, Run>(label: &str, wall_limit: Duration, make: F)
+where
+    F: FnOnce(Progress) -> Run + Send + 'static,
+    Run: std::future::Future<Output = ()>,
+{
+    let progress = Progress::default();
+    let (report, result) = channel::channel();
+    let note = progress.clone();
+    std::thread::Builder::new()
+        .name(format!("liveness {label}"))
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                runtime.block_on(async { tokio::time::timeout(SEED_TIMEOUT, make(note)).await })
+            }));
+            let _ = report.send(outcome);
+        })
+        .unwrap();
+    let last = || {
+        progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    };
+    match result.recv_timeout(wall_limit) {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(_))) => panic!(
+            "{label}: the run did not finish in {SEED_TIMEOUT:?} of paused time; \
+             last progress: {}",
+            last()
+        ),
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Err(_) => panic!(
+            "{label}: no result after {wall_limit:?} of wall time, so paused time \
+             has stopped advancing (a busy loop or a blocked thread); last progress: {}",
+            last()
+        ),
+    }
+}
+
+/// Seeds 7001003 and 7002086 restart node 0 while a task of its stopped
+/// store still holds its transport in a timed wait of 20 to 30 ms. The
+/// harness waited for the transport with a yield loop, which kept paused
+/// time from advancing, so the wait never ended and neither did its timeout.
+#[test]
+fn a_restart_waits_out_a_stopped_nodes_timed_transport_hold() {
+    for seed in [7_001_003, 7_002_086] {
+        let shape = SHAPES[(seed % SHAPES.len() as u64) as usize];
+        run_bounded(seed, shape, SEED_WALL_LIMIT);
+    }
+}
+
+/// A run that keeps the runtime busy holds paused time still; the wall-clock
+/// bound still ends it, with its progress.
+#[test]
+fn a_stalled_run_fails_within_its_wall_clock_bound() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let spinning = stop.clone();
+    let started = WallClock::now();
+    let failure = std::panic::catch_unwind(|| {
+        bounded(
+            "stall",
+            Duration::from_millis(500),
+            move |progress| async move {
+                *progress.lock().unwrap() = "spinning".into();
+                while !spinning.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+            },
+        );
+    })
+    .expect_err("a stalled run fails");
+    stop.store(true, Ordering::Release);
+    let message = failure
+        .downcast_ref::<String>()
+        .expect("a formatted panic message");
+    assert!(
+        message.contains("stall: no result after") && message.contains("spinning"),
+        "{message}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(30), "{message}");
 }
 
 /// Prints how to reproduce a failing seed.
@@ -199,11 +312,13 @@ struct Run {
     next_write: u64,
     /// The index of the configuration before the transition.
     initial: u64,
+    progress: Progress,
 }
 
-async fn run(seed: u64, shape: Shape) {
+async fn run(seed: u64, shape: Shape, progress: Progress) {
     let mut rng = Rng(seed);
     let (count, voters, target) = plan(shape, &mut rng);
+    *progress.lock().unwrap() = format!("starting {count} nodes, {voters} voters");
     let group = Group::start_members(seed, count, voters, GateMode::Test).await;
     let initial = group.revision(0).await.index;
     let mut run = Run {
@@ -214,16 +329,34 @@ async fn run(seed: u64, shape: Shape) {
         acknowledged: Vec::new(),
         next_write: 1_000,
         initial,
+        progress,
     };
+    run.note("faults and the first call");
     run.faults_and_call().await;
     run.chaos().await;
+    run.note("healing");
     let online = run.heal().await;
+    run.note(&format!("completing with {online:?} online"));
     let finished = run.complete(&online).await;
+    run.note(&format!("checking final voters {finished:?}"));
     run.check(&online, &finished).await;
+    run.note("closing");
     run.group.close().await;
 }
 
 impl Run {
+    /// Records the step the run reached, with the old and target sets and
+    /// which nodes are up, for a stall report.
+    fn note(&self, step: &str) {
+        *self.progress.lock().unwrap() = format!(
+            "{step}; old {:?}, target {:?}, live {:?}, stopped {:?}",
+            self.old,
+            self.target,
+            self.live(),
+            self.stopped()
+        );
+    }
+
     fn live(&self) -> Vec<usize> {
         (0..self.group.nodes.len())
             .filter(|index| self.group.nodes[*index].is_some())
@@ -361,8 +494,10 @@ impl Run {
 
     async fn chaos(&mut self) {
         let steps = 4 + self.rng.below(8);
-        for _ in 0..steps {
-            match self.rng.below(9) {
+        for step in 0..steps {
+            let action = self.rng.below(9);
+            self.note(&format!("chaos step {step} of {steps}, action {action}"));
+            match action {
                 0 => {
                     if let Some(index) = self.rng.pick(&self.live()) {
                         self.group.stop(index).await;
@@ -610,6 +745,12 @@ impl Run {
                     }
                     *trace.lock().unwrap() = format!(
                         "views {views:#?}\ndesired {desired:?} at {revision:?}: {results:?}"
+                    );
+                    *self.progress.lock().unwrap() = format!(
+                        "completing with {online:?} online, old {:?}, target {:?}\n{}",
+                        self.old,
+                        self.target,
+                        trace.lock().unwrap()
                     );
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;

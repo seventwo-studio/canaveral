@@ -124,6 +124,12 @@ specific condition with a monotonic deadline and a diagnostic on failure.
 Keep retry loops, subprocess waits and network reads bounded. Use temporary
 roots and OS-assigned ports. Do not retry a failed assertion to get green CI.
 
+Paused Tokio time advances only while the runtime is idle. Poll under paused
+time with a sleep, never a `yield_now` loop: the loop keeps the runtime busy,
+so no timer fires, including the timeout meant to bound it. A long seeded
+simulation on paused time also needs a wall-clock bound that reports the seed
+and its last progress, as the replication membership liveness test has.
+
 Print every simulation seed before running it and add a small, fixed
 regression reproducing a failed seed. A seed reproduces the inputs. A
 process crash scheduled relative to a real timer can still land in a

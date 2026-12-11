@@ -905,6 +905,8 @@ coverage:
       - job: core/foundation
         tests:
           - canaveral_store::replication::tests::liveness::membership_transitions_stay_live_under_random_faults
+          - canaveral_store::replication::tests::liveness::a_restart_waits_out_a_stopped_nodes_timed_transport_hold
+          - canaveral_store::replication::tests::liveness::a_stalled_run_fails_within_its_wall_clock_bound
   - capabilities:
       - feature:replication-leader-finishes-transition
     checks:
