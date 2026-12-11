@@ -513,3 +513,22 @@ async fn lifecycle_execution_rechecks_the_persisted_pending_record_before_effect
     assert_eq!(driver.applied.load(Ordering::SeqCst), 0);
     assert_eq!(provider.agent(target()).await, None);
 }
+
+#[test]
+fn dropping_the_directory_lock_releases_an_inherited_description() {
+    let directory = tempfile::tempdir().unwrap();
+    let held = LifecycleProvider::lock(directory.path()).unwrap();
+    assert_eq!(
+        LifecycleProvider::lock(directory.path())
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    // Like a fork before exec, a duplicate keeps the same open file
+    // description alive after the provider's descriptor is closed.
+    let inherited = held.try_clone().unwrap();
+    drop(held);
+    let _reopened = LifecycleProvider::lock(directory.path()).unwrap();
+    drop(inherited);
+}

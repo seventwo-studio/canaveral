@@ -289,11 +289,11 @@ fn kvm_available() -> bool {
     OpenOptions::new().read(true).write(true).open(KVM).is_ok()
 }
 
-fn retryable_lock(root: &Path, id: Uuid) -> Result<File> {
+fn retryable_lock(root: &Path, id: Uuid) -> Result<disk::Lock> {
     instance_lock(root, id, BootInstant::after(LOCK_TIMEOUT))
 }
 
-fn instance_lock(root: &Path, id: Uuid, deadline: BootInstant) -> Result<File> {
+fn instance_lock(root: &Path, id: Uuid, deadline: BootInstant) -> Result<disk::Lock> {
     disk::lock(root, id, deadline)
         .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::InstanceLockUnavailable))
 }
@@ -820,7 +820,7 @@ impl QemuDriver {
         Ok(stream)
     }
 
-    fn lock_owned(&self, handle: &InstanceHandle) -> Result<(File, PathBuf, Record)> {
+    fn lock_owned(&self, handle: &InstanceHandle) -> Result<(disk::Lock, PathBuf, Record)> {
         self.lock_owned_until(handle, BootInstant::after(LOCK_TIMEOUT))
     }
 
@@ -828,7 +828,7 @@ impl QemuDriver {
         &self,
         handle: &InstanceHandle,
         deadline: BootInstant,
-    ) -> Result<(File, PathBuf, Record)> {
+    ) -> Result<(disk::Lock, PathBuf, Record)> {
         if handle.installation != self.config.installation {
             return Err(DriverError::Refused(ErrorCode::InstanceNotOwned));
         }
@@ -1351,7 +1351,7 @@ impl QemuDriver {
         &self,
         handle: &InstanceHandle,
         mut run: Run,
-        lock: File,
+        lock: disk::Lock,
         mut qmp: Qmp,
         mut deadline: BootInstant,
     ) -> Result<RunRef> {
@@ -1884,11 +1884,11 @@ fn absent_state(dir: &Path, id: Uuid, run: &Run, boot: Uuid) -> Result<VmState> 
 }
 
 fn record_install_execution(
-    lock: File,
+    lock: disk::Lock,
     dir: &Path,
     run: &Run,
     deadline: BootInstant,
-) -> Result<File> {
+) -> Result<disk::Lock> {
     if run.windows != Some(crate::WindowsPhase::Install) {
         return Ok(lock);
     }

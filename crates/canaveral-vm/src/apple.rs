@@ -460,6 +460,17 @@ enum Attached<'a> {
     NeverConfigured,
 }
 
+/// A held namespace or instance lock, released on drop.
+struct FileLock(File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // A helper spawn holds a copy of the open file description between fork and
+        // exec. Closing only this descriptor would leave the flock held.
+        let _ = self.0.unlock();
+    }
+}
+
 pub struct AppleDriver<B> {
     supervisor: Option<SupervisorToken>,
     root: PathBuf,
@@ -665,12 +676,12 @@ impl<B: Backend> AppleDriver<B> {
             .map_err(|_| unknown())
     }
 
-    fn lock_namespace(&self, limit: std::time::Instant) -> Result<File> {
+    fn lock_namespace(&self, limit: std::time::Instant) -> Result<FileLock> {
         let lock = Self::open_lock(&self.root.join(".instance-namespace.lock"))?;
         while !Self::try_lock_file(&lock)? {
             Self::wait_for_lock(limit)?;
         }
-        Ok(lock)
+        Ok(FileLock(lock))
     }
 
     fn try_lock_file(lock: &File) -> Result<bool> {
@@ -692,7 +703,7 @@ impl<B: Backend> AppleDriver<B> {
         Ok(())
     }
 
-    fn lock_owned(&self, instance: &InstanceHandle) -> Result<(File, PathBuf, Record)> {
+    fn lock_owned(&self, instance: &InstanceHandle) -> Result<(FileLock, PathBuf, Record)> {
         if instance.installation != self.installation
             || !self
                 .directory(instance.id)
@@ -708,6 +719,7 @@ impl<B: Backend> AppleDriver<B> {
                 let (directory, _) = self.owned(instance)?;
                 let lock = Self::open_lock(&directory.join("instance.lock"))?;
                 if Self::try_lock_file(&lock)? {
+                    let lock = FileLock(lock);
                     // The lock holder can replace owner.json between the
                     // initial ownership check and acquiring the instance lock.
                     let (_, owner) = self.owned(instance)?;
@@ -777,7 +789,7 @@ impl<B: Backend> AppleDriver<B> {
         Ok((directory, record))
     }
 
-    fn lock_matching(&self, reference: &RunRef) -> Result<(File, PathBuf, Run)> {
+    fn lock_matching(&self, reference: &RunRef) -> Result<(FileLock, PathBuf, Run)> {
         let (lock, directory, owner) = self.lock_owned(&reference.instance)?;
         authorize_supervisor(owner.supervisor_verifier, self.supervisor)?;
         let run = load_run(&directory, &owner)?
@@ -1540,6 +1552,28 @@ mod tests {
         fn recover(&self, _: &RunRef, _: &Path, _: Option<SupervisorToken>) -> Result<Recovery> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn dropping_a_lock_releases_an_inherited_description() {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("apple-lock-test-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let root = builder.tempdir().unwrap();
+        let driver = AppleDriver::new(root.path().to_owned(), Uuid::new_v4(), NoHelper).unwrap();
+        let now = std::time::Instant::now;
+        let namespace = driver.lock_namespace(now()).unwrap();
+        assert!(driver.lock_namespace(now()).is_err());
+        // Like a helper spawn before exec, a duplicate keeps the same open file
+        // description alive after the driver's descriptor is closed.
+        let inherited = namespace.0.try_clone().unwrap();
+        drop(namespace);
+        driver.lock_namespace(now()).unwrap();
+        drop(inherited);
     }
 
     #[test]

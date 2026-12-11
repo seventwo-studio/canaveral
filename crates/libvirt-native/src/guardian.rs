@@ -7,7 +7,7 @@
 //! connection only after ownership proof, and records `stopped` only after a fresh lookup
 //! returns VIR_ERR_NO_DOMAIN and the create and process state are settled. The daemon's
 //! reconciler runs the same fence after taking the lock.
-use crate::journal::Journal;
+use crate::journal::{Journal, LeaseLock};
 use crate::native::{self, Birth, Connection, Kill, Owner, Result};
 use crate::storage;
 use serde::{Deserialize, Serialize};
@@ -671,7 +671,7 @@ fn connection(folder: &Path) -> Result<()> {
     }
 }
 
-fn locked(journal: &Journal) -> Result<std::fs::File> {
+fn locked(journal: &Journal) -> Result<LeaseLock> {
     match journal.lock()? {
         Some(lock) => Ok(lock),
         None => {
@@ -955,6 +955,20 @@ mod tests {
         assert!(journal.read::<Value>(RECEIPT).is_err());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
         assert!(Journal::open(&path).is_err());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn dropping_the_lease_lock_releases_an_inherited_description() {
+        let path = folder("inherited-lock");
+        let journal = Journal::open(&path).unwrap();
+        let held = journal.lock().unwrap().expect("first lock");
+        // Like a child between fork and exec, a duplicate keeps the open file description
+        // alive after the guardian's descriptor closes.
+        let inherited = held.inherited();
+        drop(held);
+        assert!(journal.lock().unwrap().is_some());
+        drop(inherited);
         std::fs::remove_dir_all(path).unwrap();
     }
 
