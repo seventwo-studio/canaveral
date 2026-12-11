@@ -1,5 +1,6 @@
 use crate::disk::{
-    exclusive, owned_attachment, try_exclusive, usage, Binding, FileId, FsEvent, Root, RootLock,
+    exclusive, no_space, owned_attachment, try_exclusive, usage, Binding, FileId, FsEvent, Root,
+    RootLock,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -419,6 +420,7 @@ impl Attachment {
     }
 
     /// Keep a duplicate of this open file description in the writing process.
+    /// The regular-file descriptor carries `O_NONBLOCK`.
     pub fn disk(&self) -> Option<BorrowedFd<'_>> {
         self.file.as_ref().map(AsFd::as_fd)
     }
@@ -445,9 +447,19 @@ enum Action {
     Detach(Option<StopAttestation>),
     Grow(u64),
     Delete,
+    // Retained to decode observe receipts written by earlier checkpoints.
     Observe,
     Resolve(StopAttestation),
     Compact(OperationId),
+}
+
+impl Action {
+    fn uses_reserve(self) -> bool {
+        matches!(
+            self,
+            Self::Detach(_) | Self::Resolve(_) | Self::Delete | Self::Compact(_)
+        )
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -455,6 +467,8 @@ struct Intent {
     request: Request,
     action: Action,
     binding: Option<Binding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provision_nonce: Option<Uuid>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -584,9 +598,10 @@ pub struct LocalVolumes {
 }
 
 impl LocalVolumes {
-    /// Open an existing 0700 directory by absolute path, without symlink
-    /// components, on a supported local filesystem. Recovery runs under the
-    /// same cross-process lock as writes and refuses a root behind `floors`.
+    /// Open an existing 0700 directory by absolute path on a supported local
+    /// filesystem. Each ancestor must be owned by root or the engine user,
+    /// without symlinks or group/other write permissions. Recovery runs
+    /// under the same cross-process lock as writes and checks `floors`.
     pub fn open(path: &Path, limits: Limits, floors: &Floors) -> Result<Self, Error> {
         if !limits.valid() {
             return Err(Error::InvalidLimits);
@@ -623,8 +638,10 @@ impl LocalVolumes {
         self.run(request, Action::Attach(exposure), None, floors)
     }
 
-    /// A fresh detach requires the capability. Pass None when retrying after
-    /// the original attachment handle has already been consumed. A path
+    /// A fresh detach requires the capability. Pass None when replaying the
+    /// same operation ID after the handle has already been consumed. Use
+    /// `resolve_detach` with a stop attestation if detach closed the handle
+    /// but could not confirm the release. A path
     /// exposure also requires the stop attestation for the exact holder,
     /// which the engine records.
     pub fn detach(
@@ -654,8 +671,28 @@ impl LocalVolumes {
         self.mutate(request, Action::Delete, floors)
     }
 
+    /// Sample the copy without using the operation ID or writing to disk.
+    /// Returns `Error::Busy` if an interrupted operation needs recovery.
     pub fn observe(&self, request: Request, floors: &Floors) -> Result<Outcome, Error> {
-        self.mutate(request, Action::Observe, floors)
+        let _lock = self.root.lock_existing()?;
+        let floors = self.raise(floors);
+        let bytes = self.root.read_current(self.limits.journal_bytes())?;
+        let journal = Journal::decode(&bytes, self.limits)?;
+        if floors.behind(&journal) {
+            return Err(Error::JournalBehind);
+        }
+        if journal.pending.is_some() {
+            return Err(Error::Busy);
+        }
+        let id = request.identity;
+        let Some(slot) = journal.slot(id) else {
+            return Ok(Outcome::Refused(Refusal::Missing));
+        };
+        let entry = journal.entries[slot];
+        if !entry.accepts(id) {
+            return Ok(Outcome::Refused(Refusal::Stale));
+        }
+        Ok(Outcome::Observed(self.inspect(entry)?))
     }
 
     pub fn resolve_detach(
@@ -700,7 +737,14 @@ impl LocalVolumes {
                 });
             }
         }
+        self.restore_reserve()?;
         Ok(observations)
+    }
+
+    fn restore_reserve(&self) -> Result<(), Error> {
+        self.root
+            .ensure_reserve(self.limits.journal_bytes())
+            .or_else(|error| if no_space(&error) { Ok(()) } else { Err(error) })
     }
 
     fn raise(&self, floors: &Floors) -> Floors {
@@ -729,13 +773,13 @@ impl LocalVolumes {
         Ok(())
     }
 
-    fn save(&self, journal: &Journal) -> Result<(), Error> {
+    fn save(&self, journal: &Journal, use_reserve: bool) -> Result<(), Error> {
         let bytes = journal.encode()?;
         if bytes.len() > self.limits.journal_bytes() {
             return Err(Error::Journal);
         }
         self.root
-            .publish(&bytes, |boundary| self.boundary(boundary))
+            .publish(&bytes, use_reserve, |boundary| self.boundary(boundary))
     }
 
     fn read_recovered(&self, lock: &RootLock, floors: &Floors) -> Result<Journal, Error> {
@@ -772,6 +816,7 @@ impl LocalVolumes {
                                 entry.binding,
                                 entry.marker(),
                                 FsEvent::Hold,
+                                true,
                             )?;
                         }
                     }
@@ -797,20 +842,21 @@ impl LocalVolumes {
                                 entry.binding,
                                 entry.marker(),
                                 FsEvent::Hold,
+                                true,
                             )?;
                         }
                     }
                     Outcome::Refused(Refusal::Interrupted)
                 }
-                Action::Provision(_) if intent.binding.is_none() => {
-                    Outcome::Refused(Refusal::Interrupted)
+                Action::Provision(size) if intent.binding.is_none() => {
+                    self.recover_provision(&mut journal, intent, size)?
                 }
                 Action::Provision(_) | Action::Grow(_) | Action::Delete => {
                     self.finish_disk_effect(&mut journal, intent, true)?
                 }
                 _ => return Err(Error::Journal),
             };
-            self.record_outcome(&mut journal, intent, outcome)?;
+            self.record_outcome(&mut journal, intent, outcome, true)?;
         }
         Ok(journal)
     }
@@ -820,6 +866,7 @@ impl LocalVolumes {
         journal: &mut Journal,
         intent: Intent,
         outcome: Outcome,
+        use_reserve: bool,
     ) -> Result<(), Error> {
         journal.pending = None;
         journal.receipts.insert(
@@ -830,7 +877,7 @@ impl LocalVolumes {
                 outcome,
             },
         );
-        self.save(journal)
+        self.save(journal, use_reserve)
     }
 
     fn run(
@@ -842,7 +889,24 @@ impl LocalVolumes {
     ) -> Result<AttachReply, Error> {
         let lock = self.root.lock()?;
         let floors = self.raise(floors);
-        let mut journal = self.read_recovered(&lock, &floors)?;
+        let journal = self.read_recovered(&lock, &floors)?;
+        let reply = self.run_recovered(request, action, attachment, &floors, journal);
+        // A durable outcome stays successful even when the filesystem still
+        // lacks room for the reserve. New allocation and writer admission
+        // require the reserve to be back in place.
+        let _ = self.restore_reserve();
+        reply
+    }
+
+    fn run_recovered(
+        &self,
+        request: Request,
+        action: Action,
+        attachment: Option<&mut Attachment>,
+        floors: &Floors,
+        mut journal: Journal,
+    ) -> Result<AttachReply, Error> {
+        let use_reserve = action.uses_reserve();
         let response = |outcome| AttachReply {
             outcome,
             attachment: None,
@@ -867,6 +931,7 @@ impl LocalVolumes {
             request,
             action,
             binding: None,
+            provision_nonce: None,
         };
         if let Action::Compact(through) = action {
             if through >= request.operation || journal.floor.is_some_and(|old| through <= old) {
@@ -874,7 +939,7 @@ impl LocalVolumes {
                     return Err(Error::ReceiptLimit);
                 }
                 let outcome = Outcome::Refused(Refusal::InvalidCompaction);
-                self.record_outcome(&mut journal, intent, outcome.clone())?;
+                self.record_outcome(&mut journal, intent, outcome.clone(), use_reserve)?;
                 return Ok(response(outcome));
             }
             journal.receipts.retain(|id, _| *id > through);
@@ -882,7 +947,7 @@ impl LocalVolumes {
                 return Err(Error::ReceiptLimit);
             }
             journal.floor = Some(through);
-            self.record_outcome(&mut journal, intent, Outcome::Compacted)?;
+            self.record_outcome(&mut journal, intent, Outcome::Compacted, use_reserve)?;
             return Ok(response(Outcome::Compacted));
         }
         if journal.receipts.len() == self.limits.max_receipts {
@@ -891,39 +956,32 @@ impl LocalVolumes {
 
         let slot = journal.slot(request.identity);
         if let Some(outcome) =
-            self.preflight(&journal, &intent, slot, attachment.as_deref(), &floors)?
+            self.preflight(&journal, &intent, slot, attachment.as_deref(), floors)?
         {
-            self.record_outcome(&mut journal, intent, outcome.clone())?;
+            self.record_outcome(&mut journal, intent, outcome.clone(), use_reserve)?;
             return Ok(response(outcome));
         }
+        if !use_reserve {
+            self.root.ensure_reserve(self.limits.journal_bytes())?;
+        }
+        if matches!(action, Action::Provision(_)) {
+            intent.provision_nonce = Some(Uuid::new_v4());
+        }
         journal.pending = Some(intent);
-        self.save(&journal)?;
+        self.save(&journal, use_reserve)?;
         let reply = match action {
             Action::Provision(logical) => {
-                let marker = MarkerState {
-                    identity: request.identity,
-                    last_holder: None,
-                    attached: None,
-                };
-                let binding = self.root.create_volume(&request.identity.name(), marker)?;
+                let nonce = intent.provision_nonce.ok_or(Error::Journal)?;
+                let binding = self.root.create_volume(
+                    &request.identity.name(),
+                    nonce,
+                    Self::provision_marker(request.identity),
+                )?;
                 intent.binding = Some(binding);
                 self.boundary(Boundary::Created)?;
-                let entry = Entry {
-                    identity: request.identity,
-                    binding,
-                    logical,
-                    last_holder: None,
-                    last_resolution: None,
-                    attached: None,
-                    deleted: false,
-                };
-                if let Some(slot) = slot {
-                    journal.entries[slot] = entry;
-                } else {
-                    journal.entries.push(entry);
-                }
+                Self::bind_provision(&mut journal, request.identity, logical, binding);
                 journal.pending = Some(intent);
-                self.save(&journal)?;
+                self.save(&journal, use_reserve)?;
                 response(self.finish_disk_effect(&mut journal, intent, false)?)
             }
             Action::Grow(_) | Action::Delete => {
@@ -950,7 +1008,7 @@ impl LocalVolumes {
         };
         self.boundary(Boundary::Effect)?;
         // A failed commit drops the local reply and thereby its writer handle.
-        self.record_outcome(&mut journal, intent, reply.outcome.clone())?;
+        self.record_outcome(&mut journal, intent, reply.outcome.clone(), use_reserve)?;
         if reply.attachment.is_some() {
             self.root.record(FsEvent::Export);
         }
@@ -968,7 +1026,7 @@ impl LocalVolumes {
         let id = intent.request.identity;
         let old = slot.map(|slot| journal.entries[slot]);
         let refused = |why| Ok(Some(Outcome::Refused(why)));
-        if intent.action != Action::Observe && !floors.admits(id) {
+        if !floors.admits(id) {
             return refused(Refusal::Stale);
         }
         if let Action::Provision(size) = intent.action {
@@ -1002,9 +1060,6 @@ impl LocalVolumes {
         };
         if !entry.accepts(id) {
             return refused(Refusal::Stale);
-        }
-        if intent.action == Action::Observe {
-            return Ok(Some(Outcome::Observed(self.inspect(entry)?)));
         }
         if entry.deleted {
             return refused(Refusal::Missing);
@@ -1059,6 +1114,51 @@ impl LocalVolumes {
         Ok(None)
     }
 
+    fn provision_marker(identity: Identity) -> MarkerState {
+        MarkerState {
+            identity,
+            last_holder: None,
+            attached: None,
+        }
+    }
+
+    fn bind_provision(journal: &mut Journal, identity: Identity, logical: u64, binding: Binding) {
+        let entry = Entry {
+            identity,
+            binding,
+            logical,
+            last_holder: None,
+            last_resolution: None,
+            attached: None,
+            deleted: false,
+        };
+        if let Some(slot) = journal.slot(identity) {
+            journal.entries[slot] = entry;
+        } else {
+            journal.entries.push(entry);
+        }
+    }
+
+    fn recover_provision(
+        &self,
+        journal: &mut Journal,
+        mut intent: Intent,
+        size: u64,
+    ) -> Result<Outcome, Error> {
+        let Some(nonce) = intent.provision_nonce else {
+            return Ok(Outcome::Refused(Refusal::Interrupted));
+        };
+        let id = intent.request.identity;
+        let binding = match self.root.marked_data(&id.name(), nonce, None)? {
+            Ok((_, binding, marker)) if marker == Self::provision_marker(id) => binding,
+            Err(Refusal::Missing) => return Ok(Outcome::Refused(Refusal::Interrupted)),
+            Ok(_) | Err(_) => return Ok(Outcome::Refused(Refusal::Ownership)),
+        };
+        Self::bind_provision(journal, id, size, binding);
+        intent.binding = Some(binding);
+        self.finish_disk_effect(journal, intent, true)
+    }
+
     fn attach_intent(
         &self,
         entry: &mut Entry,
@@ -1090,7 +1190,7 @@ impl LocalVolumes {
         entry.last_holder = Some(identity);
         // Fence on the data file before the descriptor leaves the engine.
         self.root
-            .set_marker(&file, entry.binding, entry.marker(), FsEvent::Hold)?;
+            .set_marker(&file, entry.binding, entry.marker(), FsEvent::Hold, false)?;
         Ok(AttachReply {
             outcome: Outcome::Attached(CopyFloor::of(entry)),
             attachment: Some(Attachment {
@@ -1114,9 +1214,12 @@ impl LocalVolumes {
             if !owned_attachment(file, entry.binding)? {
                 return Ok(Outcome::Refused(Refusal::Ownership));
             }
-            self.root.sync_data(file)?;
-            // Closing, rather than LOCK_UN, keeps inherited duplicate handles fenced.
-            drop(attachment.file.take());
+            // Close even if writeback fails. A later sync on this handle
+            // could succeed after the kernel already discarded dirty data.
+            // The pending intent still holds the copy. Inherited duplicates
+            // retain the lock because we close without LOCK_UN.
+            let file = attachment.file.take().ok_or(Error::Journal)?;
+            self.root.sync_data(&file)?;
         }
         let (file, marker) = match self.root.data(&entry.identity.name(), entry.binding)? {
             Ok(data) => data,
@@ -1134,7 +1237,7 @@ impl LocalVolumes {
         }
         // The flush after the release covers the data and the marker.
         self.root
-            .set_marker(&file, entry.binding, entry.marker(), FsEvent::Release)?;
+            .set_marker(&file, entry.binding, entry.marker(), FsEvent::Release, true)?;
         Ok(outcome(CopyFloor::of(entry)))
     }
 
@@ -1176,11 +1279,11 @@ impl LocalVolumes {
         let current = usage(&file)?.logical;
         match intent.action {
             Action::Provision(size) if current == 0 || current == size => {
-                self.root.set_len(&file, size)?;
+                self.root.set_len(&file, size, recovering)?;
                 Ok(Outcome::Provisioned(usage(&file)?, CopyFloor::of(&entry)))
             }
             Action::Grow(size) if current == entry.logical || (recovering && current == size) => {
-                self.root.set_len(&file, size)?;
+                self.root.set_len(&file, size, recovering)?;
                 let entry = &mut journal.entries[slot.ok_or(Error::Journal)?];
                 entry.logical = size;
                 Ok(Outcome::Grown(usage(&file)?, CopyFloor::of(entry)))

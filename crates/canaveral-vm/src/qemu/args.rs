@@ -68,7 +68,7 @@ pub(super) fn validate(spec: &VmSpec, directory: &Path) -> io::Result<()> {
             }
         }
         Boot::Efi => {}
-        Boot::MacOs => return Err(io::ErrorKind::Unsupported.into()),
+        Boot::MacOs | Boot::MacOsRestore { .. } => return Err(io::ErrorKind::Unsupported.into()),
     }
     Ok(())
 }
@@ -186,7 +186,7 @@ pub(super) fn build(
                 ),
             ]);
         }
-        Boot::MacOs => return Err(io::ErrorKind::Unsupported.into()),
+        Boot::MacOs | Boot::MacOsRestore { .. } => return Err(io::ErrorKind::Unsupported.into()),
     }
     Ok(arguments)
 }

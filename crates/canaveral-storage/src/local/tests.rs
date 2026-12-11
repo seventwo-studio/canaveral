@@ -1,6 +1,8 @@
 use super::*;
-use crate::disk::{FsEvent, Hook, JOURNAL, LOCK, MARKER, ROOT_MARKER, STAGE_MARKER, STAGE_PREFIX};
-use std::os::unix::fs::{symlink, FileExt, PermissionsExt};
+use crate::disk::{
+    FsEvent, Hook, JOURNAL, LOCK, MARKER, RESERVE, ROOT_MARKER, STAGE_MARKER, STAGE_PREFIX,
+};
+use std::os::unix::fs::{symlink, FileExt, MetadataExt, PermissionsExt};
 
 const LIMITS: Limits = Limits {
     max_volumes: 8,
@@ -85,6 +87,10 @@ fn issued(outcome: &Outcome) -> CopyFloor {
 
 /// A private root in the internal temporary directory, owned by one test.
 fn private_root() -> (tempfile::TempDir, PathBuf) {
+    // Linux's default /tmp is world-writable. Use a trusted ancestor.
+    #[cfg(target_os = "linux")]
+    let dir = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+    #[cfg(target_os = "macos")]
     let dir = tempfile::tempdir().unwrap();
     // tempfile follows the platform's TMPDIR spelling. The engine requires
     // the caller to supply its canonical absolute spelling on macOS.
@@ -235,7 +241,13 @@ fn operation_replay_and_compaction_are_durable() {
     ));
     assert_eq!(engine.delete(req(6, 2), NO).unwrap(), deleted(2));
     assert_eq!(engine.delete(req(6, 2), NO).unwrap(), deleted(2));
-    assert_eq!(engine.observe(req(5, 2), NO).unwrap(), observed);
+    assert!(matches!(
+        engine.observe(req(5, 2), NO).unwrap(),
+        Outcome::Observed(Observation {
+            state: VolumeState::Deleted,
+            ..
+        })
+    ));
     assert_eq!(
         engine.compact(req(7, 2), sequence(5), NO).unwrap(),
         Outcome::Compacted
@@ -310,6 +322,16 @@ fn crash_at_each_publication_boundary() {
             drop(result);
             drop(handle);
             let restored = reopen(&engine).unwrap();
+            if (matches!(
+                action,
+                Action::Attach(_) | Action::Detach(_) | Action::Resolve(_)
+            ) && (1..6).contains(&position))
+                || (matches!(action, Action::Provision(_)) && (1..4).contains(&position))
+            {
+                let replay = restored.run(req(3, 2), action, None, NO).unwrap();
+                assert_eq!(replay.outcome, Outcome::Refused(Refusal::Interrupted));
+                assert!(replay.attachment.is_none());
+            }
             let state = known(&restored).map(|observation| observation.state);
             let left = names(&restored);
             assert!(
@@ -317,16 +339,23 @@ fn crash_at_each_publication_boundary() {
                 "{action:?} at {position}: {left:?}"
             );
             match action {
-                // The binding is durable once its publication is pinned.
-                Action::Provision(_) if position < 6 => {
+                // Before the marked file has its final name, recovery has
+                // nothing to adopt. After that, the intent nonce proves it.
+                Action::Provision(_) if position < 4 => {
                     assert_eq!(state, None, "{position}");
                     let unowned = restored.recover(NO).unwrap().iter().any(|entry| {
                         entry.state == VolumeState::Unowned
                             && entry.unowned_name.as_deref() == Some(id(1).name().as_bytes())
                     });
-                    assert_eq!(unowned, position >= 4, "{position}");
+                    assert!(!unowned, "{position}");
                 }
-                Action::Provision(_) => assert_eq!(state, Some(VolumeState::Ready)),
+                Action::Provision(size) => {
+                    assert_eq!(state, Some(VolumeState::Ready));
+                    assert!(matches!(
+                        restored.provision(req(3, 2), size, NO).unwrap(),
+                        Outcome::Provisioned(usage, _) if usage.logical == size
+                    ));
+                }
                 Action::Attach(_) if position == 0 => assert_eq!(state, Some(VolumeState::Ready)),
                 Action::Attach(_) => assert_eq!(state, Some(VolumeState::AttachedUncertain)),
                 Action::Detach(_) | Action::Resolve(_) if position < 6 => assert_eq!(
@@ -432,13 +461,143 @@ fn every_operation_flushes_before_its_effect() {
         "resolve"
     );
     engine.observe(req(7, 3), NO).unwrap();
-    assert_eq!(events(&engine), expect(&[&publish]), "observe");
+    assert!(events(&engine).is_empty(), "observe");
     assert_eq!(engine.delete(req(8, 3), NO).unwrap(), deleted(3));
     assert_eq!(
         events(&engine),
         expect(&[&publish, &[Unlink, DataDirectorySync], &publish]),
         "delete"
     );
+}
+
+#[test]
+fn disk_full_allows_detach_and_delete_and_restores_headroom() {
+    let (_dir, engine) = fixture();
+    provision(&engine);
+    let mut handle = attach(&engine);
+    let reserve = engine.root.path.join(RESERVE);
+    let metadata = reserve.metadata().unwrap();
+    assert!(metadata.len() > LIMITS.journal_bytes() as u64);
+    assert!(metadata.blocks() * 512 >= metadata.len());
+
+    // Fail the checkpoint write and the attempt to replenish the reserve.
+    engine
+        .root
+        .faults
+        .borrow_mut()
+        .extend([Hook::JournalWrite, Hook::ReserveAllocate]);
+    assert_eq!(detach(&engine, req(3, 2), &mut handle), detached(2));
+    assert!(!reserve.exists());
+    assert!(engine.root.faults.borrow().is_empty());
+    assert!(matches!(
+        engine.observe(req(3, 2), NO).unwrap(),
+        Outcome::Observed(_)
+    ));
+    assert!(!reserve.exists());
+    let restored = reopen(&engine).unwrap();
+    assert_eq!(
+        restored.detach(req(3, 2), None, None, NO).unwrap(),
+        detached(2)
+    );
+    assert!(reserve.exists());
+
+    restored.root.faults.borrow_mut().push(Hook::JournalWrite);
+    let freed = reserve.clone();
+    restored.root.hooks.borrow_mut().push((
+        Hook::ReserveAllocate,
+        Box::new(move || assert!(!freed.exists())),
+    ));
+    assert_eq!(restored.delete(req(4, 2), NO).unwrap(), deleted(2));
+    assert!(reserve.metadata().unwrap().blocks() * 512 > LIMITS.journal_bytes() as u64);
+    assert!(!path(&restored).exists());
+    assert_eq!(
+        reopen(&restored).unwrap().delete(req(4, 2), NO).unwrap(),
+        deleted(2)
+    );
+}
+
+#[test]
+fn detach_writeback_errors_leave_the_copy_held() {
+    for fault in [Hook::Sync(FsEvent::DataSync), Hook::MarkerSync] {
+        let (_dir, engine) = fixture();
+        provision(&engine);
+        let mut handle = attach(&engine);
+        let reserve = engine.root.path.join(RESERVE);
+        let inode = reserve.metadata().unwrap().ino();
+        engine.root.faults.borrow_mut().push(fault);
+
+        let error = engine
+            .detach(req(3, 2), Some(&mut handle), None, NO)
+            .unwrap_err();
+        assert!(no_space(&error), "{fault:?}: {error}");
+        assert!(handle.disk().is_none());
+        assert_eq!(reserve.metadata().unwrap().ino(), inode);
+        let restored = reopen(&engine).unwrap();
+        assert_eq!(state(&restored), VolumeState::AttachedUncertain);
+        assert_eq!(
+            restored.detach(req(3, 2), None, None, NO).unwrap(),
+            Outcome::Refused(Refusal::Interrupted)
+        );
+        assert_eq!(
+            refused_attach(&restored, req(4, 3)),
+            Outcome::Refused(Refusal::NotDetached)
+        );
+    }
+}
+
+#[test]
+fn checkpoint_flush_errors_abort_publication_before_effect() {
+    use FsEvent::*;
+    for event in [
+        JournalSync,
+        StageDirectorySync,
+        WatermarkSync,
+        JournalDirectorySync,
+    ] {
+        let (_dir, engine) = fixture();
+        provision(&engine);
+        let reserve = engine.root.path.join(RESERVE);
+        let inode = reserve.metadata().unwrap().ino();
+        events(&engine);
+        engine.root.faults.borrow_mut().push(Hook::Sync(event));
+
+        let error = engine.delete(req(2, 1), NO).unwrap_err();
+        assert!(no_space(&error), "{event:?}: {error}");
+        assert!(path(&engine).exists());
+        assert_eq!(reserve.metadata().unwrap().ino(), inode);
+        let failed_trace = events(&engine);
+        assert!(!failed_trace.contains(&event) && !failed_trace.contains(&Unlink));
+
+        if matches!(event, WatermarkSync | JournalDirectorySync) {
+            assert!(matches!(engine.observe(req(2, 1), NO), Err(Error::Busy)));
+        }
+        assert_eq!(engine.delete(req(2, 1), NO).unwrap(), deleted(1));
+        let recovered_trace = events(&engine);
+        let unlink = recovered_trace
+            .iter()
+            .position(|event| *event == Unlink)
+            .unwrap();
+        assert!(recovered_trace[..unlink].contains(&JournalDirectorySync));
+    }
+}
+
+#[test]
+fn observe_leaves_pending_journal_for_recovery() {
+    for boundary in [1, 3] {
+        let (_dir, engine) = fixture();
+        provision(&engine);
+        engine.cut.set(Some(boundary));
+        assert!(engine.attach(req(2, 2), SEALED, NO).is_err());
+        let journal = engine.root.path.join(JOURNAL);
+        let before = std::fs::read(&journal).unwrap();
+        let names_before = names(&engine);
+        events(&engine);
+        assert!(matches!(engine.observe(req(2, 2), NO), Err(Error::Busy)));
+        assert_eq!(std::fs::read(&journal).unwrap(), before);
+        assert_eq!(names(&engine), names_before);
+        assert!(events(&engine).is_empty());
+        assert_eq!(state(&engine), VolumeState::AttachedUncertain);
+    }
 }
 
 #[test]
@@ -820,7 +979,10 @@ fn failed_staging_marker_removes_the_staging_file() {
     let failures = LIMITS.directory_entries() + 2;
     for attempt in 0..failures {
         engine.root.faults.borrow_mut().push(Hook::StageMarker);
-        assert!(engine.observe(req(2, 1), NO).is_err(), "attempt {attempt}");
+        assert!(
+            engine.grow(req(2, 1), 16 * BLOCK, NO).is_err(),
+            "attempt {attempt}"
+        );
         assert!(engine.root.faults.borrow().is_empty());
         let left = names(&engine);
         assert!(
@@ -843,7 +1005,7 @@ fn failed_staging_marker_removes_the_staging_file() {
         }),
     ));
     engine.root.faults.borrow_mut().push(Hook::StageMarker);
-    assert!(engine.observe(req(3, 1), NO).is_err());
+    assert!(engine.grow(req(3, 1), 16 * BLOCK, NO).is_err());
     let left: Vec<String> = names(&engine)
         .into_iter()
         .filter(|name| name.starts_with(STAGE_PREFIX))
@@ -869,11 +1031,9 @@ fn unsupported_filesystems_are_refused() {
     ));
     #[cfg(target_os = "linux")]
     if Path::new("/dev/shm").is_dir() {
-        // A private tmpfs directory passes every ownership check.
-        let dir = tempfile::tempdir_in("/dev/shm").unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        // The tmpfs mount is also a group/other-writable ancestor.
         assert!(matches!(
-            LocalVolumes::open(dir.path(), LIMITS, NO),
+            LocalVolumes::open(Path::new("/dev/shm"), LIMITS, NO),
             Err(Error::UnsupportedFilesystem)
         ));
     }
@@ -1156,9 +1316,16 @@ fn limits_and_private_root_are_enforced() {
             .unwrap(),
         Outcome::Refused(Refusal::Capacity)
     );
-    engine.observe(req(5, 1), NO).unwrap();
+    assert_eq!(
+        engine.provision(req(5, 1), BLOCK, NO).unwrap(),
+        Outcome::Refused(Refusal::Existing)
+    );
     assert!(matches!(
-        engine.observe(req(6, 1), NO),
+        engine.observe(req(5, 1), NO).unwrap(),
+        Outcome::Observed(_)
+    ));
+    assert!(matches!(
+        engine.grow(req(6, 1), 2 * BLOCK, NO),
         Err(Error::ReceiptLimit)
     ));
     assert_eq!(
@@ -1174,6 +1341,27 @@ fn limits_and_private_root_are_enforced() {
     ));
     std::fs::set_permissions(&engine.root.path, std::fs::Permissions::from_mode(0o770)).unwrap();
     assert!(matches!(engine.recover(NO), Err(Error::PrivateRoot)));
+}
+
+#[test]
+fn rejects_writable_ancestors_on_open_and_on_existing_engine() {
+    let (_dir, parent) = private_root();
+    let root = parent.join("intermediate").join("volume-root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let engine = LocalVolumes::open(&root, LIMITS, NO).unwrap();
+    for mode in [0o720, 0o702, 0o1777] {
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert!(matches!(
+            LocalVolumes::open(&root, LIMITS, NO),
+            Err(Error::PrivateRoot)
+        ));
+        assert!(matches!(
+            engine.observe(req(1, 1), NO),
+            Err(Error::PrivateRoot)
+        ));
+    }
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]
@@ -1232,7 +1420,7 @@ fn recovery_removes_only_staging_files_it_can_prove() {
     provision(&engine);
     // Interrupt a publication after its staging file is durable.
     engine.cut.set(Some(0));
-    assert!(engine.observe(req(2, 1), NO).is_err());
+    assert!(engine.grow(req(2, 1), 16 * BLOCK, NO).is_err());
     let staged: Vec<String> = names(&engine)
         .into_iter()
         .filter(|name| name.starts_with(STAGE_PREFIX))
@@ -1323,6 +1511,75 @@ fn durable_provision_binding_reports_a_missing_file() {
         restored.provision(req(2, 1), BLOCK, NO).unwrap(),
         Outcome::Refused(Refusal::Existing)
     );
+}
+
+#[test]
+fn failed_provision_cleans_up_only_the_inode_it_created() {
+    for substituted in [false, true] {
+        let (_dir, engine) = fixture();
+        if substituted {
+            let root = engine.root.path.clone();
+            engine.root.hooks.borrow_mut().push((
+                Hook::VolumeMarker,
+                Box::new(move || {
+                    let staged = std::fs::read_dir(&root)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .find(|path| {
+                            path.file_name()
+                                .unwrap()
+                                .as_encoded_bytes()
+                                .starts_with(STAGE_PREFIX.as_bytes())
+                        })
+                        .unwrap();
+                    std::fs::rename(&staged, root.join("displaced-volume")).unwrap();
+                    std::fs::write(&staged, b"substitute").unwrap();
+                }),
+            ));
+        }
+        engine.root.faults.borrow_mut().push(Hook::VolumeMarker);
+        assert!(no_space(
+            &engine.provision(req(1, 1), BLOCK, NO).unwrap_err()
+        ));
+        assert!(!path(&engine).exists());
+        let restored = reopen(&engine).unwrap();
+        assert_eq!(
+            restored.provision(req(1, 1), BLOCK, NO).unwrap(),
+            Outcome::Refused(Refusal::Interrupted)
+        );
+        assert!(matches!(
+            restored.provision(req(2, 1), BLOCK, NO).unwrap(),
+            Outcome::Provisioned(..)
+        ));
+        let staged: Vec<_> = names(&restored)
+            .into_iter()
+            .filter(|name| name.starts_with(STAGE_PREFIX))
+            .collect();
+        assert_eq!(staged.len(), usize::from(substituted));
+        if substituted {
+            assert_eq!(
+                std::fs::read(restored.root.path.join(&staged[0])).unwrap(),
+                b"substitute"
+            );
+        }
+    }
+}
+
+#[test]
+fn provision_recovery_refuses_a_replacement_without_the_intent_nonce() {
+    let (_dir, engine) = fixture();
+    engine.cut.set(Some(4)); // Created, before the binding publication.
+    assert!(engine.provision(req(1, 1), BLOCK, NO).is_err());
+    std::fs::remove_file(path(&engine)).unwrap();
+    std::fs::write(path(&engine), b"unowned").unwrap();
+    std::fs::set_permissions(path(&engine), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let restored = reopen(&engine).unwrap();
+    assert!(known(&restored).is_none());
+    assert_eq!(
+        restored.provision(req(1, 1), BLOCK, NO).unwrap(),
+        Outcome::Refused(Refusal::Ownership)
+    );
+    assert_eq!(std::fs::read(path(&restored)).unwrap(), b"unowned");
 }
 
 #[test]

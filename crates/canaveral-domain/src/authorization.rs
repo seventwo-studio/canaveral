@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Principal {
     Anonymous,
+    LeaseKey,
     RevokedSession,
     Node,
     Internal,
@@ -20,6 +21,8 @@ pub enum Principal {
     ProjectKey {
         in_project: bool,
         project_read: bool,
+        ephemeral_use: bool,
+        permanent_write: bool,
     },
 }
 
@@ -29,6 +32,14 @@ pub enum Action {
     SignIn,
     RedeemSetup,
     ReadMe,
+    ReadEphemeral,
+    ReadPermanent,
+    WritePermanent,
+    ManagePermanent,
+    UseEphemeral,
+    InvokeCapability,
+    ManageOrganisationEphemeral,
+    ManageProjectEphemeral,
     EditMe,
     SignOut,
     ReadInstallation,
@@ -36,6 +47,7 @@ pub enum Action {
     EditInstallation,
     ReadNode,
     EditNode,
+    ManageCluster,
     ListOrganisations,
     ReadOrganisation,
     CreateOrganisation,
@@ -86,6 +98,21 @@ pub fn authorise(
     use Action::*;
     use Principal::*;
 
+    if action == InvokeCapability || principal == LeaseKey {
+        return if principal == LeaseKey && action == InvokeCapability {
+            Ok(())
+        } else {
+            Err(ErrorCode::NotFound)
+        };
+    }
+
+    if matches!(action, ManageCluster | ReadNode | EditNode) {
+        return match principal {
+            Session { operator: true, .. } => Ok(()),
+            Anonymous | RevokedSession | Setup { .. } => Err(ErrorCode::Unauthenticated),
+            _ => Err(ErrorCode::NotFound),
+        };
+    }
     if action == ReadGrantCandidates {
         return match principal {
             Session {
@@ -136,7 +163,8 @@ pub fn authorise(
                 organisation: Some(OrganisationRole::Owner),
                 ..
             },
-            ReadOrganisationMembers
+            ManageOrganisationEphemeral
+            | ReadOrganisationMembers
             | ManageOrganisationMembers
             | ReadSetupAudit
             | IssueSetup
@@ -147,28 +175,50 @@ pub fn authorise(
             Session {
                 project: Some(_), ..
             },
-            ReadProject | WatchProject,
+            ReadProject | WatchProject | ReadEphemeral | ReadPermanent,
         ) => true,
         (
             Session {
                 project: Some(ProjectRole::Owner | ProjectRole::Member),
                 ..
             },
-            UseProject,
+            UseProject | UseEphemeral | WritePermanent,
         ) => true,
         (
             Session {
                 project: Some(ProjectRole::Owner),
                 ..
             },
-            ReadProjectMembers | ManageProjectMembers | ReadProjectKeys | ManageProjectKeys,
+            ReadProjectMembers
+            | ManageProjectMembers
+            | ReadProjectKeys
+            | ManageProjectKeys
+            | ManageProjectEphemeral
+            | ManagePermanent,
         ) => true,
         (
             ProjectKey {
                 in_project: true,
                 project_read: true,
+                ..
             },
-            ReadProject | WatchProject,
+            ReadProject | WatchProject | ReadPermanent,
+        ) => true,
+        (
+            ProjectKey {
+                in_project: true,
+                ephemeral_use: true,
+                ..
+            },
+            ReadEphemeral | UseEphemeral,
+        ) => true,
+        (
+            ProjectKey {
+                in_project: true,
+                permanent_write: true,
+                ..
+            },
+            WritePermanent,
         ) => true,
         _ => false,
     };
@@ -188,8 +238,11 @@ impl KeyAction {
             (self, action),
             (
                 Self::ProjectRead,
-                Action::ReadProject | Action::WatchProject
-            )
+                Action::ReadProject | Action::WatchProject | Action::ReadPermanent
+            ) | (
+                Self::EphemeralUse,
+                Action::ReadEphemeral | Action::UseEphemeral
+            ) | (Self::PermanentWrite, Action::WritePermanent)
         )
     }
 }

@@ -47,7 +47,24 @@ jobs:
       - run: cargo clippy -p canaveral-domain -p canaveral-store --all-targets --all-features --locked -- -D warnings
       - run: cargo clippy -p canaverald --all-targets --locked -- -D warnings
       - run: cargo test -p canaveral-domain -p canaveral-store --all-features --locked
+      - run: cargo build -p canaveral-agent --features unverified-workspace --bin canaveral-agent-unverified-test --locked
       - run: cargo test -p canaverald --locked
+      - name: Report the RFB parser seed
+        run: cargo test -p canaverald --locked --lib seeded_hostile_frames -- --nocapture
+      - name: Install QEMU for the Unix-socket Display smoke test
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v qemu-system-x86_64; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends qemu-system-x86
+          fi
+      - name: Run RFB against QEMU software emulation
+        if: runner.os == 'Linux'
+        env:
+          CANAVERAL_RFB_QEMU_REQUIRED: '1'
+        run: cargo test -p canaverald --locked --test http display_qemu_software_smoke -- --nocapture
+      - name: Probe unprivileged OpenSSH
+        run: cargo test -p canaverald --locked --test http ssh_openssh_unprivileged_smoke -- --nocapture
       - name: Check the daemon with an embedded dashboard fixture
         env:
           CANAVERAL_DASHBOARD_DIST: ${{ github.workspace }}/crates/canaverald/tests/fixtures/dashboard
@@ -130,21 +147,65 @@ jobs:
       - run: cargo test -p canaveral-vm --features testing --lib --test linux_driver --test native --locked
       - run: node script/core/check-coverage.mjs --job core/vm-linux
 
-  vm-firecracker:
-    if: inputs.jobs == '' || fromJSON(inputs.jobs)['vm-firecracker'] == true
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+  mesh-control:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['mesh-control'] == true
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: mesh-control-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24.11.0'
       - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
-      - run: bash script/core/build-firecracker-fixture.sh
-      - run: cargo test -p canaveral-vm --features testing --test firecracker_native --locked
-      - run: node script/core/check-coverage.mjs --job core/vm-firecracker
+      - run: cargo clippy -p canaveral-mesh --all-targets --locked -- -D warnings
+      - run: cargo test -p canaveral-mesh --locked
+      - run: node script/core/check-coverage.mjs --job core/mesh-control
+
+  linux-mesh-wire:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['linux-mesh-wire'] == true
+    name: Linux mesh wire
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: linux-mesh-wire-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Install namespace test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 tcpdump wireguard-tools xxd
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: node --test script/core/linux-mesh-fixture.test.mjs
+      - run: bash script/test_mesh_linux.sh
+      - run: node script/core/check-coverage.mjs --job core/linux-mesh-wire
 
   apple-helper:
     if: inputs.jobs == '' || fromJSON(inputs.jobs)['apple-helper'] == true
@@ -200,6 +261,300 @@ jobs:
       - run: cargo clippy -p canaveral-supervisor --all-targets --locked -- -D warnings
       - run: cargo test -p canaveral-supervisor --locked
       - run: node script/core/check-coverage.mjs --job core/host-supervisor
+
+  macos-mesh-wire:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['macos-mesh-wire'] == true
+    name: macOS mesh wire
+    runs-on: macos-15
+    permissions:
+      contents: read
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: macos-mesh-wire-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: cargo test -p canaveral-mesh --lib --locked
+      - run: bash script/test_mesh_macos.sh
+      - run: node script/core/check-coverage.mjs --job core/macos-mesh-wire
+
+  vm-firecracker:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['vm-firecracker'] == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: vm-firecracker-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: bash script/core/build-firecracker-fixture.sh
+      - run: cargo test -p canaveral-vm --features testing --test firecracker_native --locked
+      - run: node script/core/check-coverage.mjs --job core/vm-firecracker
+
+  lab-linux:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['lab-linux'] == true
+    name: Lab harness (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: node --test script/lab/lab.test.mjs
+      - run: node script/core/check-coverage.mjs --job core/lab-linux
+
+  lab-macos:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['lab-macos'] == true
+    name: Lab harness (macOS)
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: node --test script/lab/lab.test.mjs
+      - run: node script/core/check-coverage.mjs --job core/lab-macos
+
+  installer:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['installer'] == true
+    name: Installer (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: core-installer-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: cargo fmt -p canaveral-install --check
+      - run: cargo clippy -p canaveral-install --all-targets --all-features --locked -- -D warnings
+      - run: cargo test -p canaveral-install --all-features --locked
+      - run: cargo test -p canaverald --bin canaverald --test install_commands --test installer --locked
+      - run: cargo clippy -p canaverald --all-targets --no-default-features --locked -- -D warnings
+      - run: cargo build -p canaveral-agent --features unverified-workspace --bin canaveral-agent-unverified-test --locked
+      - run: cargo test -p canaverald --no-default-features --locked
+      - run: node script/core/check-coverage.mjs --job core/installer
+
+  installer-windows:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['installer-windows'] == true
+    name: Installer compatibility (Windows)
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: core-installer-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: cargo clippy -p canaveral-install --all-targets --all-features --locked -- -D warnings
+      - run: cargo test -p canaveral-install --all-features --locked
+      - run: cargo test -p canaverald --bin canaverald --test install_commands --locked
+      - run: cargo test -p canaverald --test install_commands --no-default-features --locked
+      - run: node script/core/check-coverage.mjs --job core/installer-windows
+
+  # Add package-group jobs here. The reusable workflow's caller is required
+  # by ci-required, so new mandatory jobs need no change to validate.yaml.
+  lease-proofs:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['lease-proofs'] == true
+    name: Lease proofs (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      LEASE_HEAP_GB: '2'
+      LEASE_WORKERS: '2'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
+        with:
+          distribution: temurin
+          java-version: '21'
+      - id: tlc
+        run: |
+          revision=$(models/lease/check.sh tlc-revision)
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: models/lease/.cache
+          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ steps.tlc.outputs.revision }}-${{ hashFiles('models/lease/check.sh') }}
+      - run: models/lease/check.sh proofs
+
+  lease-projection:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['lease-projection'] == true
+    name: Lease projection (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      LEASE_HEAP_GB: '2'
+      LEASE_WORKERS: '2'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
+        with:
+          distribution: temurin
+          java-version: '21'
+      - id: tlc
+        run: |
+          revision=$(models/lease/check.sh tlc-revision)
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: models/lease/.cache
+          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ steps.tlc.outputs.revision }}-${{ hashFiles('models/lease/check.sh') }}
+      - run: models/lease/check.sh projection
+
+  lease-mutations:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['lease-mutations'] == true
+    name: Lease mutations (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      LEASE_HEAP_GB: '2'
+      LEASE_WORKERS: '2'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
+        with:
+          distribution: temurin
+          java-version: '21'
+      - id: tlc
+        run: |
+          revision=$(models/lease/check.sh tlc-revision)
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: models/lease/.cache
+          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ steps.tlc.outputs.revision }}-${{ hashFiles('models/lease/check.sh') }}
+      - run: models/lease/check.sh mutations
+
+  lease-witnesses:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['lease-witnesses'] == true
+    name: Lease witnesses (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      LEASE_HEAP_GB: '2'
+      LEASE_WORKERS: '2'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
+        with:
+          distribution: temurin
+          java-version: '21'
+      - id: tlc
+        run: |
+          revision=$(models/lease/check.sh tlc-revision)
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: models/lease/.cache
+          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ steps.tlc.outputs.revision }}-${{ hashFiles('models/lease/check.sh') }}
+      - run: models/lease/check.sh witnesses
+
+  capability-agent:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['capability-agent'] == true
+    name: Capability agent (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: capability-agent-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: cargo fmt -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --check
+      - run: cargo clippy -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --all-targets --locked -- -D warnings
+      - run: cargo test -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --locked
+        env:
+          RUST_TEST_NOCAPTURE: '1'
+  capability-windows:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['capability-windows'] == true
+    name: Capability contracts (Windows)
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: capability-windows-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: cargo fmt -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --check
+      - run: cargo clippy -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --all-targets --locked -- -D warnings
+      - run: cargo test -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --locked
+        env:
+          RUST_TEST_NOCAPTURE: '1'
 
   storage-local:
     if: inputs.jobs == '' || fromJSON(inputs.jobs)['storage-local'] == true
@@ -258,7 +613,3 @@ jobs:
       - run: cargo clippy -p canaveral-image-cache --all-targets --all-features --locked -- -D warnings
       - run: cargo test -p canaveral-image-cache --all-features --locked
       - run: node script/core/check-coverage.mjs --job core/storage-image
-
-  # Add package-group jobs here.
-  # The reusable workflow's caller is required
-  # by ci-required, so new mandatory jobs need no change to validate.yaml.
