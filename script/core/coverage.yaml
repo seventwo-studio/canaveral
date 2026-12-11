@@ -6144,6 +6144,12 @@ coverage:
           - linux_driver::Windows real swtpm when available
           - canaveral_vm::qemu::windows::tests::tpm_socket_requires_a_listener
   - capabilities:
+      - feature:vm-windows-resume-with-slow-install-receipt
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::Windows deadline after launcher loss
+  - capabilities:
       - feature:vm-windows-tpm-state-identity
       - error:VmErrorCode.WindowsTpmStateUnverified
     checks:

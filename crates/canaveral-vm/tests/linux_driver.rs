@@ -1962,6 +1962,11 @@ mod linux {
         let handle = serde_json::from_value(value["handle"].clone()).unwrap();
         let run = driver.start_paused(&handle).unwrap();
         assert_eq!(state(&driver, &handle), Ok(VmState::Paused));
+        if windows {
+            // A receipt write slower than the QMP budget must still let the
+            // daemon confirm resume before the watchdog takes over.
+            fs::write(dir.join("fixture-slow-install-execution"), b"").unwrap();
+        }
         let instant = driver
             .continuous_now()
             .unwrap()

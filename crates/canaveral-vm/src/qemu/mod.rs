@@ -67,6 +67,7 @@ const FIRECRACKER_PENDING: &str = ".fc-pending";
 
 const LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 const QMP_TIMEOUT: Duration = Duration::from_millis(125);
+const INSTALL_EXECUTION_TIMEOUT: Duration = Duration::from_secs(1);
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_BOUND: Duration = Duration::from_secs(2);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -856,7 +857,14 @@ impl QemuDriver {
         }
         status_change(&mut qmp, name, running, deadline)?;
         if running {
-            record_install_execution(lock, &dir, &run, deadline)?;
+            // The durable receipt can require two fsyncs after QMP has
+            // already confirmed execution. Give that write its own bound.
+            record_install_execution(
+                lock,
+                &dir,
+                &run,
+                BootInstant::after(INSTALL_EXECUTION_TIMEOUT),
+            )?;
         }
         Ok(())
     }
@@ -1789,6 +1797,10 @@ fn record_install_execution(
                 if written {
                     Ok(())
                 } else {
+                    #[cfg(feature = "testing")]
+                    if dir.join("fixture-slow-install-execution").exists() {
+                        thread::sleep(Duration::from_millis(200));
+                    }
                     windows::record_execution(&dir, generation)
                 }
             });
