@@ -16,10 +16,10 @@ mod linux {
     use std::{
         ffi::OsString,
         fs::{self, File},
-        io::{self, BufRead, BufReader, Write},
+        io::{self, BufRead, BufReader, Read, Write},
         os::unix::{
             fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-            net::UnixListener,
+            net::{UnixListener, UnixStream},
         },
         path::{Path, PathBuf},
         process::{Child, Command, Stdio},
@@ -284,13 +284,17 @@ mod linux {
                 dir.join("fixture-qmp-stall").exists(),
                 "{mode}: fault was never reached"
             );
-            assert!(
-                matches!(
-                    started,
-                    Err(DriverError::OutcomeUnknown(ErrorCode::InterruptedLaunch))
-                ),
-                "{mode}: expected the execution cut, got {started:?}; state {:?}",
-                state(&driver, &handle)
+            let expected = match mode {
+                "slow-prelaunch" => ErrorCode::InterruptedLaunch,
+                // QEMU may have applied cont even though its reply was lost.
+                "lost-cont-reply" => ErrorCode::QmpStateChangeUnconfirmed,
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                started,
+                Err(DriverError::OutcomeUnknown(expected)),
+                "{mode}: unexpected startup outcome; state {:?}",
+                state(&driver, &handle),
             );
             let observed = fixture.driver().observe(&handle).unwrap();
             assert_eq!(observed.state, VmState::Running, "{mode}");
@@ -956,6 +960,209 @@ mod linux {
         }
     }
 
+    fn start_confirms_continue_within_startup_window() {
+        for adopt in [false, true] {
+            let fixture = FixtureState::new();
+            let (handle, dir) = fixture.prepare("slow-continue-readback");
+            let driver = fixture.driver();
+            let run = if adopt {
+                let (launched, adopted) = thread::scope(|scope| {
+                    let hold = driver.hold_start_at(StartStep::AfterHandover);
+                    let starting = scope.spawn(|| driver.start(&handle));
+                    assert!(hold.reached());
+                    let adopted = fixture.driver().start(&handle);
+                    hold.release();
+                    (starting.join().unwrap(), adopted)
+                });
+                let run = adopted.unwrap();
+                assert_eq!(launched, Ok(run.clone()));
+                run
+            } else {
+                driver.start(&handle).unwrap()
+            };
+            assert_eq!(state(&driver, &handle), Ok(VmState::Running));
+            assert_eq!(
+                fs::read(dir.join("fixture-continue-requests")).unwrap(),
+                b"c"
+            );
+            assert_eq!(driver.force_stop(&run), Ok(StopOutcome::Stopped));
+        }
+
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("lost-continue-readback");
+        let driver = fixture.driver();
+        assert_eq!(
+            driver.start(&handle),
+            Err(DriverError::OutcomeUnknown(
+                ErrorCode::QmpStateChangeUnconfirmed
+            ))
+        );
+        assert_eq!(
+            fs::read(dir.join("fixture-continue-requests")).unwrap(),
+            b"c"
+        );
+        assert_eq!(state(&driver, &handle), Ok(VmState::Running));
+        assert_eq!(
+            driver.force_stop(&run_of(&driver, &handle)),
+            Ok(StopOutcome::Stopped)
+        );
+    }
+
+    fn does_not_resubmit_ambiguous_continue() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("lost-continue-reply");
+        for _ in 0..2 {
+            assert_eq!(
+                fixture.driver().start(&handle),
+                Err(DriverError::OutcomeUnknown(
+                    ErrorCode::QmpStateChangeUnconfirmed
+                ))
+            );
+        }
+        assert_eq!(
+            fs::read(dir.join("fixture-continue-requests")).unwrap(),
+            b"c"
+        );
+        let driver = fixture.driver();
+        assert_eq!(state(&driver, &handle), Ok(VmState::Paused));
+        assert_eq!(
+            driver.force_stop(&run_of(&driver, &handle)),
+            Ok(StopOutcome::Stopped)
+        );
+    }
+
+    fn hung_readback_expires_at_startup_deadline() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("hung-continue-readback");
+        let driver = fixture.driver();
+        let started = Instant::now();
+        assert_eq!(
+            driver.start(&handle),
+            Err(DriverError::OutcomeUnknown(
+                ErrorCode::QmpStateChangeUnconfirmed
+            ))
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            (Duration::from_secs(5)..Duration::from_secs(7)).contains(&elapsed),
+            "{elapsed:?}"
+        );
+        assert!(dir.join("fixture-continue-readback").exists());
+        assert_eq!(
+            fs::read(dir.join("fixture-continue-requests")).unwrap(),
+            b"c"
+        );
+        assert_eq!(
+            driver.force_stop(&run_of(&driver, &handle)),
+            Ok(StopOutcome::Stopped)
+        );
+    }
+
+    fn force_stop_during_start_readback() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("hung-continue-readback");
+        let driver = fixture.driver();
+        thread::scope(|scope| {
+            let start = scope.spawn(|| driver.start(&handle));
+            eventual(|| dir.join("fixture-continue-readback").exists());
+            assert!(!start.is_finished());
+            let record: Value =
+                serde_json::from_slice(&fs::read(dir.join("run.json")).unwrap()).unwrap();
+            let run = RunRef {
+                instance: handle.clone(),
+                generation: serde_json::from_value(record["generation"].clone()).unwrap(),
+            };
+            assert_eq!(driver.force_stop(&run), Ok(StopOutcome::Stopped));
+            assert_eq!(
+                start.join().unwrap(),
+                Err(DriverError::OutcomeUnknown(
+                    ErrorCode::QmpStateChangeUnconfirmed
+                ))
+            );
+        });
+        assert_eq!(state(&driver, &handle), Ok(VmState::Stopped));
+        assert_eq!(
+            fs::read(dir.join("fixture-continue-requests")).unwrap(),
+            b"c"
+        );
+    }
+
+    fn rejects_readback_after_concurrent_stop() {
+        let fixture = FixtureState::new();
+        let (handle, _) = fixture.prepare("");
+        let driver = fixture.driver();
+        thread::scope(|scope| {
+            let hold = driver.hold_start_at(StartStep::AfterStatus);
+            let start = scope.spawn(|| driver.start(&handle));
+            let reached = hold.reached();
+            let stopped = reached.then(|| driver.force_stop(&run_of(&driver, &handle)));
+            hold.release();
+            assert_eq!(stopped, Some(Ok(StopOutcome::Stopped)));
+            assert_eq!(
+                start.join().unwrap(),
+                Err(DriverError::Failed(ErrorCode::LaunchWasCancelled))
+            );
+        });
+    }
+
+    fn adoption_cannot_continue_after_startup_deadline() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("");
+        let driver = fixture.driver();
+        thread::scope(|scope| {
+            let hold = driver.hold_start_at(StartStep::AfterHandover);
+            let original = scope.spawn(|| driver.start(&handle));
+            assert!(hold.reached());
+            eventual(|| state(&driver, &handle) == Ok(VmState::Paused));
+            let path = dir.join("run.json");
+            let mut run: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            run["startup_deadline_ns"] = json!(0);
+            fs::write(path, serde_json::to_vec(&run).unwrap()).unwrap();
+            let adopted = fixture.driver().start(&handle);
+            let sent_continue = dir.join("fixture-continue-requests").exists();
+            hold.release();
+            let launched = original.join().unwrap().unwrap();
+            assert_eq!(
+                adopted,
+                Err(DriverError::OutcomeUnknown(
+                    ErrorCode::LaunchNotConfirmedWithinStartupWindow
+                ))
+            );
+            assert!(!sent_continue);
+            assert_eq!(driver.force_stop(&launched), Ok(StopOutcome::Stopped));
+        });
+    }
+
+    fn adopts_established_run_with_busy_qmp() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("");
+        let driver = fixture.driver();
+        let run = driver.start(&handle).unwrap();
+
+        // Age the run without spending its full startup window in the test.
+        let path = dir.join("run.json");
+        let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        record["startup_deadline_ns"] = json!(0);
+        fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+
+        // Read the greeting to ensure the sole QMP client slot is occupied
+        // before start tries to adopt the run.
+        let client = UnixStream::connect(dir.join("qmp.sock")).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut client = BufReader::new(client);
+        assert!(client.read_line(&mut String::new()).unwrap() > 0);
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            drop(client);
+        });
+        let adopted = fixture.driver().start(&handle);
+        release.join().unwrap();
+        assert_eq!(adopted, Ok(run.clone()));
+        assert_eq!(driver.force_stop(&run), Ok(StopOutcome::Stopped));
+    }
+
     fn does_not_rehash_unchanged_base() {
         let fixture = FixtureState::new();
         let (handle, dir) = fixture.prepare("");
@@ -1246,6 +1453,19 @@ mod linux {
                 .instance;
             let dir = driver.instance_directory(id);
             let run = driver.start(&handle).unwrap();
+            if crash {
+                // Simulate interruption between the durable fence and
+                // journal writes for each startup marker.
+                let journal = dir.join("run.json");
+                let confirmed = fs::read(&journal).unwrap();
+                let mut pending: Value = serde_json::from_slice(&confirmed).unwrap();
+                assert_eq!(pending["startup_cont_submitted"], true);
+                assert_eq!(pending["startup_confirmed"], true);
+                pending["startup_cont_submitted"] = json!(false);
+                pending["startup_confirmed"] = json!(false);
+                fs::write(&journal, serde_json::to_vec(&pending).unwrap()).unwrap();
+                assert_eq!(state(&driver, &handle), Ok(VmState::Running));
+            }
             assert_eq!(driver.force_stop(&run), Ok(StopOutcome::Stopped));
             let owner = dir.join("owner.json");
             let initial_owner = fs::read(&owner).unwrap();
@@ -2136,6 +2356,7 @@ mod linux {
         let mut line = String::new();
         let mut status_queries = 0;
         let mut negotiated = false;
+        let mut continued = false;
         while io.read_line(&mut line)? != 0 {
             let message: Value = serde_json::from_str(&line)?;
             line.clear();
@@ -2154,15 +2375,16 @@ mod linux {
             {
                 assert!(!stall.exists(), "launch repeated an already applied cont");
                 if command == "cont" {
-                    *state = "running";
+                    *state = if mode == "pause-after-cont" {
+                        "paused"
+                    } else {
+                        "running"
+                    };
                 }
                 fs::write(stall, b"")?;
                 // Omit this reply until the client's RPC budget expires and
                 // the stream closes. The next connection can query status.
                 io::copy(&mut io, &mut io::sink())?;
-                if mode == "pause-after-cont" {
-                    *state = "paused";
-                }
                 return Ok(false);
             }
             let reply = match command {
@@ -2193,9 +2415,40 @@ mod linux {
                     "suspended" => json!({"running": false, "status": "suspended"}),
                     _ => unreachable!(),
                 },
-                "query-status" => json!({"running": *state == "running", "status": *state}),
+                "query-status" => {
+                    if continued {
+                        match mode {
+                            // Exceeds the 125 ms discovery budget, but fits the startup window.
+                            "slow-continue-readback" => thread::sleep(Duration::from_millis(250)),
+                            "lost-continue-readback" => return Ok(false),
+                            "hung-continue-readback" => {
+                                // Keep this connection open without replying. The
+                                // listener can still accept a separate stop client.
+                                let mut stalled = io.get_mut().try_clone()?;
+                                stalled.set_read_timeout(None)?;
+                                fs::write(dir.join("fixture-continue-readback"), b"")?;
+                                thread::spawn(move || {
+                                    let _ = stalled.read(&mut [0]);
+                                });
+                                return Ok(false);
+                            }
+                            _ => {}
+                        }
+                        continued = false;
+                    }
+                    json!({"running": *state == "running", "status": *state})
+                }
                 "cont" => {
+                    File::options()
+                        .create(true)
+                        .append(true)
+                        .open(dir.join("fixture-continue-requests"))?
+                        .write_all(b"c")?;
+                    if mode == "lost-continue-reply" {
+                        return Ok(false);
+                    }
                     *state = "running";
+                    continued = true;
                     json!({})
                 }
                 "stop" => {
@@ -2265,6 +2518,34 @@ mod linux {
         (
             "start requires a running launch",
             start_needs_running_launch,
+        ),
+        (
+            "start confirms continue within the startup window",
+            start_confirms_continue_within_startup_window,
+        ),
+        (
+            "start does not resubmit ambiguous continue",
+            does_not_resubmit_ambiguous_continue,
+        ),
+        (
+            "hung start readback expires at the startup deadline",
+            hung_readback_expires_at_startup_deadline,
+        ),
+        (
+            "force-stop during start readback",
+            force_stop_during_start_readback,
+        ),
+        (
+            "start rejects readback after concurrent stop",
+            rejects_readback_after_concurrent_stop,
+        ),
+        (
+            "adoption cannot continue after the startup deadline",
+            adoption_cannot_continue_after_startup_deadline,
+        ),
+        (
+            "adopts an established run with busy QMP",
+            adopts_established_run_with_busy_qmp,
         ),
         (
             "no exec authorization after the startup window",
