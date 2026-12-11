@@ -108,6 +108,43 @@ test('gate freshness fails closed when the pull request cannot be re-read', asyn
   assert.equal(attempts, 3);
 });
 
+for (const [label, rules, expectedRequests] of [
+  ['queue present', [{ type: 'merge_queue' }], 1],
+  ['queue absent', [{ type: 'required_status_checks' }], 1],
+  ['queue lookup failed', undefined, 3],
+]) test('gate freshness with a moved base: ' + label, async () => {
+  const ref = 'release/v1';
+  const answers = {
+    [`commits/${sha('3')}`]: { parents: [{ sha: sha('1') }, { sha: sha('2') }] },
+    'pulls/7': { base: { ref }, head: { sha: sha('2') } },
+    'git/ref/heads/release/v1': { object: { sha: sha('9') } },
+  };
+  const lookups = [];
+  const request = async (url, options) => {
+    const path = url.pathname.replace('/repos/owner/repo/', '');
+    if (path.startsWith('rules/')) {
+      lookups.push([path, options.headers.Authorization]);
+      return rules ? { ok: true, json: async () => rules } : { ok: false };
+    }
+    return { ok: true, json: async () => answers[path] };
+  };
+  const { tested, current } = await readFreshness({
+    api: 'https://example.test', token: 'fixture', repository: 'owner/repo',
+    sha: sha('3'), pr: '7', ref, request, delays: [0, 0],
+  });
+  assert.deepEqual(lookups, Array.from({ length: expectedRequests }, () => ['rules/branches/release%2Fv1', 'Bearer fixture']));
+  const errors = freshnessErrors(tested, current);
+  if (label === 'queue present') {
+    assert.deepEqual(errors, []);
+    assert.match(freshnessErrors(tested, { ...current, head: sha('8') })[0], /head is now/);
+    assert.match(freshnessErrors(tested, { ...current, ref: 'other' })[0], /now targets other/);
+    assert.match(freshnessErrors({ ...tested, parents: 1 }, current)[0], /not a pull request merge commit/);
+  } else {
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /Base branch release\/v1 moved/);
+  }
+});
+
 function fullRun() {
   const results = Object.fromEntries(['detect', ...requiredJobs].map(id => [id, success({})]));
   results.core.outputs.results = JSON.stringify(Object.fromEntries(requiredCoreJobs.map(id => [id, success()])));
