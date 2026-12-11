@@ -164,6 +164,7 @@ for wire examples ([v1](tests/apple-protocol-v1.json),
 | `configure` | `run`, `spec`, `supervised`, `supervisor_verifier?` | `ack` |
 | `arm` | `run`, `instant`, `epoch` | `ack` |
 | `start`, `pause`, `resume` | `run` | `ack` |
+| `install` (v2, macOS guest) | `run` | `ack` once scheduled |
 | `observe` | `run` | `observed` carrying `Observation` |
 | `stop` | `run` | `stopped` with generation and `StopOutcome` |
 
@@ -380,6 +381,38 @@ per-generation stop proof or the legacy proof, so they may be missing or
 unreadable. A new launch rewrites `helper-process.json` and removes the
 legacy proof. For a run reported as `UnreadableEvidence`, restore the named
 file first and run the preflight again.
+
+## macOS guests
+
+Use `Boot::MacOsRestore` with a read-only local IPSW and its SHA-256, plus a
+read-only, digest-pinned blank raw disk as `BootDisk`. The helper checks the
+restore image against the Apple silicon host and requested CPU and memory.
+Give the writable instance storage room for the disk and IPSW if cloning is
+unavailable. The macOS shape uses `Network::None` and can expose a raw vsock
+channel. Use a guest-side listener for channel tests.
+
+Prepare with the supervisor token, call `start_paused`, arm the generation,
+then call `AppleDriver::install_macos` for its `RunRef`. Poll
+`observe_macos_install` for the durable installation outcome. While
+`Installing`, renew the deadline as needed. After `Installed`, `resume`
+boots the guest. Replays use the same install operation. An attempted install
+without a durable installed receipt keeps its media for operator inspection.
+A reinstall uses a new instance. The disk, auxiliary storage, hardware model
+copy and machine identifier belong to the instance. Restart after a proved stop uses the installed disk and
+the same machine identifier.
+
+Use one dedicated host service account across all Canaveral workload pools.
+The helper reserves two macOS slots across its instance roots and retains a
+slot until framework stop is proved. Apple's framework can also refuse
+admission when other software occupies the host limit. Keep the service
+account's slot journal and instance state intact while resolving uncertainty.
+See the [macOS recovery guide](../../docs/core/macos-guests.md) for
+provisioning and recovery.
+Use licensed Apple-branded hardware, permitted restore media, an entitled
+helper, and a use permitted by the licence for that release. Check the
+virtualization and service-use terms before offering guest access to others.
+[Apple Virtualization installation guide](https://developer.apple.com/documentation/virtualization/installing-macos-on-a-virtual-machine)
+and [macOS Tahoe licence §§2B(iii), 3](https://www.apple.com/legal/sla/docs/macOSTahoe.pdf#page=2).
 
 ## Supervised instance ownership
 

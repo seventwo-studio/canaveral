@@ -6294,7 +6294,153 @@ coverage:
         tests:
           - canaverald-bin::cli::permanent::tests::all_permanent_cli_responses_accept_additive_fields_at_each_level
           - canaverald-bin::cli::permanent::tests::cli_edit_preserves_future_intent_and_surfaces_the_conflict_etag
+  - capabilities:
+      - feature:vm-apple-macos-interrupted-launch-recovery
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::macos_recovers_the_gap_between_owner_and_run_writes]
+      - job: core/apple-helper
+        tests: [CanaveralVMHelperTests::ProtocolTests.testSlotProvisioningRecognizesInterruptedLaunchWrites]
+  - capabilities:
+      - error:VmErrorCode.MacOsRestoreTimedOut
+      - feature:vm-apple-macos-abandoned-preflight-cleanup
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+          - apple_driver::macos_configure_timeout_preserves_uncertain_containment
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testRestoreMetadataTimeoutRejectsLateCallback
+          - CanaveralVMHelperTests::ProtocolTests.testPreflightRemovesOnlyAbandonedPrivateRestoreStages
+  - capabilities:
+      - apple-message:Request.Install
+      - error:VmErrorCode.MacOsRestoreRequired
+      - error:VmErrorCode.MacOsRestoreUnverified
+      - error:VmErrorCode.MacOsRestoreUnsupported
+      - error:VmErrorCode.WrongGuestOs
+      - feature:vm-apple-macos-pinned-restore
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::apple_protocol_v2_frames
+          - contract::macos_restore_spec_roundtrips_with_legacy_boot_and_refuses_linux_routing
+          - apple_driver::prepare_refuses_unsupported_boot_specs_and_conflicting_owners
+          - apple_driver::macos_prepare_checks_shape_digest_and_host_before_writing
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testMacOSRestoreWireAndGenerationBoundInstall
+  - capabilities:
+      - state:VmState.Installing
+      - apple-state:installing
+      - apple-state:installed
+      - apple-state:install_failed
+      - apple-state:install_cancelled
+      - state:VmState.Installed
+      - state:VmState.InstallFailed
+      - state:VmState.InstallCancelled
+      - apple-refusal:installRequired
+      - apple-refusal:installFailed
+      - apple-refusal:installOutcomeUnavailable
+      - error:VmErrorCode.MacOsInstallRequired
+      - error:VmErrorCode.MacOsInstallFailed
+      - error:VmErrorCode.MacOsInstallOutcomeUnavailable
+      - feature:vm-apple-macos-install-fencing
+      - feature:vm-apple-macos-durable-terminal-outcome
+      - feature:vm-apple-macos-install-observed-halt
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+          - apple_driver::macos_install_is_armed_and_missing_state_never_releases_the_instance
+          - apple_driver::macos_stop_waits_for_a_late_generation_proof
+          - apple_driver::macos_install_outcome_replays_and_keeps_typed_failure_after_helper_loss
+          - canaveral_vm::apple::tests::terminal_install_outcome_requires_a_durable_rename
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::SupervisorTests.testInterruptedInstallRetainsWriterUntilCallback
+          - CanaveralVMHelperTests::SupervisorTests.testDetachDuringInstallCancelsAndWaitsForInstaller
+          - CanaveralVMHelperTests::SupervisorTests.testInstallHaltTimeoutFencesButPreservesUnknownOutcome
+          - CanaveralVMHelperTests::SupervisorTests.testSuccessfulInstallReplaysBeforeExplicitBoot
+          - CanaveralVMHelperTests::SupervisorTests.testFailedMacInstallDoesNotLookConfigured
+          - CanaveralVMHelperTests::SupervisorTests.testTerminalInstallWriteFailureHoldsProofUntilPersistenceRecovers
+          - CanaveralVMHelperTests::ProtocolTests.testNativeInstallerCancellationCancelsProgress
+          - CanaveralVMHelperTests::ProtocolTests.testInstallerCallbackWaitsForLaterFrameworkStop
+          - CanaveralVMHelperTests::ProtocolTests.testInstallerCallbackWithoutStopKeepsOutcomeUnknown
+          - CanaveralVMHelperTests::ProtocolTests.testPriorUncertainMacInstallHoldsItsMedia
+          - canaveral_vm::apple::native::tests::macos_requires_verification_of_the_slot_anchor_after_reboot
+  - capabilities:
+      - error:VmErrorCode.MacOsGuestLimitReached
+      - error:VmErrorCode.MacOsSlotJournalUnavailable
+      - apple-refusal:guestLimit
+      - feature:vm-apple-macos-host-slot-limit
+      - feature:vm-apple-macos-boot-local-watermark
+      - feature:vm-apple-macos-anchored-reboot-proof
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testMacOSSlotsCountAcrossInstallationsAndRejectStaleRelease
+          - CanaveralVMHelperTests::ProtocolTests.testMissingMacSlotJournalRefusesAnUnprovisionedHost
+          - CanaveralVMHelperTests::ProtocolTests.testMacSlotRecoveryRequiresAnUnstartedLeaseOrSameHostReboot
+          - CanaveralVMHelperTests::ProtocolTests.testMacSlotsRequireMatchingDaemonBootRecord
+          - CanaveralVMHelperTests::ProtocolTests.testLostJournalCannotOpenEmptySlotsWithTwoWritersAfterRestart
+          - CanaveralVMHelperTests::ProtocolTests.testRestoredOlderJournalRefusesThirdWriterAfterRestart
+          - CanaveralVMHelperTests::ProtocolTests.testRestoringBothSlotFilesHoldsWithEitherOneOrTwoLiveWriters
+          - CanaveralVMHelperTests::ProtocolTests.testLostWatermarkAndOlderBootFilesRefuseWithTwoWriters
+          - CanaveralVMHelperTests::ProtocolTests.testNewBootAndEmptyWriterCensusAllowFreshWatermark
+          - CanaveralVMHelperTests::ProtocolTests.testFreshWatermarkRefusesUnavailableWriterCensus
+          - CanaveralVMHelperTests::ProtocolTests.testWatermarkRefusesMismatchedJournalIdentityAtMatchingSequence
+          - CanaveralVMHelperTests::ProtocolTests.testLegacyWatermarkNeedsExplicitProvisioning
+          - CanaveralVMHelperTests::ProtocolTests.testSlotLockContentionReturnsTheBoundedRefusal
+          - CanaveralVMHelperTests::ProtocolTests.testRebootProofRequiresTheAnchoredOwnerSession
+          - CanaveralVMHelperTests::ProtocolTests.testReconcileFinishesInterruptedAttestationPublication
+  - capabilities:
+      - feature:vm-apple-macos-install-receipt-binding
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testInstalledMacReceiptBindsInstanceAndAuxiliaryFile
+  - capabilities:
+      - feature:vm-apple-macos-private-restore-inspection
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testRestoreInspectionUsesPinnedPrivateCopyAndRefusesWritableSource
+          - CanaveralVMHelperTests::ProtocolTests.testRestoreMetadataTimeoutRejectsLateCallback
+          - CanaveralVMHelperTests::ProtocolTests.testInstallerRefusesSwapOfInspectedStageParentOrFile
+          - CanaveralVMHelperTests::ProtocolTests.testInstallerRefusesNewDirectoryHoldingTheOriginalInode
+  - capabilities:
+      - feature:vm-apple-macos-restore-staging-policy
+      - error:VmErrorCode.MacOsRestoreCloneUnavailable
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+          - contract::macos_restore_spec_roundtrips_with_legacy_boot_and_refuses_linux_routing
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testCloneOnlyRefusalLeavesNoStageInPreflightOrConfigure
+          - CanaveralVMHelperTests::ProtocolTests.testRestoreStagingPolicyProbeAdvertisesCloneOnly
+  - capabilities:
+      - feature:interpreter-scanner-swift-imports
+    checks:
+      - job: legacy-validation
+        tests:
+          - interpreter-scanner::dependency scanner distinguishes Swift imports from embedded interpreter source
+  - capabilities:
+      - feature:vm-apple-stop-proof-during-relay-teardown
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::WatchdogProcessTests.testParentDeathWithOpenRelay
+          - CanaveralVMHelperTests::WatchdogProcessTests.testParentDeathWithHalfClosedRelay
+          - CanaveralVMHelperTests::WatchdogProcessTests.testParentDeathWithRelayClosedBeforeDeadline
+          - CanaveralVMHelperTests::SupervisorTests.testConcurrentStopWaitsForFrameworkProof
+      - job: core/vm-driver
+        tests: [apple_driver::stop_and_observe_recheck_generation_proof_when_helper_disconnects]
 unhosted:
+  - capability: vm-apple-native-macos-restore-and-fencing
+    reason: Requires an authorized physical Apple silicon Mac, an entitled helper, and operator-supplied licensed macOS restore media
   - capability: vm-native-kvm-boot
     reason: Requires approved Linux KVM hardware and pinned native QEMU and boot inputs
   - capability: vm-native-firmware-tap-cgroup
