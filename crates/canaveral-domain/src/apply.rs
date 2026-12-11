@@ -5,8 +5,9 @@ use uuid::Uuid;
 mod ephemeral;
 mod maintenance;
 mod mutation;
+mod permanent;
 pub use maintenance::{
-    Maintenance, PruneTarget, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
+    Maintenance, PruneTarget, ReceiptQueue, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
 use mutation::{mutation_access, prepare, Plan};
 
@@ -20,6 +21,12 @@ pub enum RecordKey {
     EphemeralAssignment(Uuid),
     EphemeralPolicy(EphemeralScope),
     EphemeralCeiling(Uuid),
+    PermanentUsage(EphemeralScope),
+    PermanentPermit(Object, u16),
+    PermanentPermitSequence,
+    PermanentFence(NodeActor),
+    PermanentExecutionFence(Version),
+    AssignmentRevision(Uuid),
     EphemeralUsage(EphemeralScope),
     EphemeralService(EphemeralScope),
     EphemeralQueue,
@@ -54,7 +61,8 @@ pub enum RecordKey {
     Setup(Verifier),
     PendingSetup(Object),
     Receipt(ReceiptKey),
-    ReceiptCount(ReceiptPrincipal),
+    ReceiptQueue(ReceiptBudget),
+    BudgetReceipt(ReceiptBudget, u64),
     Maintenance,
     PruneQueue(u64),
     SchedulerMaintenance,
@@ -66,12 +74,78 @@ pub enum RecordKey {
 pub enum ReceiptPrincipal {
     Internal,
     Node(NodeActor),
-    Scheduler(NodeActor),
     Join(Verifier),
     Account(Uuid),
     Session(Verifier),
     Setup(Verifier),
     ProjectKey(Verifier),
+}
+
+/// Accounting only. Receipt keys never include the budget.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum ReceiptBudget {
+    Ordinary(ReceiptPrincipal),
+    Scheduler(NodeActor),
+    Observation(NodeActor),
+    Terminal(NodeActor),
+}
+
+/// Terminal commands record a one-time fact: a stop, a fence, a removal, or
+/// capacity coming back (an ephemeral destroy or failure, an unassignment, a
+/// withdrawn preemption hold). They are admitted whatever any budget holds.
+/// Each fact can complete once, so each writes at most one receipt; a
+/// redundant or refused one writes none. A fencing hold is terminal only
+/// while it newly fences the node: changing a fenced node's drain flag is an
+/// ordinary command, since it can repeat.
+fn terminal(reader: &impl Reader, mutation: &Mutation) -> StorageResult<bool> {
+    Ok(match mutation {
+        Mutation::ReportPermanent { report, .. } => report.state == ReplicaState::Stopped,
+        Mutation::Unassign { .. }
+        | Mutation::ConfirmPermanentRemoval { .. }
+        | Mutation::FencePermanentExecution { .. }
+        | Mutation::DestroyEphemeral { .. }
+        | Mutation::FailEphemeral { .. }
+        | Mutation::CancelEphemeralPreemption { .. } => true,
+        Mutation::SetPlacementHold { node, hold, .. } if hold.fenced => {
+            match mutation::current_node(reader, *node) {
+                Ok(current) => !current.cluster.placement.fenced,
+                Err(Failure::Rejected(_)) => false,
+                Err(Failure::Store(error)) => return Err(error),
+            }
+        }
+        _ => false,
+    })
+}
+
+fn receipt_budget(
+    reader: &impl Reader,
+    principal: ReceiptPrincipal,
+    mutation: &Mutation,
+) -> StorageResult<ReceiptBudget> {
+    let ReceiptPrincipal::Node(node) = principal else {
+        return Ok(ReceiptBudget::Ordinary(principal));
+    };
+    Ok(match mutation {
+        _ if terminal(reader, mutation)? => ReceiptBudget::Terminal(node),
+        Mutation::ReportPermanent { .. } => ReceiptBudget::Observation(node),
+        Mutation::Assign { .. } | Mutation::PermitPermanentReport { .. } => {
+            ReceiptBudget::Scheduler(node)
+        }
+        _ if ephemeral::internal_command(mutation) => ReceiptBudget::Scheduler(node),
+        _ => ReceiptBudget::Ordinary(principal),
+    })
+}
+
+/// A terminal command's reply and receipt carry a fixed-size outcome: the
+/// version its write produced, not the resource.
+fn compact(applied: Applied) -> Applied {
+    match applied {
+        Applied::Resource(resource) => Applied::Recorded {
+            version: resource.version(),
+        },
+        other => other,
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -99,6 +173,9 @@ pub enum Record {
     AssignmentNode(Uuid),
     EphemeralObject(Object),
     EphemeralPolicy(EphemeralPolicy),
+    PermanentUsage(EphemeralCapacity),
+    PermanentPermit(ReportPermit),
+    ExecutionRevision(Version),
     EphemeralUsage(EphemeralUsage),
     EphemeralService(ephemeral::Service),
     EphemeralQueue(ephemeral::Queue),
@@ -117,7 +194,11 @@ pub enum Record {
     Resource(Resource),
     Tombstone,
     Pruned,
-    ReceiptCount(u16),
+    ReceiptQueue(maintenance::ReceiptQueue),
+    BudgetReceipt {
+        at: Timestamp,
+        key: ReceiptKey,
+    },
     Maintenance(Maintenance),
     PruneEntry {
         at: Timestamp,
@@ -235,6 +316,7 @@ enum Identity {
         object: Object,
         read: bool,
         ephemeral_use: bool,
+        permanent_write: bool,
     },
 }
 
@@ -269,6 +351,8 @@ impl Collection {
             | Self::SetupCredentials { organisation_id } => Some(organisation_id),
             Self::ProjectMembers { project }
             | Self::ProjectKeys { project }
+            | Self::Permanent { project, .. }
+            | Self::PermanentLive { project, .. }
             | Self::Ephemeral { project } => Some(project.organisation_id),
         }
     }
@@ -277,6 +361,8 @@ impl Collection {
         match self {
             Self::ProjectMembers { project }
             | Self::ProjectKeys { project }
+            | Self::Permanent { project, .. }
+            | Self::PermanentLive { project, .. }
             | Self::Ephemeral { project } => Some(project),
             _ => None,
         }
@@ -294,6 +380,8 @@ impl Collection {
 
     fn read_action(self) -> Action {
         match self {
+            Self::Permanent { .. } => return Action::ReadPermanent,
+            Self::PermanentLive { .. } => return Action::Internal,
             Self::Ephemeral { .. } => GET_EPHEMERAL,
             Self::EphemeralWaiting
             | Self::EphemeralHoldDeadline
@@ -316,6 +404,8 @@ impl Collection {
 
     fn list_action(self) -> Action {
         match self {
+            Self::Permanent { .. } => return Action::ReadPermanent,
+            Self::PermanentLive { .. } => return Action::Internal,
             Self::Ephemeral { .. } => LIST_EPHEMERAL,
             Self::EphemeralWaiting
             | Self::EphemeralHoldDeadline
@@ -465,6 +555,7 @@ fn identify(reader: &impl Reader, actor: Actor, at: Timestamp) -> StorageResult<
                             object,
                             read: key.actions.contains(&KeyAction::ProjectRead),
                             ephemeral_use: key.actions.contains(&KeyAction::EphemeralUse),
+                            permanent_write: key.actions.contains(&KeyAction::PermanentWrite),
                         }
                     }
                 }
@@ -563,6 +654,7 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
             object,
             read,
             ephemeral_use,
+            permanent_write,
         } => {
             let in_project = project.is_some() && project == object.collection.project();
             visible |= in_project
@@ -579,6 +671,7 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
                 in_project,
                 project_read: read,
                 ephemeral_use,
+                permanent_write,
             }
         }
         Identity::Person { account, operator } => {
@@ -635,7 +728,10 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
                                 | Collection::ProjectKeys { .. } => {
                                     project_role == Some(ProjectRole::Owner)
                                 }
-                                Collection::Ephemeral { .. } => project_role.is_some(),
+                                Collection::Permanent { .. } | Collection::Ephemeral { .. } => {
+                                    project_role.is_some()
+                                }
+                                Collection::PermanentLive { .. } => false,
                                 Collection::Nodes
                                 | Collection::JoinTokens
                                 | Collection::EphemeralWaiting
@@ -679,15 +775,18 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
     Ok(())
 }
 
-/// Panics if the ephemeral state breaks one of its invariants. Test and
-/// fixture stores run it after every command they apply.
+/// Panics if the ephemeral, permanent or receipt state breaks one of its
+/// invariants. Test and fixture stores run it after every command they apply.
 #[cfg(any(test, feature = "testing"))]
-pub(crate) fn assert_ephemeral_invariants(
-    tx: &crate::store::MemoryTransaction,
-    after: &dyn std::fmt::Debug,
-) {
+pub(crate) fn assert_invariants(tx: &crate::store::MemoryTransaction, after: &dyn std::fmt::Debug) {
     if let Err(problem) = ephemeral::check_invariants(tx) {
         panic!("ephemeral invariant broken after {after:?}: {problem}");
+    }
+    if let Err(problem) = permanent::check_invariants(tx) {
+        panic!("permanent invariant broken after {after:?}: {problem}");
+    }
+    if let Err(problem) = maintenance::check_receipts(tx) {
+        panic!("receipt invariant broken after {after:?}: {problem}");
     }
 }
 
@@ -778,6 +877,7 @@ fn settle(tx: &impl Reader, command: &CommandV2) -> Decision<Settled> {
         _ => {}
     }
     ephemeral::guard(tx, identity, &command.mutation)?;
+    permanent::guard(tx, identity, &command.mutation)?;
     let binding_replay = mutation::cluster_guard(tx, identity, command)?;
     if access.method != Some("INTERNAL")
         && !matches!(command.mutation, Mutation::ReportInventory { .. })
@@ -814,14 +914,6 @@ fn settle(tx: &impl Reader, command: &CommandV2) -> Decision<Settled> {
         (Some(method), identity @ (Identity::Node(_) | Identity::Join(_)), Some(operation)) => {
             Some(ReceiptKey {
                 principal: match identity {
-                    Identity::Node(node)
-                        if matches!(
-                            command.mutation,
-                            Mutation::Assign { .. } | Mutation::Unassign { .. }
-                        ) || ephemeral::internal_command(&command.mutation) =>
-                    {
-                        ReceiptPrincipal::Scheduler(node)
-                    }
                     Identity::Node(node) => ReceiptPrincipal::Node(node),
                     Identity::Join(verifier) => ReceiptPrincipal::Join(verifier),
                     _ => return Err(ErrorCode::Unauthenticated.into()),
@@ -902,10 +994,17 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         } => (identity, receipt_key, binding_replay),
     };
     let operation = command.operation.as_ref();
-    let mut receipt_count = 0;
-    if let Some(key) = &receipt_key {
-        receipt_count = maintenance::count(tx, key.principal)?;
-        if receipt_count >= maintenance::quota(key.principal) {
+    // Receipt accounting follows the command's budget; the receipt key, and
+    // so the operation's identity, never includes it.
+    let budget = match &receipt_key {
+        Some(key) => Some(receipt_budget(tx, key.principal, &command.mutation)?),
+        None => None,
+    };
+    let terminal = terminal(tx, &command.mutation)?;
+    // Admission depends only on this budget's own receipts. Terminal budgets
+    // have no quota, so cleanup is admitted whatever other traffic has spent.
+    if let Some(budget) = budget {
+        if !maintenance::admit(tx, budget, command.at)? {
             return Err(ErrorCode::ReceiptQuotaExceeded.into());
         }
     }
@@ -924,7 +1023,15 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
             Err(error) => return Err(error),
         },
     };
+    let changed = !plan.writes.is_empty() || !plan.events.is_empty();
     let mut applied = plan.outcome;
+    // A terminal command records its fact once. A redundant one (the fact is
+    // already recorded) or a refused one is answered from the current state
+    // and leaves no receipt, so repeating it cannot grow storage.
+    let receipted = !terminal || (changed && !matches!(applied, Applied::Rejected(_)));
+    if terminal {
+        applied = compact(applied);
+    }
     if !plan.events.is_empty() {
         let (_, Cursor(latest)) = tx.change_bounds()?;
         latest
@@ -982,7 +1089,9 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         }
         tx.append_change(subject, change)?;
     }
-    if let (Some(key), Some(operation)) = (receipt_key, operation) {
+    if let (Some(key), Some(operation), Some(budget), true) =
+        (receipt_key, operation, budget, receipted)
+    {
         tx.put(
             RecordKey::Receipt(key.clone()),
             Record::Receipt {
@@ -991,11 +1100,7 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
                 outcome: Outcome::clone(&outcome),
             },
         )?;
-        tx.put(
-            RecordKey::ReceiptCount(key.principal),
-            Record::ReceiptCount(receipt_count + 1),
-        )?;
-        prune_targets.push(PruneTarget::Receipt { key });
+        prune_targets.extend(maintenance::record(tx, key, budget, command.at)?);
     }
     maintenance::schedule(tx, prune_targets, command.at)?;
     Ok(outcome)
@@ -1406,17 +1511,28 @@ fn list(
         | Collection::SetupCredentials { organisation_id } => {
             Some(WatchScope::Organisation { organisation_id })
         }
-        Collection::ProjectMembers { project } | Collection::ProjectKeys { project } => {
-            Some(WatchScope::Project { project })
-        }
+        Collection::PermanentLive { .. } => None,
+        Collection::Permanent { project, .. }
+        | Collection::ProjectMembers { project }
+        | Collection::ProjectKeys { project } => Some(WatchScope::Project { project }),
     }
     .map(|scope| check_watch(reader, identity, scope).map(|grant| (scope, grant)))
     .transpose()?;
     let mut items = Vec::new();
     let mut last = None;
+    let scan_collection = match collection {
+        Collection::Permanent {
+            project,
+            resource_kind: kind,
+        } => Collection::PermanentLive {
+            project,
+            resource_kind: kind,
+        },
+        _ => collection,
+    };
     let mut scan_after = after;
     loop {
-        let rows = reader.objects(collection, scan_after, MAX_PAGE_SIZE.into())?;
+        let rows = reader.objects(scan_collection, scan_after, MAX_PAGE_SIZE.into())?;
         let done = rows.len() < MAX_PAGE_SIZE.into();
         for (object, row) in rows {
             scan_after = Some(object.id);

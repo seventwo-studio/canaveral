@@ -2,8 +2,8 @@
 set -eu
 cd "$(dirname "$0")"
 
-asset=839645666
-sha=28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b
+asset=862888427
+sha=0ea00a9703ec46b0e15ed14338cfb423f63a30a156896e417dc85424f1a7b503
 cache=${LEASE_CACHE_DIR:-.cache}
 jar="$cache/tlc-asset-$asset.jar"
 workers=${LEASE_WORKERS:-2}
