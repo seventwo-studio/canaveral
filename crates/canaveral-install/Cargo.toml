@@ -6,9 +6,10 @@ license = "MIT"
 publish = false
 
 [features]
-testing = ["dep:tempfile"]
+testing = ["dep:canaveral-store", "dep:tempfile"]
 
 [dependencies]
+canaveral-store = { path = "../canaveral-store", optional = true }
 tempfile = { version = "3", optional = true }
 roxmltree = { version = "0.21", default-features = false, features = ["std"] }
 semver = "1"
@@ -24,4 +25,5 @@ rustix = { version = "1", features = ["fs", "process"] }
 libc = "0.2"
 
 [dev-dependencies]
+canaveral-store = { path = "../canaveral-store" }
 tempfile = "3"

@@ -53,7 +53,20 @@
 //! lists, or remove it and enrol a new incarnation.
 
 pub(crate) mod admission;
+
+mod control;
+mod diagnostics;
 mod membership;
+pub(crate) use control::{
+    abort_control_intent, apply_control_membership, commit_control_intent, MembershipEffect,
+};
+pub(crate) use control::{
+    control_state, save_control_state, valid_control_endpoints, ControlState,
+};
+pub use control::{
+    CommittedTrustEvidence, MembershipChange, MembershipIntent, MembershipPolicy,
+    MembershipReceipt, MembershipStep, PendingMembership,
+};
 mod memory;
 mod persistence;
 mod session;
@@ -65,7 +78,10 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
-pub use membership::{Configuration, MembershipError, MembershipView, PendingTransition, Revision};
+pub use membership::{
+    Configuration, MembershipError, MembershipView, PeerProgress, PendingTransition,
+    PromotionBlocker, Revision,
+};
 pub use memory::{FaultAction, MemoryNetwork};
 pub(crate) use persistence::{gate_entries, vote_change};
 pub use persistence::{DurableChange, GateState, LogPosition};
@@ -82,7 +98,7 @@ use openraft::{
     network::{RPCOption, RaftNetworkFactory, RaftNetworkV2},
     raft::{AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse},
     vote::RaftLeaderId,
-    EntryPayload, ReadPolicy,
+    ReadPolicy,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -235,6 +251,9 @@ pub struct ReplicationOptions {
     pub clock: Arc<dyn Clock>,
     pub gate: Arc<dyn ConsensusGate>,
     pub seed_peers: Vec<Peer>,
+    pub bootstrap_ca: Option<canaveral_domain::PublicControlCa>,
+    pub bootstrap_control_endpoints: Vec<SocketAddr>,
+    pub membership_policy: Arc<dyn MembershipPolicy>,
     pub advertised_addresses: Vec<SocketAddr>,
     pub snapshot_limits: SnapshotLimits,
     pub timing_seed: u64,
@@ -250,6 +269,9 @@ impl ReplicationOptions {
             clock: Arc::new(TokioClock),
             gate: Arc::new(AllowConsensus),
             seed_peers: Vec::new(),
+            bootstrap_ca: None,
+            bootstrap_control_endpoints: Vec::new(),
+            membership_policy: Arc::new(control::AllowMembership),
             advertised_addresses: Vec::new(),
             snapshot_limits: SnapshotLimits::default(),
             timing_seed: 0,
@@ -276,7 +298,9 @@ pub(crate) struct Replication {
     writes: OnceLock<mpsc::Sender<QueuedWrite>>,
     sessions: session::Sessions,
     authority: Arc<Mutex<()>>,
+    membership_operation: Arc<Mutex<()>>,
     last_contact: StateLock<Instant>,
+    contacts: StateLock<std::collections::BTreeMap<Uuid, PeerContact>>,
     has_history: AtomicBool,
     vouched: StateLock<Vouched>,
     /// Set when this node refused a peer of its group that its own
@@ -284,6 +308,8 @@ pub(crate) struct Replication {
     refused_peer: AtomicBool,
     #[cfg(test)]
     pause_install: StateLock<Option<tests::Pause>>,
+    #[cfg(test)]
+    pause_membership_submission: StateLock<Option<tests::Pause>>,
     #[cfg(test)]
     pause_snapshot_reply: StateLock<Option<tests::Pause>>,
     #[cfg(test)]
@@ -294,6 +320,13 @@ pub(crate) struct Replication {
     confirmation_disabled: AtomicBool,
 }
 
+#[derive(Clone, Copy)]
+struct PeerContact {
+    identity: PeerIdentity,
+    at: Instant,
+    applied: Option<LogPosition>,
+}
+
 impl Replication {
     pub(crate) fn new(database: Database, options: ReplicationOptions) -> io::Result<Arc<Self>> {
         let local = options.transport.identity();
@@ -302,6 +335,7 @@ impl Replication {
         if !local.matches(marker)
             || options.seed_peers.len() >= MAX_PEERS
             || options.advertised_addresses.len() > 4
+            || !valid_control_endpoints(&options.bootstrap_control_endpoints)
             || options
                 .seed_peers
                 .iter()
@@ -324,12 +358,16 @@ impl Replication {
             writes: OnceLock::new(),
             sessions: session::Sessions::default(),
             authority: Arc::new(Mutex::new(())),
+            membership_operation: Arc::new(Mutex::new(())),
             last_contact: StateLock::new(started),
+            contacts: StateLock::default(),
             has_history: AtomicBool::new(false),
             vouched: StateLock::default(),
             refused_peer: AtomicBool::new(false),
             #[cfg(test)]
             pause_install: StateLock::default(),
+            #[cfg(test)]
+            pause_membership_submission: StateLock::default(),
             #[cfg(test)]
             pause_snapshot_reply: StateLock::default(),
             #[cfg(test)]
@@ -361,10 +399,15 @@ impl Replication {
     }
 
     pub(crate) fn bootstrap_member(&self) -> Member {
-        Member::from_peer(&Peer {
+        let mut member = Member::from_peer(&Peer {
             identity: self.local,
             addresses: self.options.advertised_addresses.clone(),
-        })
+        });
+        member.ca.clone_from(&self.options.bootstrap_ca);
+        member
+            .control_endpoints
+            .clone_from(&self.options.bootstrap_control_endpoints);
+        member
     }
 
     fn node(&self) -> io::Result<&Node> {
@@ -538,6 +581,34 @@ impl Replication {
         Err(refused())
     }
 
+    fn record_contact(&self, identity: PeerIdentity, applied: Option<crate::raft::LogId>) {
+        let mut contacts = self.contacts.lock().unwrap();
+        if contacts.len() == MAX_PEERS && !contacts.contains_key(&identity.node_id) {
+            if let Some(oldest) = contacts
+                .iter()
+                .min_by_key(|(_, contact)| contact.at)
+                .map(|(id, _)| *id)
+            {
+                contacts.remove(&oldest);
+            }
+        }
+        let previous = contacts
+            .get(&identity.node_id)
+            .filter(|contact| contact.identity == identity);
+        let applied = applied
+            .as_ref()
+            .map(LogPosition::from_log_id)
+            .or_else(|| previous.and_then(|contact| contact.applied));
+        contacts.insert(
+            identity.node_id,
+            PeerContact {
+                identity,
+                at: self.clock().now(),
+                applied,
+            },
+        );
+    }
+
     pub(crate) fn gate(&self, request: GateRequest<'_>) -> io::Result<()> {
         match self.options.gate.check(request) {
             GateDecision::Allow => Ok(()),
@@ -618,10 +689,13 @@ impl Replication {
 
     async fn write(&self, prepared: Prepared) -> io::Result<Outcome> {
         self.require_voter().await?;
+        let Prepared::Command { command, .. } = &prepared else {
+            return Err(refused());
+        };
         self.allow_local(&[GateEntry {
             index: None,
             position: None,
-            command: Some(&prepared.command),
+            command: Some(command),
             voter_sets: None,
         }])
         .await?;
@@ -691,9 +765,17 @@ impl Replication {
         let (expected, mut flushed, options) = if self.database.gate().is_some() {
             let mut flushed = self.database.flushed_appends();
             flushed.borrow_and_update();
-            let Some((tail, expected)) =
-                persistence::admit_local(&self.database, self.local, vote, commands.clone())
-                    .await?
+            let Some((tail, expected)) = persistence::admit_local(
+                &self.database,
+                self.local,
+                vote,
+                commands
+                    .iter()
+                    .cloned()
+                    .map(crate::raft::Payload::Normal)
+                    .collect(),
+            )
+            .await?
             else {
                 return Err(io::ErrorKind::WouldBlock.into());
             };
@@ -845,8 +927,8 @@ impl Replication {
                     return Ok(Response::MissingHistory);
                 }
                 if request.entries.iter().any(|entry| {
-                    matches!(&entry.payload,
-                    EntryPayload::Membership(membership)
+                    admission::append_relay(&entry.payload) == admission::AppendRelay::LocalOnly || matches!(&entry.payload,
+                    crate::raft::Payload::Membership(membership) | crate::raft::Payload::Control(membership, _)
                         if !valid_members(membership.nodes()))
                 }) {
                     return Err(invalid());
@@ -915,7 +997,8 @@ impl Replication {
                         }
                         *lane.last_contact.lock().unwrap() = lane.clock().now();
                     }
-                    Ok(Response::Append(result.map_err(Into::into)))
+                    let applied = diagnostics::applied_position(&node);
+                    Ok(Response::Append(result.map_err(Into::into), applied))
                 })
                 .await
             }
@@ -975,8 +1058,8 @@ impl Replication {
                     return Err(refused());
                 }
                 Ok(Response::Outcome(
-                    self.write(Prepared {
-                        command,
+                    self.write(Prepared::Command {
+                        command: Box::new(command),
                         forwarded_by: Some(from),
                     })
                     .await?,
@@ -1203,6 +1286,9 @@ impl Replication {
             let session = self.sessions.connect(self, peer).await?;
             let response = session.call(self, request, timeout).await?;
             self.authorize_role(peer.identity, responder).await?;
+            if let Response::Append(_, applied) | Response::Progress(applied) = &response {
+                self.record_contact(peer.identity, *applied);
+            }
             Ok(response)
         })
         .await
@@ -1327,7 +1413,7 @@ impl RaftNetworkV2<Types> for Client {
             .rpc(&peer, Request::Append(request, admit_learner), remaining)
             .await
             .map_err(|_| Unreachable::from_string("Raft peer unavailable"))?;
-        if suffix && matches!(response, Response::Append(_) | Response::Deferred) {
+        if suffix && matches!(response, Response::Append(..) | Response::Deferred) {
             lane.sessions
                 .suffix_result(
                     peer.identity.node_id,
@@ -1341,7 +1427,7 @@ impl RaftNetworkV2<Types> for Client {
             Response::MissingHistory => {
                 Err(Unreachable::from_string("replication peer lost durable history").into())
             }
-            Response::Append(result) => Ok(result.map_err(Into::into)),
+            Response::Append(result, _) => Ok(result.map_err(Into::into)),
             _ => Err(Unreachable::from_string("invalid append response").into()),
         }
     }

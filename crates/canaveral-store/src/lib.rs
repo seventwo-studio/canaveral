@@ -144,6 +144,7 @@ pub struct StoreHealth {
     /// A replicated store's membership transition whose final configuration
     /// has not committed, from this replica's Raft state.
     pub pending_transition: Option<replication::PendingTransition>,
+    pub peer_progress: std::collections::BTreeMap<Uuid, replication::PeerProgress>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -468,6 +469,13 @@ impl SqliteStore {
                 .map_err(|_| OpenError::RaftStartup)?
         {
             let member = if let Some(lane) = &self.replication {
+                lane.check_membership_policy(
+                    replication::MembershipStep::Bootstrap,
+                    None,
+                    None,
+                    None,
+                )
+                .map_err(|_| OpenError::RaftStartup)?;
                 lane.allow_campaign()
                     .await
                     .map_err(|_| OpenError::RaftStartup)?;
@@ -537,7 +545,19 @@ impl SqliteStore {
                 .flatten(),
             None => None,
         };
+        let peer_progress = if let Some(lane) = &self.replication {
+            match lane.memberships(false).await {
+                Ok((committed, effective)) => lane.peer_progress(
+                    &lane.config_view(&effective),
+                    committed.log_id() != effective.log_id(),
+                ),
+                Err(_) => Default::default(),
+            }
+        } else {
+            Default::default()
+        };
         Ok(StoreHealth {
+            peer_progress,
             pending_transition,
             last_applied,
             schema_version,

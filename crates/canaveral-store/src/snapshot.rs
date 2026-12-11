@@ -28,8 +28,9 @@ use uuid::Uuid;
 /// resource records, report permits and quota totals. Format 28 added
 /// lease-key records, and format 29 added permanent reconcile records.
 /// Format 30 carries that state for control replication. Format 31 adds
-/// durable volume records to format 30 and refuses earlier markers.
-pub(crate) const FORMAT: &str = "CNVSNP31";
+/// durable volume records. Format 32 adds control membership intents,
+/// effects, receipts and trust evidence. Install requires the exact marker.
+pub(crate) const FORMAT: &str = "CNVSNP32";
 const MAGIC: &[u8; 8] = match FORMAT.as_bytes().first_chunk() {
     Some(magic) if FORMAT.len() == 8 => magic,
     _ => panic!("snapshot format is eight bytes"),
@@ -214,12 +215,14 @@ pub(crate) enum Builder {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Header {
+    raft_format: u32,
     installation: Uuid,
     epoch: u64,
     pub(crate) meta: Meta,
     floor: u64,
     latest: u64,
     records: u64,
+    control: crate::replication::ControlState,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -353,6 +356,9 @@ fn envelope(
     }
     file.rewind()?;
     let header = scan_header(&mut BufReader::new(file).take(body), limits.frame_bytes)?;
+    if header.raft_format != crate::database::RAFT_FORMAT {
+        return Err(invalid("incompatible snapshot store format"));
+    }
     if header.installation != identity.installation_id || header.epoch != identity.epoch {
         return Err(invalid("snapshot belongs to another installation or epoch"));
     }
@@ -386,6 +392,9 @@ fn envelope(
     {
         return Err(invalid("invalid snapshot members"));
     }
+    if !header.control.valid_snapshot(identity, id, membership) {
+        return Err(invalid("invalid snapshot control state"));
+    }
     Ok((header, body))
 }
 
@@ -412,6 +421,8 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
                 )
                 .map_err(sql)?;
             let header = Header {
+                control: crate::replication::control_state(&tx).map_err(io_error)?,
+                raft_format: crate::database::RAFT_FORMAT,
                 installation: identity.installation_id,
                 epoch: identity.epoch,
                 meta: Meta {
@@ -673,6 +684,7 @@ pub(crate) async fn install(
                 #[cfg(test)]
                 handle.fault.as_ref(),
             )?;
+            crate::replication::save_control_state(&tx, &header.control).map_err(io_error)?;
             save_raft_state(&tx, APPLIED, &header.meta.last_log_id.unwrap()).map_err(io_error)?;
             save_raft_state(&tx, MEMBERSHIP, &header.meta.last_membership).map_err(io_error)?;
             tx.execute(
@@ -844,6 +856,7 @@ fn format_version_is_checked_independently_of_checksum() {
         b"CNVSNP28",
         b"CNVSNP29",
         b"CNVSNP30",
+        b"CNVSNP31",
     ] {
         let mut legacy = tempfile::tempfile().unwrap();
         legacy.write_all(earlier).unwrap();
@@ -910,6 +923,28 @@ async fn preflight_rejects_malformed_bodies_with_valid_checksums() {
         })
         .await
         .unwrap();
+
+    let mut incompatible = tempfile::tempfile().unwrap();
+    incompatible.write_all(MAGIC).unwrap();
+    let wrong = Header {
+        raft_format: crate::database::RAFT_FORMAT - 1,
+        meta: header.meta.clone(),
+        control: header.control.clone(),
+        ..header
+    };
+    write_frame(&mut incompatible, &[&encode(&wrong).unwrap()]).unwrap();
+    for row in records.iter().chain(&changes) {
+        write_frame(&mut incompatible, &[row]).unwrap();
+    }
+    finish(&mut incompatible, || Ok(())).unwrap();
+    assert_eq!(
+        install(&store.database, image.meta.clone(), incompatible)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "incompatible snapshot store format"
+    );
+    assert_eq!(store.health().await.unwrap().last_applied, before);
 
     for (record_rows, change_rows, expected) in [
         (
@@ -1085,6 +1120,7 @@ async fn install_refuses_an_image_in_the_earlier_format() {
         b"CNVSNP28",
         b"CNVSNP29",
         b"CNVSNP30",
+        b"CNVSNP31",
     ] {
         let earlier = reframe(&mut built.snapshot, magic);
         let error = install(&receiver.database, built.meta.clone(), earlier)
@@ -1849,7 +1885,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
     let mut magic = [0; 8];
     image.snapshot.rewind().unwrap();
     image.snapshot.read_exact(&mut magic).unwrap();
-    assert_eq!(&magic, b"CNVSNP31");
+    assert_eq!(&magic, b"CNVSNP32");
     let limits = crate::SnapshotLimits::default();
     let (header, bytes) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
     let mut present = std::collections::BTreeSet::new();

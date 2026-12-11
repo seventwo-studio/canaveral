@@ -25,13 +25,13 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 The SQLite application ID identifies Canaveral. Open requires SQLite schema
-and state format 39 and Raft format 36 before replay. These add volume
-resources, copy charges, attachment epochs, and engine floors to formats 38
-and 35. Schema 38 records whether the database was provisioned for standalone
-or replicated operation, building on the permanent reconcile records of
-formats 37 and 34. An opener for the other mode is refused before Raft starts.
-The store requires both exact markers and refuses earlier formats and mixed pairs. Recreate
-incompatible stores in a fresh state directory. New stores initialize
+and state format 40 and Raft format 37 before replay. These markers add control
+membership intents, effects, receipts and trust evidence to format 39 and
+Raft 36, which added volume resources, copy charges, attachment epochs and
+engine floors. Schema 38 and Raft 35 introduced the standalone or replicated
+store mode. An opener for the other mode is refused before Raft starts.
+Open requires both exact markers and refuses earlier formats and mixed pairs.
+Recreate incompatible stores in a fresh state directory. New stores initialize
 the epoch, snapshot storage, bootstrap flag and snapshot size fields added
 in schemas 3 and 4.
 
@@ -39,7 +39,7 @@ in schemas 3 and 4.
 | --- | --- |
 | `identity` | Installation UUID, node UUID, epoch, Raft format, bootstrap flag and replication mode |
 | `raft_log` | Encoded Raft entries by log position |
-| `raft_state` | Vote, applied log ID, applied membership, published snapshot metadata and size, and purge boundary |
+| `raft_state` | Vote, applied log ID, applied membership, published snapshot metadata and size, purge boundary, and committed control state |
 | `snapshot_chunks` | Published logical snapshot file, split into bounded chunks |
 | `records` | Typed domain rows, including receipts, tombstones, maintenance watermark and pruning state |
 | `changes`, `change_bounds` | Retained change records, floor and latest cursor |
@@ -74,11 +74,13 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-Snapshot install requires the exact marker `CNVSNP31`. It adds volume records
-to `CNVSNP30`, which carries forward the permanent reconcile records, including
-execution runs and restart deadlines, added in `CNVSNP29`. That format builds on the lease-key
+Snapshot install requires the exact marker `CNVSNP32` and Raft format 37.
+The header includes committed control membership state. `CNVSNP31` added
+volume records to `CNVSNP30`, which carried permanent reconcile records
+forward for control replication. `CNVSNP29` added those reconcile records,
+including execution runs and restart deadlines. That format builds on the lease-key
 records of `CNVSNP28` and the permanent resource records, report permits and
-quota totals of `CNVSNP27`. Older markers are refused. Each JSON frame has an eight-byte
+quota totals of `CNVSNP27`. Each JSON frame has an eight-byte
 big-endian length. The header holds the installation ID, epoch, last applied
 log ID, committed membership with its log ID, retained change floor, latest
 cursor and number of record frames. Records follow in encoded-key order and
@@ -169,7 +171,8 @@ After an interruption, supply the committed joint revision and the same final
 set to resume. Removed voters are removed from the peer list.
 
 Each TLS connection uses TLS 1.3, client and server certificate validation,
-and ALPN `canaveral-store/1`. Its single leaf needs the URI SAN
+and ALPN `canaveral-store/2`. Version 2 carries the new membership entries
+and reports applied positions in append replies. Its single leaf needs the URI SAN
 `urn:canaveral:store:<installation>:<node>:<incarnation>:<epoch>` and the
 server DNS SAN `node-<uuid>.canaveral.invalid`. The client checks the
 expected full identity. The receiver checks the peer's identity, the frame's
@@ -193,7 +196,7 @@ and write races that deadline, so a peer that stalls inside a frame or
 stops reading cannot hold the channel past it. Renew a node's certificate
 before it expires and bind a new transport with it.
 
-On TLS, a four-byte network-order length prefixes each `CNV1` frame. The
+On TLS, a four-byte network-order length prefixes each `CNV2` frame. The
 frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
 64-bit correlation ID and the sender and destination identities. Control
 bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.
@@ -321,6 +324,10 @@ and the union of the voter sets for eligibility.
 | `update_gate_state` | Local consensus policy, including learners | Runs a transaction under the local admission guard and writes only the local gate ledger | `learner_has_own_node_operations`, `durable_hold_defers_duplicate_vote` |
 | `view` | Committed member, voter or learner | The local incarnation is a member of this replica's committed membership; returns that membership, the effective one and any pending transition from the same observation, and no domain state | `learner_transport_admits_only_its_own_proposals`, `disjoint_transition_resumes_after_an_interruption_at_each_step` |
 | `add_learner` | Leader with control voter authority | Local authority, peer identity, limits and exact membership revision in `membership` | `learner_transport_admits_only_its_own_proposals`, `rejects_lagging_promotion_and_serializes_leader_removal` |
+| `prepare_membership` | Operator authorized by the caller | Current leader, exact revision and one durable intent at a time | `control_membership_resumes_and_preserves_exact_evidence` |
+| `abort_membership` | Operator authorized by the caller | Commits an abort receipt for the exact pending intent before Joint | `abort_before_joint_is_replay_safe_and_survives_snapshot` |
+| `apply_membership` | Operator authorized by the caller | Matches the durable intent and revision before appending each membership step | `control_membership_sigkill_preserves_atomic_trust` |
+| `committed_trust_evidence` | Local process | Exact applied membership position in the retained history | `control_membership_resumes_and_preserves_exact_evidence` |
 | `transition` | Leader with control voter authority. Any Raft leader of a committed joint configuration can finish the pending change or re-target it. | Exact revision, target, progress of joining voters, a re-target naming only voters of the joint configuration, the leader's confirmation that every other target voter stores the joint entry before the final configuration, and Raft leadership in `membership`. A failure after the joint configuration commits returns `Interrupted` with its revision, or `InProgress` while a target voter lacks the joint entry | `joint_leader_in_only_one_set_cannot_serve_clients`, `rejects_lagging_promotion_and_serializes_leader_removal`, `interrupted_transition_resumes_on_the_old_leader`, `interrupted_transition_resumes_after_a_leader_change`, `interrupted_leader_removal_resumes_and_service_returns`, `disjoint_transition_resumes_after_an_interruption_at_each_step`, `disjoint_transition_resumes_after_a_leader_change`, `manual_retry_finishes_a_disjoint_transition_after_the_leader_stops_before_followers_learn_the_joint_commit`, `a_failed_joint_append_reports_a_committed_joint_configuration`, `a_joint_append_whose_reply_outlasts_the_deadline_reports_interrupted`, `final_configuration_waits_for_a_joining_voter_that_missed_the_joint_entry`, `final_configuration_waits_for_a_continuing_voter_that_missed_the_joint_entry`, `a_new_leader_confirms_every_joining_voter_before_the_final_configuration`, `an_operator_retargets_a_joint_configuration_without_a_stranded_voter`, `a_retarget_keeps_every_member_that_stored_the_joint_entry_able_to_follow`, `membership_transitions_stay_live_under_random_faults` |
 | `ephemeral_clock_available` | Local clock driver, including learners | Always false on a replicated store in this release (see [command time](#command-time)); on a store without replication, true only for its sole voter, as on main | `replicated_clock_ticks_stay_closed_until_term_evidence_exists`, `clock_proposals_are_local_to_standalone_until_term_provenance_exists` |
 | `propose` | Control voter, or an enrolled member acting for its own node as listed above. An internal clock tick only from a store without replication, as its sole voter | `proposal_route`, leader admission and deterministic apply check for forwarded commands; a replicated store refuses a tick before Raft, and apply refuses a bare tick under any membership but a sole voter | `learner_refuses_what_needs_a_voter_before_forwarding`, `forwarded_control_authority_needs_a_committed_voter`, `replicated_clock_ticks_stay_closed_until_term_evidence_exists` |
@@ -733,6 +740,53 @@ matching-prefix heartbeats run independently and still need authorization for
 the position they acknowledge. Snapshot transfers check admission before
 upload and again after validating the received image. A deferred finish
 discards the staged file. The sender waits 160 ms before asking Raft to retry.
+
+### Replicated control operations
+
+Supply `ReplicationOptions::bootstrap_ca` and `bootstrap_control_endpoints`
+when creating the first managed voter. Control service endpoints are separate
+from the replication addresses in `Peer`. Keep the same bootstrap inputs
+when resuming a creation interrupted before the first membership commit.
+An installation without a bootstrap CA can use the plain membership API.
+
+Authorize the operator at the daemon before calling
+`prepare_membership(MembershipIntent { operation_id, expected_revision, change })`.
+This commits one outstanding intent and returns its log position. Call
+`apply_membership(operation_id, expected_revision)` to stage a learner,
+remove a learner, or transition the voter set. For an interrupted voter
+transition, find the intent and committed joint revision in `view().pending_intent`
+and retry with that revision. Only the exact intent
+can finish that joint configuration. The final applied membership, public
+CA removal, control endpoints, receipt and applied position commit together
+at full durability. Use the same operation ID on retries. The store retains
+the latest 128 completed membership receipts. Before Joint, call
+`abort_membership(operation_id, intent_position)` to clear the pending intent
+and record an aborted receipt. Retrying the same abort returns that receipt.
+After Joint, resume the intent using the joint revision when the target voters
+can catch up. Retargeting a managed joint configuration is deferred.
+
+Set `ReplicationOptions::membership_policy` to screen bootstrap, intent
+preparation, and each individual local configuration proposal. The default
+allows. The store also runs assigned-index gate admission before Raft accepts
+each membership payload. A detached admission guard survives caller timeout
+until durable append or engine rejection. Separate operation serialization
+lets inbound traffic proceed during the wait for commitment.
+
+`committed_trust_evidence(position)` returns evidence for an exact, locally
+applied membership position. It includes the predecessor and resulting
+configurations with voter sets and authenticated member identities, the
+resulting public CA bundle, and the control endpoints. Use the predecessor
+revision to link to an already trusted configuration. A verifier must check
+distinct signers from the pinned authorities and each constituent majority
+whenever the trusted step requires a joint quorum. The store does not sign
+or distribute attestations. It retains the latest 16 membership evidence
+records across compaction and snapshot install. Missing or conflicting
+positions return `EvidenceUnavailable`.
+
+`view().progress` and `health().peer_progress` expose diagnostic matched and
+applied positions, last authenticated contact age and promotion blockers.
+Remote applied positions come from authenticated responses. Unobserved values
+remain unknown. Promotion always queries the learner again.
 
 ### Enrolment contract
 

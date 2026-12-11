@@ -998,8 +998,8 @@ impl Run {
                 .unwrap()
                 .into_iter()
                 .filter_map(|entry| match entry.payload {
-                    EntryPayload::Normal(prepared) => {
-                        let Command::V2(command) = prepared.command;
+                    crate::raft::Payload::Normal(Prepared::Command { command, .. }) => {
+                        let Command::V2(command) = *command;
                         command.operation.map(|operation| operation.id)
                     }
                     _ => None,

@@ -935,6 +935,50 @@ coverage:
           - canaveral_store::replication::tests::rejects_lagging_promotion_and_serializes_leader_removal
           - canaveral_store::replication::tests::interrupted_transition_resumes_on_the_old_leader
   - capabilities:
+      - membership-op:prepare_membership
+      - membership-op:apply_membership
+      - membership-op:abort_membership
+      - membership-error:IntentConflict
+      - feature:control-membership-atomic-trust
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::admission::tests::control_entries_have_explicit_relay_classes
+          - canaveral_store::replication::tests::control_proposal_is_refused_on_inbound_append
+          - canaveral_store::replication::tests::abort_before_joint_is_replay_safe_and_survives_snapshot
+          - canaveral_store::replication::tests::control_membership_resumes_and_preserves_exact_evidence
+          - canaveral_store::replication::tests::tls_processes::control_membership_sigkill_preserves_atomic_trust
+  - capabilities:
+      - membership-op:committed_trust_evidence
+      - membership-error:EvidenceUnavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::control_membership_resumes_and_preserves_exact_evidence
+          - canaveral_store::replication::tests::tls_processes::control_membership_sigkill_preserves_atomic_trust
+          - canaveral_store::replication::tests::uncommitted_membership_fork_never_yields_trust_evidence
+  - capabilities:
+      - trait:MembershipPolicy.allow
+      - membership-error:PolicyRefused
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::membership_policy_screens_every_operation
+          - canaveral_store::replication::tests::control_membership_resumes_and_preserves_exact_evidence
+  - capabilities:
+      - feature:membership-assigned-index-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::membership_admission_rechecks_tail_and_survives_cancellation
+          - canaveral_store::replication::tests::local_durable_hold_refuses_before_append_and_allows_other_writes
+  - capabilities:
+      - feature:replication-peer-progress
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::rejects_lagging_promotion_and_serializes_leader_removal
+  - capabilities:
       - membership-error:Unavailable
     checks:
       - job: core/foundation

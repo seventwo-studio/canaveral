@@ -467,6 +467,14 @@ async fn foreign_or_newer_store_refused() {
         (35, 32),
         (36, 33),
         (37, 34),
+        (38, 35),
+        (38, 36),
+        (39, 35),
+        (39, 36),
+        (39, database::RAFT_FORMAT),
+        (database::SCHEMA_VERSION, 36),
+        (38, database::RAFT_FORMAT),
+        (database::SCHEMA_VERSION, 35),
         (database::SCHEMA_VERSION, 34),
         (18, 15),
         (36, database::RAFT_FORMAT),
@@ -477,6 +485,7 @@ async fn foreign_or_newer_store_refused() {
         (database::SCHEMA_VERSION, 7),
         (database::SCHEMA_VERSION, 6),
         (database::SCHEMA_VERSION, 5),
+        (11, 8),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
         (database::SCHEMA_VERSION, 3),
@@ -503,7 +512,7 @@ async fn foreign_or_newer_store_refused() {
             }
         );
         assert_eq!(error.to_string(), format!(
-            "store has schema {schema} and Raft format {found}, expected schema 39 and Raft format 36. Recreate the store in a fresh state directory."
+            "store has schema {schema} and Raft format {found}, expected schema 40 and Raft format 37. Recreate the store in a fresh state directory."
         ));
         assert!(before == fs::read(&path).unwrap());
     }
@@ -625,6 +634,11 @@ pub(crate) enum Point {
     AfterAppend,
     MidApply,
     AfterApply,
+    BeforeMembershipAppend,
+    AfterJointFlush,
+    AfterJointCommit,
+    BeforeFinalCommit,
+    AfterFinalCommit,
     SnapshotBuild,
     SnapshotPublish,
     SnapshotInstall,
@@ -637,7 +651,8 @@ pub(crate) enum Point {
 pub(crate) enum Fault {
     Park(Point),
     SnapshotError(Point, Arc<std::sync::atomic::AtomicUsize>),
-    PauseSnapshot {
+    Pause {
+        point: Point,
         entered: Arc<tokio::sync::Notify>,
         release: Arc<std::sync::Mutex<Option<mpsc::Receiver<()>>>>,
     },
@@ -677,7 +692,11 @@ impl Fault {
             Self::ScanWal { directory, needles } if point == Point::MidApply => {
                 scan_credentials(directory, needles, true);
             }
-            Self::PauseSnapshot { entered, release } if point == Point::SnapshotBuild => {
+            Self::Pause {
+                point: target,
+                entered,
+                release,
+            } if point == *target => {
                 let receiver = release.lock().unwrap().take();
                 if let Some(receiver) = receiver {
                     entered.notify_one();
@@ -2061,7 +2080,7 @@ async fn current_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 39 is newer than supported schema 2"
+        "store schema 40 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();
@@ -2745,7 +2764,8 @@ async fn log_byte_probe_does_not_take_writer() {
 async fn pause_snapshot_build(store: &SqliteStore) -> (Arc<tokio::sync::Notify>, mpsc::Sender<()>) {
     let entered = Arc::new(tokio::sync::Notify::new());
     let (release, receiver) = mpsc::channel();
-    let fault = Fault::PauseSnapshot {
+    let fault = Fault::Pause {
+        point: Point::SnapshotBuild,
         entered: entered.clone(),
         release: Arc::new(std::sync::Mutex::new(Some(receiver))),
     };
@@ -3177,8 +3197,8 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!((version, database::SCHEMA_VERSION), (39, 39));
-    // Schema 3 epoch, schema 4 bootstrap flag, then the store mode and current Raft format.
+    assert_eq!((version, database::SCHEMA_VERSION), (40, 40));
+    // Schema 3 adds the epoch and schema 4 the bootstrap flag.
     let (epoch, bootstrap_pending, raft_format): (i64, bool, u32) = db
         .query_row(
             "SELECT epoch, bootstrap_pending, raft_format FROM identity WHERE singleton = 1",
@@ -3188,7 +3208,7 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
         .unwrap();
     assert_eq!(
         (epoch, bootstrap_pending, raft_format),
-        (database::sql_index(marker.epoch).unwrap(), false, 36)
+        (database::sql_index(marker.epoch).unwrap(), false, 37)
     );
     for table in [
         "identity",

@@ -18,7 +18,7 @@
 //! cannot widen what a forwarded command may do.
 
 use super::PeerIdentity;
-use crate::raft::Membership;
+use crate::raft::{Membership, Payload, Prepared};
 use canaveral_domain::{Actor, Command, CommandV2, Mutation, NodeActor};
 use uuid::Uuid;
 
@@ -43,6 +43,25 @@ impl Relay {
             Self::OwnNode => false,
             Self::Credential | Self::Voter | Self::Report { .. } => true,
         }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum AppendRelay {
+    LeaderOnly,
+    LocalOnly,
+}
+
+/// The membership commands enter through local store APIs. Only a
+/// verified Raft leader can relay the resulting entries in Append.
+pub(super) fn append_relay(payload: &Payload) -> AppendRelay {
+    match payload {
+        Payload::Blank
+        | Payload::Normal(Prepared::Command { .. })
+        | Payload::Normal(Prepared::MembershipIntent(_) | Prepared::MembershipAbort { .. })
+        | Payload::Membership(_)
+        | Payload::Control(..) => AppendRelay::LeaderOnly,
+        Payload::ControlProposal(_) => AppendRelay::LocalOnly,
     }
 }
 
@@ -391,6 +410,82 @@ mod tests {
             .map(|set| set.iter().map(|&node| Uuid::from_u128(node)).collect())
             .collect::<Vec<BTreeSet<_>>>();
         Membership::new(None, openraft::Membership::new(config, nodes).unwrap())
+    }
+
+    #[test]
+    fn control_entries_have_explicit_relay_classes() {
+        use super::super::{
+            MembershipChange, MembershipEffect, MembershipIntent, MembershipStep, Revision,
+        };
+        let revision = Revision {
+            term: 1,
+            leader: Uuid::from_u128(1),
+            index: 2,
+        };
+        let operation_id = Uuid::from_u128(3);
+        let old = membership(&[&[1]], &[]);
+        let effect = |step| MembershipEffect {
+            operation_id,
+            intent_position: super::super::LogPosition {
+                term: 1,
+                leader: revision.leader,
+                index: 3,
+            },
+            previous: revision,
+            step,
+        };
+        let entries = [
+            (
+                "membership_intent",
+                Payload::Normal(Prepared::MembershipIntent(Box::new(MembershipIntent {
+                    operation_id,
+                    expected_revision: revision,
+                    change: MembershipChange::Transition {
+                        voters: BTreeSet::from([revision.leader]),
+                    },
+                }))),
+                AppendRelay::LeaderOnly,
+            ),
+            (
+                "membership_abort",
+                Payload::Normal(Prepared::MembershipAbort {
+                    operation_id,
+                    intent_position: effect(MembershipStep::Prepare).intent_position,
+                }),
+                AppendRelay::LeaderOnly,
+            ),
+            (
+                "membership_add_learner",
+                Payload::Control(old.membership().clone(), effect(MembershipStep::AddLearner)),
+                AppendRelay::LeaderOnly,
+            ),
+            (
+                "membership_remove_learner",
+                Payload::Control(
+                    old.membership().clone(),
+                    effect(MembershipStep::RemoveLearner),
+                ),
+                AppendRelay::LeaderOnly,
+            ),
+            (
+                "membership_joint",
+                Payload::Control(old.membership().clone(), effect(MembershipStep::Joint)),
+                AppendRelay::LeaderOnly,
+            ),
+            (
+                "membership_final",
+                Payload::Control(old.membership().clone(), effect(MembershipStep::Final)),
+                AppendRelay::LeaderOnly,
+            ),
+            (
+                "membership_proposal",
+                Payload::ControlProposal(effect(MembershipStep::Joint)),
+                AppendRelay::LocalOnly,
+            ),
+        ];
+        for (name, entry, relay) in entries {
+            assert_eq!(append_relay(&entry), relay, "{name}");
+        }
     }
 
     /// One command per mutation kind, all naming node 1 of installation 1.

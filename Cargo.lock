@@ -563,6 +563,7 @@ dependencies = [
 name = "canaveral-install"
 version = "0.1.0"
 dependencies = [
+ "canaveral-store",
  "libc",
  "roxmltree",
  "rustix",
