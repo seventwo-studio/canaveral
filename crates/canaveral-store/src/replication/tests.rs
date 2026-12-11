@@ -398,16 +398,21 @@ impl Group {
     async fn restart(&mut self, index: usize) {
         let transport = {
             let seed = self.seed;
+            // A task of the stopped store can hold its transport in a timed
+            // wait for some milliseconds after shutdown returns. Poll with a
+            // sleep, not a yield: a yield loop keeps the runtime busy, so
+            // paused time never advances, that task never wakes and neither
+            // does this timeout.
             tokio::time::timeout(TEST_TIMEOUT, async {
                 loop {
                     if let Ok(transport) = self.network.attach(self.identities[index]) {
                         break transport;
                     }
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
-            .unwrap_or_else(|_| panic!("seed {seed}: transport did not close"))
+            .unwrap_or_else(|_| panic!("seed {seed}: transport of {index} did not close"))
         };
         let options = self.options_for_transport(index, transport);
         self.nodes[index] = Some(

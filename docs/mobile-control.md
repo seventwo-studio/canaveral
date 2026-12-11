@@ -1063,10 +1063,9 @@ pair. A tunnel reserves no host capacity.
 A tunnel exists only while the holder stays attached. It ends when the holder closes it or
 disconnects, and with its lease: expiry, release, failure, a fence, a key rotation and
 supervisor loss each end it within about a second, as they end a lease recording. That
-bound follows from the checks below. The fixtures assert it: under one second for a key
-rotation, a release, a local fence and lost controller contact, and under two for
-supervisor loss, which only the once-a-second device check shows. They run on one shared
-event loop; the native timing is not measured.
+bound follows from the checks below. The relay fixture advances a mocked clock to check
+the 250 ms authority poll and the one-second device check. The integration fixtures
+wait for the actual connection and tunnel to end and check the resulting cleanup.
 
 **These bounds hold under normal load; they are not hard real-time.** A starved CPU or
 event loop can exceed them: in a fixture run at background CPU priority, the shared
@@ -1390,10 +1389,9 @@ mapped ports to the runner's Unix sockets, and can drop a mapping. They cover:
   relay, and the idle reset;
 - a reverse and a forward mapping that vanish under an open tunnel, each ending it with
   `mapping_lost`; another device's unreadable forward entry leaving the lease untouched;
-- teardown inside the documented bounds: under one second on key rotation, release, a
-  local fence and lost controller contact, under two on supervisor loss, and with the
-  lease on expiry; the mapping removed and proven where the lease survives, and settled
-  by lease cleanup where it does not;
+- connection and tunnel teardown on key rotation, release, a local fence, lost
+  controller contact, supervisor loss and expiry; the mapping removed and proven where
+  the lease survives, and settled by lease cleanup where it does not;
 - a replayed open after a lost reply, a runner restart and a controller restart, each
   with exactly one mapping installed per tunnel; an unproven removal that keeps its port
   but no place in the allowance, and a retried removal that frees the port; a device port
