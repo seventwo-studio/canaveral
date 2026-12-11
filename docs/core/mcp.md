@@ -37,11 +37,18 @@ Set `CANAVERAL_MCP_PROJECT_KEY` in the child's environment to a key with
 `ephemeral:use` on the configured project. You can set the scope with
 `CANAVERAL_MCP_ORGANISATION` and `CANAVERAL_MCP_PROJECT`. HTTPS uses the CLI's `--ca-cert` option. Project and lease credentials are sent only
 to the configured API origin. The process claims each lease key on demand,
-keeps it in memory, and drops it on acknowledged release or process exit.
+keeps it in memory, and drops it on acknowledged release or cancellation, an
+ended status or wait result, or process exit.
 The API issues a lease key once. If a process holding it exits, or the successful
 claim reply is lost, release that lease and request a new one to regain target
 access. The server never renews automatically or releases on exit. Renew, release,
 and cancel calls take the request generation returned by environment status.
+
+A temporary loss of the project grant can make a live lease appear missing,
+causing MCP to discard its cached key. Restoring the grant leaves that lease
+inaccessible to MCP. A new claim returns `lease_key_already_issued` because
+the API issues the key only once. Release the lease after access is restored
+or let it expire, then request a new lease.
 
 ## Tools
 
@@ -63,8 +70,9 @@ commands without Display, Input, or confined file access. Use an empty
 The schemas reject unknown arguments, including credentials and project
 identifiers. The transport caps input lines at 256 KiB and allows eight calls
 in progress. The server caps each JSON API response at 512 KiB, holds up to
-32 lease claims and applies a 10-second deadline to each HTTP exchange or
-capability WebSocket operation. UTF-8 argument limits are enforced in bytes.
+32 lease claims and checks them for ended or missing leases before refusing a
+new claim at capacity. Each HTTP exchange or capability WebSocket operation
+has a 10-second deadline. UTF-8 argument limits are enforced in bytes.
 
 Text from target files, directory entries and commands is labelled as
 untrusted target output. Terminal controls are removed from text. Binary reads

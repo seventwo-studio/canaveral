@@ -408,12 +408,12 @@ async fn environment(client: &Client, name: &str, mut args: Map<String, Value>) 
     let operation = take_id(&mut args, "operationId");
     let path = format!("/{request}");
     match name {
-        "environment_status" => client.project(&path, None, None, &[]).await,
+        "environment_status" => client.status(request).await,
         "environment_wait" => {
             let time = Duration::from_millis(args["timeoutMs"].as_u64().unwrap());
             timeout(time, async {
                 loop {
-                    let state = client.project(&path, None, None, &[]).await?;
+                    let state = client.status(request).await?;
                     match state["state"].as_str() {
                         Some("waiting" | "admitted") => sleep(POLL).await,
                         Some(_) => return Ok(state),
@@ -439,27 +439,18 @@ async fn environment(client: &Client, name: &str, mut args: Map<String, Value>) 
                 )
                 .await
         }
-        "environment_release" => {
-            let released = client
+        "environment_release" | "environment_cancel" => {
+            let action = name.strip_prefix("environment_").unwrap();
+            let ended = client
                 .project(
-                    &format!("{path}/release"),
+                    &format!("{path}/{action}"),
                     operation,
                     Some(&Value::Object(args)),
                     &[],
                 )
                 .await?;
-            client.forget(request).await;
-            Ok(released)
-        }
-        "environment_cancel" => {
-            client
-                .project(
-                    &format!("{path}/cancel"),
-                    operation,
-                    Some(&Value::Object(args)),
-                    &[],
-                )
-                .await
+            client.forget(request, &ended).await;
+            Ok(ended)
         }
         _ => unreachable!("tool dispatch and schema are paired"),
     }

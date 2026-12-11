@@ -322,6 +322,44 @@ impl TargetConnector for McpFixtureConnector {
     }
 }
 
+async fn mcp_connector(
+    project: ProjectScope,
+    node: Uuid,
+    request: Uuid,
+    lease_id: Uuid,
+    root: &std::path::Path,
+    screen: &std::path::Path,
+) -> Arc<McpFixtureConnector> {
+    let target = LeaseTarget {
+        scope: LeaseScope {
+            project,
+            request_id: request,
+            lease_id,
+        },
+        node: NodeActor {
+            node_id: node,
+            incarnation: 1,
+        },
+    };
+    let endpoint = Arc::new(Endpoint {
+        paths: vec![screen.to_owned()],
+        choice: AtomicUsize::new(0),
+        connected: AtomicUsize::new(0),
+    });
+    let driver = Arc::new(TestPower(Mutex::new((
+        LifecyclePower::Running { agent: None },
+        LifecycleSequence::Uninitialized,
+    ))));
+    let lifecycle = LifecycleProvider::create(root, target, driver)
+        .await
+        .unwrap();
+    Arc::new(McpFixtureConnector {
+        desktop: RfbProvider::new(target, endpoint),
+        lifecycle,
+        files: Default::default(),
+    })
+}
+
 #[tokio::test]
 async fn mcp_tool_success_and_target_output() {
     let f = Fixture::build().await;
@@ -330,40 +368,16 @@ async fn mcp_tool_success_and_target_output() {
     let lease_id = id(4601);
     let screen = Scripted::new(2, 2);
     let root = tempfile::tempdir().unwrap();
-    let target = LeaseTarget {
-        scope: LeaseScope {
-            project: f.project,
-            request_id: request,
-            lease_id,
-        },
-        node: NodeActor {
-            node_id: f.node,
-            incarnation: 1,
-        },
-    };
-    let endpoint = Arc::new(Endpoint {
-        paths: vec![screen.path.clone()],
-        choice: AtomicUsize::new(0),
-        connected: AtomicUsize::new(0),
-    });
-    let driver = Arc::new(TestPower(Mutex::new((
-        LifecyclePower::Running { agent: None },
-        LifecycleSequence::Uninitialized,
-    ))));
-    let lifecycle = LifecycleProvider::create(root.path(), target, driver)
-        .await
-        .unwrap();
-    let server = start(
-        f.s.clone(),
+    let connector = mcp_connector(
+        f.project,
         f.node,
-        Arc::new(McpFixtureConnector {
-            desktop: RfbProvider::new(target, endpoint),
-            lifecycle,
-            files: Default::default(),
-        }),
-        ChangeSignal::default(),
+        request,
+        lease_id,
+        root.path(),
+        &screen.path,
     )
     .await;
+    let server = start(f.s.clone(), f.node, connector, ChangeSignal::default()).await;
     let mut peer = Peer::new(&server.base, f.project, &f.key);
     let new = peer
         .success("environment_request", submit_body(request, id(4700)))
@@ -808,6 +822,103 @@ async fn mcp_project_scope_and_read_only_denials() {
     }))).await;
     assert_eq!(refusal["error"]["code"], -32602);
     other.finish(&[&f.key]).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn mcp_claim_sweeps_expired_leases_at_capacity() {
+    let f = Fixture::build().await;
+    seed_ephemeral_matrix_with_cpu_budget(&f, "submitEphemeral", 33).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let (connector, _) = connector(workspace.path());
+    let server = start(f.s.clone(), f.node, connector, ChangeSignal::default()).await;
+    let mut peer = Peer::new(&server.base, f.project, &f.key);
+    let mut deadline = 0;
+    for offset in 0..32 {
+        let request = 6000 + 2 * offset;
+        let lease = request + 1;
+        let (_, admitted) = reserve(&f, request, lease, 1).await;
+        deadline = deadline.max(admitted.deadline);
+        // The target call claims the key before looking up the channel.
+        // Use an unknown channel to fill the cache without opening sessions.
+        let reply = peer
+            .call(
+                "files_stat",
+                json!({"requestId":id(request),"leaseId":id(lease),"channel":id(1),"path":"fixture"}),
+            )
+            .await;
+        assert_eq!(
+            reply["structuredContent"]["code"],
+            "capability_channel_lost"
+        );
+    }
+
+    let extra = json!({"requestId":id(6064),"leaseId":id(6065)});
+    submit_lease(&f, id(6064), 1).await;
+    let refused = peer.call("capabilities_list", extra.clone()).await;
+    assert_eq!(refused["structuredContent"]["code"], "lease_key_limit");
+
+    canaveral_domain::testing::tick_to(&*f.s, deadline).await;
+    ready_lease(&f, id(6064), id(6065)).await;
+    // No calls to any of the 32 expired leases have cleared the cache.
+    peer.success("capabilities_list", extra).await;
+    peer.finish(&[&f.key]).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn mcp_lifecycle_preemption_notice_keeps_cached_key() {
+    let f = Fixture::build().await;
+    seed_ephemeral_matrix(&f, "submitEphemeral").await;
+    let request = 6080;
+    let lease_id = 6081;
+    let (_, lease) = reserve(&f, request, lease_id, 10).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let connector = mcp_connector(
+        f.project,
+        f.node,
+        id(request),
+        id(lease_id),
+        workspace.path(),
+        &workspace.path().join("unused.sock"),
+    )
+    .await;
+    let server = start(f.s.clone(), f.node, connector, ChangeSignal::default()).await;
+    let mut peer = Peer::new(&server.base, f.project, &f.key);
+    let scope = json!({"requestId":id(request),"leaseId":id(lease_id)});
+    let advertisement = peer.success("capabilities_list", scope.clone()).await;
+    let channel = &advertisement["structuredContent"]["value"]["channel"];
+
+    notice_preemption(&f, &lease).await;
+    for (tool, arguments) in [
+        ("environment_status", json!({"requestId":id(request)})),
+        (
+            "environment_wait",
+            json!({"requestId":id(request),"timeoutMs":1000}),
+        ),
+    ] {
+        let response = peer.success(tool, arguments).await;
+        assert_eq!(
+            response["structuredContent"]["value"]["state"],
+            "preemption_notice"
+        );
+    }
+    let refused = peer
+        .call(
+            "lifecycle_stop",
+            args(
+                scope.clone(),
+                json!({"channel":channel,"operationId":id(6082)}),
+            ),
+        )
+        .await;
+    assert_eq!(
+        refused["structuredContent"]["code"],
+        "capability_lease_ended"
+    );
+    // Reclaiming the one-time key would fail, so success requires the cache.
+    peer.success("capabilities_list", scope).await;
+    peer.finish(&[&f.key]).await;
     server.stop().await;
 }
 

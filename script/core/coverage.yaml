@@ -194,11 +194,19 @@ coverage:
       - feature:mcp-operation-replay
       - feature:mcp-cancelled-waits
       - feature:mcp-lease-claim-replay
+    checks:
+      - job: core/mcp
+        tests:
+          - http::capability_routes::rfb::mcp::mcp_cancellation_and_retry_keep_lease_authority
+  - capabilities:
       - feature:mcp-stale-lease-claim-eviction
     checks:
       - job: core/mcp
         tests:
           - http::capability_routes::rfb::mcp::mcp_cancellation_and_retry_keep_lease_authority
+          - http::capability_routes::rfb::mcp::mcp_claim_sweeps_expired_leases_at_capacity
+          - http::capability_routes::rfb::mcp::mcp_lifecycle_preemption_notice_keeps_cached_key
+          - canaverald-bin::cli::mcp::client::tests::mcp_capability_lease_ended_evicts_except_during_lifecycle_notice
   - capabilities:
       - feature:mcp-safe-api-errors
     checks:

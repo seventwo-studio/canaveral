@@ -1,6 +1,6 @@
 use super::{Api, Failure, Options};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{stream, SinkExt, StreamExt};
 use reqwest::{header, Method, RequestBuilder, Response, StatusCode};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -173,15 +173,65 @@ impl Client {
         Ok(received.body)
     }
 
-    pub async fn forget(&self, request: Uuid) {
-        self.leases.lock().await.retain(|(id, _), _| *id != request);
+    pub async fn forget(&self, request: Uuid, state: &Value) {
+        if let Some(generation) = state["generation"].as_u64() {
+            self.leases
+                .lock()
+                .await
+                .retain(|(id, _), claim| *id != request || claim.generation > generation);
+        }
+    }
+
+    pub async fn status(&self, request: Uuid) -> Result<Value> {
+        let state = self
+            .project(&format!("/{request}"), None, None, &[])
+            .await?;
+        if request_ended(&state) {
+            self.forget(request, &state).await;
+        }
+        Ok(state)
+    }
+
+    async fn sweep(&self, claims: Vec<((Uuid, Uuid), Uuid, u64)>) {
+        // Poll at most one cache's worth of reads concurrently under the
+        // normal HTTP timeout, with the cache unlocked.
+        let checked = stream::iter(claims)
+            .map(|(scope, operation_id, generation)| async move {
+                let (request, lease) = scope;
+                let ended = match self.project(&format!("/{request}"), None, None, &[]).await {
+                    Ok(state) => lease_ended(&state, lease, generation),
+                    Err(problem) => problem.code == "not_found",
+                };
+                ended.then_some((scope, operation_id))
+            })
+            .buffer_unordered(MAX_LEASE_KEYS)
+            .collect::<Vec<_>>()
+            .await;
+        let mut leases = self.leases.lock().await;
+        for (scope, operation_id) in checked.into_iter().flatten() {
+            if leases
+                .get(&scope)
+                .is_some_and(|claim| claim.operation_id == operation_id)
+            {
+                leases.remove(&scope);
+            }
+        }
     }
 
     pub async fn target(&self, request: Uuid, lease: Uuid) -> Result<Target<'_>> {
         let path = format!("/{request}/leases/{lease}");
         let mut leases = self.leases.lock().await;
         if leases.len() >= MAX_LEASE_KEYS && !leases.contains_key(&(request, lease)) {
-            return Err(Problem::local("lease_key_limit"));
+            let claims = leases
+                .iter()
+                .map(|(scope, claim)| (*scope, claim.operation_id, claim.generation))
+                .collect();
+            drop(leases);
+            self.sweep(claims).await;
+            leases = self.leases.lock().await;
+            if leases.len() >= MAX_LEASE_KEYS && !leases.contains_key(&(request, lease)) {
+                return Err(Problem::local("lease_key_limit"));
+            }
         }
         let claim = match leases.entry((request, lease)) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -234,6 +284,37 @@ impl Client {
             key,
         })
     }
+}
+
+fn lease_ended(state: &Value, lease: Uuid, generation: u64) -> bool {
+    let Some(current_generation) = state["generation"].as_u64() else {
+        return false;
+    };
+    if current_generation != generation {
+        return current_generation > generation;
+    }
+    request_ended(state)
+        || state["lease"]["id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .is_some_and(|id| id != lease)
+}
+
+fn request_ended(state: &Value) -> bool {
+    matches!(
+        state["state"].as_str(),
+        Some(
+            "released"
+                | "expired"
+                | "preempted"
+                | "destroyed"
+                | "failed"
+                | "cancelled"
+                | "deadline_passed"
+                | "refused"
+        )
+    ) || state["lease"]["endedAs"].is_string()
+        || (state["lease"].is_object() && state["remainingSeconds"].as_u64() == Some(0))
 }
 
 /// Filter credential-shaped substrings in every response, including client IDs
@@ -612,6 +693,48 @@ fn parse_event(text: &str) -> Result<Value> {
 mod tests {
     use super::*;
     use canaveral_domain::ErrorCode;
+
+    #[tokio::test]
+    async fn mcp_capability_lease_ended_evicts_except_during_lifecycle_notice() {
+        let scope = (Uuid::new_v4(), Uuid::new_v4());
+        let claim_id = Uuid::new_v4();
+        let key = header::HeaderValue::from_static("fixture");
+        let client = Client {
+            api: Api {
+                base: String::new(),
+                http: reqwest::Client::new(),
+                session_file: Default::default(),
+                operation_id: None,
+            },
+            key: key.clone(),
+            collection: String::new(),
+            leases: Mutex::new(HashMap::from([(
+                scope,
+                Claim {
+                    operation_id: claim_id,
+                    generation: 1,
+                    key: Some(key.clone()),
+                },
+            )])),
+        };
+        let target = Target {
+            client: &client,
+            scope,
+            claim_id,
+            path: String::new(),
+            key,
+        };
+        // The API returns this same code for lifecycle calls during an active
+        // preemption notice and for other capabilities when a lease has ended.
+        let ended = Problem::local(ErrorCode::CapabilityLeaseEnded.code());
+        for lifecycle in [true, false] {
+            let result = target
+                .evict_if_ended::<()>(Err(ended.clone()), lifecycle)
+                .await;
+            assert_eq!(result.unwrap_err().code, ended.code);
+            assert_eq!(client.leases.lock().await.contains_key(&scope), lifecycle);
+        }
+    }
 
     #[test]
     fn mcp_preserves_stable_api_errors() {
