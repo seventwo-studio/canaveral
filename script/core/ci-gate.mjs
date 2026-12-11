@@ -143,9 +143,9 @@ export function gateErrors(results, cancelled = false, { full = false, tls = fal
 
 // A ready pull request's run tests GitHub's merge commit of its head into the
 // base tip at the time of the event. Re-read the pull request and its base at
-// gate time: a green result for an older base, an older head or another target
-// branch must not be reported. A move after the gate finishes needs the
-// repository setting in docs/core/testing.md.
+// gate time. Reject an older head or another target branch. Reject an older
+// base unless its merge queue is confirmed to revalidate against the current
+// base. See the repository settings in docs/core/testing.md.
 export function freshnessErrors(tested, current) {
   if (!tested || !current) return ['Could not re-read the pull request and its base branch. Re-run this job.'];
   if (tested.parents !== 2 || ![tested.base, tested.head, current.base, current.head].every(sha => /^[\da-f]{40}$/i.test(sha ?? ''))
@@ -155,7 +155,7 @@ export function freshnessErrors(tested, current) {
   const errors = [];
   if (current.ref !== tested.ref) errors.push(`The pull request now targets ${current.ref}; this run tested ${tested.ref}.`);
   if (current.head !== tested.head) errors.push(`The pull request head is now ${current.head}; this run tested ${tested.head}.`);
-  if (current.ref === tested.ref && current.base !== tested.base) {
+  if (current.ref === tested.ref && current.base !== tested.base && current.mergeQueue !== true) {
     errors.push(`Base branch ${tested.ref} moved from ${tested.base} to ${current.base} after this run's merge commit was made. `
       + 'Push, update the branch, or close and reopen the pull request to validate against the current base.');
   }
@@ -187,10 +187,25 @@ export async function readFreshness({ api, token, repository, sha, pr, ref, requ
     const branch = String(pull?.base?.ref ?? '');
     const tip = branch && await get('git/ref/heads/' + branch.split('/').map(encodeURIComponent).join('/'));
     const parents = Array.isArray(commit?.parents) ? commit.parents.map(parent => parent?.sha) : [];
-    return {
-      tested: { parents: parents.length, base: parents[0], head: parents[1], ref },
-      current: { ref: branch, head: pull?.head?.sha, base: tip?.object?.sha },
-    };
+    const tested = { parents: parents.length, base: parents[0], head: parents[1], ref };
+    const current = { ref: branch, head: pull?.head?.sha, base: tip?.object?.sha };
+    if (branch && branch === ref && current.base !== tested.base) {
+      try {
+        const path = 'rules/branches/' + encodeURIComponent(branch);
+        for (let page = 1; ; page++) {
+          const rules = await get(`${path}?per_page=100&page=${page}`);
+          if (!Array.isArray(rules)) break;
+          if (rules.some(rule => rule?.type === 'merge_queue')) {
+            current.mergeQueue = true;
+            break;
+          }
+          if (rules.length < 100) break;
+        }
+      } catch {
+        // Keep the base-moved error when the queue cannot be confirmed.
+      }
+    }
+    return { tested, current };
   } catch {
     return {};
   }
@@ -245,6 +260,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       sha: process.env.GITHUB_SHA, pr: process.env.PR_NUMBER, ref: process.env.GITHUB_BASE_REF,
     });
     errors.push(...freshnessErrors(tested, current));
+    if (current?.mergeQueue === true) {
+      console.log('The merge queue revalidates against the current base.');
+    }
   }
   for (const error of errors) console.error(error);
   if (errors.length) process.exitCode = 1;
