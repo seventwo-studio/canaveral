@@ -1,12 +1,18 @@
 //! Linux QEMU/KVM driver. The caller supplies host-owned paths and a private
 //! per-installation state directory on a local filesystem.
-use crate::{authorize_supervisor, qemu_owner::Record, OwnerFile, SupervisorToken};
+use crate::{
+    authorize_supervisor,
+    qemu_owner::{OwnedDirectory, Record},
+    OwnerFile, SupervisorToken,
+};
 use crate::{ContinuousInstant, ErrorCode, Prepared, RunRef, StopOutcome, VmState};
 
 mod args;
 mod disk;
 mod firecracker_adapter;
 mod firecracker_ids;
+mod owned_dir;
+use firecracker_ids::path_present;
 pub(crate) use firecracker_ids::FirecrackerPool;
 mod process;
 mod serial;
@@ -20,10 +26,11 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io,
-    os::fd::AsRawFd,
+    io::{self, Read},
+    os::fd::{AsRawFd, OwnedFd},
     os::unix::{
-        fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
+        fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
+        net::UnixStream,
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -54,6 +61,7 @@ const SERIAL_LOG: &str = "serial.log";
 const AGENT_SOCKET: &str = "agent.sock";
 const FIRECRACKER_STAGE: &str = ".fc-stage";
 const FIRECRACKER_REAP: &str = ".fc-reap";
+const FIRECRACKER_PENDING: &str = ".fc-pending";
 
 const LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 const QMP_TIMEOUT: Duration = Duration::from_millis(125);
@@ -93,6 +101,59 @@ pub struct QemuDriver {
     software: bool,
     #[cfg(feature = "testing")]
     cut: std::sync::Arc<std::sync::Mutex<Option<crate::testing::LaunchCut>>>,
+    #[cfg(feature = "testing")]
+    handover_waits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(feature = "testing")]
+    start_hooks: std::sync::Arc<std::sync::Mutex<Vec<(StartStep, StartHook)>>>,
+}
+
+/// Points in a start after it has launched the watchdog. Tests built with
+/// the `testing` feature can hold a start or end its window at these points.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartStep {
+    /// The watchdog has handed over the launch or exited. The start has not
+    /// yet asked for the instance lock.
+    AfterHandover,
+    /// The wait for the instance lock has returned.
+    AfterLock,
+    /// QMP has reported a status for this call's launch.
+    AfterStatus,
+}
+
+#[cfg(feature = "testing")]
+enum StartHook {
+    Expire,
+    Hold {
+        reached: std::sync::mpsc::SyncSender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    },
+}
+
+/// A start held at a [StartStep]. Dropping it releases the start.
+#[cfg(feature = "testing")]
+pub struct StartHold {
+    reached: std::sync::mpsc::Receiver<()>,
+    release: std::sync::mpsc::SyncSender<()>,
+}
+
+#[cfg(feature = "testing")]
+impl StartHold {
+    /// Wait until the start reaches the step. Returns false after 30 seconds.
+    pub fn reached(&self) -> bool {
+        self.reached.recv_timeout(Duration::from_secs(30)).is_ok()
+    }
+
+    pub fn release(self) {
+        let _ = self.release.send(());
+    }
+}
+
+/// A watchdog this call launched, and the socket on which it reports the
+/// handover of the instance lock.
+struct Launch {
+    generation: Uuid,
+    deadline: BootInstant,
+    handover: UnixStream,
 }
 
 fn read_owner(path: &Path) -> io::Result<Record> {
@@ -189,9 +250,22 @@ fn kvm_available() -> bool {
     OpenOptions::new().read(true).write(true).open(KVM).is_ok()
 }
 
-fn retryable_lock(root: &Path, id: Uuid, deadline: BootInstant) -> Result<File> {
+fn retryable_lock(root: &Path, id: Uuid) -> Result<File> {
+    instance_lock(root, id, BootInstant::after(LOCK_TIMEOUT))
+}
+
+fn instance_lock(root: &Path, id: Uuid, deadline: BootInstant) -> Result<File> {
     disk::lock(root, id, deadline)
         .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::InstanceLockUnavailable))
+}
+
+/// The ordinary lock timeout, cut short by an operation's own deadline.
+fn lock_deadline(deadline: BootInstant) -> BootInstant {
+    BootInstant::after(LOCK_TIMEOUT).min(deadline)
+}
+
+fn unconfirmed_launch() -> DriverError {
+    DriverError::OutcomeUnknown(ErrorCode::LaunchNotConfirmedWithinStartupWindow)
 }
 
 fn read_optional<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
@@ -314,6 +388,10 @@ impl QemuDriver {
             firecracker: None,
             #[cfg(feature = "testing")]
             cut: Default::default(),
+            #[cfg(feature = "testing")]
+            handover_waits: Default::default(),
+            #[cfg(feature = "testing")]
+            start_hooks: Default::default(),
         })
     }
 
@@ -347,17 +425,124 @@ impl QemuDriver {
         *self.cut.lock().unwrap() = Some(cut);
     }
 
+    /// How many lock timeouts starts have spent waiting for their own
+    /// watchdog to hand over the instance lock.
+    #[cfg(feature = "testing")]
+    pub fn launch_handover_waits(&self) -> usize {
+        self.handover_waits
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// End the startup window of the next start that reaches `step`.
+    #[cfg(feature = "testing")]
+    pub fn expire_start_window_at(&self, step: StartStep) {
+        self.start_hooks
+            .lock()
+            .unwrap()
+            .push((step, StartHook::Expire));
+    }
+
+    /// Hold the next start that reaches `step` until the hold is released.
+    #[cfg(feature = "testing")]
+    pub fn hold_start_at(&self, step: StartStep) -> StartHold {
+        let (reached_send, reached) = std::sync::mpsc::sync_channel(1);
+        let (release, release_receive) = std::sync::mpsc::sync_channel(1);
+        self.start_hooks.lock().unwrap().push((
+            step,
+            StartHook::Hold {
+                reached: reached_send,
+                release: release_receive,
+            },
+        ));
+        StartHold { reached, release }
+    }
+
+    #[cfg_attr(not(feature = "testing"), allow(unused_variables))]
+    fn start_step(&self, step: StartStep, deadline: &mut BootInstant) {
+        #[cfg(feature = "testing")]
+        {
+            let hook = {
+                let mut hooks = self.start_hooks.lock().unwrap();
+                hooks
+                    .iter()
+                    .position(|(at, _)| *at == step)
+                    .map(|index| hooks.remove(index).1)
+            };
+            match hook {
+                Some(StartHook::Expire) => *deadline = BootInstant::now(),
+                Some(StartHook::Hold { reached, release }) => {
+                    let _ = reached.send(());
+                    let _ = release.recv();
+                }
+                None => {}
+            }
+        }
+    }
+
     pub fn instance_directory(&self, id: Uuid) -> PathBuf {
         self.config.root.join(id.to_string())
     }
 
-    pub(crate) fn agent_endpoint(&self, instance: &InstanceHandle) -> Result<(PathBuf, u32)> {
-        let (_lock, directory, owner) = self.lock_owned(instance)?;
+    /// Connects to the agent socket of this handle's Firecracker instance.
+    ///
+    /// The instance lock is held from the ownership check through the
+    /// connect, so destroy and a replacement prepare of the same ID cannot
+    /// run in between. The socket is opened beneath the instance directory
+    /// whose device, inode and marker the owner record names, and its peer
+    /// must run as the identity reserved for this instance. The returned
+    /// stream stays bound to that listener after the lock is released.
+    pub(crate) fn connect_agent_socket(
+        &self,
+        instance: &InstanceHandle,
+        deadline: BootInstant,
+    ) -> io::Result<UnixStream> {
+        use rustix::fs::{fstat, openat2, FileType, Mode, OFlags, ResolveFlags};
+        let (_lock, dir, owner) = self.lock_owned(instance).map_err(io::Error::other)?;
+        let refused = |code| io::Error::other(DriverError::Refused(code));
         let runtime = owner
             .firecracker
+            .as_ref()
             .filter(|_| owner.spec.agent_channel)
-            .ok_or(DriverError::Refused(ErrorCode::InstanceNotOwned))?;
-        Ok((directory.join(firecracker_adapter::VSOCK), runtime.uid))
+            .ok_or_else(|| refused(ErrorCode::InstanceNotOwned))?;
+        // A durable destroy intent retires the instance before its directory
+        // is detached. Admit no new agent connection after that point.
+        if self
+            .retiring_identity(instance.id)
+            .map_err(io::Error::other)?
+        {
+            return Err(refused(ErrorCode::InstanceStopIsInProgress));
+        }
+        let expected = owner
+            .directory
+            .as_ref()
+            .ok_or_else(|| io::Error::other(owned_dir::directory_mismatch()))?;
+        let root = owned_dir::open_root(&self.config.root).map_err(|_| {
+            io::Error::other(DriverError::OutcomeUnknown(
+                ErrorCode::CannotReadOwnershipRecord,
+            ))
+        })?;
+        let name = dir.file_name().expect("instance name");
+        let directory =
+            owned_dir::open_verified(&root, name, expected).map_err(io::Error::other)?;
+        let socket = openat2(
+            &directory,
+            firecracker_adapter::VSOCK,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+        )?;
+        if FileType::from_raw_mode(fstat(&socket)?.st_mode) != FileType::Socket {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // procfs refers to the pinned socket inode, even if the jail replaces
+        // the pathname between validation and connect.
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", socket.as_raw_fd()));
+        let stream = wire::connect(&pinned, lock_deadline(deadline))?;
+        let peer = rustix::net::sockopt::socket_peercred(&stream)?;
+        if peer.uid.as_raw() != runtime.uid || peer.gid.as_raw() != runtime.gid {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(stream)
     }
 
     fn lock_owned(&self, handle: &InstanceHandle) -> Result<(File, PathBuf, Record)> {
@@ -372,7 +557,7 @@ impl QemuDriver {
         if handle.installation != self.config.installation {
             return Err(DriverError::Refused(ErrorCode::InstanceNotOwned));
         }
-        let lock = retryable_lock(&self.config.root, handle.id, deadline)?;
+        let lock = instance_lock(&self.config.root, handle.id, deadline)?;
         let dir = self.instance_directory(handle.id);
         let record = self
             .record(&dir)?
@@ -431,8 +616,8 @@ impl QemuDriver {
         supervised: bool,
         base: File,
         base_stamp: disk::BaseStamp,
-        deadline: BootInstant,
-    ) -> Result<()> {
+    ) -> Result<Launch> {
+        let deadline = BootInstant::after(START_TIMEOUT);
         let generation = Uuid::new_v4();
         #[cfg(feature = "testing")]
         let cut = self.cut.lock().unwrap().take();
@@ -459,6 +644,17 @@ impl QemuDriver {
             return Err(DriverError::OutcomeUnknown(ErrorCode::InterruptedLaunch));
         }
 
+        let cannot_launch = || {
+            launch_error(
+                dir,
+                generation,
+                ErrorCode::CannotLaunchWatchdog,
+                "cannot start the watchdog",
+            )
+        };
+        // The watchdog's standard output is the other end of this pair. Only
+        // this call holds `handover`, so it hears about its own launch alone.
+        let (handover, watchdog_end) = UnixStream::pair().map_err(|_| cannot_launch())?;
         let mut command = quiet_command(&self.config.helper);
         command.args([
             watchdog::WATCH,
@@ -466,6 +662,7 @@ impl QemuDriver {
             &generation.to_string(),
             &base.as_raw_fd().to_string(),
         ]);
+        command.stdout(Stdio::from(OwnedFd::from(watchdog_end)));
         command.process_group(0);
         let fail_close_range =
             cfg!(feature = "testing") && dir.join("fixture-close-range").exists();
@@ -482,7 +679,11 @@ impl QemuDriver {
                         let _ = fs::remove_dir(path);
                     }
                 });
-                Ok(())
+                Ok(Launch {
+                    generation,
+                    deadline,
+                    handover,
+                })
             }
             Err(error) if error.raw_os_error() == Some(process::CLOSE_RANGE_FAILURE) => {
                 Err(launch_error(
@@ -492,42 +693,28 @@ impl QemuDriver {
                     "cannot close inherited descriptors",
                 ))
             }
-            Err(_) => Err(launch_error(
-                dir,
-                generation,
-                ErrorCode::CannotLaunchWatchdog,
-                "cannot start the watchdog",
-            )),
+            Err(_) => Err(cannot_launch()),
         }
     }
 
+    /// Adopt the current run or launch a new one.
     fn start_inner(&self, handle: &InstanceHandle, paused: bool) -> Result<RunRef> {
-        let mut deadline = BootInstant::after(START_TIMEOUT);
-        let mut launched = false;
+        // Bounds this call's waits for a run that another call is launching.
+        let deadline = BootInstant::after(START_TIMEOUT);
         while !deadline.expired() {
-            // The watchdog holds the instance lock while it commits process
-            // identity. Our launch can wait for that handoff within its own
-            // deadline, even when it outlasts the normal lock budget.
-            let lock_deadline = if launched {
-                deadline
-            } else {
-                BootInstant::after(LOCK_TIMEOUT).min(deadline)
-            };
-            let (lock, dir, record) = self.lock_owned_until(handle, lock_deadline)?;
+            let (lock, dir, record) = self.lock_owned_until(handle, lock_deadline(deadline))?;
+            authorize_supervisor(record.supervisor_verifier, self.supervisor)?;
             if self.retiring_identity(handle.id)? {
                 return Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress));
             }
-            authorize_supervisor(record.supervisor_verifier, self.supervisor)?;
             if self.supervisor.is_some() && !paused {
                 return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
             }
+            if deadline.expired() {
+                return Err(unconfirmed_launch());
+            }
             if let Some(run) = read_run(&dir)? {
                 validate_namespace(&run)?;
-                if launched {
-                    if let Some(code) = read_launch_error(&dir, &run)? {
-                        return Err(DriverError::Failed(code));
-                    }
-                }
                 match process_for(&run, self.boot) {
                     Ok(Some(process)) => {
                         if run.supervised && !paused {
@@ -538,84 +725,47 @@ impl QemuDriver {
                         }
                         let qmp_deadline = BootInstant::after(QMP_TIMEOUT).min(deadline);
                         if let Ok(mut qmp) = process.qmp(&dir, qmp_deadline) {
-                            match qmp.status(qmp_deadline) {
+                            let status = match qmp.status(qmp_deadline) {
                                 Ok(Status::Prelaunch) if !paused => {
-                                    status_change(&mut qmp, "cont", true, qmp_deadline)?;
-                                    #[cfg(feature = "testing")]
-                                    if run.cut
-                                        == Some(crate::testing::LaunchCut::AfterExecutionBeforeAck)
-                                        && launched
-                                    {
-                                        return Err(DriverError::OutcomeUnknown(
-                                            ErrorCode::InterruptedLaunch,
-                                        ));
-                                    }
-                                    return Ok(run.reference(handle));
+                                    Some(status_change(&mut qmp, "cont", true, qmp_deadline))
                                 }
-                                Ok(Status::Running) if paused => {
-                                    return Err(DriverError::Refused(
-                                        ErrorCode::InstanceAlreadyRunning,
-                                    ));
-                                }
+                                Ok(Status::Running) if paused => Some(Err(DriverError::Refused(
+                                    ErrorCode::InstanceAlreadyRunning,
+                                ))),
                                 Ok(_) if paused && !run.supervised => {
-                                    return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
+                                    Some(Err(DriverError::Refused(ErrorCode::DeadlineRequired)))
                                 }
-                                Ok(_) => return Ok(run.reference(handle)),
-                                Err(_) => {}
+                                // A start of an existing run returns it as it is.
+                                Ok(_) => Some(Ok(())),
+                                Err(_) => None,
+                            };
+                            if deadline.expired() {
+                                return Err(unconfirmed_launch());
+                            }
+                            if let Some(status) = status {
+                                return status.map(|()| run.reference(handle));
                             }
                         }
                     }
-                    Ok(None) => {
-                        #[cfg(feature = "testing")]
-                        if launched
-                            && run.cut
-                                == Some(crate::testing::LaunchCut::AfterSpawnBeforeProcessRecord)
-                            && read_optional::<Uuid>(&dir.join("fixture-spawn-cut"))
-                                .ok()
-                                .flatten()
-                                == Some(run.generation)
-                        {
-                            return Err(DriverError::OutcomeUnknown(ErrorCode::InterruptedLaunch));
+                    Ok(None) => match absent_state(&dir, handle.id, &run, self.boot)? {
+                        VmState::Stopped => {
+                            if run.boot == self.boot {
+                                watchdog::remove_cgroup(handle.id, &run)?;
+                                watchdog::remove_watch_group(handle.id, &run)?;
+                            }
+                            clear_run(&dir)?;
+                            continue;
                         }
-                        match absent_state(&dir, handle.id, &run, self.boot)? {
-                            VmState::Stopped if !launched => {
-                                if run.boot == self.boot {
-                                    watchdog::remove_cgroup(handle.id, &run)?;
-                                    watchdog::remove_watch_group(handle.id, &run)?;
-                                }
-                                clear_run(&dir)?;
-                                continue;
-                            }
-                            VmState::Stopped => {
-                                return Err(DriverError::Failed(ErrorCode::LaunchWasCancelled))
-                            }
-                            VmState::ExitedUnverified if launched => {
-                                #[cfg(feature = "testing")]
-                                if run.cut
-                                    == Some(crate::testing::LaunchCut::AfterIdentityBeforeExec)
-                                {
-                                    return Err(DriverError::OutcomeUnknown(
-                                        ErrorCode::InterruptedLaunch,
-                                    ));
-                                }
-                                return Err(DriverError::Failed(
-                                    ErrorCode::ProcessExitedWithoutConfirmedVcpuHalt,
-                                ));
-                            }
-                            VmState::ExitedUnverified => {
-                                return Err(DriverError::Refused(
-                                    ErrorCode::ProcessExitedWithoutConfirmedVcpuHalt,
-                                ))
-                            }
-                            _ => {}
+                        VmState::ExitedUnverified => {
+                            return Err(DriverError::Refused(
+                                ErrorCode::ProcessExitedWithoutConfirmedVcpuHalt,
+                            ))
                         }
-                    }
+                        _ => {}
+                    },
                     Err(_) => {}
                 }
             } else {
-                if launched {
-                    return Err(DriverError::Failed(ErrorCode::LaunchWasCancelled));
-                }
                 crate::firecracker::reject_legacy_isolated_attachment(&record.spec)?;
                 if !self.software && !kvm_available() {
                     return Err(DriverError::Refused(ErrorCode::KvmIsUnavailable));
@@ -627,6 +777,8 @@ impl QemuDriver {
                 }
                 drop(lock);
                 self.verify_firecracker_engine()?;
+                // Hashing a large base can outlast the startup window, so the
+                // window for this call's launch begins when it is recorded.
                 let (base, stamp) = disk::open_base(
                     &record.spec.disk.base,
                     &record.spec.disk.sha256,
@@ -634,7 +786,7 @@ impl QemuDriver {
                     &dir,
                 )
                 .map_err(|_| DriverError::Refused(ErrorCode::BaseImageVerificationFailed))?;
-                let (_lock, dir, mut current) = self.lock_owned(handle)?;
+                let (lock, dir, mut current) = self.lock_owned(handle)?;
                 authorize_supervisor(current.supervisor_verifier, self.supervisor)?;
                 if read_run(&dir)?.is_some() {
                     continue;
@@ -648,21 +800,166 @@ impl QemuDriver {
                         )
                     })?;
                 }
-                deadline = BootInstant::after(START_TIMEOUT);
-                self.launch(&dir, paused, base, stamp, deadline)?;
-                launched = true;
-                continue;
+                let launch = self.launch(&dir, paused, base, stamp)?;
+                // The watchdog needs the instance lock to record the launch.
+                drop(lock);
+                return self.await_launch(handle, paused, launch);
             }
             drop(lock);
             deadline.sleep_slice();
         }
-        Err(DriverError::OutcomeUnknown(
-            ErrorCode::LaunchNotConfirmedWithinStartupWindow,
-        ))
+        Err(unconfirmed_launch())
+    }
+
+    /// Wait for the watchdog this call launched to hand over the instance
+    /// lock or exit. Expiry is left to the caller's deadline check.
+    fn await_handover(&self, mut handover: UnixStream, deadline: BootInstant) {
+        loop {
+            let remaining = deadline.remaining();
+            if remaining.is_zero()
+                || handover
+                    .set_read_timeout(Some(remaining.min(LOCK_TIMEOUT)))
+                    .is_err()
+            {
+                return;
+            }
+            match handover.read(&mut [0]) {
+                // A byte reports the handover and end of file its exit.
+                Ok(_) => return,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    #[cfg(feature = "testing")]
+                    self.handover_waits
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Report the outcome of this call's own launch. Every wait is capped at
+    /// the launch's startup deadline and followed by a check of it. Only the
+    /// launched generation can succeed.
+    fn await_launch(
+        &self,
+        handle: &InstanceHandle,
+        paused: bool,
+        launch: Launch,
+    ) -> Result<RunRef> {
+        let Launch {
+            generation,
+            mut deadline,
+            handover,
+        } = launch;
+        self.await_handover(handover, deadline);
+        self.start_step(StartStep::AfterHandover, &mut deadline);
+        loop {
+            if deadline.expired() {
+                return Err(unconfirmed_launch());
+            }
+            let owned = self.lock_owned_until(handle, lock_deadline(deadline));
+            self.start_step(StartStep::AfterLock, &mut deadline);
+            if deadline.expired() {
+                return Err(unconfirmed_launch());
+            }
+            // Contention after the handover is not explained by this launch.
+            let (lock, dir, owner) = owned?;
+            authorize_supervisor(owner.supervisor_verifier, self.supervisor)?;
+            // A different generation means this launch was stopped and then
+            // replaced while the lock was released.
+            let run = read_run(&dir)?
+                .filter(|run| run.generation == generation)
+                .ok_or(DriverError::Failed(ErrorCode::LaunchWasCancelled))?;
+            validate_namespace(&run)?;
+            if let Some(code) = read_launch_error(&dir, &run)? {
+                return Err(DriverError::Failed(code));
+            }
+            match process_for(&run, self.boot) {
+                Ok(Some(process)) => {
+                    if halt_recorded(&dir, &run)? {
+                        return Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress));
+                    }
+                    let qmp_deadline = BootInstant::after(QMP_TIMEOUT).min(deadline);
+                    let observed =
+                        process.qmp(&dir, qmp_deadline).ok().and_then(|mut qmp| {
+                            match qmp.status(qmp_deadline) {
+                                Ok(Status::Prelaunch) if !paused => Some(
+                                    status_change(&mut qmp, "cont", true, qmp_deadline)
+                                        .map(|()| Status::Running),
+                                ),
+                                Ok(status) => Some(Ok(status)),
+                                Err(_) => None,
+                            }
+                        });
+                    if let Some(observed) = observed {
+                        self.start_step(StartStep::AfterStatus, &mut deadline);
+                        if deadline.expired() {
+                            return Err(unconfirmed_launch());
+                        }
+                        let status = observed?;
+                        #[cfg(feature = "testing")]
+                        if !paused
+                            && run.cut == Some(crate::testing::LaunchCut::AfterExecutionBeforeAck)
+                        {
+                            return Err(DriverError::OutcomeUnknown(ErrorCode::InterruptedLaunch));
+                        }
+                        return match (paused, status) {
+                            (false, Status::Running) => Ok(run.reference(handle)),
+                            // Paused by another caller, or halted or
+                            // suspended by the guest: never a started run.
+                            (false, _) => {
+                                Err(DriverError::Failed(ErrorCode::HypervisorDidNotChangeState))
+                            }
+                            (true, Status::Running) => {
+                                Err(DriverError::Refused(ErrorCode::InstanceAlreadyRunning))
+                            }
+                            (true, _) => Ok(run.reference(handle)),
+                        };
+                    }
+                }
+                Ok(None) => {
+                    #[cfg(feature = "testing")]
+                    if run.cut == Some(crate::testing::LaunchCut::AfterSpawnBeforeProcessRecord)
+                        && read_optional::<Uuid>(&dir.join("fixture-spawn-cut"))
+                            .ok()
+                            .flatten()
+                            == Some(run.generation)
+                    {
+                        return Err(DriverError::OutcomeUnknown(ErrorCode::InterruptedLaunch));
+                    }
+                    match absent_state(&dir, handle.id, &run, self.boot)? {
+                        VmState::Stopped => {
+                            return Err(DriverError::Failed(ErrorCode::LaunchWasCancelled))
+                        }
+                        VmState::ExitedUnverified => {
+                            #[cfg(feature = "testing")]
+                            if run.cut == Some(crate::testing::LaunchCut::AfterIdentityBeforeExec) {
+                                return Err(DriverError::OutcomeUnknown(
+                                    ErrorCode::InterruptedLaunch,
+                                ));
+                            }
+                            return Err(DriverError::Failed(
+                                ErrorCode::ProcessExitedWithoutConfirmedVcpuHalt,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                Err(_) => {}
+            }
+            drop(lock);
+            deadline.sleep_slice();
+        }
     }
 
     fn stop_inner(&self, reference: &RunRef, deadline: BootInstant) -> Result<StopOutcome> {
-        let (_lock, dir, owner) = self.lock_owned(&reference.instance)?;
+        let (_lock, dir, owner) =
+            self.lock_owned_until(&reference.instance, lock_deadline(deadline))?;
         authorize_supervisor(owner.supervisor_verifier, self.supervisor)?;
         let run = matching_run(&dir, reference)?;
         let id = reference.instance.id;
@@ -734,50 +1031,49 @@ impl QemuDriver {
             };
         }
         authorize_supervisor(Some(reserved.verifier), self.supervisor)?;
-        let record = match self.record(&path) {
-            Ok(Some(record)) => record,
-            Ok(None) => return self.release_identity(id),
-            Err(DriverError::OutcomeUnknown(ErrorCode::CannotReadOwnershipRecord))
-                if disk::private_directory(&path).is_ok() =>
-            {
-                // The separate reservation proves this detached directory's
-                // ownership even after its inner receipt was unlinked.
-                fs::remove_dir(&path).map_err(|_| {
-                    DriverError::Failed(ErrorCode::CannotRemoveDetachedInstanceFiles)
-                })?;
-                return self.release_identity(id);
-            }
-            Err(error) => return Err(error),
+        // The retiring reservation, outside the directory, records the
+        // identity of the directory that the detach moved here. Nothing
+        // else at this path is removed.
+        let Some(directory) = reserved.directory.as_ref() else {
+            return if path_present(&path)? {
+                Err(owned_dir::directory_mismatch())
+            } else {
+                self.release_identity(id)
+            };
         };
-        if record.handle != reserved.handle || !self.runtime_matches(&record) {
-            return Err(DriverError::Refused(ErrorCode::InstanceNotOwned));
-        }
-        authorize_supervisor(record.supervisor_verifier, self.supervisor)?;
-        // Keep ownership proof through cleanup. Once only the receipt is
-        // left, remove it and the empty scratch directory under the same lock.
-        let remove = || -> io::Result<()> {
-            for entry in fs::read_dir(&path)? {
-                let entry = entry?;
-                if entry.file_name() == RECORD {
-                    continue;
+        match self.record(&path) {
+            Ok(Some(record)) => {
+                if record.handle != reserved.handle || !self.runtime_matches(&record) {
+                    return Err(DriverError::Refused(ErrorCode::InstanceNotOwned));
                 }
-                if entry.file_type()?.is_dir() {
-                    fs::remove_dir_all(entry.path())?;
-                } else {
-                    fs::remove_file(entry.path())?;
-                }
+                authorize_supervisor(record.supervisor_verifier, self.supervisor)?;
             }
-            disk::sync(&path)?;
-            fs::remove_file(path.join(RECORD))?;
+            // A crash during removal leaves the reservation as the only proof.
+            Ok(None) | Err(DriverError::OutcomeUnknown(ErrorCode::CannotReadOwnershipRecord)) => {}
+            Err(error) => return Err(error),
+        }
+        let root = owned_dir::open_root(&self.config.root)
+            .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotReadOwnershipRecord))?;
+        let name = path.file_name().expect("reap name");
+        owned_dir::remove_owned(&root, name, directory, || {
             #[cfg(feature = "testing")]
             if self.config.root.join("fixture-firecracker-reap").exists() {
                 std::process::exit(86);
             }
-            fs::remove_dir(&path)?;
-            disk::sync(&self.config.root)
-        };
-        remove().map_err(|_| DriverError::Failed(ErrorCode::CannotRemoveDetachedInstanceFiles))?;
+        })?;
         self.release_identity(id)
+    }
+
+    /// Removes a staged directory and its unpublished predecessor, both only
+    /// while they match the receipt's recorded identity.
+    fn remove_stage(&self, id: Uuid, intent: &owned_dir::StageIntent) -> Result<()> {
+        let root = owned_dir::open_root(&self.config.root)
+            .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotReadOwnershipRecord))?;
+        let stage = format!("{FIRECRACKER_STAGE}-{id}");
+        owned_dir::remove_owned(&root, stage.as_ref(), &intent.directory, || {})?;
+        // The receipt may reach disk before the pending directory is renamed.
+        let pending = owned_dir::pending_name(FIRECRACKER_PENDING, intent.directory.marker);
+        owned_dir::remove_owned(&root, pending.as_ref(), &intent.directory, || {})
     }
 
     fn stage(
@@ -789,33 +1085,16 @@ impl QemuDriver {
         mut base: File,
         runtime: Option<crate::firecracker::Runtime>,
     ) -> Result<()> {
+        let staged = if self.firecracker.is_some() {
+            Some(self.prepare_firecracker_stage(handle)?)
+        } else {
+            None
+        };
         let mut create = || -> io::Result<()> {
             let stage = self.firecracker_scratch(FIRECRACKER_STAGE, handle.id);
             let receipt = stage.with_extension("owner");
             let temporary;
-            let dir = if self.firecracker.is_some() {
-                // The receipt precedes every staged artifact. A retry can
-                // discard that generation only on the same supervisor scope.
-                let verifier = self.supervisor.as_ref().map(SupervisorToken::verifier);
-                if let Some((installation, previous)) =
-                    read_optional::<(Uuid, Option<[u8; 32]>)>(&receipt)?
-                {
-                    if installation != self.config.installation
-                        || previous.is_none()
-                        || authorize_supervisor(previous, self.supervisor).is_err()
-                    {
-                        return Err(io::ErrorKind::PermissionDenied.into());
-                    }
-                    match disk::private_directory(&stage) {
-                        Ok(()) => fs::remove_dir_all(&stage)?,
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                        Err(error) => return Err(error),
-                    }
-                } else if stage.symlink_metadata().is_ok() {
-                    return Err(io::ErrorKind::AlreadyExists.into());
-                }
-                disk::write(&receipt, &(self.config.installation, verifier))?;
-                fs::DirBuilder::new().mode(0o700).create(&stage)?;
+            let dir = if staged.is_some() {
                 &stage
             } else {
                 temporary = tempfile::Builder::new()
@@ -880,12 +1159,20 @@ impl QemuDriver {
                     base_stamp: Some(base_stamp),
                     firecracker: runtime.clone(),
                     supervisor_verifier: self.supervisor.as_ref().map(SupervisorToken::verifier),
+                    directory: staged.clone(),
                 },
             )?;
-            fs::rename(dir, directory)?;
-            if self.firecracker.is_some() {
-                disk::sync(&self.config.root)?;
+            if staged.is_some() {
+                let root = owned_dir::open_root(&self.config.root)?;
+                owned_dir::rename_new(
+                    &root,
+                    format!("{FIRECRACKER_STAGE}-{}", handle.id),
+                    directory.file_name().ok_or(io::ErrorKind::InvalidInput)?,
+                )?;
+                root.sync_all()?;
                 fs::remove_file(receipt)?;
+            } else {
+                fs::rename(dir, directory)?;
             }
             Ok(())
         };
@@ -893,6 +1180,51 @@ impl QemuDriver {
         disk::sync(&self.config.root).map_err(|_| {
             DriverError::OutcomeUnknown(ErrorCode::CannotConfirmDurableInstanceDirectory)
         })
+    }
+
+    /// Creates the Firecracker staging directory and records its identity in
+    /// the stage receipt before any content. A retry first removes the
+    /// previous attempt, refusing anything that is not that directory.
+    fn prepare_firecracker_stage(&self, handle: &InstanceHandle) -> Result<OwnedDirectory> {
+        let stage = self.firecracker_scratch(FIRECRACKER_STAGE, handle.id);
+        let receipt = stage.with_extension("owner");
+        let failed = |_| DriverError::Failed(ErrorCode::CannotStageInstanceDiskOrBootFiles);
+        let verifier = self.supervisor.as_ref().map(SupervisorToken::verifier);
+        // A retry can discard a previous attempt only on the same scope.
+        match read_optional::<owned_dir::StageIntent>(&receipt) {
+            Ok(Some(intent)) => {
+                if intent.installation != self.config.installation || intent.verifier.is_none() {
+                    return Err(owned_dir::directory_mismatch());
+                }
+                authorize_supervisor(intent.verifier, self.supervisor)?;
+                self.remove_stage(handle.id, &intent)?;
+            }
+            Ok(None) if path_present(&stage)? => return Err(owned_dir::directory_mismatch()),
+            Ok(None) => {}
+            Err(_) => return Err(owned_dir::directory_mismatch()),
+        }
+        let root = owned_dir::open_root(&self.config.root).map_err(failed)?;
+        let (pending, directory) =
+            owned_dir::create_stage(&root, FIRECRACKER_PENDING).map_err(failed)?;
+        let intent = owned_dir::StageIntent {
+            installation: self.config.installation,
+            verifier,
+            directory,
+        };
+        disk::write(&receipt, &intent).map_err(failed)?;
+        #[cfg(feature = "testing")]
+        if self
+            .config
+            .root
+            .join("fixture-firecracker-pending")
+            .exists()
+        {
+            std::process::exit(86);
+        }
+        owned_dir::rename_new(&root, &pending, stage.file_name().expect("stage name"))
+            .map_err(|_| owned_dir::directory_mismatch())?;
+        root.sync_all().map_err(failed)?;
+        Ok(intent.directory)
     }
 }
 
@@ -1044,7 +1376,7 @@ impl Driver for QemuDriver {
             return Err(DriverError::Refused(ErrorCode::SupervisorTokenRequired));
         }
         let dir = self.instance_directory(id);
-        let _lock = retryable_lock(&self.config.root, id, BootInstant::after(LOCK_TIMEOUT))?;
+        let _lock = retryable_lock(&self.config.root, id)?;
         if let Some(record) = self.record(&dir)? {
             if record.handle.installation != self.config.installation
                 || record.handle.id != id
@@ -1086,7 +1418,7 @@ impl Driver for QemuDriver {
         self.verify_firecracker_engine()?;
         let (base, stamp) = disk::open_base(&spec.disk.base, &spec.disk.sha256, None, &dir)
             .map_err(|_| DriverError::Refused(ErrorCode::BaseImageVerificationFailed))?;
-        let _lock = retryable_lock(&self.config.root, id, BootInstant::after(LOCK_TIMEOUT))?;
+        let _lock = retryable_lock(&self.config.root, id)?;
         if let Some(record) = self.record(&dir)? {
             if record.handle.installation != self.config.installation
                 || record.handle.id != id
@@ -1154,7 +1486,7 @@ impl Driver for QemuDriver {
             else {
                 continue;
             };
-            let _lock = retryable_lock(&self.config.root, id, BootInstant::after(LOCK_TIMEOUT))?;
+            let _lock = retryable_lock(&self.config.root, id)?;
             if let Some(record) = self.record(&entry.path())? {
                 if record.handle.installation == self.config.installation
                     && record.handle.id == id
@@ -1289,11 +1621,7 @@ impl Driver for QemuDriver {
                 if self.firecracker.is_some()
                     && handle.installation == self.config.installation =>
             {
-                let _lock = retryable_lock(
-                    &self.config.root,
-                    handle.id,
-                    BootInstant::after(LOCK_TIMEOUT),
-                )?;
+                let _lock = retryable_lock(&self.config.root, handle.id)?;
                 if self.record(&self.instance_directory(handle.id))?.is_none() {
                     return self.clear_firecracker_reap(handle.id, Some(handle));
                 }
@@ -1318,11 +1646,22 @@ impl Driver for QemuDriver {
             }
         }
         if self.firecracker.is_some() {
-            self.retire_identity(handle.id)?;
-            let detached = self.firecracker_scratch(FIRECRACKER_REAP, handle.id);
-            fs::rename(&dir, detached)
+            // Detach only the directory this driver created; the retiring
+            // reservation records its identity for the reap.
+            let directory = owner
+                .directory
+                .as_ref()
+                .ok_or_else(owned_dir::directory_mismatch)?;
+            let root = owned_dir::open_root(&self.config.root)
                 .map_err(|_| DriverError::Failed(ErrorCode::CannotDetachInstanceDirectory))?;
-            disk::sync(&self.config.root).map_err(|_| {
+            let name = dir.file_name().expect("instance name");
+            owned_dir::open_verified(&root, name, directory)?;
+            self.retire_identity(handle.id, directory)?;
+            let detached = self.firecracker_scratch(FIRECRACKER_REAP, handle.id);
+            let detached = detached.file_name().expect("reap name");
+            owned_dir::rename_new(&root, name, detached)
+                .map_err(|_| DriverError::Failed(ErrorCode::CannotDetachInstanceDirectory))?;
+            root.sync_all().map_err(|_| {
                 DriverError::OutcomeUnknown(ErrorCode::CannotConfirmDurableInstanceDeletion)
             })?;
             #[cfg(feature = "testing")]

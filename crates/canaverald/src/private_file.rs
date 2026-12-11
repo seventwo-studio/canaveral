@@ -2,11 +2,68 @@ use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::Path,
+    path::{Component, Path},
 };
 
 pub fn private_dir(path: &Path) -> io::Result<()> {
     DirBuilder::new().mode(0o700).recursive(true).create(path)
+}
+
+pub fn private_state_dir(path: &Path) -> io::Result<()> {
+    use rustix::fs::{mkdirat, open, openat, Mode, OFlags};
+    let path = std::path::absolute(path)?;
+    // macOS exposes these system directories through fixed root-owned aliases.
+    #[cfg(target_os = "macos")]
+    let path = [("/var", "/private/var"), ("/tmp", "/private/tmp")]
+        .into_iter()
+        .find_map(|(alias, target)| {
+            let suffix = path.strip_prefix(alias).ok()?;
+            let metadata = fs::symlink_metadata(alias).ok()?;
+            (metadata.uid() == 0 && fs::read_link(alias).ok()? == Path::new(&target[1..]))
+                .then(|| Path::new(target).join(suffix))
+        })
+        .unwrap_or(path);
+    let denied = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe node state directory",
+        )
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut directory = open("/", flags, Mode::empty())?;
+    let uid = rustix::process::geteuid().as_raw();
+    let mut components = path.components().skip(1).peekable();
+    if components.peek().is_none() {
+        return Err(denied());
+    }
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            return Err(denied());
+        };
+        let child = match openat(&directory, name, flags, Mode::empty()) {
+            Ok(child) => child,
+            Err(rustix::io::Errno::NOENT) => {
+                match mkdirat(&directory, name, Mode::from_bits_truncate(0o700)) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                openat(&directory, name, flags, Mode::empty())?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let stat = rustix::fs::fstat(&child)?;
+        let trusted_owner = stat.st_uid == uid || stat.st_uid == 0;
+        let public_sticky = stat.st_uid == 0 && stat.st_mode & 0o1000 != 0;
+        let leaf = components.peek().is_none();
+        if !trusted_owner
+            || (stat.st_mode & 0o022 != 0 && !public_sticky)
+            || (leaf && (stat.st_uid != uid || stat.st_mode & 0o077 != 0))
+        {
+            return Err(denied());
+        }
+        directory = child;
+    }
+    Ok(())
 }
 
 pub fn open_private(path: &Path, create: bool) -> io::Result<File> {
@@ -93,5 +150,30 @@ pub fn remove(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn node_state_directory_rejects_unsafe_ancestors_and_leaf() {
+        let parent = tempfile::tempdir().unwrap();
+        let controlled = parent.path().join("controlled");
+        let state = controlled.join("state");
+        private_state_dir(&state).unwrap();
+        let alias = parent.path().join("alias");
+        symlink(&controlled, &alias).unwrap();
+        assert!(private_state_dir(&alias.join("state")).is_err());
+        assert!(private_state_dir(&alias).is_err());
+
+        fs::set_permissions(&controlled, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(private_state_dir(&state).is_err());
+        fs::set_permissions(&controlled, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(private_state_dir(&state).is_err());
+        assert!(private_state_dir(&controlled.join("../state")).is_err());
     }
 }

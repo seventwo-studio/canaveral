@@ -1,11 +1,6 @@
 import Darwin
 import Foundation
 
-/// Publish only after a framework stop or proof that this generation never ran.
-public func persistFrameworkStopProof(_ generation: UUID, in directory: URL) throws {
-    try persistVMReceipt(generation.uuidString.lowercased(), named: "framework-stopped.json", in: directory)
-}
-
 public func persistVMReceipt<T: Encodable>(_ value: T, named name: String, in directory: URL) throws {
     let path = directory.appendingPathComponent(name)
     let stage = directory.appendingPathComponent(".receipt-\(UUID().uuidString)")

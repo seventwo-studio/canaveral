@@ -319,9 +319,13 @@ struct MacGuestSlots: Sendable {
     }
 
     private func instanceStopProof(_ run: Reference, in instance: URL, current: MacHostBoot) -> Bool {
-        let stopped = try? read(UUID.self, at: instance.appendingPathComponent("framework-stopped.json"))
+        let proof = try? read(StopProof.self, at: instance.appendingPathComponent(StopProof.fileName(for: run.generation)))
+        let process = try? read(MacStopHelperIdentity.self, at: instance.appendingPathComponent("helper-process.json"))
+        let stopped = proof.flatMap { UUID(uuidString: $0.generation) } == run.generation
+            && process?.generation == run.generation && process?.pid == proof?.helper_pid
+        let recovered = try? read(Reference.self, at: instance.appendingPathComponent(macRecoveryProofName(run.generation)))
         let operatorStop = try? read(MacOperatorStop.self, at: instance.appendingPathComponent("macos-operator-stop.json"))
-        guard stopped == run.generation || (operatorStop?.run == run && operatorStop?.session.host == current.host
+        guard stopped || recovered == run || (operatorStop?.run == run && operatorStop?.session.host == current.host
                     && operatorStop?.session.boot.isZero == false
                     && operatorStop.map { MacOperatorStop.validReason($0.reason) } == true)
         else { return false }
@@ -356,7 +360,7 @@ struct MacGuestSlots: Sendable {
             guard try rebootProvesStop(slot, current: current) else { return false }
             // Preserve a generation-bound stop proof before retiring the
             // slot whose authenticated boot record established containment.
-            try persistFrameworkStopProof(slot.run.generation, in: instance)
+            try persistMacRecoveryStopProof(slot.run, in: instance)
             return true
         } catch { return false }
     }
@@ -394,7 +398,7 @@ struct MacGuestSlots: Sendable {
                 guard let slot = journal.reservations.first(where: { $0.run == run && $0.directory == instance.path }),
                       slot.session == current, !slot.started
                 else { throw PolicyError.unproven }
-                try persistFrameworkStopProof(run.generation, in: instance)
+                try persistMacRecoveryStopProof(run, in: instance)
                 journal.reservations.removeAll { $0.run == run }
             }
         }
@@ -476,4 +480,26 @@ final class MacSlotLease {
     }
 
     deinit { close(descriptor) }
+}
+
+
+func macRecoveryProofName(_ generation: UUID) -> String {
+    "macos-recovered-stop-\(generation.uuidString.lowercased()).json"
+}
+
+func persistMacRecoveryStopProof(_ run: Reference, in directory: URL) throws {
+    try persistVMReceipt(run, named: macRecoveryProofName(run.generation), in: directory)
+}
+
+private struct MacStopHelperIdentity: Decodable {
+    let generation: UUID
+    let pid: Int32
+
+    private struct Process: Decodable { let pid: Int32 }
+
+    init(from decoder: Decoder) throws {
+        var tuple = try decoder.unkeyedContainer()
+        generation = try tuple.decode(UUID.self)
+        pid = try tuple.decode(Process.self).pid
+    }
 }

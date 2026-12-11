@@ -57,9 +57,9 @@ public func continuousNanoseconds() -> UInt64 {
     private var epoch: UInt64?
     private var deadline: UInt64?
     private var sleeping = false
-    private var disconnected = false
     private var fenced = false
     private var transition = false
+    private var disconnected = false
     private var stopTask: Task<Bool, Never>?
     private var installing = false
     private var installFailure: PolicyError?
@@ -98,6 +98,11 @@ public func continuousNanoseconds() -> UInt64 {
         epoch = proposed
     }
 
+    public func start() async throws {
+        guard guest.state == .configured || guest.state == .running else { throw PolicyError.transition }
+        try await resume()
+    }
+
     public func resume() async throws {
         if fenced || sleeping || disconnected || expired { throw PolicyError.expired }
         if supervised && deadline == nil { throw PolicyError.unarmed }
@@ -122,6 +127,7 @@ public func continuousNanoseconds() -> UInt64 {
             _ = await forceStop()
             throw PolicyError.expired
         }
+        guard guest.state == .running else { throw PolicyError.unproven }
     }
 
     public func install() throws {
@@ -189,6 +195,7 @@ public func continuousNanoseconds() -> UInt64 {
     }
 
     public func sleep() async -> Bool {
+        guard deadline != nil else { return true }
         sleeping = true
         if transition {
             fenced = true
@@ -203,6 +210,7 @@ public func continuousNanoseconds() -> UInt64 {
     }
 
     public func wake(acknowledged: Bool) async {
+        guard deadline != nil else { return }
         if !acknowledged || expired {
             _ = await forceStop()
         }
@@ -214,9 +222,11 @@ public func continuousNanoseconds() -> UInt64 {
         return true
     }
 
-    public func parentDied() async -> Bool {
-        await forceStop()
-    }
+    public var installationInProgress: Bool { installing }
+
+    public var needsFence: Bool { fenced || expired }
+
+    public func parentDied() async -> Bool { await forceStop() }
 
     public func detach() async -> Bool {
         disconnected = true
@@ -224,19 +234,16 @@ public func continuousNanoseconds() -> UInt64 {
         do {
             try await pause()
             return true
-        } catch {
-            return false
-        }
+        } catch { return false }
     }
 
     public func reattach() { disconnected = false }
-    public var needsFence: Bool { fenced || expired }
 
-    /// A stopped framework state can confirm an in-flight stop even if
-    /// the completion handler is still pending. Never certify a start or
-    /// pause that could still be changing the state.
+    /// Only a stopped guest can prove a stop. A start, install or pause
+    /// that still owns the transition may change the state again.
     public var stopConfirmed: Bool {
-        pendingInstallOutcome == nil && (!transition || stopTask != nil) && (guest.state == .configured || guest.state == .stopped)
+        pendingInstallOutcome == nil && (!transition || stopTask != nil)
+            && (guest.state == .configured || guest.state == .stopped)
     }
 
     /// The caller can treat true as positive proof of halted vCPUs.
@@ -254,9 +261,19 @@ public func continuousNanoseconds() -> UInt64 {
         let task = Task {
             defer { self.transition = false; self.stopTask = nil }
             try? await self.guest.stop()
+            if self.expired, self.guest.state == .running {
+                // Inhibit execution while stop remains unproved.
+                try? await self.guest.pause()
+            }
             return self.guest.state == .stopped
         }
         stopTask = task
         return await task.value
     }
+}
+
+/// Darwin accept and duplicated descriptors can carry the nonblocking flag.
+public func makeBlockingRelayDescriptor(_ fd: Int32) -> Bool {
+    let flags = fcntl(fd, F_GETFL)
+    return flags >= 0 && fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0
 }

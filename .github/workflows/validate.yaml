@@ -138,9 +138,12 @@ jobs:
           rustup target add aarch64-unknown-linux-gnu
           cargo check -p canaveral-apple-native --target aarch64-unknown-linux-gnu --locked
       # The new core crates are checked by the core workflow on the platforms
-      # that can host a node, and are not built on Windows.
-      - run: cargo clippy --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --exclude canaveral-vm --exclude canaveral-supervisor --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --exclude canaveral-vm --exclude canaveral-supervisor --locked
+      # that can host a node, and are not built on Windows. The capability
+      # crates run the same clippy and test commands on all three platforms in
+      # core/capability-agent and core/capability-windows, so they are excluded
+      # here rather than built and tested twice.
+      - run: cargo clippy --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --exclude canaveral-vm --exclude canaveral-mesh --exclude canaveral-supervisor --exclude canaveral-capability --exclude canaveral-agent-protocol --exclude canaveral-agent --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --exclude canaveral-vm --exclude canaveral-mesh --exclude canaveral-supervisor --exclude canaveral-capability --exclude canaveral-agent-protocol --exclude canaveral-agent --locked
   core:
     needs: detect
     if: (github.event_name != 'pull_request' || github.event.pull_request.draft == true || (github.event.action != 'labeled' || github.event.label.name == 'ci:full') && (github.event.action != 'edited' || github.event.changes.base)) && (github.event_name != 'pull_request' || github.event.pull_request.draft != true || fromJSON(needs.detect.outputs.plan).validate['core'] == true)

@@ -1,10 +1,10 @@
 use super::{
-    disk, read_optional, BootInstant, QemuDriver, Record, FIRECRACKER_REAP, FIRECRACKER_STAGE,
-    LOCK_TIMEOUT,
+    disk, owned_dir, read_optional, BootInstant, QemuDriver, Record, FIRECRACKER_REAP,
+    FIRECRACKER_STAGE, LOCK_TIMEOUT,
 };
 use crate::{
-    authorize_supervisor, firecracker::Runtime, DriverError, ErrorCode, InstanceHandle, Result,
-    SupervisorToken,
+    authorize_supervisor, firecracker::Runtime, qemu_owner::OwnedDirectory, DriverError, ErrorCode,
+    InstanceHandle, Result, SupervisorToken,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -90,13 +90,16 @@ pub(super) struct Reservation {
     pub(super) verifier: [u8; 32],
     pub(super) identity: u32,
     pub(super) retiring: bool,
+    /// The detached directory a retiring reservation may remove.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) directory: Option<OwnedDirectory>,
 }
 
 fn uncertain() -> DriverError {
     DriverError::OutcomeUnknown(ErrorCode::CannotReadOwnershipRecord)
 }
 
-fn path_present(path: &Path) -> Result<bool> {
+pub(super) fn path_present(path: &Path) -> Result<bool> {
     match path.symlink_metadata() {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -205,6 +208,7 @@ impl QemuDriver {
             identity,
             verifier,
             retiring: false,
+            directory: None,
         };
         disk::write(&self.reservation_path(id), &reservation).map_err(|_| uncertain())?;
         Ok(reservation)
@@ -225,15 +229,14 @@ impl QemuDriver {
         let stage = self.firecracker_scratch(FIRECRACKER_STAGE, id);
         let receipt = stage.with_extension("owner");
         let stage_owner =
-            read_optional::<(Uuid, Option<[u8; 32]>)>(&receipt).map_err(|_| uncertain())?;
-        if let Some(stage_owner) = stage_owner {
-            if stage_owner != (self.config.installation, Some(reservation.verifier)) {
+            read_optional::<owned_dir::StageIntent>(&receipt).map_err(|_| uncertain())?;
+        if let Some(intent) = stage_owner {
+            if intent.installation != self.config.installation
+                || intent.verifier != Some(reservation.verifier)
+            {
                 return Err(uncertain());
             }
-            if path_present(&stage)? {
-                disk::private_directory(&stage).map_err(|_| uncertain())?;
-                fs::remove_dir_all(&stage).map_err(|_| uncertain())?;
-            }
+            self.remove_stage(id, &intent)?;
             fs::remove_file(receipt).map_err(|_| uncertain())?;
         } else if path_present(&stage)? {
             return Err(uncertain());
@@ -242,9 +245,19 @@ impl QemuDriver {
         Ok(true)
     }
 
-    pub(super) fn retire_identity(&self, id: Uuid) -> Result<()> {
+    /// Marks the reservation retiring and records the directory that the
+    /// detach moves, so only that directory can be reaped.
+    pub(super) fn retire_identity(&self, id: Uuid, directory: &OwnedDirectory) -> Result<()> {
         let mut reservation = self.identity_reservation(id)?.ok_or_else(uncertain)?;
+        if reservation
+            .directory
+            .as_ref()
+            .is_some_and(|recorded| recorded != directory)
+        {
+            return Err(owned_dir::directory_mismatch());
+        }
         reservation.retiring = true;
+        reservation.directory = Some(directory.clone());
         disk::write(&self.reservation_path(id), &reservation).map_err(|_| uncertain())
     }
 

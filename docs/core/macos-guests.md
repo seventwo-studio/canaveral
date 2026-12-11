@@ -100,7 +100,9 @@ current kernel reports a different boot on the same host. The helper's attach fi
 and provides no macOS reboot proof. A force-stop can recover an abandoned
 reservation if it acquires the old helper's exclusive lease and the
 ownership inventory proves that generation never entered the framework's
-install or start path.
+install or start path. The current helper writes a per-generation stop
+receipt bound to its recorded PID. Slot recovery after a verified reboot or
+under an exclusive lease writes a separate receipt naming the full run.
 
 An operator who has independently proved a writer quiescent can run the
 signed helper as the service account from the exact instance directory
