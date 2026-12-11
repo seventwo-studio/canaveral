@@ -11,6 +11,12 @@ use x509_parser::parse_x509_certificate;
 pub const DEFAULT_JOIN_TTL_SECONDS: u32 = 900;
 pub const MIN_JOIN_TTL_SECONDS: u32 = 60;
 pub const MAX_JOIN_TTL_SECONDS: u32 = 86_400;
+/// Limit on ordinary reservations per node: every reservation that is not a
+/// failover claim. Failover claims are exempt and never refused for a slot,
+/// so the work of one fencing commit, which clears every reservation and
+/// assignment index of the fenced node, is bounded by this number plus the
+/// failover claims that fit the node's free permanent budget and failover
+/// reserve, not by a fixed count.
 pub const MAX_NODE_RESERVATIONS: usize = 1_024;
 pub const MAX_API_INTEGER: u64 = 9_007_199_254_740_991;
 
@@ -139,6 +145,72 @@ pub struct NodeBudgets {
     pub ephemeral: Resources,
     pub headroom: Resources,
     pub failover_reserve: Option<Resources>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeUsage {
+    pub ledger_revision: Version,
+    pub permanent: BucketUsage,
+    pub ephemeral: BucketUsage,
+    pub headroom: Resources,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BucketUsage {
+    pub configured: Resources,
+    pub reserved: Resources,
+    pub free: Resources,
+}
+
+impl BucketUsage {
+    fn new(configured: Resources, reserved: Resources) -> Self {
+        Self {
+            configured,
+            reserved,
+            free: configured.saturating_subtract(reserved),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JoinMaterial {
+    pub installation_id: Uuid,
+    pub endpoints: Vec<std::net::SocketAddr>,
+    pub authorities: Vec<PublicControlCa>,
+}
+
+impl JoinMaterial {
+    pub fn from_nodes(installation_id: Uuid, nodes: &[crate::Node]) -> Self {
+        let mut endpoints = Vec::new();
+        let mut authorities = Vec::new();
+        for node in nodes
+            .iter()
+            .filter(|node| node.cluster.roles.control && node.cluster.state == NodeState::Active)
+        {
+            let Some(ca) = &node.cluster.control_ca else {
+                continue;
+            };
+            authorities.push(ca.clone());
+            for value in &node.cluster.identity.endpoints {
+                if let Ok(address) = value.parse::<std::net::SocketAddr>() {
+                    if endpoints.len() < 16
+                        && address.port() != 0
+                        && !address.ip().is_unspecified()
+                        && !endpoints.contains(&address)
+                    {
+                        endpoints.push(address);
+                    }
+                }
+            }
+        }
+        Self {
+            installation_id,
+            endpoints,
+            authorities,
+        }
+    }
 }
 
 impl NodeBudgets {
@@ -375,6 +447,42 @@ pub struct ReservationRequest {
     pub resources: Resources,
     /// Explicit portion of a permanent reservation charged to the ephemeral reserve.
     pub borrowed: Resources,
+    /// Stored provenance: the reservation is a failover claim admitted by a
+    /// committed `Assign`. Only a non-preemptible permanent reservation can be
+    /// one, and only a failover claim may borrow from the reserve; see
+    /// [`Self::check_shape`]. Counting against [`MAX_NODE_RESERVATIONS`]
+    /// reads this field, never a caller's argument.
+    pub failover: bool,
+}
+
+impl ReservationRequest {
+    /// The one rule for what may be a failover claim, shared by placement
+    /// requests, direct admission and snapshot install.
+    pub(crate) fn check_failover_claim(
+        failover: bool,
+        bucket: Bucket,
+        preemptible: bool,
+    ) -> Result<(), ErrorCode> {
+        if failover && (bucket != Bucket::Permanent || preemptible) {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        Ok(())
+    }
+
+    /// Checks a stored or proposed reservation's shape: a failover claim is
+    /// permanent and non-preemptible, only a failover claim borrows, and
+    /// the borrowed part fits the reservation.
+    pub fn check_shape(&self) -> Result<(), ErrorCode> {
+        Self::check_failover_claim(self.failover, self.bucket, self.preemptible)?;
+        if (self.preemptible && self.bucket != Bucket::Ephemeral)
+            || (!self.failover && self.borrowed != Resources::default())
+            || self.resources == Resources::default()
+            || self.borrowed.shortage(self.resources).is_some()
+        {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -394,6 +502,20 @@ impl Default for CapacityLedger {
 }
 
 impl CapacityLedger {
+    pub fn usage_summary(&self, budgets: NodeBudgets) -> NodeUsage {
+        let (permanent, ephemeral, _) = self.usage();
+        NodeUsage {
+            ledger_revision: self.revision,
+            permanent: BucketUsage::new(budgets.permanent, permanent),
+            ephemeral: BucketUsage::new(budgets.ephemeral, ephemeral),
+            headroom: budgets.headroom,
+        }
+    }
+
+    /// Returns permanent, ephemeral and borrowed usage. A failover claim's
+    /// borrowed part counts as ephemeral until that reservation is released.
+    /// This is the one place that decides it: whether borrowed reserve should
+    /// be reclassified as permanent capacity before release is still open.
     pub fn usage(&self) -> (Resources, Resources, Resources) {
         self.reservations.values().fold(
             (
@@ -425,6 +547,33 @@ impl CapacityLedger {
             })
     }
 
+    pub(crate) fn non_preemptible_usage(&self) -> Resources {
+        self.reservations
+            .values()
+            .filter(|item| item.bucket == Bucket::Ephemeral && !item.preemptible)
+            .fold(Resources::default(), |total, item| {
+                total.add(item.resources)
+            })
+    }
+
+    /// Only preemptible environments may occupy the failover reserve (owner
+    /// decision, 10 December 2026). In every resource dimension, non-preemptible
+    /// ephemeral usage must stay within the ephemeral budget minus the reserve,
+    /// so no non-preemptible environment holds reserve capacity that a
+    /// failover claim needs; at worst the claim preempts preemptible ones.
+    /// Unlike other budget reductions, a budget change that breaks this is
+    /// refused rather than left
+    /// over-committed, because non-preemptible usage only shrinks at deadlines.
+    pub fn check_reserve_cap(&self, budgets: NodeBudgets) -> Result<(), ErrorCode> {
+        let cap = budgets
+            .ephemeral
+            .saturating_subtract(budgets.failover_reserve.unwrap_or_default());
+        match self.non_preemptible_usage().shortage(cap) {
+            Some(_) => Err(ErrorCode::FailoverReserveOccupied),
+            None => Ok(()),
+        }
+    }
+
     fn check_usage(&self, budgets: NodeBudgets, capacity: Resources) -> Result<(), ErrorCode> {
         let (permanent, ephemeral, borrowed) = self.usage();
         self.check_totals(budgets, capacity, permanent, ephemeral, borrowed)
@@ -444,6 +593,7 @@ impl CapacityLedger {
         {
             return Err(ErrorCode::InsufficientFailoverReserve);
         }
+        self.check_reserve_cap(budgets)?;
         permanent
             .shortage(budgets.permanent)
             .or_else(|| ephemeral.shortage(budgets.ephemeral))
@@ -460,14 +610,29 @@ impl CapacityLedger {
         self.check_usage(budgets, capacity).is_err()
     }
 
-    pub(crate) fn check_reservation_limit(&self) -> Result<(), ErrorCode> {
-        if self.reservations.len() >= MAX_NODE_RESERVATIONS {
+    /// Reservations that are not failover claims, by stored provenance.
+    pub fn ordinary_reservations(&self) -> usize {
+        self.reservations
+            .values()
+            .filter(|item| !item.failover)
+            .count()
+    }
+
+    /// Owner decision, 10 December 2026: a failover claim is never refused
+    /// for lack of a slot. Every other reservation, preemptible or not,
+    /// stops at [`MAX_NODE_RESERVATIONS`] ordinary reservations; failover
+    /// claims on the node do not count toward that.
+    pub(crate) fn check_reservation_limit(&self, failover: bool) -> Result<(), ErrorCode> {
+        if !failover && self.ordinary_reservations() >= MAX_NODE_RESERVATIONS {
             return Err(ErrorCode::ReservationLimitExceeded);
         }
         Ok(())
     }
 
-    pub fn reserve(
+    /// Only the committed `Assign` admits through here. `request.failover`
+    /// is checked against the claim rule in [`ReservationRequest::check_shape`]
+    /// before it can exempt the request from the reservation limit.
+    pub(crate) fn reserve(
         &mut self,
         node: &crate::Node,
         expected_revision: Version,
@@ -482,18 +647,13 @@ impl CapacityLedger {
         if self.reservations.contains_key(&request.workload_id) {
             return Err(ErrorCode::AlreadyExists);
         }
-        self.check_reservation_limit()?;
+        request.check_shape()?;
+        self.check_reservation_limit(request.failover)?;
         if request.architecture != node.inventory.architecture {
             return Err(ErrorCode::ArchitectureMismatch);
         }
         if !node.cluster.roles.host.contains(&request.role) {
             return Err(ErrorCode::NoRole);
-        }
-        if (request.bucket == Bucket::Ephemeral && request.borrowed != Resources::default())
-            || request.resources == Resources::default()
-            || request.borrowed.shortage(request.resources).is_some()
-        {
-            return Err(ErrorCode::InvalidRequest);
         }
         let revision = self.revision.checked_add(1).ok_or(ErrorCode::Internal)?;
         let workload_id = request.workload_id;

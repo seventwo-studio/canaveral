@@ -2,7 +2,7 @@ use crate::{
     config::{self, Serve},
     local, private_file,
 };
-use canaveral_domain::{CredentialKind, ErrorCode, MAX_SETUP_LIFETIME};
+use canaveral_domain::{CredentialKind, ErrorCode};
 use clap::{Parser, Subcommand, ValueEnum};
 use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
@@ -10,11 +10,12 @@ use serde_json::{json, Value};
 use std::{
     fmt,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use uuid::Uuid;
 
 mod cluster;
+mod permanent;
 mod resources;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -88,9 +89,8 @@ enum Operation {
         command: cluster::Token,
     },
     #[cfg(feature = "installer")]
-    Install(crate::install_cli::Install),
-    #[cfg(feature = "installer")]
-    Uninstall(crate::install_cli::Uninstall),
+    #[command(flatten)]
+    Service(crate::install_cli::ServiceCommand),
     Setup {
         #[arg(long)]
         credential_file: Option<PathBuf>,
@@ -145,6 +145,16 @@ enum Operation {
         #[command(subcommand)]
         command: resources::Project,
     },
+    Permanent {
+        #[arg(long)]
+        organisation: Uuid,
+        #[arg(long)]
+        project: Uuid,
+        #[arg(value_enum)]
+        kind: permanent::Kind,
+        #[command(subcommand)]
+        command: permanent::Command,
+    },
     Key {
         #[arg(long)]
         organisation: Uuid,
@@ -158,6 +168,7 @@ enum Operation {
 #[derive(Debug)]
 pub enum Failure {
     Api(ErrorCode),
+    CurrentVersion { code: ErrorCode, version: u64 },
     Local(&'static str),
     Startup(String),
     Network,
@@ -168,7 +179,7 @@ impl Failure {
         match self {
             Self::Local(_) | Self::Startup(_) => 2,
             Self::Network => 7,
-            Self::Api(code) => match code.status() {
+            Self::Api(code) | Self::CurrentVersion { code, .. } => match code.status() {
                 401 | 403 => 3,
                 404 | 410 => 4,
                 409 | 412 | 428 => 5,
@@ -182,6 +193,11 @@ impl Failure {
     pub fn json(&self) -> Value {
         match self {
             Self::Api(code) => json!(canaveral_domain::Problem::from(*code)),
+            Self::CurrentVersion { code, version } => {
+                let mut problem = json!(canaveral_domain::Problem::from(*code));
+                problem["etag"] = json!(format!("\"{version}\""));
+                problem
+            }
             Self::Network => json!({"code": "network_error", "title": self.to_string()}),
             _ => json!({"code": "local_error", "title": self.to_string()}),
         }
@@ -192,6 +208,12 @@ impl fmt::Display for Failure {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Api(code) => write!(out, "{} ({})", code.title(), code.code()),
+            Self::CurrentVersion { code, version } => write!(
+                out,
+                "{} ({}). Current ETag: \"{version}\"",
+                code.title(),
+                code.code()
+            ),
             Self::Local(message) => out.write_str(message),
             Self::Startup(message) => out.write_str(message),
             Self::Network => out.write_str("could not complete request to Canaveral"),
@@ -315,22 +337,29 @@ impl Api {
             req = req.json(&body);
         }
         let res = req.send().await.map_err(|_| Failure::Network)?;
-        if !res.status().is_success() {
-            #[derive(Deserialize)]
-            struct Code {
-                code: ErrorCode,
-            }
-            let problem = res.json::<Code>().await.map_err(|_| Failure::Network)?;
-            return Err(Failure::Api(problem.code));
-        }
-        if res.status() == reqwest::StatusCode::NO_CONTENT {
-            return Ok(json!({}));
-        }
         let version = res
             .headers()
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix('"')?.strip_suffix('"')?.parse::<u64>().ok());
+        if !res.status().is_success() {
+            let conflict = res.status() == reqwest::StatusCode::PRECONDITION_FAILED;
+            #[derive(Deserialize)]
+            struct Code {
+                code: ErrorCode,
+            }
+            let problem = res.json::<Code>().await.map_err(|_| Failure::Network)?;
+            if let (true, Some(version)) = (conflict, version) {
+                return Err(Failure::CurrentVersion {
+                    code: problem.code,
+                    version,
+                });
+            }
+            return Err(Failure::Api(problem.code));
+        }
+        if res.status() == reqwest::StatusCode::NO_CONTENT {
+            return Ok(json!({}));
+        }
         let mut value = res.json::<Value>().await.map_err(|_| Failure::Network)?;
         // Organisation versions are transport metadata. Make them available to
         // CLI callers, which supply the version when they edit an organisation.
@@ -371,16 +400,6 @@ fn token(kind: CredentialKind) -> Result<String, Failure> {
         .map_err(|_| local("could not generate credentials"))
 }
 
-fn expires_at() -> u64 {
-    // Use a margin so ordinary clock skew does not exceed the 24 hour limit.
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        + MAX_SETUP_LIFETIME
-        - 60
-}
-
 pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
     let command = args
         .command
@@ -389,10 +408,10 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
         return crate::node_enrolment::join(join).await.map(Some);
     }
     #[cfg(feature = "installer")]
-    match &command {
-        Operation::Install(options) => return crate::install_cli::install(options),
-        Operation::Uninstall(options) => return crate::install_cli::uninstall(options),
-        _ => {}
+    if let Operation::Service(command) = &command {
+        return command
+            .run()
+            .map_err(|error| Failure::Startup(error.to_string()));
     }
     if let Operation::Serve(serve) = command {
         serve.run(args.output).await?;
@@ -425,7 +444,7 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
         Operation::NodeDefaults { command } => command.run(&api).await?,
         Operation::JoinToken { command } => command.run(&api).await?,
         #[cfg(feature = "installer")]
-        Operation::Install(_) | Operation::Uninstall(_) => unreachable!(),
+        Operation::Service(_) => unreachable!(),
         Operation::Setup {
             credential_file,
             password_file,
@@ -511,6 +530,12 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
             organisation,
             command,
         } => command.run(&api, organisation).await?,
+        Operation::Permanent {
+            organisation,
+            project,
+            kind,
+            command,
+        } => command.run(&api, organisation, project, kind).await?,
         Operation::Key {
             organisation,
             project,
@@ -543,5 +568,26 @@ mod tests {
         let mut paths = Vec::new();
         collect(&command, "", &mut paths);
         println!("CORE_CLI_SUBCOMMANDS={}", serde_json::json!(paths));
+        let flags: Vec<_> = command
+            .get_arguments()
+            .filter_map(|arg| {
+                arg.get_long()
+                    .filter(|name| *name == "state-format-version")
+            })
+            .map(|name| format!("--{name}"))
+            .chain(
+                ["install", "uninstall"]
+                    .into_iter()
+                    .filter_map(|name| command.find_subcommand(name))
+                    .flat_map(|subcommand| {
+                        subcommand
+                            .get_arguments()
+                            .filter(|arg| !arg.is_global_set())
+                            .filter_map(|arg| arg.get_long())
+                            .map(|flag| format!("{} --{flag}", subcommand.get_name()))
+                    }),
+            )
+            .collect();
+        println!("CORE_INSTALLER_CLI_FLAGS={}", serde_json::json!(flags));
     }
 }

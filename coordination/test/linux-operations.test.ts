@@ -13,6 +13,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { ConsumerClient, ConsumerServiceError, LeaseClient } from "../src/sdk/consumer-client.ts";
 import { DashboardPreviews } from "../src/dashboard-previews.ts";
+import { trackPreviewClose } from "./preview-close.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { openLiveStateDb } from "./live-state-db.ts";
 import type { AcquireRequest, Lease } from "../src/sdk/consumer-client.ts";
@@ -103,7 +104,7 @@ async function rejectsWith(promise: Promise<unknown>, status: number, code?: str
   assert.fail(`expected ${status}`);
 }
 
-async function fixture(t: { after: (fn: () => Promise<void>) => void }, workspace = false) {
+async function fixture(t: { after: (fn: () => Promise<void>) => void }, workspace = false, beforeCleanup?: () => Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(), "canaveral-linux-lease-"));
   const statePath = join(dir, "controller.sqlite"), clockFile = join(dir, "clock"), admin = key(), controllerId = randomUUID();
   writeFileSync(join(dir, "admin.token"), admin + "\n", { mode: 0o600 });
@@ -117,7 +118,13 @@ async function fixture(t: { after: (fn: () => Promise<void>) => void }, workspac
   legacy.close();
   const controllers: Controller[] = [];
   const start = async () => { const c = await Controller.start(config, clockFile); controllers.push(c); return c; };
-  t.after(async () => { await Promise.all(controllers.map(c => c.kill())); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => {
+    try { await beforeCleanup?.(); }
+    finally {
+      await Promise.all(controllers.map(c => c.kill()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   let primary = await start();
   const port = () => primary.port;
   const post = (route: string, body: unknown, token?: string, via = port()) => call(via, "POST", route, body, token);
@@ -676,13 +683,24 @@ for(const ended of ['expired','failed']) test(`box count includes ${ended} works
 });
 
 test("preview dispatch binds the lease key, active operation, boot and one-use response", async t => {
+  const abort = new AbortController(), requests: Promise<Response>[] = [];
+  t.after(async () => {
+    abort.abort();
+    await Promise.allSettled(requests);
+  });
   const { f, app, lease, client, runner, a, boot, credential } = await workspaceReady(t);
   const command = intent();
   command.arguments.argv = ["/sbin/canaveral-guest-agent","--preview-service","8080","node","app.js"];
   await client.createOperation(command);
   await f.ok(f.post("/v1/runners/linux-leases/operations/poll",{...boot,pollId:randomUUID()},runner.credential));
   const route = `http://127.0.0.1:${f.port()}/v1/leases/${lease.id}/previews/${command.id}/asset?q=x`;
-  const get = (key:string, method="GET") => fetch(route,{method,headers:{Authorization:"Bearer "+key}});
+  const get = (key: string, method = "GET") => {
+    const response = fetch(route, { method, headers: { Authorization: "Bearer " + key }, signal: abort.signal });
+    requests.push(response);
+    // The test may fail a dispatch assertion before it reaches the fetch await.
+    void response.catch(() => {});
+    return response;
+  };
   const tuple = {...boot,operationId:command.id};
   const prefix = "/v1/runners/linux-leases/previews/";
   const poll = () => f.post(prefix+"poll",tuple,runner.credential);
@@ -734,7 +752,9 @@ test("preview dispatch binds the lease key, active operation, boot and one-use r
 type PreviewView = { id: string; state: string; expiresAt: string; request?: { state: string; priority: number; deadline: string | null; reason: string | null; admittedAt: string | null } };
 const iso = (seconds: number) => new Date(seconds * 1000).toISOString();
 async function previewQueue(t: { after: (fn: () => Promise<void>) => void; mock: { method: typeof test.mock.method } }, limits: Body = {}) {
-  const f = await fixture(t, true), app = await f.application({ maxRequestPriority: 10, ...limits }), filler = await f.application();
+  let cleanupPreview: (() => Promise<void>) | undefined;
+  const f = await fixture(t, true, async () => { await cleanupPreview?.(); });
+  const app = await f.application({ maxRequestPriority: 10, ...limits }), filler = await f.application();
   await f.grant(app.id); await f.grant(filler.id);
   const domain = await f.domain(VM), runner = await f.enroll(); await f.ok(f.approve(runner, domain));
   let now = T0;
@@ -754,20 +774,30 @@ async function previewQueue(t: { after: (fn: () => Promise<void>) => void; mock:
   const tmp = mkdtempSync(join(tmpdir(), "queued-previews-"));
   writeFileSync(join(tmp, "key"), app.credential);
   const config = { applicationKeyFile: join(tmp, "key"), database: join(tmp, "previews.sqlite"), templateId: IMAGE.id, templateRevision: IMAGE.revision, arch: "amd64" as const, digest: DIGEST, ttlSeconds: 60, maxPreviewPriority: 10 };
-  const open = () => new DashboardPreviews(config, { baseUrl: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`, allowLoopbackHttp: true });
-  let dash = open();
-  t.after(async () => { dash.close(); await new Promise<void>(resolve => proxy.close(() => resolve())); rmSync(tmp, { recursive: true, force: true }); });
-  const view = (id: string) => dash.handle("owner", "GET", id) as PreviewView;
+  const open = () => {
+    const dash = new DashboardPreviews(config, { baseUrl: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`, allowLoopbackHttp: true });
+    return { dash, close: trackPreviewClose(t, dash) };
+  };
+  let current: ReturnType<typeof open> | undefined;
+  cleanupPreview = async () => {
+    try { await current?.close(); }
+    finally {
+      await new Promise<void>(resolve => proxy.close(() => resolve()));
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  };
+  current = open();
+  const view = (id: string) => current!.dash.handle("owner", "GET", id) as PreviewView;
   return {
     f, app, filler, domain, runner,
-    get dash() { return dash; },
+    get dash() { return current!.dash; },
     get dropped() { return dropped; },
     get cancels() { return cancels; },
     dropNext(route: RegExp) { drop = route; },
     clock(seconds: number) { now = seconds; f.clock(seconds); },
-    reopen() { dash.close(); dash = open(); },
+    async reopen() { await current!.close(); current = open(); },
     view,
-    submit: (extra: Body = {}, id: string = randomUUID()) => dash.handle("owner", "POST", undefined, { id, mode: "static", files: [{ path: "index.html", data: "eA==" }], ...extra }) as PreviewView,
+    submit: (extra: Body = {}, id: string = randomUUID()) => current!.dash.handle("owner", "POST", undefined, { id, mode: "static", files: [{ path: "index.html", data: "eA==" }], ...extra }) as PreviewView,
     async until(id: string, wanted: (v: PreviewView) => boolean, ms = 15000) {
       const end = performance.now() + ms;
       while (!wanted(view(id)) && performance.now() < end) await delay(100);
@@ -795,7 +825,26 @@ test("a dashboard preview waits while capacity is full, survives both restarts a
   assert.equal((await q.filler.client().inspectLease(filler)).state, "provisioning");
   assert.deepEqual([(await q.f.inspectDomain(q.domain)).reservations, (await q.f.inspectDomain(q.domain)).reserved.cpu], [1, VM.cpu]);
   assert.equal(q.f.rows(`SELECT * FROM linux_leases WHERE id='${q.leaseOf(created.id)}'`).length, 0);
-  q.reopen();
+  // Park one completed controller inspection before the manager can publish it.
+  // Reopening must wait for that write and the old database close.
+  const manager = q.dash, { app } = manager as unknown as { app: ConsumerClient };
+  const inspect = app.inspectRequest.bind(app), resume = Promise.withResolvers<void>();
+  let parked = false;
+  t.mock.method(app, "inspectRequest", async (...args: Parameters<typeof inspect>) => {
+    const reply = await inspect(...args);
+    parked = true;
+    await resume.promise;
+    return reply;
+  });
+  let reopening: Promise<void> | undefined;
+  try {
+    await q.until(created.id, () => parked);
+    reopening = q.reopen();
+    assert.equal(q.dash, manager, "the old manager still owns its pending inspection");
+  } finally {
+    resume.resolve();
+    await reopening;
+  }
   await delay(1500);
   assert.equal(q.view(created.id).state, "provisioning");
   await q.f.restart();
