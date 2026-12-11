@@ -841,9 +841,11 @@ pub async fn store_conformance_at_with_clock<S: Store>(
         active_org.cursor
     );
 
-    verify_cluster(store, at, operator, owner_a, owner_b).await;
+    // These fixtures each carry many prepared mutations across awaits.
+    // Keep their futures out of the parent conformance test's stack frame.
+    Box::pin(verify_cluster(store, at, operator, owner_a, owner_b)).await;
     let at = at + 60;
-    verify_volume_limits(store, at, operator).await;
+    Box::pin(verify_volume_limits(store, at, operator)).await;
     verify_member_names(store, at, operator, owner_a, owner_b, b_project).await;
     assert_eq!(
         send(store, at, owner_b, 112, None, Mutation::SignOut).await,
