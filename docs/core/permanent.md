@@ -155,10 +155,11 @@ failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
-The store requires schema and state format 37 and Raft format 34 at open
-before replay, and `CNVSNP29` at snapshot install. These formats add
-permanent reconcile records to schema and state format 36, Raft format 33
-and `CNVSNP28`, which introduced lease-key records and one-time claim
+The store requires schema and state format 38 and Raft format 35 at open
+before replay, and `CNVSNP30` at snapshot install. These formats carry forward
+the lease-key and permanent reconcile records for control replication.
+Formats 37, 34 and `CNVSNP29` added permanent reconcile records to formats
+36, 33 and `CNVSNP28`, which introduced lease-key records and one-time claim
 receipts. The store refuses all earlier markers. Snapshots include intent,
 observations, report permits, tracked and detached execution runs,
 restart deadlines, quota totals, live-list indexes and final tombstones.

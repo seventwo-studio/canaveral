@@ -289,19 +289,31 @@ hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
 The scheduler writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format 37 and Raft format 34 add
-permanent reconcile records to schema and state format 36 and Raft format
-33. Those earlier formats combined permanent resource records with lease
-keys and one-time claim receipts, and retained the ordinary reservation
-limit, failover provenance, ephemeral queue and leases. Snapshot format
-`CNVSNP29` adds permanent reconcile records to `CNVSNP28`. Open checks the
+version 1. SQLite schema and state format 38 and Raft format 35 add control
+replication to formats 37 and 34, which added permanent reconcile records
+to formats 36 and 33. Those earlier formats combined permanent resource
+records with lease keys and one-time claim receipts and retained the ordinary
+reservation limit, failover provenance, ephemeral queue and leases.
+Snapshot format `CNVSNP30` carries this state for control replication.
+`CNVSNP29` added permanent reconcile records to `CNVSNP28`. Open checks the
 exact SQLite schema and Raft markers before
 replay, and snapshot install checks the exact image marker.
-For development, use a fresh state directory.
+For development, use a fresh state directory. A fresh control daemon
+provisions one replicated voter. SQLite records the store mode before
+Raft starts and refuses to open a replica in standalone mode.
+
+Operators can read `GET /nodes/{nodeId}/usage` for configured, reserved,
+and free capacity in both buckets at one ledger revision. Borrowed
+permanent capacity is charged to the ephemeral bucket.
+`GET /installation/join-material` returns the installation ID, advertised
+enrolment addresses and public control CA certificates. The
+[join-string fixture](../../api/fixtures/join-string-v1.json)
+pins the version-one encoding.
 
 Members cannot yet verify that a trust bundle or endpoint change was
 committed, so a member keeps the authorities and endpoints from its join
 string and refuses every change (fail closed). A member therefore keeps a
 removed control's CA until re-enrolment and cannot learn a new control. The
-form of a verifiable commit proof, such as a quorum of control CA signatures
-over the bundle, is an open question for the owner.
+checkpoint verifier checks a signed chain against a supplied trust anchor,
+including both majorities across a joint configuration. The member protocol
+does not fetch or apply those proofs.

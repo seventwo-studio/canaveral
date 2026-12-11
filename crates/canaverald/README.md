@@ -77,8 +77,8 @@ Use `serve --config PATH` or `CANAVERAL_CORE_CONFIG` to select the file.
 
 Both roles default to enabled. The host collects inventory without starting
 workloads and reports it using the local node identity. The control role
-serves the API. With the control role disabled there is no listener. This
-phase provides local role supervision on a single node.
+serves the API. A host-only daemon must enrol before starting. An enrolled
+host runs without a local control store or tenant API listener.
 
 The default listener is `http://127.0.0.1:8080`. Set both PEM paths for TLS.
 A non-loopback listener requires TLS. Set `--origin` to the exact address
@@ -230,13 +230,33 @@ Apache-2.0).
 To measure sequential read and write round trips on a warm connection, run
 `cargo test -p canaverald --release --test durable durable_request_latency -- --ignored --nocapture`.
 
+## Start a one-voter control replica
+
+A fresh control daemon uses a standalone store and advances the logical
+clock by default. To provision a one-voter replica, set
+`serve --replication-bind ADDRESS:PORT` (or `replication_bind` in the
+configuration file) on a fresh state directory. Use a specific IP address
+and a nonzero port. The daemon writes its replication identity and keys
+before creating the store and seals provisioning before serving.
+
+The bind is fixed at creation. On restart, omit it or repeat the saved
+address. Startup refuses missing replica provisioning, a missing provisioned
+database, and requests to open a standalone store with a replication bind.
+
+Replicated mode freezes the logical clock until same-term leader commands
+land ([#206](https://github.com/seventwo-studio/canaveral/issues/206)).
+Credentials, leases and holds do not expire, and clock-driven ephemeral
+maintenance pauses.
+
 ## Enrol an inventory-only member
+
 
 Start the control daemon with `serve --enrolment-bind ADDRESS:PORT` to
 enable the dedicated TLS listener. The tenant API still uses its own
 listener and authentication. Choose an address the member can reach.
 For a control node with a usable join listener, the operator runs
-`canaverald join-token create --endpoint ADDRESS:PORT`. The output contains
+`canaverald join-token create`. Use `join-token material` to inspect the public
+endpoints and CAs, and `node usage NODE_ID` for current bucket totals. The join offer contains
 metadata and the complete join string. Protect that string like a setup
 credential. The list returns metadata without the secret.
 
@@ -288,8 +308,8 @@ Set the renewal window below the configured lifetime for normal operation.
 Keep clocks synchronised within 60 seconds. A certificate outside its
 validity interval produces a clock-synchronisation diagnostic.
 
-The logical clock driver requires a standalone Raft voter. With multiple
-voters the clock stands still until the store can prove the issuing node
+The logical clock driver requires a standalone Raft voter. On a replicated store, even with one voter,
+the clock stands still until the store can prove the issuing node
 led the term that committed the tick. Leases, sessions, setup credentials,
 join tokens, preemption holds and notices do not expire while it stands
 still. Refusal windows do not reopen. The daemon refuses new ephemeral

@@ -252,7 +252,7 @@ fn format(schema: u32) -> StateFormat {
     StateFormat {
         schema,
         raft: 5,
-        snapshot: "CNVSNP29".into(),
+        snapshot: "CNVSNP30".into(),
     }
 }
 

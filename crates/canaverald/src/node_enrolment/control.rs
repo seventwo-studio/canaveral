@@ -21,6 +21,9 @@ use tokio::{
 
 const CA_FILE: &str = "control-ca.json";
 
+#[path = "replica.rs"]
+pub(super) mod replica;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Authority {
@@ -72,30 +75,14 @@ impl Cluster {
     }
 
     fn trust(&self) -> Trust {
-        let mut endpoints = Vec::new();
-        for node in self.nodes.iter().filter(|node| {
-            node.cluster.state == NodeState::Active
-                && node.cluster.roles.control
-                && node.cluster.control_ca.is_some()
-        }) {
-            for endpoint in &node.cluster.identity.endpoints {
-                if let Ok(address) = endpoint.parse::<SocketAddr>() {
-                    if address.port() != 0
-                        && !address.ip().is_unspecified()
-                        && !endpoints.contains(&address)
-                        && endpoints.len() < 16
-                    {
-                        endpoints.push(address);
-                    }
-                }
-            }
-        }
+        let material = JoinMaterial::from_nodes(self.installation_id, &self.nodes);
         Trust {
             revision: self.revision,
-            authorities: self.authorities(),
-            endpoints,
+            authorities: material.authorities,
+            endpoints: material.endpoints,
         }
     }
+
     fn client_verifier(&self) -> Result<Arc<dyn ClientCertVerifier>, Failure> {
         WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots(&self.authorities())?),
@@ -284,9 +271,22 @@ impl Authority {
         issued_at: u64,
     ) -> Result<Issued, Failure> {
         let mut params = leaf_params(lifetime, issued_at)?;
-        params.subject_alt_names = vec![SanType::URI(
-            subject.uri().try_into().map_err(|_| crypto_error())?,
-        )];
+        let replication = subject.replication_identity();
+        params.subject_alt_names = vec![
+            SanType::URI(subject.uri().try_into().map_err(|_| crypto_error())?),
+            SanType::URI(
+                replication
+                    .certificate_uri()
+                    .try_into()
+                    .map_err(|_| crypto_error())?,
+            ),
+            SanType::DnsName(
+                replication
+                    .certificate_dns_name()
+                    .try_into()
+                    .map_err(|_| crypto_error())?,
+            ),
+        ];
         params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
@@ -1091,6 +1091,43 @@ mod recovery_tests;
 mod tests {
     use super::*;
     use crate::node_enrolment::member::{connect, exchange};
+
+    #[test]
+    fn legacy_leaf_can_renew_into_matching_dual_identity() {
+        let subject = SubjectId {
+            installation_id: Uuid::from_u128(101),
+            node_id: Uuid::from_u128(102),
+            incarnation: 2,
+        };
+        let authority = Authority::generate(subject.actor(), subject.installation_id).unwrap();
+        let enrolled = key().unwrap();
+        let mut legacy = leaf_params(600, now()).unwrap();
+        legacy.subject_alt_names = vec![SanType::URI(subject.uri().try_into().unwrap())];
+        let leaf = legacy
+            .signed_by(&enrolled, &authority.issuer().unwrap())
+            .unwrap();
+        assert_eq!(decode_claim(leaf.der()).unwrap().0, subject);
+
+        let renewed = authority.issue(subject, &enrolled, 600).unwrap();
+        let leaf = leaf_der(&renewed.certificate).unwrap();
+        let (claim, spki, _) = decode_claim(&leaf).unwrap();
+        assert_eq!(claim, subject);
+        assert_eq!(spki, public_key(&enrolled));
+
+        let replication = subject.replication_identity();
+        let stale = PeerIdentity {
+            incarnation: 1,
+            ..replication
+        };
+        legacy.subject_alt_names.extend([
+            SanType::URI(stale.certificate_uri().try_into().unwrap()),
+            SanType::DnsName(replication.certificate_dns_name().try_into().unwrap()),
+        ]);
+        let leaf = legacy
+            .signed_by(&enrolled, &authority.issuer().unwrap())
+            .unwrap();
+        assert!(decode_claim(leaf.der()).is_err());
+    }
 
     #[test]
     fn enrolment_admission_limits_prefixes_and_total() {

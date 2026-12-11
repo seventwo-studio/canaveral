@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 37;
-pub(crate) const RAFT_FORMAT: u32 = 34;
+pub(crate) const SCHEMA_VERSION: u32 = 38;
+pub(crate) const RAFT_FORMAT: u32 = 35;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -110,7 +110,7 @@ pub(crate) fn decode<T: DeserializeOwned>(data: &[u8]) -> StorageResult<T> {
 }
 
 impl Database {
-    pub(crate) fn open(path: PathBuf, mode: OpenMode) -> Result<Self, OpenError> {
+    pub(crate) fn open(path: PathBuf, mode: OpenMode, replicated: bool) -> Result<Self, OpenError> {
         let path = match fs::canonicalize(&path) {
             Ok(path) => path,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -217,6 +217,7 @@ impl Database {
             match mode {
                 OpenMode::Existing(expected) => {
                     let found = inspect_existing(&connection, expected)?;
+                    require_store_mode(&connection, replicated)?;
                     if bootstrap_pending(&connection, found.0)? {
                         return Err(OpenError::BootstrapPending);
                     }
@@ -227,7 +228,9 @@ impl Database {
                     if !bootstrap_pending(&connection, version)? {
                         return Err(OpenError::DatabaseExists);
                     }
-                    inspect_existing(&connection, OpenIdentity::InitialEpoch(options))?
+                    let found = inspect_existing(&connection, OpenIdentity::InitialEpoch(options))?;
+                    require_store_mode(&connection, replicated)?;
+                    found
                 }
                 OpenMode::EmptyMember(_) => unreachable!("checked as fresh"),
             }
@@ -245,6 +248,7 @@ impl Database {
                 version,
                 identity,
                 matches!(mode, OpenMode::Bootstrap(_)),
+                replicated,
             )?;
         }
         let directory = path.parent().ok_or_else(unavailable)?;
@@ -785,11 +789,26 @@ fn bootstrap_pending(db: &Connection, version: u32) -> Result<bool, OpenError> {
     .map_err(open_sql)
 }
 
+fn require_store_mode(db: &Connection, replicated: bool) -> Result<(), OpenError> {
+    let recorded: bool = db
+        .query_row(
+            "SELECT replicated FROM identity WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(open_sql)?;
+    if recorded != replicated {
+        return Err(OpenError::StoreModeMismatch);
+    }
+    Ok(())
+}
+
 fn migrate(
     db: &mut Connection,
     version: u32,
     identity: StoreMarker,
     bootstrap: bool,
+    replicated: bool,
 ) -> Result<(), OpenError> {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Exclusive)
@@ -843,9 +862,13 @@ fn migrate(
                 tx.execute("UPDATE identity SET raft_format = 6", [])
                     .map_err(open_sql)?;
             }
-            // Format 37 adds permanent reconcile records to schema 36, which
-            // introduced lease-key records. Raft format 34 carries both.
+            // Format 38 builds on format 37's lease-key and permanent reconcile
+            // records and adds the standalone or replicated store mode to identity.
             SCHEMA_VERSION => {
+                tx.execute_batch("ALTER TABLE identity ADD COLUMN replicated INTEGER NOT NULL DEFAULT 0 CHECK (replicated IN (0,1));")
+                    .map_err(open_sql)?;
+                tx.execute("UPDATE identity SET replicated = ?1", [replicated])
+                    .map_err(open_sql)?;
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;
             }

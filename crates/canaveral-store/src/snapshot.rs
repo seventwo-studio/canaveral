@@ -24,12 +24,11 @@ use uuid::Uuid;
 
 /// Format 3 stores failover provenance on each reservation and validates the
 /// node reservation limit by it. Format 2 images, written before that rule,
-/// are refused rather than installed under it. Draft format 5 stored
-/// lease-key records. Format 27 added permanent resource records, report
-/// permits and quota totals. Format 28 added lease-key records to format 27.
-/// Format 29 adds permanent reconcile records to format 28 and refuses
-/// older markers.
-pub(crate) const FORMAT: &str = "CNVSNP29";
+/// are refused rather than installed under it. Format 27 added permanent
+/// resource records, report permits and quota totals. Format 28 added
+/// lease-key records, and format 29 added permanent reconcile records.
+/// Format 30 carries that state for control replication and refuses older markers.
+pub(crate) const FORMAT: &str = "CNVSNP30";
 const MAGIC: &[u8; 8] = match FORMAT.as_bytes().first_chunk() {
     Some(magic) if FORMAT.len() == 8 => magic,
     _ => panic!("snapshot format is eight bytes"),
@@ -842,6 +841,7 @@ fn format_version_is_checked_independently_of_checksum() {
         b"CNVSNP05",
         b"CNVSNP27",
         b"CNVSNP28",
+        b"CNVSNP29",
     ] {
         let mut legacy = tempfile::tempfile().unwrap();
         legacy.write_all(earlier).unwrap();
@@ -1840,7 +1840,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
     let mut magic = [0; 8];
     image.snapshot.rewind().unwrap();
     image.snapshot.read_exact(&mut magic).unwrap();
-    assert_eq!(&magic, b"CNVSNP29");
+    assert_eq!(&magic, b"CNVSNP30");
     let limits = crate::SnapshotLimits::default();
     let (header, bytes) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
     let mut present = std::collections::BTreeSet::new();

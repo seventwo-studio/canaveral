@@ -169,6 +169,8 @@ pub enum OpenError {
     MissingDatabase,
     EmptyDatabase,
     BootstrapPending,
+    /// A database can only start in the mode in which it was provisioned.
+    StoreModeMismatch,
     ForeignDatabase,
     CorruptDatabase,
     ForeignNode {
@@ -206,6 +208,9 @@ impl fmt::Display for OpenError {
             Self::NonEmptyDirectory => f.write_str("new store requires an empty directory"),
             Self::MissingDatabase => f.write_str("existing store database is missing"),
             Self::EmptyDatabase => f.write_str("existing store database is empty"),
+            Self::StoreModeMismatch => {
+                f.write_str("store replication mode does not match local provisioning")
+            }
             Self::BootstrapPending => f.write_str("store bootstrap is pending; resume with create"),
             Self::ForeignDatabase => f.write_str("database is not a Canaveral store"),
             Self::CorruptDatabase => f.write_str("Canaveral store database is corrupt"),
@@ -392,9 +397,11 @@ impl SqliteStore {
             }
             let config = config.validate().map_err(|_| OpenError::RaftStartup)?;
             let path = path.to_owned();
-            let database = tokio::task::spawn_blocking(move || Database::open(path, mode))
-                .await
-                .map_err(|_| OpenError::Storage(StoreError::Unavailable))??;
+            let replicated = replication.is_some();
+            let database =
+                tokio::task::spawn_blocking(move || Database::open(path, mode, replicated))
+                    .await
+                    .map_err(|_| OpenError::Storage(StoreError::Unavailable))??;
             #[cfg(feature = "test-bootstrap-crash")]
             if matches!(mode, OpenMode::Bootstrap(_))
                 && std::env::var_os("CANAVERAL_TEST_PARK_BOOTSTRAP").is_some()
@@ -485,6 +492,11 @@ impl SqliteStore {
             .await
             .map_err(|_| OpenError::RaftStartup)?;
         self.barrier().await.map_err(OpenError::Storage)
+    }
+
+    /// Confirm bootstrap is still the sole committed voter with no learner or joint change.
+    pub async fn is_sole_voter(&self) -> StorageResult<bool> {
+        raft::sole_voter(&self.raft, self.marker.node_id).await
     }
 
     pub fn identity(&self) -> Identity {

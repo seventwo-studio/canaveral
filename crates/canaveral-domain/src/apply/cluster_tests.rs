@@ -142,6 +142,51 @@ fn put_resource(tx: &mut MemoryTransaction, subject: Subject, resource: Resource
         .unwrap();
 }
 
+#[test]
+fn operator_node_usage_aggregates_charges_without_exposing_assignments() {
+    let (mut tx, operator) = fixture();
+    let reservation = ReservationRequest {
+        workload_id: id(801),
+        failover: true,
+        organisation_id: Some(id(802)),
+        workload_kind: WorkloadKind::General,
+        preemptible: false,
+        bucket: Bucket::Permanent,
+        architecture: "aarch64".into(),
+        role: HostRole::Vm,
+        resources: amounts([275, 300, 410, 505]),
+        borrowed: amounts([50, 10, 0, 0]),
+    };
+    tx.put(
+        RecordKey::CapacityLedger(HOST.node_id),
+        Record::CapacityLedger(CapacityLedger {
+            revision: 7,
+            reservations: [(id(803), reservation)].into_iter().collect(),
+        }),
+    )
+    .unwrap();
+    let query = Query {
+        actor: operator,
+        at: AT,
+        kind: QueryKind::NodeUsage {
+            node_id: HOST.node_id,
+        },
+    };
+    let View::NodeUsage(usage) = read_view(&tx, query).unwrap().unwrap().value else {
+        panic!("missing operator usage projection");
+    };
+    assert_eq!(usage.ledger_revision, 7);
+    assert_eq!(usage.permanent.reserved, amounts([225, 290, 410, 505]));
+    assert_eq!(usage.permanent.free, amounts([25, 30, 10, 5]));
+    assert_eq!(usage.ephemeral.reserved, amounts([50, 10, 0, 0]));
+    assert_eq!(usage.ephemeral.free, amounts([400, 470, 560, 610]));
+    assert_eq!(usage.headroom, budgets().headroom);
+    let json = serde_json::to_string(&usage).unwrap();
+    for private in [id(801), id(802), id(803)] {
+        assert!(!json.contains(&private.to_string()));
+    }
+}
+
 fn put_node(tx: &mut MemoryTransaction, node: Node) {
     put_resource(
         tx,

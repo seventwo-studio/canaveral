@@ -400,5 +400,7 @@ format 6 and snapshot format `CNVSNP04`. Schema and state format 36, Raft
 format 33 and snapshot format `CNVSNP28` combined the permanent resource
 model with lease-key records and one-time claim receipts. Schema and state
 format 37, Raft format 34 and snapshot format `CNVSNP29` add permanent
-reconcile records. Earlier markers are refused. The command envelope stays
+reconcile records. Schema and state format 38, Raft format 35 and snapshot
+format `CNVSNP30` carry these records forward for control replication.
+Earlier markers are refused. The command envelope stays
 at 2 and the outcome envelope at 1.
