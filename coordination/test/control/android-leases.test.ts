@@ -515,19 +515,26 @@ test("supervisor loss mid-recording ends the capture, fails the lease and holds 
 
 test("an unconfirmed encoder exit keeps the recording reserved after lease cleanup until an administrator abandons it", { skip, timeout: 120000 }, async t => {
   const h = await harness(t, 1, { extra: { cpu: 1, memoryMiB: 256 }, encoder: "stuck" }), app = await h.application();
-  const a = await acquire(h, app, 10), lease = leaseClient(h, a), video = randomUUID();
-  const recording = lease.video.record({ id: video, member: "primary", durationSeconds: 1, ...VIDEO }, sink(), { timeoutMs: 40000 });
-  void recording.catch(() => {});
-  await assert.rejects(recording);
+  const a = await acquire(h, app, 300), lease = leaseClient(h, a), video = randomUUID(), out = sink();
+  await assert.rejects(lease.video.record({ id: video, member: "primary", durationSeconds: 1, ...VIDEO }, out, { timeoutMs: 40000 }), { code: "session_incomplete" });
+  // The stuck encoder emits MP4 but refuses to confirm exit. Exercise it before ending the lease.
+  assert.deepEqual(Buffer.concat(out.chunks), MP4);
+  assert.equal((await h.api("POST", `/v1/leases/${a.id}/release`, { id: randomUUID() }, a.key)).status, 200);
   await cleaned(h, app, a.id);
-  await new Promise(resolve => setTimeout(resolve, 2000));
   const held = await lease.video.inspect(video);
-  assert.deepEqual([held.cleaned, held.hostCleaned], [false, false]);
-  assert.deepEqual(await h.reserved(), { cpu: 1, memoryMiB: 256, diskGiB: 0 });
-  // The application's limits keep counting it.
-  assert.equal(held.state, "disconnected");
-  // Abandonment needs administrator authority and the session deadline; then lease cleanup releases it.
-  await until(async () => (await h.api("POST", `/v1/machines/${a.machineId}/video-sessions/${video}/abandon`, { reason: "encoder wedged; host inspected" }, h.admin)).status === 200, "abandonment after the deadline", 90000);
+  assert.deepEqual([held.state, held.cleaned, held.hostCleaned], ["disconnected", false, false]);
+  const reservation = { cpu: 1, memoryMiB: 256, diskGiB: 0 };
+  assert.deepEqual(await h.reserved(), reservation);
+
+  await until(() => Date.now() >= Date.parse(held.authorizationDeadline), "the recording deadline", 90000);
+  const expired = await lease.video.inspect(video);
+  assert.deepEqual([expired.state, expired.cleaned, expired.hostCleaned], ["disconnected", false, false]);
+  assert.deepEqual(await h.reserved(), reservation);
+  const abandon = `/v1/machines/${a.machineId}/video-sessions/${video}/abandon`, decision = { reason: "encoder wedged; host inspected" };
+  assert.equal((await h.api("POST", abandon, decision, a.key)).status, 401);
+  const abandoned = await h.api("POST", abandon, decision, h.admin);
+  assert.equal(abandoned.status, 200, JSON.stringify(abandoned.body));
+  assert.deepEqual([abandoned.body.resolution.decision, abandoned.body.cleaned, abandoned.body.hostCleaned], ["abandoned", false, false]);
   assert.deepEqual(await h.reserved(), { cpu: 0, memoryMiB: 0, diskGiB: 0 });
 });
 
