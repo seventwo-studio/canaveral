@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+available_kib() {
+  LC_ALL=C df -Pk "$1" | awk 'NR == 2 { print $4 }'
+}
+
+sample() {
+  local available floor=${2:-15} label=${3:-internal}
+  available=$(available_kib "$1") && [[ $available =~ ^[0-9]+$ ]] || {
+    printf '%s\n' 'Cannot read available disk space.' >&2
+    return 1
+  }
+  printf '%s %s available KiB: %s\n' "$(date -u '+%FT%TZ')" "$label" "$available"
+  if (( available < floor * 1024 * 1024 )); then
+    printf 'Free disk space fell below the %s GiB running floor (%s).\n' "$floor" "$label" >&2
+    return 1
+  fi
+}
+
+sample_volumes() {
+  local status=0
+  sample "$1" || status=1
+  if [[ -n ${2:-} ]]; then sample "$2" 100 external || status=1; fi
+  return "$status"
+}
+
+case ${1:-} in
+  sample) sample_volumes "$2" "${3:-}" ;;
+  watch|watch-pair)
+    external=''
+    if [[ $1 == watch-pair ]]; then
+      external=$2
+      shift
+    fi
+    filesystem=$2
+    evidence=$3
+    shift 3
+    worker=''
+    # shellcheck disable=SC2329 # Invoked by the EXIT trap.
+    stop_worker() {
+      if [[ -n $worker ]]; then
+        kill "$worker" 2>/dev/null || true
+        wait "$worker" 2>/dev/null || true
+      fi
+    }
+    trap stop_worker EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    sample_volumes "$filesystem" "$external" >> "$evidence" 2>&1
+    "$@" &
+    worker=$!
+    next_sample=$((SECONDS + 20))
+    while kill -0 "$worker" 2>/dev/null; do
+      if (( SECONDS >= next_sample )); then
+        sample_volumes "$filesystem" "$external" >> "$evidence" 2>&1
+        next_sample=$((SECONDS + 20))
+      fi
+      sleep 1
+    done
+    wait "$worker"
+    worker=''
+    sample_volumes "$filesystem" "$external" >> "$evidence" 2>&1
+    ;;
+  *) exit 2 ;;
+esac

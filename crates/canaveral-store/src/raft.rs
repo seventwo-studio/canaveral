@@ -99,10 +99,6 @@ pub(crate) struct Member {
     pub(crate) ca: Option<canaveral_domain::PublicControlCa>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) control_endpoints: Vec<std::net::SocketAddr>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) api_address: Option<std::net::SocketAddr>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) leaf_spki: Option<Vec<u8>>,
 }
 
 impl Member {
@@ -113,8 +109,14 @@ impl Member {
             incarnation: initial_incarnation(),
             ca: None,
             control_endpoints: Vec::new(),
-            api_address: None,
-            leaf_spki: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_incarnation(self, incarnation: u64) -> Self {
+        Self {
+            incarnation,
+            ..self
         }
     }
 }
@@ -131,11 +133,6 @@ impl Member {
     pub(crate) fn valid_metadata(&self) -> bool {
         self.incarnation > 0
             && crate::replication::valid_control_endpoints(&self.control_endpoints)
-            && crate::replication::valid_control_endpoints(self.api_address.as_slice())
-            && self
-                .leaf_spki
-                .as_deref()
-                .is_none_or(crate::replication::valid_pin)
             && self.addresses.as_ref().is_none_or(|addresses| {
                 addresses.len() <= 4
                     && addresses
@@ -156,8 +153,6 @@ impl Member {
             incarnation: peer.identity.incarnation,
             ca: None,
             control_endpoints: Vec::new(),
-            api_address: None,
-            leaf_spki: None,
         }
     }
 
@@ -184,16 +179,117 @@ pub(crate) async fn initialize(raft: &Node, member: Member) -> Result<(), crate:
         .map_err(|_| crate::OpenError::RaftStartup)
 }
 
+/// An internal clock tick, the only command that moves committed time.
+pub(crate) fn is_tick(Command::V2(command): &Command) -> bool {
+    command.actor == canaveral_domain::Actor::Internal
+        && matches!(
+            command.mutation,
+            canaveral_domain::Mutation::AdvanceClock { .. }
+        )
+}
+
+/// The membership of main's standalone store: exactly one voter, no
+/// learners, no joint change.
+fn standalone(membership: &Membership) -> bool {
+    let membership = membership.membership();
+    membership.get_joint_config().len() == 1
+        && membership.voter_ids().count() == 1
+        && membership.nodes().count() == 1
+}
+
 pub(crate) async fn is_only_voter(raft: &Node, id: Uuid) -> Result<bool, crate::OpenError> {
     raft.with_raft_state(move |state| state.membership_state.effective().voter_ids().eq([id]))
         .await
         .map_err(|_| crate::OpenError::RaftStartup)
 }
 
+pub(crate) async fn sole_voter(raft: &Node, id: Uuid) -> StorageResult<bool> {
+    raft.with_raft_state(move |state| {
+        [
+            state.membership_state.committed(),
+            state.membership_state.effective(),
+        ]
+        .into_iter()
+        .all(|membership| standalone(membership) && membership.voter_ids().eq([id]))
+    })
+    .await
+    .map_err(|_| StoreError::Unavailable)
+}
+
 pub(crate) fn running(raft: &Node) -> bool {
     let metrics = raft.metrics();
     let metrics = metrics.borrow_watched();
     metrics.running_state.is_ok() && metrics.state != openraft::ServerState::Shutdown
+}
+
+/// Of `targets`, those that this node, leading in `term`, has not seen store
+/// its log through `index`. `None` unless the metrics show this node leading
+/// in `term`.
+///
+/// The progress is the matched log id of the leader's own replication. A
+/// follower replies to an append only once the entries are flushed
+/// (openraft's `IOFlushed` reply condition, which this store's `append`
+/// signals after its SQLite commit), and a leader starts every term with no
+/// match, so a match is this leader's confirmation in this term. Its log
+/// holds every committed entry and is not truncated while it leads, so a
+/// match at or past a committed entry's index means the follower stores that
+/// entry. This reads acknowledged replication, not a lease or the clock.
+pub(crate) fn unmatched(
+    raft: &Node,
+    local: Uuid,
+    term: u64,
+    targets: &std::collections::BTreeSet<Uuid>,
+    index: u64,
+) -> Option<std::collections::BTreeSet<Uuid>> {
+    let metrics = raft.metrics();
+    let lagging = unmatched_in(&metrics.borrow_watched(), local, term, targets, index);
+    lagging
+}
+
+fn unmatched_in(
+    metrics: &openraft::RaftMetrics<Types>,
+    local: Uuid,
+    term: u64,
+    targets: &std::collections::BTreeSet<Uuid>,
+    index: u64,
+) -> Option<std::collections::BTreeSet<Uuid>> {
+    use openraft::vote::RaftLeaderId;
+    let vote = &metrics.vote;
+    let leading = metrics.state == openraft::ServerState::Leader
+        && vote.is_committed()
+        && vote.leader_id().term() == term
+        && *vote.leader_id().node_id() == local;
+    let matched = metrics.replication.as_ref().filter(|_| leading)?;
+    Some(
+        targets
+            .iter()
+            .filter(|id| {
+                !matched
+                    .get(id)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|log| log.index >= index)
+            })
+            .copied()
+            .collect(),
+    )
+}
+
+/// Returns once [`unmatched`] is empty. The caller bounds the wait.
+pub(crate) async fn await_matched(
+    raft: &Node,
+    local: Uuid,
+    term: u64,
+    targets: &std::collections::BTreeSet<Uuid>,
+    index: u64,
+) {
+    let mut changes = raft.metrics();
+    loop {
+        let done = unmatched_in(&changes.borrow_watched(), local, term, targets, index)
+            .is_some_and(|lagging| lagging.is_empty());
+        if done || changes.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 pub(crate) const VOTE: &str = "vote";
@@ -226,6 +322,13 @@ impl SizeMonitor {
         Self(tokio::spawn(async move {
             loop {
                 clock.sleep(Duration::from_secs(2)).await;
+                #[cfg(test)]
+                if db
+                    .size_probe_held()
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    continue;
+                }
                 let ready = db.snapshot_build().ready_for_trigger();
                 let sized = if !ready {
                     if let Some(threshold) = threshold {
@@ -506,7 +609,6 @@ impl RaftLogStorage<Types> for Backend {
                         next += 1;
                     }
                 }
-                crate::replication::renewal::appended(&tx, &entries)?;
                 tx.commit().map_err(sql_error)?;
                 if let Some(change) = change {
                     notify_storage(&db, &change);
@@ -625,29 +727,6 @@ impl RaftLogStorage<Types> for Backend {
     }
 }
 
-fn apply_domain_command(
-    database: &Database,
-    tx: &Connection,
-    mut rows: Rows<'_>,
-    command: Command,
-) -> StorageResult<Outcome> {
-    let Some(effect) = database.membership_domain_effect() else {
-        return apply(&mut rows, command);
-    };
-    tx.execute_batch("SAVEPOINT control_command")
-        .map_err(sql_error)?;
-    rows.track_node_writes();
-    let outcome = apply(&mut rows, command)?;
-    if !crate::replication::permits_node_writes(tx, database.marker(), &rows, effect)? {
-        tx.execute_batch("ROLLBACK TO control_command; RELEASE control_command")
-            .map_err(sql_error)?;
-        return Ok(Applied::Rejected(ErrorCode::Forbidden).into());
-    }
-    tx.execute_batch("RELEASE control_command")
-        .map_err(sql_error)?;
-    Ok(outcome)
-}
-
 impl RaftStateMachine<Types> for Backend {
     type SnapshotData = snapshot::SnapshotFile;
     type SnapshotBuilder = snapshot::Builder;
@@ -680,22 +759,17 @@ impl RaftStateMachine<Types> for Backend {
             Payload::Control(_, effect) => Some(effect.step),
             _ => None,
         });
-        let database = self.0.clone();
-        let trust_changed = entries.iter().any(|(entry, _)| {
-            matches!(
-                entry.payload,
-                Payload::Membership(_)
-                    | Payload::Control(..)
-                    | Payload::Normal(
-                        Prepared::MembershipIntent(_) | Prepared::WithdrawMembership { .. }
-                    )
-            )
-        });
         let marker = self.0.marker();
         let replayable = self.0.gate().is_some()
-            && entries
-                .iter()
-                .all(|(entry, _)| matches!(entry.payload, Payload::Normal(Prepared::Command(_))));
+            && entries.iter().all(|(entry, _)| {
+                matches!(entry.payload, Payload::Normal(Prepared::Command { .. }))
+            });
+        #[cfg(test)]
+        let reply_delay = entries
+            .iter()
+            .any(|(entry, _)| matches!(entry.payload, Payload::Membership(_)))
+            .then(|| self.0.membership_reply_delay())
+            .filter(|delay| !delay.is_zero());
         let responses = self
             .0
             .run(move |handle| {
@@ -709,88 +783,71 @@ impl RaftStateMachine<Types> for Backend {
                 let result = (|| {
                 let tx = handle.connection.transaction().map_err(sql_error)?;
                 let mut previous = last_applied(&tx)?;
-                let mut pending = crate::replication::pending(&tx)?;
-                let mut changed_pending = false;
                 let mut responses = Vec::with_capacity(entries.len());
                 for (entry, responder) in entries {
                     if previous.map_or(0, |id| id.index + 1) != entry.log_id.index {
                         return Err(StoreError::Corrupt);
                     }
-                    if pending.as_ref().is_some_and(|pending| {
-                        matches!(entry.payload, Payload::Membership(_) | Payload::Control(..))
-                            || !crate::replication::pending_survives(pending, entry.log_id)
-                    }) {
-                        pending = None;
-                        changed_pending = true;
-                    }
-                    let roster_may_change = matches!(
-                        entry.payload,
-                        Payload::Membership(_) | Payload::Control(..)
-                            | Payload::Normal(Prepared::MembershipIntent(_) | Prepared::WithdrawMembership { .. })
-                    );
                     let outcome = match entry.payload {
-                        Payload::Normal(Prepared::Command(command)) => {
-                            if database.gate().is_some_and(|(_, gate)| gate.requires_leader_proof(&command) || gate.requires_single_voter(&command) || gate.is_renewal(&command)) {
-                                Some(crate::replication::rejected_leader_command())
+                        Payload::Normal(Prepared::Command { command, forwarded_by }) => {
+                            let admitted = match forwarded_by {
+                                // A bare clock tick applies only where main's
+                                // standalone clock runs: a membership of one
+                                // voter and nothing else. Every replica
+                                // judges it from the membership applied
+                                // before it, so they agree. Replicated
+                                // ticking needs same-term evidence and a
+                                // baseline reset first (#198); until then a
+                                // tick inherited in a replicated log moves
+                                // nothing.
+                                None if is_tick(&command) => {
+                                    let membership: Option<Membership> =
+                                        raft_state(&tx, MEMBERSHIP)?;
+                                    membership.is_some_and(|membership| standalone(&membership))
+                                }
+                                None => true,
+                                Some(peer) => {
+                                    let membership: Membership = raft_state(&tx, MEMBERSHIP)?
+                                        .ok_or(StoreError::Corrupt)?;
+                                    crate::replication::admission::permitted(
+                                        &command,
+                                        peer,
+                                        &membership,
+                                    )
+                                }
+                            };
+                            Some(if admitted {
+                                let outcome = apply(
+                                    &mut Rows::new(
+                                        &tx,
+                                        #[cfg(test)]
+                                        handle.fault.as_ref(),
+                                    ),
+                                    *command,
+                                )?;
+                                // Every test checks the whole ephemeral state
+                                // after each command, as the domain does.
+                                #[cfg(test)]
+                                crate::tests::assert_ephemeral_invariants(&tx, &outcome);
+                                outcome
                             } else {
-                                Some(apply_domain_command(&database, &tx, Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), *command)?)
-                            }
+                                // The forwarding member lost the authority it
+                                // was admitted with. Nothing applies.
+                                Applied::Rejected(ErrorCode::Forbidden).into()
+                            })
                         }
-                        Payload::Normal(Prepared::LeaderIntent(request)) => {
-                            pending = crate::replication::stage(&tx, entry.log_id, marker, *request)?;
-                            changed_pending = true;
-                            None
-                        }
-                        Payload::Normal(Prepared::LeaderConfirmation { intent, request }) => {
-                            let matches = crate::replication::confirmed(&tx, entry.log_id, marker, intent, &request, pending.as_ref())?;
-                            if !matches {
-                                Some(crate::replication::rejected_leader_command())
-                            } else {
-                                let (_, gate) = database.gate().ok_or(StoreError::Unavailable)?;
-                                let renewal = gate.is_renewal(&request.command);
-                                if !gate.requires_leader_proof(&request.command) && !gate.requires_single_voter(&request.command) && !renewal {
-                                    return Err(StoreError::Unavailable);
-                                }
-                                if gate.requires_single_voter(&request.command) {
-                                    let membership: Membership = raft_state(&tx, MEMBERSHIP)?.ok_or(StoreError::Corrupt)?;
-                                    if !matches!(membership.get_joint_config().as_slice(), [voters] if voters.len() == 1) {
-                                        previous = Some(entry.log_id);
-                                        responses.push((Some(crate::replication::rejected_leader_command()), responder));
-                                        continue;
-                                    }
-                                }
-                                let outcome = apply_domain_command(&database, &tx, Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), request.command.clone())?;
-                                if renewal && !matches!(outcome, Outcome::V1(Applied::Rejected(_))) {
-                                    crate::replication::renewal::applied(
-                                        &tx, &database, intent,
-                                        crate::replication::LogPosition::from_log_id(&entry.log_id),
-                                        &request,
-                                    )?;
-                                }
-                                gate.apply_leader_command(
-                                    request.authority,
-                                    crate::replication::LogPosition::from_log_id(&entry.log_id),
-                                    &request.command,
-                                    &outcome,
-                                    &mut crate::replication::GateState::new(&tx),
-                                ).map_err(|_| StoreError::Unavailable)?;
-                                pending = None;
-                                changed_pending = true;
-                                Some(outcome)
-                            }
-                        }
-                        Payload::Normal(Prepared::ArchiveTrust(archive)) => {
-                            crate::replication::apply_trust_archive(&tx, *archive)?;
+
+                        Payload::Normal(Prepared::MembershipAbort {
+                            operation_id,
+                            intent_position,
+                        }) => {
+                            crate::replication::abort_control_intent(
+                                &tx, entry.log_id, operation_id, intent_position,
+                            )?;
                             None
                         }
                         Payload::Normal(Prepared::MembershipIntent(intent)) => {
-                            let eligible = crate::replication::commit_control_intent(
-                                &tx, entry.log_id, marker, *intent, database.membership_domain_effect(),
-                            )?;
-                            (!eligible).then(|| Applied::Rejected(ErrorCode::Forbidden).into())
-                        }
-                        Payload::Normal(Prepared::WithdrawMembership { operation_id, intent_position }) => {
-                            crate::replication::withdraw_control_intent(&tx, entry.log_id, operation_id, intent_position)?;
+                            crate::replication::commit_control_intent(&tx, entry.log_id, *intent)?;
                             None
                         }
                         Payload::Membership(ref membership) | Payload::Control(ref membership, _) => {
@@ -799,29 +856,10 @@ impl RaftStateMachine<Types> for Backend {
                                 _ => None,
                             };
                             let stored = Membership::new(Some(entry.log_id), membership.clone());
-                            let prior = if let Some(effect) = effect {
-                                let handler = database.membership_domain_effect();
-                                if effect.domain_effect.as_deref() != handler.map(|handler| handler.version()) {
-                                    return Err(StoreError::Corrupt);
-                                }
-                                handler.map(|handler| {
-                                    crate::replication::applied_trust(&tx, marker).map(|trust| (handler, trust))
-                                }).transpose()?
-                            } else {
-                                None
-                            };
-                            crate::replication::apply_control_membership(&tx, marker, &stored, effect)?;
+                            crate::replication::apply_control_membership(
+                                &tx, marker, &stored, effect,
+                            )?;
                             save_raft_state(&tx, MEMBERSHIP, &stored)?;
-                            if let Some((handler, prior)) = prior {
-                                let after = crate::replication::applied_trust(&tx, marker)?;
-                                let position = crate::replication::LogPosition::from_log_id(&entry.log_id);
-                                let mut rows = Rows::new(&tx, #[cfg(test)] handle.fault.as_ref());
-                                for (id, (identity, _)) in prior.issuers {
-                                    if !after.issuers.contains_key(&id) {
-                                        handler.remove_control_authority(&mut rows, identity, position)?;
-                                    }
-                                }
-                            }
                             if entry.log_id.index == 0 {
                                 tx.execute("UPDATE identity SET bootstrap_pending = 0 WHERE bootstrap_pending = 1", []).map_err(sql_error)?;
                             }
@@ -830,14 +868,8 @@ impl RaftStateMachine<Types> for Backend {
                         Payload::Blank => None,
                         Payload::ControlProposal(_) => return Err(StoreError::Corrupt),
                     };
-                    if roster_may_change {
-                        crate::replication::renewal::observe_applied(&tx, &database)?;
-                    }
                     previous = Some(entry.log_id);
                     responses.push((outcome, responder));
-                }
-                if changed_pending {
-                    crate::replication::save_pending(&tx, &pending)?;
                 }
                 save_raft_state(&tx, APPLIED, &previous.ok_or(StoreError::Corrupt)?)?;
                 #[cfg(test)]
@@ -847,10 +879,6 @@ impl RaftStateMachine<Types> for Backend {
                     }
                 }
                 tx.commit().map_err(sql_error)?;
-                if trust_changed {
-                    database.reconcile_trust(&handle.connection)?;
-                }
-
                 #[cfg(test)]
                 if let Some(fault) = handle.fault.as_ref() {
                     match control_step {
@@ -878,6 +906,10 @@ impl RaftStateMachine<Types> for Backend {
             })
             .await
             .map_err(io_error)?;
+        #[cfg(test)]
+        if let Some(delay) = reply_delay {
+            tokio::time::sleep(delay).await;
+        }
         for (outcome, responder) in responses {
             if let Some(responder) = responder {
                 responder.send(outcome);
@@ -936,21 +968,97 @@ pub(crate) fn io_error(error: StoreError) -> io::Error {
     }
 }
 
-/// Serialize the domain command, but never render it into Raft diagnostics.
+/// A domain command in the log, with the replication member that forwarded
+/// it. Serialize it, but never render it into Raft diagnostics.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(from = "EncodedCommand", into = "EncodedCommand")]
 pub(crate) enum Prepared {
-    Command(Box<Command>),
-    LeaderIntent(Box<crate::replication::LeaderCommand>),
-    LeaderConfirmation {
-        intent: crate::replication::LogPosition,
-        request: Box<crate::replication::LeaderCommand>,
+    Command {
+        command: Box<Command>,
+        forwarded_by: Option<crate::replication::PeerIdentity>,
     },
     MembershipIntent(Box<crate::replication::MembershipIntent>),
-    ArchiveTrust(Box<crate::replication::TrustCheckpointArchive>),
-    WithdrawMembership {
+    MembershipAbort {
         operation_id: Uuid,
         intent_position: crate::replication::LogPosition,
     },
+}
+
+impl Prepared {
+    pub(crate) fn local(command: Command) -> Self {
+        Self::Command {
+            command: Box::new(command),
+            forwarded_by: None,
+        }
+    }
+}
+
+/// A local command keeps the bare command encoding.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum EncodedCommand {
+    Forwarded {
+        forwarded_by: crate::replication::PeerIdentity,
+        command: Command,
+    },
+    Local(Command),
+    MembershipAbort {
+        membership_abort: (Uuid, crate::replication::LogPosition),
+    },
+    MembershipIntent {
+        membership_intent: Box<crate::replication::MembershipIntent>,
+    },
+}
+
+impl From<EncodedCommand> for Prepared {
+    fn from(encoded: EncodedCommand) -> Self {
+        match encoded {
+            EncodedCommand::Forwarded {
+                forwarded_by,
+                command,
+            } => Self::Command {
+                command: Box::new(command),
+                forwarded_by: Some(forwarded_by),
+            },
+            EncodedCommand::Local(command) => Self::local(command),
+            EncodedCommand::MembershipAbort {
+                membership_abort: (operation_id, intent_position),
+            } => Self::MembershipAbort {
+                operation_id,
+                intent_position,
+            },
+            EncodedCommand::MembershipIntent { membership_intent } => {
+                Self::MembershipIntent(membership_intent)
+            }
+        }
+    }
+}
+
+impl From<Prepared> for EncodedCommand {
+    fn from(prepared: Prepared) -> Self {
+        match prepared {
+            Prepared::Command {
+                command,
+                forwarded_by: Some(forwarded_by),
+            } => Self::Forwarded {
+                forwarded_by,
+                command: *command,
+            },
+            Prepared::Command {
+                command,
+                forwarded_by: None,
+            } => Self::Local(*command),
+            Prepared::MembershipAbort {
+                operation_id,
+                intent_position,
+            } => Self::MembershipAbort {
+                membership_abort: (operation_id, intent_position),
+            },
+            Prepared::MembershipIntent(membership_intent) => {
+                Self::MembershipIntent { membership_intent }
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for Prepared {

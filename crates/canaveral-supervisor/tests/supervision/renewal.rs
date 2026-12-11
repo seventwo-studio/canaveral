@@ -256,7 +256,7 @@ fn configuration_delivery_cannot_create_the_first_pin() {
         runner.renewal_client().record_request(None),
         Err(Outcome::WrongRenewalPolicy)
     );
-    assert_eq!(runner.report().armed.unwrap().due, Instant(8 * SECOND));
+    assert_eq!(runner.report().armed().unwrap().due, Instant(8 * SECOND));
 }
 
 #[test]
@@ -311,7 +311,7 @@ fn applied_keys_bind_both_verification_and_consumption() {
             },
             1,
         );
-        let before = runner.report().armed;
+        let before = runner.report().armed();
         assert_eq!(
             runner.dispatch(Event::Renewal(&different)).outcome,
             Some(Outcome::WrongRenewalPolicy)
@@ -323,13 +323,13 @@ fn applied_keys_bind_both_verification_and_consumption() {
             runner.dispatch(Event::Renewal(&prepared)).outcome,
             Some(Outcome::WrongRenewalPolicy)
         );
-        assert_eq!(runner.report().armed, before);
+        assert_eq!(runner.report().armed(), before);
         assert_eq!(
             runner.renewal_client().record_request(None),
             Err(Outcome::WrongRenewalPolicy)
         );
     }
-    let saved = store.record.unwrap();
+    let saved = store.record.clone().unwrap();
     let mut restored = binding(
         &vm,
         &mut store,
@@ -362,16 +362,16 @@ fn expiry_is_published_only_after_durable_evidence_and_keeps_history() {
             Recovery::Provision,
         );
         launch(&mut runner, POLICY.duration.0);
-        let execution = runner.report().armed_generation.unwrap();
+        let execution = runner.report().armed_generation().unwrap();
         fail_expiry.store(true, Relaxed);
         vm.advance(POLICY.duration.0);
         let failed = runner.dispatch(Event::Tick).report;
-        assert_eq!(failed.inventory.state, VmState::Stopped);
+        assert_eq!(failed.inventory.state(), VmState::Stopped);
         assert_eq!(failed.protected_lease_expired, None);
         assert!(runner.expiry_evidence().unwrap().is_empty());
         execution
     };
-    let saved = store.record.unwrap();
+    let saved = store.record.clone().unwrap();
     let mut restored = binding(
         &vm,
         &mut store,
@@ -420,7 +420,7 @@ fn storage_stall_stops_without_a_working_driver_timer() {
             vm.advance(SECOND);
             let reply = renew
                 .then(|| control.grant(runner.renewal_client().record_request(None).unwrap(), 1));
-            let old = runner.report().armed.unwrap();
+            let old = runner.report().armed().unwrap();
             let timeout = Duration::from_secs(5);
 
             // The first save finishes late while the lease is still valid.
@@ -450,7 +450,7 @@ fn storage_stall_stops_without_a_working_driver_timer() {
             assert!(runner.renewal_client().record_request(None).is_ok());
             monitor.join().unwrap();
             assert_eq!(runner.storage_stop_attempts().0, 0);
-            assert_eq!(runner.report().armed, Some(old));
+            assert_eq!(runner.report().armed(), Some(old));
 
             // Keep the second write blocked until an uncertain stop is retried
             // and proven. The injected clock jumps like a suspend/resume.
@@ -541,14 +541,14 @@ fn renewal_retries_and_reordered_grants_follow_send_time_maximum() {
     let latest = control.grant(later, 2);
     let oldest = control.grant(earlier, 2);
     let result = runner.dispatch(Event::Renewal(&latest));
-    assert_eq!(result.report.armed.unwrap().due, Instant(10 * SECOND));
+    assert_eq!(result.report.armed().unwrap().due, Instant(10 * SECOND));
     for reply in [oldest, latest] {
         let duplicate = runner.dispatch(Event::Renewal(&reply));
         assert_eq!(
             duplicate.outcome,
-            Some(Outcome::Replay(result.report.armed.unwrap()))
+            Some(Outcome::Replay(result.report.armed().unwrap()))
         );
-        assert_eq!(duplicate.report.armed, result.report.armed);
+        assert_eq!(duplicate.report.armed(), result.report.armed());
     }
     let old_term = control.grant(earlier, 1);
     assert_eq!(
@@ -566,7 +566,7 @@ fn renewal_retries_and_reordered_grants_follow_send_time_maximum() {
             .record_request(Some(earlier.request.challenge)),
         Err(Outcome::NoOutstandingRequest)
     );
-    assert_eq!(runner.report().armed, result.report.armed);
+    assert_eq!(runner.report().armed(), result.report.armed());
 }
 
 #[test]
@@ -610,17 +610,17 @@ fn watermark_only_update_keeps_the_older_arm_request() {
             },
         );
         let result = runner.dispatch(Event::Authority(&update));
-        assert_eq!(result.outcome, arm.armed.map(Outcome::Accepted));
-        assert_eq!(result.report.armed_request, arm.armed_request);
-        assert_eq!(result.report.armed, arm.armed);
+        assert_eq!(result.outcome, arm.armed().map(Outcome::Accepted));
+        assert_eq!(result.report.armed_request(), arm.armed_request());
+        assert_eq!(result.report.armed(), arm.armed());
         assert_eq!(vm.physical().state, VmState::Running);
         arm
     };
-    let persisted = store.record.unwrap();
+    let persisted = store.record.clone().unwrap();
     assert_eq!(persisted.applied_revocation, 5);
     assert_eq!(persisted.required_revocation, 5);
-    assert_eq!(persisted.request, armed.armed_request);
-    assert_eq!(persisted.deadline, armed.armed);
+    assert_eq!(persisted.request, armed.armed_request());
+    assert_eq!(persisted.deadline, armed.armed());
 }
 
 #[test]
@@ -641,14 +641,14 @@ fn renewal_checks_execution_admission_and_local_journal() {
         .apply_renewal_configuration(Some(control.configuration()))
         .unwrap();
     let heartbeat = runner.renewal_client().record_request(None).unwrap();
-    let before = runner.report().armed;
+    let before = runner.report().armed();
     let update = runner.record_placement_request().unwrap();
     let placement = envelope(update, PLACEMENT, POLICY.duration.0 + SECOND, 5, 5, true);
     assert_eq!(
         runner.dispatch(Event::Authority(&placement)).outcome,
         before.map(Outcome::Accepted)
     );
-    assert_eq!(runner.report().armed, before);
+    assert_eq!(runner.report().armed(), before);
     for (wrong, expected) in [
         (
             Heartbeat {
@@ -730,7 +730,7 @@ fn renewal_checks_execution_admission_and_local_journal() {
         let verified = control.grant(wrong, 1);
         let result = runner.dispatch(Event::Renewal(&verified));
         assert_eq!(result.outcome, Some(expected));
-        assert_eq!(result.report.armed, before);
+        assert_eq!(result.report.armed(), before);
     }
     let mut other_epoch = grant(heartbeat, 1);
     other_epoch.heartbeat.execution.placement.epoch += 1;
@@ -760,7 +760,7 @@ fn renewal_checks_execution_admission_and_local_journal() {
         runner.dispatch(Event::Renewal(&refused)).outcome,
         Some(Outcome::RenewalRefused(RefusalReason::NotLeader))
     );
-    assert_eq!(runner.report().armed, before);
+    assert_eq!(runner.report().armed(), before);
     vm.advance(SECOND);
     let heartbeat = runner.renewal_client().record_request(None).unwrap();
     let caught_up = control
@@ -773,7 +773,7 @@ fn renewal_checks_execution_admission_and_local_journal() {
         runner
             .dispatch(Event::Renewal(&caught_up))
             .report
-            .armed
+            .armed()
             .unwrap()
             .due,
         Instant(POLICY.duration.0 + SECOND)
@@ -824,7 +824,7 @@ fn journal_is_bounded_and_renewal_never_reopens_a_fenced_vm() {
             Some(Outcome::WrongExecution)
         );
         assert_eq!(
-            runner.dispatch(Event::Wake).report.inventory.state,
+            runner.dispatch(Event::Wake).report.inventory.state(),
             VmState::Paused
         );
         assert_eq!(
@@ -839,7 +839,7 @@ fn journal_is_bounded_and_renewal_never_reopens_a_fenced_vm() {
         assert_eq!(vm.physical().state, VmState::Paused);
         vm.advance(POLICY.duration.0);
         let wake = runner.dispatch(Event::Tick).report;
-        assert_eq!(wake.inventory.state, VmState::Stopped);
+        assert_eq!(wake.inventory.state(), VmState::Stopped);
         let expiry = wake.protected_lease_expired.unwrap();
         for _ in 0..3 {
             assert_eq!(
@@ -857,9 +857,9 @@ fn journal_is_bounded_and_renewal_never_reopens_a_fenced_vm() {
         );
         (reply, expiry)
     };
-    let saved = store.record.unwrap();
+    let saved = store.record.clone().unwrap();
     assert_eq!(
-        saved.last_report.unwrap().protected_lease_expired,
+        saved.last_report.as_ref().unwrap().protected_lease_expired,
         Some(expiry)
     );
     for boot in [8, 9] {
@@ -919,7 +919,7 @@ fn renewal_restarts_and_suspend_at_every_boundary() {
                     runner.dispatch(Event::PrepareSleep);
                     vm.advance(POLICY.duration.0 + 1);
                     assert_eq!(
-                        runner.dispatch(Event::Wake).report.inventory.state,
+                        runner.dispatch(Event::Wake).report.inventory.state(),
                         VmState::Stopped
                     );
                     signed = signed.or_else(|| request.map(|h| control.grant(h, 1)));
@@ -936,9 +936,9 @@ fn renewal_restarts_and_suspend_at_every_boundary() {
                 }
                 (request, signed)
             };
-            let saved = store.record.unwrap();
+            let saved = store.record.clone().unwrap();
             if event != "suspend" {
-                let serialized = serde_json::to_value(saved).unwrap();
+                let serialized = serde_json::to_value(&saved).unwrap();
                 assert_eq!(serialized.get("renewal_journal").is_some(), cut > 0);
                 let boot = if event == "reboot" { 9 } else { 8 };
                 let mut restored = binding(
@@ -1015,7 +1015,7 @@ fn generated_renewal_schedules_match_receive_in_the_model() {
             let placement = envelope(request, PLACEMENT, POLICY.duration.0, base, base, true);
             runner.dispatch(Event::Authority(&placement));
             assert_eq!(
-                runner.dispatch(Event::Start).report.inventory.state,
+                runner.dispatch(Event::Start).report.inventory.state(),
                 VmState::Running
             );
             runner
@@ -1025,7 +1025,7 @@ fn generated_renewal_schedules_match_receive_in_the_model() {
             let mut reference = due(started);
             let mut term_floor = first.term_floor;
             let mut revocations = base;
-            assert_eq!(runner.report().armed.unwrap().due, Instant(reference));
+            assert_eq!(runner.report().armed().unwrap().due, Instant(reference));
             if let Some(old) = old {
                 // Keep every field current except the authenticated process origin.
                 let foreign = Heartbeat {
@@ -1077,7 +1077,7 @@ fn generated_renewal_schedules_match_receive_in_the_model() {
                                 runner
                                     .dispatch(Event::Authority(&update))
                                     .report
-                                    .armed
+                                    .armed()
                                     .unwrap()
                                     .due,
                                 Instant(reference)
@@ -1127,13 +1127,13 @@ fn generated_renewal_schedules_match_receive_in_the_model() {
                     assert_eq!(result.outcome, Some(expected), "{at:?}");
                 }
                 if now >= reference {
-                    assert_eq!(result.report.inventory.state, VmState::Stopped, "{at:?}");
+                    assert_eq!(result.report.inventory.state(), VmState::Stopped, "{at:?}");
                     assert!(result.report.protected_lease_expired.is_some(), "{at:?}");
                     break;
                 }
-                assert_eq!(result.report.inventory.state, VmState::Running, "{at:?}");
+                assert_eq!(result.report.inventory.state(), VmState::Running, "{at:?}");
                 assert_eq!(
-                    result.report.armed.unwrap().due,
+                    result.report.armed().unwrap().due,
                     Instant(reference),
                     "{at:?}"
                 );
@@ -1180,7 +1180,7 @@ fn file_journal_and_term_floor_are_durable_before_exposure() {
         let placement = envelope(request, PLACEMENT, POLICY.duration.0, 4, 4, true);
         runner.dispatch(Event::Authority(&placement));
         assert_eq!(
-            runner.dispatch(Event::Start).report.inventory.state,
+            runner.dispatch(Event::Start).report.inventory.state(),
             VmState::Running
         );
         runner
@@ -1218,7 +1218,7 @@ fn file_journal_and_term_floor_are_durable_before_exposure() {
     let placement = envelope(request, PLACEMENT, POLICY.duration.0, 4, 4, true);
     runner.dispatch(Event::Authority(&placement));
     assert_eq!(
-        runner.dispatch(Event::Start).report.inventory.state,
+        runner.dispatch(Event::Start).report.inventory.state(),
         VmState::Running
     );
     runner

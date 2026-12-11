@@ -135,19 +135,23 @@ test("a view lives while its viewer renews it, expires when it does not, and clo
   const a = await acquire(h, app, 300), live = client(h, a).live;
   for (const ttlSeconds of [9, 121, 10.5]) assert.equal((await h.api("POST", `/v1/leases/${a.id}/live-views`, { id: randomUUID(), member: "primary", ttlSeconds }, a.key)).status, 400);
   // Two ten-second views of one capture: one renews as it is consumed, the other never does.
-  const kept = await watching(h, a, { ttlSeconds: 10 }), idle = await watching(h, a, { ttlSeconds: 10 }, { autoRenew: false });
+  // A view's lifetime runs from readiness, which precedes the return of watch. The kept view renews
+  // every ttl/3 while consumed, so a deadline read after waiting for segments may already be a
+  // renewed one; bound its original deadline from above here instead.
+  const kept = await watching(h, a, { ttlSeconds: 10 }), initial = Date.now() + 10_000;
+  const idle = await watching(h, a, { ttlSeconds: 10 }, { autoRenew: false });
   await until(() => media(kept.got).length >= 2 && media(idle.got).length >= 2, "segments for both viewers");
-  const initial = Date.parse((await live.inspect(kept.id)).authorizationDeadline), lapse = Date.parse((await live.inspect(idle.id)).authorizationDeadline);
+  const lapse = Date.parse((await live.inspect(idle.id)).authorizationDeadline);
   await idle.got.done;
   assert.deepEqual(idle.stream.ended, { reason: "view_expired", source: "controller" });
   stoppedWithin(t, idle.got, lapse, "an unrenewed view's deadline");
   assert.deepEqual([(await live.inspect(idle.id)).state, (await live.inspect(idle.id)).endReason], ["ended", "view_expired"]);
   // The renewed view outlived its original deadline and still streams; renewal never touched the lease.
+  await until(() => Date.now() > initial, "the renewed view's original deadline to pass");
   assert.equal(kept.stream.ended, undefined);
   const renewed = await live.inspect(kept.id);
   assert.equal(renewed.state, "ready"); assert.ok(Date.parse(renewed.authorizationDeadline) > initial + 3000);
   assert.ok(Date.parse(kept.stream.authorizationDeadline) > initial);
-  assert.ok(Date.now() > initial, "the original lifetime has passed");
   const expires = (await h.api("GET", `/v1/leases/${a.id}`, undefined, a.key)).body.expiresAt;
   const count = media(kept.got).length;
   await until(() => media(kept.got).length >= count + 3, "segments after the other view expired");

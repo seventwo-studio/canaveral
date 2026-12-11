@@ -157,7 +157,7 @@ impl Sessions {
         let result = deadline(
             lane.clock(),
             DIAL_TIMEOUT,
-            lane.options.transport.open(&lane.routed_peer(&target)),
+            lane.options.transport.open(&target),
         )
         .await
         .and_then(|channel| {

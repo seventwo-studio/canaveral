@@ -1,0 +1,10 @@
+[
+  {
+    "code": "display_size_exceeded",
+    "status": 422
+  },
+  {
+    "code": "ssh_host_key_changed",
+    "status": 502
+  }
+]

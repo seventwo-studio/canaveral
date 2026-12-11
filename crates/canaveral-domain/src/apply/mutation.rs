@@ -1,7 +1,10 @@
 use super::*;
 
 mod cluster;
-pub(super) use cluster::{cluster_guard, current_node, node_defaults, node_ledger};
+pub(super) use cluster::{
+    cluster_guard, current_node, ephemeral_assign, ephemeral_unassign, node_defaults, node_ledger,
+    write_ledger,
+};
 
 pub(super) struct Access {
     pub action: Action,
@@ -25,11 +28,11 @@ impl Plan {
         }
     }
 
-    fn put(&mut self, key: RecordKey, row: Record) {
+    pub(super) fn put(&mut self, key: RecordKey, row: Record) {
         self.writes.push((key, row));
     }
 
-    fn upsert(&mut self, subject: Subject, value: Resource) {
+    pub(super) fn upsert(&mut self, subject: Subject, value: Resource) {
         self.put(RecordKey::Subject(subject), Record::Resource(value.clone()));
         if !matches!(subject, Subject::Account(_)) {
             self.events
@@ -43,7 +46,7 @@ impl Plan {
         plan
     }
 
-    fn delete(&mut self, object: Object, version: Version) -> Decision<()> {
+    pub(super) fn delete(&mut self, object: Object, version: Version) -> Decision<()> {
         let subject = Subject::Object(object);
         self.put(RecordKey::Subject(subject), Record::Tombstone);
         let version = version.checked_add(1).ok_or(StoreError::Corrupt)?;
@@ -56,6 +59,46 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
     use crate::routes::*;
     use Mutation::*;
     let (route, target, ids): (HttpRoute, Target, &[Uuid]) = match *mutation {
+        CreateVolume { object, .. } => return storage::access(object, CREATE_VOLUME, true),
+        GrowVolume { object, .. } => return storage::access(object, GROW_VOLUME, false),
+        DeleteVolume { object } => return storage::access(object, DELETE_VOLUME, false),
+        AllocateVolume { object, .. } => return storage::internal_access(object, "allocate"),
+        ReportVolume { object, .. } => return storage::internal_access(object, "report"),
+        BeginVolumeOperation { object, .. } => return storage::internal_access(object, "dispatch"),
+        ClearVolumeHold { object, .. } => return storage::access(object, CLEAR_VOLUME_HOLD, false),
+        DiscardVolumeCopy { object, .. } => {
+            return storage::access(object, DISCARD_VOLUME_COPY, false)
+        }
+        GrantVolumeAttachments { work } => {
+            return permanent::internal_path(work.object, "grant-volumes")
+        }
+        RefreshPermanentVolumes { object, .. } => {
+            return permanent::internal_path(object, "volume-status")
+        }
+        CreatePermanent { object, .. } => {
+            return permanent::path(object, "PUT", Action::WritePermanent)
+        }
+        EditPermanent { object, .. } => {
+            return permanent::path(object, "PATCH", Action::WritePermanent)
+        }
+        DeletePermanent { object } => {
+            return permanent::path(object, "DELETE", Action::WritePermanent)
+        }
+        ManagePermanent { object, .. } => {
+            return permanent::path(object, "PUT", Action::ManagePermanent)
+        }
+        PermitPermanentReport { object, .. } => return permanent::internal_path(object, "permit"),
+        ReportPermanent { object, .. } => return permanent::internal_path(object, "report"),
+        SetPermanentProtection { object, .. } => {
+            return permanent::internal_path(object, "protection")
+        }
+        UpdatePermanentRun { work, .. } => {
+            return permanent::internal_path(work.object, "execution")
+        }
+        FencePermanentExecution { object, .. } => return permanent::internal_path(object, "fence"),
+        ConfirmPermanentRemoval { object } => {
+            return permanent::internal_path(object, "confirm-removal")
+        }
         Initialise { .. } | RefreshOperatorSetup { .. } => {
             return Ok(Access {
                 action: Action::Internal,
@@ -64,7 +107,7 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
                 path: String::new(),
             });
         }
-        ReportInventory { .. } | ConfirmControlSet { .. } => {
+        ReportInventory { .. } => {
             return Ok(Access {
                 action: Action::Internal,
                 target: Target::Public,
@@ -77,6 +120,7 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         PublishControlCa { node, .. } => {
             return Ok(cluster::internal_access("publish-control-ca", node.node_id))
         }
+        AssignPermanent { object, .. } => return permanent::internal_path(object, "assign"),
         Assign { .. } | Unassign { .. } => {
             return Ok(cluster::internal_access("scheduler", Uuid::nil()))
         }
@@ -107,6 +151,97 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
             Target::Object(obj(Collection::Nodes, node_id)),
             &[node_id],
         ),
+        RelativeTime {
+            mutation: ref inner,
+            ..
+        } if matches!(
+            **inner,
+            CreateOrganisation { setup: Some(_), .. }
+                | CreateOrganisationMember { .. }
+                | IssueSetup { .. }
+                | IssueFirstOwnerSetup { .. }
+                | SignIn { .. }
+                | SubmitEphemeral { .. }
+                | RenewEphemeral { .. }
+        ) =>
+        {
+            return mutation_access(inner)
+        }
+        RelativeTime { .. } => return Err(ErrorCode::InvalidRequest.into()),
+        AdvanceClock { .. } => return Err(StoreError::Corrupt.into()),
+        SetEphemeralCeiling {
+            organisation_id, ..
+        } => (
+            SET_ORG_EPHEMERAL_CEILING,
+            Target::Organisation(organisation_id),
+            &[organisation_id],
+        ),
+        SetEphemeralPolicy { scope, .. } => match scope {
+            EphemeralScope::Organisation { organisation_id } => (
+                SET_ORG_EPHEMERAL_POLICY,
+                Target::Organisation(organisation_id),
+                &[organisation_id],
+            ),
+            EphemeralScope::Project { project } => (
+                SET_PROJECT_EPHEMERAL_POLICY,
+                Target::Project(project),
+                &[project.organisation_id, project.project_id],
+            ),
+        },
+        SubmitEphemeral {
+            project,
+            request_id,
+            ..
+        } => (
+            SUBMIT_EPHEMERAL,
+            Target::Project(project),
+            &[project.organisation_id, project.project_id, request_id],
+        ),
+        CancelEphemeral {
+            project,
+            request_id,
+            ..
+        } => (
+            CANCEL_EPHEMERAL,
+            Target::Project(project),
+            &[project.organisation_id, project.project_id, request_id],
+        ),
+        RenewEphemeral {
+            project,
+            request_id,
+            ..
+        } => (
+            RENEW_EPHEMERAL,
+            Target::Project(project),
+            &[project.organisation_id, project.project_id, request_id],
+        ),
+        ReleaseEphemeral {
+            project,
+            request_id,
+            ..
+        } => (
+            RELEASE_EPHEMERAL,
+            Target::Project(project),
+            &[project.organisation_id, project.project_id, request_id],
+        ),
+        IssueLeaseKey { scope, .. } => (
+            ISSUE_LEASE_KEY,
+            Target::Project(scope.project),
+            &[
+                scope.project.organisation_id,
+                scope.project.project_id,
+                scope.request_id,
+                scope.lease_id,
+            ],
+        ),
+        AdmitEphemeral { .. }
+        | ReadyEphemeral { .. }
+        | ExpireEphemeral { .. }
+        | NoticeEphemeralPreemption { .. }
+        | CancelEphemeralPreemption { .. }
+        | FinishEphemeralPreemption { .. }
+        | FailEphemeral { .. }
+        | DestroyEphemeral { .. } => return Ok(cluster::internal_access("ephemeral", Uuid::nil())),
         CreateOrganisation {
             organisation_id, ..
         } => (
@@ -244,6 +379,29 @@ pub(super) fn prepare(
     let at = command.at;
     let version = command.if_match;
     match &command.mutation {
+        Mutation::CreateVolume { .. }
+        | Mutation::GrowVolume { .. }
+        | Mutation::DeleteVolume { .. }
+        | Mutation::AllocateVolume { .. }
+        | Mutation::BeginVolumeOperation { .. }
+        | Mutation::ReportVolume { .. }
+        | Mutation::ClearVolumeHold { .. }
+        | Mutation::DiscardVolumeCopy { .. }
+        | Mutation::GrantVolumeAttachments { .. }
+        | Mutation::RefreshPermanentVolumes { .. } => storage::prepare(reader, identity, command),
+        Mutation::CreatePermanent { .. }
+        | Mutation::EditPermanent { .. }
+        | Mutation::DeletePermanent { .. }
+        | Mutation::ManagePermanent { .. }
+        | Mutation::PermitPermanentReport { .. }
+        | Mutation::ReportPermanent { .. }
+        | Mutation::SetPermanentProtection { .. }
+        | Mutation::UpdatePermanentRun { .. }
+        | Mutation::FencePermanentExecution { .. }
+        | Mutation::ConfirmPermanentRemoval { .. } => permanent::prepare(reader, identity, command),
+        Mutation::RelativeTime { .. } | Mutation::AdvanceClock { .. } => {
+            Err(StoreError::Corrupt.into())
+        }
         Mutation::Initialise {
             installation_id,
             node_id,
@@ -259,6 +417,13 @@ pub(super) fn prepare(
             name(node_name)?;
             expiry(at, operator_setup.expires_at, MAX_SETUP_LIFETIME)?;
             let mut plan = Plan::new(Applied::Empty);
+            plan.put(
+                RecordKey::Maintenance,
+                Record::Maintenance(Maintenance {
+                    at,
+                    ..maintenance::clock(reader)?
+                }),
+            );
             plan.upsert(
                 Subject::Installation,
                 Resource::Installation(Installation {
@@ -651,7 +816,12 @@ pub(super) fn prepare(
             verifier,
         } => {
             name(new_name)?;
-            if actions.len() > 1 {
+            if actions.len() > 3
+                || actions
+                    .iter()
+                    .enumerate()
+                    .any(|(i, action)| actions[..i].contains(action))
+            {
                 return Err(ErrorCode::InvalidRequest.into());
             }
             required(reader, project_object(*project))?;
@@ -768,6 +938,34 @@ pub(super) fn prepare(
             );
             Ok(plan)
         }
+        Mutation::IssueLeaseKey {
+            scope,
+            generation,
+            previous,
+            verifier,
+        } => lease_key::issue(
+            reader,
+            identity,
+            at,
+            *scope,
+            *generation,
+            *previous,
+            *verifier,
+        ),
+        mutation
+            if ephemeral::internal_command(mutation)
+                || matches!(
+                    mutation,
+                    Mutation::SetEphemeralCeiling { .. }
+                        | Mutation::SetEphemeralPolicy { .. }
+                        | Mutation::SubmitEphemeral { .. }
+                        | Mutation::CancelEphemeral { .. }
+                        | Mutation::RenewEphemeral { .. }
+                        | Mutation::ReleaseEphemeral { .. }
+                ) =>
+        {
+            ephemeral::prepare(reader, identity, command)
+        }
         mutation => cluster::prepare(reader, identity, command, mutation),
     }
 }
@@ -803,7 +1001,7 @@ fn person(identity: Identity) -> Decision<Uuid> {
     }
 }
 
-fn expect_version(actual: Version, given: Option<Version>) -> Decision<()> {
+pub(super) fn expect_version(actual: Version, given: Option<Version>) -> Decision<()> {
     match given {
         None => Err(ErrorCode::PreconditionRequired.into()),
         Some(expected) if expected != actual => Err(ErrorCode::VersionConflict.into()),
@@ -1269,6 +1467,14 @@ fn delete(reader: &impl Reader, object: Object, version: Option<Version>) -> Dec
         }
         Resource::Project(project) => {
             let scope = project.project;
+            let usage = ephemeral::usage(reader, EphemeralScope::Project { project: scope })?;
+            if usage.waiting.count != 0
+                || usage.held.count != 0
+                || storage::usage(reader, EphemeralScope::Project { project: scope })? != 0
+                || permanent::usage(reader, EphemeralScope::Project { project: scope })?.count != 0
+            {
+                return Err(ErrorCode::ParentNotEmpty.into());
+            }
             if any_object(
                 reader,
                 Collection::ProjectKeys { project: scope },
@@ -1305,6 +1511,7 @@ fn delete(reader: &impl Reader, object: Object, version: Option<Version>) -> Dec
                 touch_project_member(reader, &mut plan, scope, organisation_member_id)?;
                 plan.delete(owner, version)?;
             }
+            ephemeral::drop_project(&mut plan, reader, scope)?;
             change_org_count(
                 &mut plan,
                 live_organisation(reader, scope.organisation_id)?,

@@ -5,7 +5,6 @@ use base64::{
 };
 use canaveral_domain::*;
 use canaveral_store::replication::PeerIdentity;
-use canaverald::control_proof::{Checkpoint, Position, Proof};
 use rcgen::{CertificateParams, DnType, KeyPair, PublicKeyData, SigningKey};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -96,8 +95,6 @@ fn join_string_matches_shared_wire_golden() {
     struct Fixture {
         offer: Offer,
         encoded: String,
-        #[serde(default, rename = "invalidEndpoints")]
-        invalid_endpoints: Vec<String>,
     }
 
     let fixture: Fixture =
@@ -107,18 +104,6 @@ fn join_string_matches_shared_wire_golden() {
         Offer::decode(&fixture.encoded).unwrap().encode().unwrap(),
         fixture.encoded
     );
-    for endpoint in fixture.invalid_endpoints {
-        let mut offer = serde_json::to_value(&fixture.offer).unwrap();
-        offer["endpoints"] = serde_json::json!([endpoint]);
-        let encoded = format!(
-            "cnv1.{}",
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&offer).unwrap())
-        );
-        assert!(
-            Offer::decode(&encoded).is_err(),
-            "accepted invalid endpoint {endpoint:?}"
-        );
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -172,16 +157,11 @@ enum Request {
     Report {
         inventory: NodeInventory,
         renew: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        confirmed: Option<Position>,
     },
     Reanchor {
         subject: SubjectId,
         csr: String,
         proof: String,
-    },
-    Checkpoint {
-        anchor: Position,
     },
 }
 
@@ -189,7 +169,7 @@ impl Request {
     fn proof(&mut self) -> Result<&mut String, Failure> {
         match self {
             Self::Enrol { proof, .. } | Self::Reanchor { proof, .. } => Ok(proof),
-            Self::Report { .. } | Self::Checkpoint { .. } => Err(crypto_error()),
+            Self::Report { .. } => Err(crypto_error()),
         }
     }
 
@@ -226,9 +206,6 @@ enum Reply {
         certificate: Option<Issued>,
         trust: Trust,
     },
-    Checkpoint {
-        proof: Option<Proof>,
-    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -237,8 +214,6 @@ struct Trust {
     revision: u64,
     authorities: Vec<PublicControlCa>,
     endpoints: Vec<SocketAddr>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    checkpoint: Option<Checkpoint>,
 }
 
 fn now() -> u64 {

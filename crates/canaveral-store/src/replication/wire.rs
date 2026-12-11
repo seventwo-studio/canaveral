@@ -16,7 +16,7 @@ use std::{io, time::Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
-const MAGIC: &[u8; 4] = b"CNV7";
+const MAGIC: &[u8; 4] = b"CNV2";
 const HEADER_BYTES: usize = 4 + 1 + 8 + 48 * 2;
 const REQUEST: u8 = 0;
 const RESPONSE: u8 = 1;
@@ -33,8 +33,10 @@ pub(super) enum Request {
     Append(AppendEntriesRequest<Types>, bool),
     Barrier,
     Progress,
-    ActiveLeafPin,
     Propose(Command),
+    /// The Raft voters of the responder's committed and effective
+    /// configurations, asked of a voter the requester already trusts.
+    Voters,
     SnapshotBegin {
         vote: Vote,
         meta: Meta,
@@ -51,10 +53,15 @@ pub(super) enum Request {
 
 impl Request {
     pub fn is_snapshot(&self) -> bool {
-        matches!(
-            self,
-            Self::SnapshotBegin { .. } | Self::SnapshotChunk { .. } | Self::SnapshotFinish
-        )
+        match self {
+            Self::SnapshotBegin { .. } | Self::SnapshotChunk { .. } | Self::SnapshotFinish => true,
+            Self::Vote { .. }
+            | Self::Append(..)
+            | Self::Barrier
+            | Self::Progress
+            | Self::Propose(_)
+            | Self::Voters => false,
+        }
     }
 }
 
@@ -65,8 +72,13 @@ pub(super) enum Response {
     Append(StreamAppendResult<Types>, Option<LogId>),
     Boundary(LogId),
     Progress(Option<LogId>),
-    ActiveLeafPin(Option<Vec<u8>>),
     Outcome(Outcome),
+    /// The responder's committed configuration's log ID and its Raft voters.
+    /// Never an uncommitted proposal, which a later leader may abandon.
+    Voters {
+        basis: Option<LogId>,
+        voters: Vec<Peer>,
+    },
     Snapshot(SnapshotResponse<Types>),
     Unit,
     Refused,
@@ -372,7 +384,7 @@ pub(super) async fn send_snapshot(
         vote,
         meta: snapshot.meta,
         size,
-        admit_learner: lane.admits_learner(peer.identity).await?,
+        admit_learner: lane.admits_learner(peer.identity, vote).await?,
     };
     unit(session.call(lane, begin, RPC_TIMEOUT).await?)?;
     let mut offset = 0;
