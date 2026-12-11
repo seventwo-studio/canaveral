@@ -24,14 +24,19 @@
 //! Each seed runs on its own paused-time runtime and thread, under a
 //! wall-clock bound as well as the paused-time one. Paused time advances only
 //! while the runtime is idle, so a busy loop or a blocked thread would hold
-//! the paused-time bound off forever; the wall-clock bound then fails the
-//! test with the seed and the last recorded progress.
+//! the paused-time bound off forever. The wall-clock bound then writes the
+//! seed and the last recorded progress to stderr and ends the test process,
+//! so the stalled seed cannot keep spinning or hold its database files while
+//! other tests run.
 
 use super::*;
 use canaveral_domain::Applied;
 use std::{
     panic::AssertUnwindSafe,
-    sync::{mpsc as channel, Mutex},
+    sync::{
+        mpsc::{self as channel, RecvTimeoutError},
+        Mutex,
+    },
     time::Instant as WallClock,
 };
 
@@ -43,6 +48,13 @@ const MIN_SEEDS: u64 = 6;
 const SEED_TIMEOUT: Duration = Duration::from_secs(600);
 /// The wall-clock bound on one seed, which takes one or two seconds.
 const SEED_WALL_LIMIT: Duration = Duration::from_secs(90);
+/// The wall-clock bound on a seed's worker starting, and on its runtime
+/// shutting down after the run.
+const WORKER_LIMIT: Duration = Duration::from_secs(30);
+/// The exit code of a test process ended by a stalled seed.
+const STALL_EXIT: i32 = 70;
+/// Set for the child process of the stall test.
+const STALL_CHILD: &str = "CANAVERAL_LIVENESS_STALL_CHILD";
 /// The paused-time bound on completing the transition after healing.
 const COMPLETION: Duration = Duration::from_secs(120);
 
@@ -189,16 +201,25 @@ type Progress = Arc<Mutex<String>>;
 fn run_bounded(seed: u64, shape: Shape, wall_limit: Duration) {
     bounded(
         &format!("seed {seed} {shape:?}"),
+        &format!("; rerun with CANAVERAL_LIVENESS_SEED={seed}"),
         wall_limit,
         move |progress| run(seed, shape, progress),
     );
 }
 
-/// Runs `make`'s future on a paused-time runtime of its own thread. Panics
+enum Report {
+    /// The future exists and its runtime is about to run it.
+    Started,
+    Finished(std::thread::Result<Result<(), tokio::time::error::Elapsed>>),
+}
+
+/// Runs `make`'s future on a paused-time runtime of its own thread, timing
+/// `wall_limit` from when that thread reports the future started. Panics
 /// with `label` and the last progress when the future panics, exceeds the
-/// paused-time bound or holds no result after `wall_limit` of wall time. A
-/// stalled thread is left behind; the test binary ends it on exit.
-fn bounded<F, Run>(label: &str, wall_limit: Duration, make: F)
+/// paused-time bound or its thread ends without a result. When the thread
+/// holds no result after `wall_limit`, it has stalled: this writes the
+/// diagnostics and ends the process.
+fn bounded<F, Run>(label: &str, hint: &str, wall_limit: Duration, make: F)
 where
     F: FnOnce(Progress) -> Run + Send + 'static,
     Run: std::future::Future<Output = ()>,
@@ -206,7 +227,7 @@ where
     let progress = Progress::default();
     let (report, result) = channel::channel();
     let note = progress.clone();
-    std::thread::Builder::new()
+    let worker = std::thread::Builder::new()
         .name(format!("liveness {label}"))
         .spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -214,10 +235,14 @@ where
                 .start_paused(true)
                 .build()
                 .unwrap();
+            let run = make(note);
+            let _ = report.send(Report::Started);
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                runtime.block_on(async { tokio::time::timeout(SEED_TIMEOUT, make(note)).await })
+                runtime.block_on(async { tokio::time::timeout(SEED_TIMEOUT, run).await })
             }));
-            let _ = report.send(outcome);
+            // Release the run's tasks and files before reporting.
+            runtime.shutdown_timeout(WORKER_LIMIT);
+            let _ = report.send(Report::Finished(outcome));
         })
         .unwrap();
     let last = || {
@@ -226,20 +251,67 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     };
-    match result.recv_timeout(wall_limit) {
-        Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(_))) => panic!(
+    // A timeout is a stall; a disconnect means the worker ended early.
+    let receive = |limit: Duration, what: &str| match result.recv_timeout(limit) {
+        Ok(report) => Some(report),
+        Err(RecvTimeoutError::Timeout) => stalled(&format!(
+            "{label}: {what} after {limit:?} of wall time, so paused time has stopped \
+             advancing (a busy loop or a blocked thread); last progress: {}{hint}",
+            last()
+        )),
+        Err(RecvTimeoutError::Disconnected) => None,
+    };
+    let finished = match receive(WORKER_LIMIT, "the worker did not start") {
+        Some(Report::Started) => receive(wall_limit, "no result"),
+        other => other,
+    };
+    let Some(Report::Finished(outcome)) = finished else {
+        let cause = worker
+            .join()
+            .err()
+            .and_then(|payload| panic_message(payload.as_ref()))
+            .map_or_else(String::new, |message| format!(": {message}"));
+        panic!(
+            "{label}: the worker thread ended without a result{cause}; \
+             last progress: {}{hint}",
+            last()
+        )
+    };
+    // The worker sends its result as its last step.
+    let _ = worker.join();
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => panic!(
             "{label}: the run did not finish in {SEED_TIMEOUT:?} of paused time; \
-             last progress: {}",
+             last progress: {}{hint}",
             last()
         ),
-        Ok(Err(panic)) => std::panic::resume_unwind(panic),
-        Err(_) => panic!(
-            "{label}: no result after {wall_limit:?} of wall time, so paused time \
-             has stopped advancing (a busy loop or a blocked thread); last progress: {}",
-            last()
-        ),
+        Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+/// The message of a panic, when it has one.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> Option<String> {
+    payload.downcast_ref::<String>().cloned().or_else(|| {
+        payload
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_owned())
+    })
+}
+
+/// Ends the test process after a stall. The stalled thread cannot be
+/// stopped, and would keep spinning and holding the seed's database files
+/// while other tests run. The message goes straight to stderr, which libtest
+/// does not capture, so it shows in CI output.
+fn stalled(message: &str) -> ! {
+    use std::io::Write;
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(
+        stderr,
+        "\nmembership liveness stalled: {message}\nEnding the test process."
+    );
+    let _ = stderr.flush();
+    std::process::exit(STALL_EXIT);
 }
 
 /// Seeds 7001003 and 7002086 restart node 0 while a task of its stopped
@@ -254,35 +326,89 @@ fn a_restart_waits_out_a_stopped_nodes_timed_transport_hold() {
     }
 }
 
-/// A run that keeps the runtime busy holds paused time still; the wall-clock
-/// bound still ends it, with its progress.
+/// A run that keeps the runtime busy holds paused time still. The wall-clock
+/// bound ends the process that runs it, here a child, with its progress.
 #[test]
-fn a_stalled_run_fails_within_its_wall_clock_bound() {
-    let stop = Arc::new(AtomicBool::new(false));
-    let spinning = stop.clone();
+fn a_stalled_run_ends_its_process_with_its_progress() {
+    use std::{io::Read, process::Stdio};
     let started = WallClock::now();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "replication::tests::liveness::stalled_run_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(STALL_CHILD, "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > TEST_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the stalled child did not end within {TEST_TIMEOUT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stderr = reader.join().unwrap();
+    assert_eq!(status.code(), Some(STALL_EXIT), "{stderr}");
+    assert!(
+        stderr.contains("stall: no result after 500ms of wall time")
+            && stderr.contains("last progress: spinning"),
+        "{stderr}"
+    );
+}
+
+/// The child of the stall test; does nothing unless that test started it.
+/// Its run records its progress before the worker reports it started, so
+/// the wall-clock bound times only the spin.
+#[test]
+fn stalled_run_child() {
+    if std::env::var_os(STALL_CHILD).is_none() {
+        return;
+    }
+    bounded("stall", "", Duration::from_millis(500), |progress| {
+        *progress.lock().unwrap() = "spinning".into();
+        async {
+            loop {
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    unreachable!("the stall bound ends the process");
+}
+
+/// A worker that ends without a result, here because building its run
+/// panics, is reported as such and not as a stall.
+#[test]
+fn a_worker_ending_without_a_result_is_not_a_stall() {
     let failure = std::panic::catch_unwind(|| {
         bounded(
-            "stall",
-            Duration::from_millis(500),
-            move |progress| async move {
-                *progress.lock().unwrap() = "spinning".into();
-                while !spinning.load(Ordering::Acquire) {
-                    tokio::task::yield_now().await;
-                }
-            },
+            "broken",
+            "",
+            SEED_WALL_LIMIT,
+            |_| -> std::future::Ready<()> { panic!("no run to build") },
         );
     })
-    .expect_err("a stalled run fails");
-    stop.store(true, Ordering::Release);
+    .expect_err("the worker ends without a result");
     let message = failure
         .downcast_ref::<String>()
         .expect("a formatted panic message");
     assert!(
-        message.contains("stall: no result after") && message.contains("spinning"),
+        message.contains("broken: the worker thread ended without a result: no run to build"),
         "{message}"
     );
-    assert!(started.elapsed() < Duration::from_secs(30), "{message}");
 }
 
 /// Prints how to reproduce a failing seed.
