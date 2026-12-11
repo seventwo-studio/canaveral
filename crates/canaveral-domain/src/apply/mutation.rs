@@ -72,6 +72,12 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         }
         PermitPermanentReport { object, .. } => return permanent::internal_path(object, "permit"),
         ReportPermanent { object, .. } => return permanent::internal_path(object, "report"),
+        SetPermanentProtection { object, .. } => {
+            return permanent::internal_path(object, "protection")
+        }
+        UpdatePermanentRun { work, .. } => {
+            return permanent::internal_path(work.object, "execution")
+        }
         FencePermanentExecution { object, .. } => return permanent::internal_path(object, "fence"),
         ConfirmPermanentRemoval { object } => {
             return permanent::internal_path(object, "confirm-removal")
@@ -97,6 +103,7 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         PublishControlCa { node, .. } => {
             return Ok(cluster::internal_access("publish-control-ca", node.node_id))
         }
+        AssignPermanent { object, .. } => return permanent::internal_path(object, "assign"),
         Assign { .. } | Unassign { .. } => {
             return Ok(cluster::internal_access("scheduler", Uuid::nil()))
         }
@@ -361,6 +368,8 @@ pub(super) fn prepare(
         | Mutation::ManagePermanent { .. }
         | Mutation::PermitPermanentReport { .. }
         | Mutation::ReportPermanent { .. }
+        | Mutation::SetPermanentProtection { .. }
+        | Mutation::UpdatePermanentRun { .. }
         | Mutation::FencePermanentExecution { .. }
         | Mutation::ConfirmPermanentRemoval { .. } => permanent::prepare(reader, identity, command),
         Mutation::RelativeTime { .. } | Mutation::AdvanceClock { .. } => {

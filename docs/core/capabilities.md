@@ -689,7 +689,7 @@ The prefix for these routes is
 | Method and suffix | Use |
 | --- | --- |
 | `PUT /key` | Claim the key. Send an `Operation-Id` UUID and `{ generation }`. |
-| `GET /capabilities` | Get `{ channel, advertisement }` for the live agent. |
+| `GET /capabilities` | Get `{ channel, advertisement }` and the selected `fileTransferRoute` when available. |
 | `PUT /capabilities/{capabilityOperation}` | Invoke the named operation. Send `{ channel, request }` and receive the operation's JSON result or an RFC 9457 problem. Directory creation uses the `files.write` route and the `files.mkdir` request operation. |
 | `GET /capability-stream` | Upgrade with the `canaveral.capability.v1` WebSocket subprotocol. |
 
@@ -814,10 +814,204 @@ mutation returns its receipt. A changed request using that number returns
 
 The daemon's default connector refuses with `capability_unavailable`.
 Hosted fixtures exercise the guest and host routes with child processes.
-The real VM transport, power and framebuffer bindings, mesh hop, agent-side
+The real VM transport, power and framebuffer bindings, native mesh binding, agent-side
 display, gestures, Accessibility, Apps, RDP fallback, clipboard
 and audio remain to be built. Native VM acceptance is tracked separately
 from the hosted fixtures.
+
+## Managed file transfer routing
+
+`fileTransferRoute` reports `managed_agent` when the assigned host is active
+and enrolled, the supervisor identifies a private agent attachment for the
+managed execution, and the current guest session advertises managed
+staging and a bound upload or download operation. It reports `ssh` when an SSH upload or download
+binding is selected as the compatibility provider. The field is absent
+when neither applies. Existing upload and download requests keep their
+current bindings and limits. A remote discovery returns the route and
+channel with an empty public operation list until the bulk transport is
+available. Once both private listeners are configured, discovery lists
+the usable upload and download operations. A remote target without a
+managed route keeps the existing `capability_remote` response.
+
+`canaveral-capability/1` is an internal TLS ALPN. Each daemon uses its enrolled
+certificate and private key. The control client connects to the supervisor's
+private endpoint for the exact host incarnation. It checks the host
+certificate against the current cluster trust bundle, enrolled key and
+installation-bound certificate URI. The receiving host requires mTLS and
+checks the sender's active control role, enrolled identity and current CA
+trust. It reads committed state to validate the organisation, project,
+request, lease key verifier, assigned host incarnation, readiness,
+fencing and current deadline, including an earlier preemption notice.
+The lease ID is the execution identity. Preparation also requires the
+discovered channel and its still-current private agent generation. No
+tenant-visible diagnostic distinguishes a foreign lease from a missing one.
+
+One control connection carries a length-prefixed JSON open of at most
+4 KiB, then independently readable heartbeat or cancellation frames and a
+terminal reply. Discovery responds with route metadata. Preparation
+validates upload or download against that same negotiated guest binding.
+Connection loss or cancellation drops pending preparation; any future
+publication with a lost result must still preserve an uncertain outcome.
+While dispatch is pending, the host rechecks trust and lease authority on
+change notifications and every second. Version 1 exchanges no file data.
+The data protocol must use a separate admission pool and transport lane so
+a blocked data writer cannot delay the control connection.
+
+The data listener negotiates `canaveral-capability-data/2` for reusable
+lanes and `canaveral-capability-data/1` for one operation per connection.
+A grant on an already authenticated transfer carries an eight-byte
+big-endian offset and a four-byte big-endian byte count. One chunk may
+answer it, using the same header and carrying exactly the stated number
+of payload bytes. The chunk offset must match the grant and its size
+must be nonzero and within credit. The receiver checks the header before
+allocating or reading the payload. EOF, timeout, malformed frames and
+cancellation retire the connection. The transfer's owner supplies the
+confirmed offset for a new connection and issues credit only after
+consuming the preceding chunk.
+
+The default data pool admits 32 streams with a 32 KiB maximum chunk and
+one chunk of credit per stream. The operator can reduce either setting
+through `DataLimits`. The framing allocates at most 32 KiB of payload
+buffer per receiving stream and 1 MiB across the node at the defaults.
+TLS, socket buffers and application buffers are separate. A sender
+borrows its existing chunk and the framing makes no copy. The pool
+rejects an additional stream immediately and uses none of the control
+connection slots. Keep the listener mesh-private. An unauthenticated
+connection can occupy one of the 32 slots for up to five seconds during
+the TLS handshake.
+
+The daemon supervisor binds the data ALPN to a second private listener
+and supplies its address to the enrolled client. A version 2 connection
+is bound to the same lease, guest generation, channel, direction and
+transfer ID for every operation. It processes one operation at a time
+and negotiates the smaller configured chunk size. A new lane can resume
+the transfer at its confirmed offset after a connection loss. The host
+closes an idle lane after 30 seconds. The client retires cached lanes
+before that, and can evict an idle lane to retry admission once when a
+connection to the same host is refused. It verifies the cached host
+certificate against current trust before reuse.
+
+A lane carries at most 128 KiB of encoded request or reply assembled in
+credit-controlled chunks. At the defaults, the encoded message and one
+receive chunk require at most 160 KiB per lane, or 5 MiB across 32 lanes,
+excluding decoded application and TLS buffers. Version 1 exchanges and
+ordinary version 2 operations have a 15-second deadline. Version 2
+allows 120 seconds of guest work for upload Finish and download Open,
+with a 135-second relay reply budget. The guest continues to process
+heartbeats and cancellation frames during that work. Long operations
+need a guest agent with the blocking worker. During Finish or Open,
+other guest calls on that lease wait on the ordered queue. A large
+Finish against a version 1 peer can time out and return
+`capability_publish_uncertain`. A matching retry returns the
+publication receipt for the original channel when evidence is available.
+
+The host checks trust and committed lease authority before dispatch,
+then rechecks both and the guest generation before responding. An
+independent check runs every second and on change notifications even
+while a lane waits for credit or a guest reply. Each such check fails
+closed after five seconds. The host stops sending transfer data within
+11 seconds once revocation is visible to an authoritative read. That
+allows five seconds for a check already in flight, one polling interval
+and five seconds for the next check. Bytes already sent can still
+arrive. A transient authority read failure closes the data lane and
+preserves the guest session. Confirmed authority loss revokes the guest
+session and retires its staging. Clients use the existing
+`canaveral.capability.v1` WebSocket and the advertised channel for every
+managed transfer step.
+
+A Linux or macOS guest supervisor opts in by supplying
+`managed-stage-parent:PATH` at agent launch. The parent must be outside
+and inaccessible to the workload filesystem view, on the same filesystem
+as the workspace, and exclusive to this execution. Its owner must be the
+agent’s effective user and it must disallow group and other writes. The
+agent opens the mode-0700 `.canaveral-transfer-staging` directory without
+following symlinks and locks it before sweeping. The file path policy
+reserves that name. It sweeps only the contents
+of that pinned private directory at startup and when the channel ends.
+The existing path policy refuses mounts and cross-filesystem destinations.
+If the publish rename or link reports a cross-device error, the upload
+returns an invalid-path refusal. Managed staging requires a filesystem
+that can publish atomically from the private stage. A supervisor must withhold the
+managed attachment when it cannot supply this confinement.
+
+The default managed ceiling is 64 MiB. The supervisor can set
+`managed-transfer-bytes:BYTES` at guest launch, and the receiving host
+applies its own `StagingLimits`. Both sides must be configured explicitly
+to allow more than 64 MiB, up to 2 GiB. The guest advertises its limit
+only after opening the private stage. Ordinary file reads and writes
+keep their existing limits, and SSH keeps its 1 GiB transfer limit.
+The managed guest verifies and syncs staged uploads and copies download
+snapshots on a blocking worker. The live request alone can commit the
+verified upload by rename or link. Disconnect or cancellation prevents a
+worker result from starting publication, and a worker checks for
+cancellation between reads. Tests hold file work in the real agent past
+the previous 15-second relay deadline and copy a 128 MiB snapshot.
+The 64 MiB default remains the tested setting for ordinary deployments.
+Larger configured transfers still need native storage measurements in
+both directions.
+
+The host refuses immediately with `job_limit`, `target_limit` or
+`node_limit` after authority verification when the corresponding admission
+limit is full. The defaults are 2 outstanding requests per lease, 4 per
+tenant-scoped target request, and 32 per receiving node. The supervisor
+can override these through `capability_channel::AdmissionLimits`, in
+nondecreasing order with a maximum below the 64-connection control pool.
+Cancellation, revocation and heartbeat use the already admitted control
+connection. They take no additional job slot. Keep the listener
+mesh-private. An unauthenticated connection can occupy one of the 64
+slots for the five-second TLS handshake deadline.
+
+The host also counts retained transfer sessions against the same numeric
+per-lease, per-target and per-node limits, with separate staging byte
+budgets. The default `StagingLimits` reserve up to 64 MiB per transfer,
+128 MiB per target request and 256 MiB per receiving node. Operators
+can configure budgets up to 2 GiB per transfer, 4 GiB per target request
+and 8 GiB per receiving node. Upload admission charges the manifest
+length. Download admission reserves the entire
+guest-advertised transfer ceiling until the guest reports the size of
+its pinned snapshot. Configure the guest ceiling within the host's
+staging limits. The guest owns the stage and the host keeps an in-memory
+reservation while the execution and channel remain live, including
+between data connections. A successful close or publish releases the
+reservation. Each retained session rechecks its authority and generation
+every second. On transfer expiry the guest removes only that transfer’s
+stage, and the host releases the corresponding reservation. Loss of lease
+authority or a change of guest generation closes the channel and releases
+all its reservations. The agent discards the channel’s staging when that
+private connection closes.
+
+Upload abort and download close use an additive control message over
+the existing control listener and need no data queue slot. Cancel returns
+`capability_busy` if a step is in flight on that transfer. A publication
+refused before guest dispatch remains eligible for retry. Once dispatch
+may have reached the guest, a lost result returns
+`capability_publish_uncertain` as a problem frame and leaves the socket
+open while the public lease is live. A matching retry returns recorded
+evidence without sending the publish again. The host keeps up to 128
+terminal receipts per live lease, keyed by channel and guest generation.
+A receipt survives guest channel loss. If the receipt has aged out, the
+host returns uncertainty. Lease authority and generation are checked
+before a receipt is returned.
+
+TLS verifies the current CA bundle,
+enrolled public key and node incarnation. The certificate fingerprint and
+issuer recorded at activation under D34 are historical and are not pinned.
+Pinning current issuer or fingerprint would require a durable renewal
+record and is deferred.
+
+The daemon supervisor starts one `LocalCapabilityHop` and passes it to
+both the control router and receiving host service. They share the guest
+session registry and its admission limits. The fixture uses two loopback
+endpoints and independent authority views. The default CLI on this branch requires a host supervisor
+with a private mesh listener, enrolled node credentials and an
+authoritative lease reader before it can enable remote discovery.
+Native assembly needs both mesh-private addresses keyed by enrolled host
+incarnation, current enrolled leaf/key custody on both daemons, a shared
+`LocalCapabilityHop` with the supervisor's generation-pinned private guest
+attachment, and host-side linearizable lease and trust reads with a
+progressing committed ephemeral clock and change notifications. The
+existing replicated SQLite clock gate remains in force. No cluster
+records or state format changes are needed for the protocol.
 
 ## Lifecycle
 

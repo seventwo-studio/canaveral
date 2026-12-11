@@ -1,8 +1,8 @@
 # Permanent resources
 
 Projects own VMs, services and routes. The API records desired state and
-host observations. A successful write commits intent. The phase does not
-start a workload, fetch media, inject a secret or configure ingress.
+host observations. A successful write commits intent. The local reconciliation interface can drive an injected engine. Media and
+secret resolution, actual engines and ingress are separate packages.
 
 ## Owner decisions, 6 December 2026
 
@@ -117,6 +117,19 @@ for a specific permit via `FencePermanentExecution`. The latter can record
 proof for an old incarnation after re-enrolment. Clearing a scheduling hold
 does not clear durable fence evidence.
 
+When control commits replacement, slot retirement or deletion, it removes
+fenced runs from the resource's tracked runs so they cannot block the slot.
+If the run's node is still current at the same incarnation, its host index
+keeps the retiring run until the host stops and destroys the engine objects
+and reports `Cleaned`. The host can finish this cleanup after the resource
+has been removed. Cleanup updates require the run's current revision.
+Node removal and re-enrolment discard detached cleanup rows for the outgoing
+incarnation in the same commit. Resource retirement also discards tracked
+runs and their index rows on removed, missing or superseded incarnations.
+Releasing a permit still requires stop or
+fence proof, and a current, unfenced host must finish cleanup for its tracked
+run. Engine objects left by an earlier incarnation are outside this cleanup.
+
 A running reservation prevents quota release even with a stop report. An
 unpermitted slot with no reservation counts as stopped. Reconciliation must
 make the permit a prerequisite to execution, including ingress, and must
@@ -142,14 +155,17 @@ failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
-The store requires schema and state format 36 and Raft format 33 at open
-before replay, and `CNVSNP28` at snapshot install. It refuses the earlier
-permanent-model markers 35, 32 and `CNVSNP27` and the lease-key draft markers
-10, 7 and `CNVSNP05`. Snapshots include intent, observations,
-report permits, quota totals, live-list indexes and final tombstones.
+The store requires schema and state format 37 and Raft format 34 at open
+before replay, and `CNVSNP29` at snapshot install. These formats add
+permanent reconcile records to schema and state format 36, Raft format 33
+and `CNVSNP28`, which introduced lease-key records and one-time claim
+receipts. The store refuses all earlier markers. Snapshots include intent,
+observations, report permits, tracked and detached execution runs,
+restart deadlines, quota totals, live-list indexes and final tombstones.
 Tests check the permanent state after every applied command, with the
 ephemeral queue's check: the live-list copy and quota totals match the
-intent, permits, observations and execution fences name live slots and
+intent, the per-node run index matches tracked and detached cleanup runs,
+permits, observations and execution fences name live slots and
 issued permit IDs, retired and removed slots hold no assignment, and every
 assignment records the ledger revision it was placed at, no shared node
 holds a direct reservation, and every receipt sits in exactly one budget
@@ -285,3 +301,149 @@ Stack and Terraform need an address that survives re-creation while deleted
 IDs remain reserved. Stable stack addresses, name uniqueness and unattended
 manager identity require a separate decision. Project owners can assert a
 stack ID today. Project keys default to direct management.
+
+## Local reconciliation
+
+Control scans a bounded page of committed intent and handles one replica per
+turn. It advances across every replica even when a read or a report fails.
+Failed slots, superseded executions and unreadable index pages get a retry
+delay. An unreadable page can advance by its index key so later entries still
+run. If the key lookup also fails, that scan retries on a later pass.
+The scan cursor carries no execution state and can start over after a
+restart. Local placement uses the scheduler and the same node ledger as
+other work. `AssignPermanent` checks the desired generation and slot inside
+the reservation transaction and records the target incarnation. The
+reservation slot is stable across process restarts and desired revisions.
+The permit ID identifies one execution of that slot. A new desired
+generation retires the old local execution before placing its successor.
+The existing scale-down precondition requires the removed slots to stop and
+be unassigned before the conditional edit can commit. The local drain can
+stop those slots before retrying the edit.
+
+The host journals its pending operation and commits the first dispatch ID
+before calling the driver. A fresh permit can create when the engine reports
+unknown and committed state shows no effect could have been dispatched.
+That recovery also covers a crash after the journal write and before the
+dispatch marker. If the first Create ID is already committed and the driver
+still reports unknown with no committed sample, the host replays that exact
+ID while the grant is runnable. The engine deduplicates the replay across
+process restarts. On retirement the driver can seal an undelivered Create ID
+and attest absence through observation. Other unknown operations remain held
+until the engine supplies evidence. Operation IDs survive daemon restarts. The
+driver labels its owned objects with the execution identity and must
+observe the effect of pending operations. An ambiguous operation remains held with its step and original
+ID. The local host integration can read and clear that hold through
+the in-process `WorkloadHolds` handle while the daemon runs. The committed
+clear records the node actor. An authenticated operator route and individual
+operator attribution remain to be implemented. Clearing resumes observation
+of the same operation. It grants no fence or stop proof. Deleting intent
+remains charged until the driver proves its owned objects are absent, the
+host reports stop evidence, and control removes the reservation and confirms
+the resource removal.
+
+Ready and unready are separate running observations. Ingress can consider a
+replica ready only with an observation for its current permit and desired
+generation. A health failure does not start, replace or reschedule the
+replica. A service adapter identifies the exited container and supplies
+monotonic exit and restart counts for the whole replica. Each engine assigns
+a strictly increasing observation sequence at sampling time for the exact
+execution. It retains that sequence across restarts. The domain refuses
+older samples even when their counters match. It also tracks the sequence
+of indeterminate samples that the engine attributes to the execution. A
+sample without an established identity carries no sequence authority. The
+container's restart policy applies after an observed exit. VM exits use
+the always policy. The domain records the logical time of the first accepted
+exit observation and waits an exponential backoff of up to 64 seconds.
+
+`serve_with_workloads` runs the injected driver and control API in one
+process. The embedding daemon drives the existing committed logical clock.
+The standard binary has no registered engine in this package. VM
+adapters need generation-scoped engine ownership, idempotent operations and
+authoritative stop and cleanup evidence. Container adapters need the same
+for the whole service, plus per-container exit and readiness evidence.
+Reference resolution remains an adapter dependency. Routes never dispatch
+to a driver here.
+
+Remote delivery has no transport in this package. An authenticated control
+actor would deliver the resource and slot, target node incarnation, permit
+ID, desired generation and committed reservation revision. A recipient must
+authenticate the sender as control and use a linearizable read to verify the
+exact committed grant and its own incarnation before acting. Delivery and
+old replies carry no independent execution authority. Protected dispatch is
+refused before the local driver runs. P10 owns the lease and fencing checks
+that would authorize it.
+
+### Retirement, holds and recovery
+
+A permit starts at most one execution generation. Desired generation changes,
+deletion, fencing and a committed drain make the old grant unrunnable. The
+drain stores a permit watermark and clearing it does not restore authority.
+Once local retirement starts, it is also committed before a cleanup effect.
+After positive destruction and unassignment, the slot can receive a new
+permit and reservation instance. The desired revision can remain the same.
+A separate per-incarnation index keeps dispatched grants visible after
+supersession. The host can stop and destroy those grants, and records
+confirmed cleanup. The resource remains readable until tracked cleanup is
+complete or the tracked run is obsolete. A replacement local grant stays
+blocked while a current, unfenced host owes cleanup for an older grant in
+its slot.
+
+The host keeps observing holds with bounded backoff. An observation call
+that fails or times out is retried and does not by itself create operator
+work. An indeterminate or unknown driver state records a hold with the
+step for both live and retiring executions. The same condition is available
+while deleting or cleaning up a superseded grant. A definite observation
+with a resolved pending operation clears the hold and records the evidence
+in the same commit that accepts the observation. A rejected observation
+leaves the hold in place.
+The domain records an observed container exit even during a hold. The exit
+alone cannot resolve a replica-wide hold. `WorkloadHolds` also permits an
+explicit operator clear and committed drain during daemon operation. The
+committed hold is authoritative across restart, including when a crash
+precedes the journal update. Rejected observations appear in the log and
+the local issue handle. The loop scans in yielding batches of 64 turns,
+with at most 4,096 steps per wake.
+It preserves its cursor when waiting for a change or the next periodic tick.
+
+Absent means the engine can authoritatively account for the execution and
+confirm that none of its owned objects remains. An engine that has forgotten
+an execution reports unknown. Confirmed absence without matching exit
+evidence keeps the restart decision pending and exposes `exit_evidence_missing`.
+An operator can observe again, and a project writer can delete the workload.
+Deletion uses the
+engine's absence proof without choosing a restart policy. Process absence, a missing PID, loss of a
+connection and an uncertain helper exit are insufficient. Positive,
+generation-matched absence after an observed exit confirms a stop. The
+domain retires the permit and preserves the restart deadline from the first
+committed observation of the exit. Control then releases the reservation
+through normal cleanup. If the restart policy allows it, control
+places the replica with a new reservation and permit when that deadline
+passes. A policy that declines the restart suppresses replacement at the
+same desired generation. Exit attempts accumulate across replacement permits
+at that generation, with the backoff capped at 64 seconds. The old permit
+stays retired. Restart-deadline behavior across leadership changes awaits
+the multi-voter committed clock.
+The engine never restarts work on its own. It seals an operation ID forever when reporting
+final non-application. The reconciler
+can issue a fresh attempt ID after that proof. It observes before deciding
+and never reuses a completed or sealed ID for another effect. Control
+proposals with an operation ID still replay it after a lost commit reply.
+Internal engine samples use the execution sequence as their replay watermark.
+Run control commands use the five-minute scheduler receipt budget. The
+terminal budget stays reserved for one-time facts such as a stop or fence.
+
+A failover-protected class is committed alongside the resource and captured
+by every permit. Changing that class advances desired generation. Ordinary
+placement and dispatch refuse protected execution. No public protection
+write is exposed by this package.
+
+### VM adapter specification
+
+Resolve immutable media before dispatch. Derive the VM instance identity
+from the complete execution identity and durably associate operation IDs
+with `InstanceHandle`, `RunRef`, exit counts and restart counts. Serialize
+blocking engine calls and observe before deciding whether an operation can
+be retried. Start acknowledges dispatch before guest boot. Running and
+paused guests have separate readiness observations. Require positive
+generation-matched stop and scoped cleanup evidence. `NotOwned`, a missing
+PID and an uncertain Apple helper exit require further evidence.

@@ -289,11 +289,13 @@ hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
 The scheduler writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format are both 36. Raft format 33
-retains the ordinary reservation limit, failover provenance, ephemeral
-queue and leases, and combines the permanent resource records and lease
-keys with their one-time claim receipts. Snapshot images use format
-`CNVSNP28`. Open checks the exact SQLite schema and Raft markers before
+version 1. SQLite schema and state format 37 and Raft format 34 add
+permanent reconcile records to schema and state format 36 and Raft format
+33. Those earlier formats combined permanent resource records with lease
+keys and one-time claim receipts, and retained the ordinary reservation
+limit, failover provenance, ephemeral queue and leases. Snapshot format
+`CNVSNP29` adds permanent reconcile records to `CNVSNP28`. Open checks the
+exact SQLite schema and Raft markers before
 replay, and snapshot install checks the exact image marker.
 For development, use a fresh state directory.
 

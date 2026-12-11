@@ -113,6 +113,7 @@ async fn worker(store: Arc<Fixture>) -> Worker {
     let started = start_session(
         store,
         Advertisement {
+            managed_staging: false,
             version: contract::VERSION,
             operations: vec![contract::Operation::FilesStat],
             limits: contract::Limits::default(),
@@ -213,6 +214,8 @@ fn call(send: &mpsc::Sender<Pending>) -> oneshot::Receiver<CapabilityResult<Repl
     let (reply, result) = oneshot::channel();
     assert!(send
         .try_send(Pending {
+            dispatched: None,
+            managed_generation: None,
             request: Request::new(
                 contract::Operation::FilesStat,
                 None,
@@ -448,6 +451,7 @@ struct QueuedHost {
 impl HostCapabilityProvider for QueuedHost {
     fn advertisement(&self, _: LeaseTarget) -> Advertisement {
         Advertisement {
+            managed_staging: false,
             version: contract::VERSION,
             operations: vec![contract::Operation::FilesStat],
             limits: contract::Limits::default(),

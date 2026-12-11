@@ -18,6 +18,7 @@ async fn session(operations: Vec<contract::Operation>) -> (Arc<Fixture>, Started
     let started = start_session(
         store.clone(),
         Advertisement {
+            managed_staging: false,
             version: contract::VERSION,
             operations,
             limits: contract::Limits {
@@ -59,6 +60,8 @@ fn invoke(
     let (reply, result) = oneshot::channel();
     assert!(calls
         .try_send(Pending {
+            dispatched: None,
+            managed_generation: None,
             request: Request::new(operation, mutation, args).unwrap(),
             reply,
             queue_slot: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
