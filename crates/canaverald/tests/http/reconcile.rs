@@ -2137,14 +2137,21 @@ async fn superseded_permit_remains_in_cleanup_scan() {
     let mut controller = f.reconciler();
     let older = f.grant(&mut controller).await;
     f.passes(&mut controller, 10).await;
+    f.fake
+        .change(older, |engine| engine.state = DriverState::Stopped);
+    let observed = f.view().await.unwrap().resource.observed[0].clone();
     let actor = Actor::Node(f.node);
     commit(
         &f.store,
         actor,
-        Mutation::FencePermanentExecution {
+        Mutation::ReportPermanent {
             object: f.object,
-            replica: 0,
-            permit_id: older.permit.id,
+            report: ReplicaReport {
+                sequence: observed.sequence + 1,
+                state: ReplicaState::Stopped,
+                stop_evidence: Some(StopEvidence::ExitConfirmed),
+                ..observed
+            },
         },
         None,
     )
@@ -2185,6 +2192,9 @@ async fn superseded_permit_remains_in_cleanup_scan() {
         None,
     )
     .await;
+    let view = f.view().await.unwrap();
+    assert!(!view.runnable);
+    assert!(view.runs.iter().any(|run| run.work == older));
     f.passes(&mut f.reconciler(), 32).await;
     f.fake.change(older, |engine| {
         assert_eq!(engine.state, DriverState::Absent);

@@ -375,8 +375,9 @@ permit and reservation instance. The desired revision can remain the same.
 A separate per-incarnation index keeps dispatched grants visible after
 supersession. The host can stop and destroy those grants, and records
 confirmed cleanup. The resource remains readable until tracked cleanup is
-complete. A replacement local grant stays blocked while an older grant for
-its slot has outstanding cleanup.
+complete or the tracked run is obsolete. A replacement local grant stays
+blocked while a current, unfenced host owes cleanup for an older grant in
+its slot.
 
 The host keeps observing holds with bounded backoff. An observation call
 that fails or times out is retried and does not by itself create operator
