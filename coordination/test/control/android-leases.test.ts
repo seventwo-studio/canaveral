@@ -526,7 +526,8 @@ test("an unconfirmed encoder exit keeps the recording reserved after lease clean
   const reservation = { cpu: 1, memoryMiB: 256, diskGiB: 0 };
   assert.deepEqual(await h.reserved(), reservation);
 
-  await until(() => Date.now() >= Date.parse(held.authorizationDeadline), "the recording deadline", 90000);
+  // The ISO deadline is truncated to milliseconds; wait past it so the controller agrees it passed.
+  await until(() => Date.now() >= Date.parse(held.authorizationDeadline) + 1000, "the recording deadline", 90000);
   const expired = await lease.video.inspect(video);
   assert.deepEqual([expired.state, expired.cleaned, expired.hostCleaned], ["disconnected", false, false]);
   assert.deepEqual(await h.reserved(), reservation);
