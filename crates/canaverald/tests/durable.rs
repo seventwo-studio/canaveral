@@ -1,3 +1,4 @@
+#![cfg(unix)]
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
 use std::{
@@ -810,9 +811,16 @@ fn state_format_version_is_a_standalone_probe() {
         .unwrap();
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
-    let expected = canaveral_store::STATE_FORMAT_VERSION;
-    assert!(expected > 0);
-    assert_eq!(output.stdout, format!("{expected}\n").as_bytes());
+    let (schema, raft) = (
+        canaveral_store::STATE_FORMAT_VERSION,
+        canaveral_store::RAFT_FORMAT_VERSION,
+    );
+    assert!(schema > 0 && raft > 0);
+    let snapshot = canaveral_store::SNAPSHOT_FORMAT;
+    assert_eq!(
+        output.stdout,
+        format!("schema={schema} raft={raft} snapshot={snapshot}\n").as_bytes()
+    );
     assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
 }
 
