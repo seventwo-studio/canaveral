@@ -15,6 +15,33 @@ impl Owner {
             _ => None,
         }
     }
+
+    fn check_access(self, reader: &impl Reader, project: ProjectScope) -> Decision<()> {
+        let identity = match self {
+            Self::Account(account) => Identity::Person {
+                account,
+                operator: false,
+            },
+            Self::ProjectKey(object) => match object_resource(reader, object)? {
+                Some(Resource::ProjectKey(key)) => Identity::Key {
+                    object,
+                    read: false,
+                    ephemeral_use: key.actions.contains(&KeyAction::EphemeralUse),
+                },
+                None => return Err(ErrorCode::NotFound.into()),
+                _ => return Err(StoreError::Corrupt.into()),
+            },
+        };
+        match check(
+            reader,
+            identity,
+            Action::UseEphemeral,
+            Target::Project(project),
+        ) {
+            Err(Failure::Rejected(_)) => Err(ErrorCode::NotFound.into()),
+            result => result,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -200,6 +227,7 @@ pub(super) fn check_key(
         return Err(ErrorCode::NotFound.into());
     }
     let (state, lease) = live(reader, at, scope, record.generation)?;
+    record.owner.check_access(reader, scope.project)?;
     if lifecycle && lease.notice_deadline.is_some() {
         return Err(ErrorCode::CapabilityLeaseEnded.into());
     }

@@ -4125,6 +4125,12 @@ coverage:
 
   # Lease keys and the API-to-agent path
   - capabilities:
+      - feature:lease-key-owner-access-revocation
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::lease_keys_and_open_sessions_follow_current_owner_access
+  - capabilities:
       - api:issueLeaseKey
       - command:IssueLeaseKey
       - query:LeaseTarget
