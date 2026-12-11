@@ -454,12 +454,12 @@ LEASE_TRACE=1 models/lease/check.sh one InheritedMinority RaftLease timed-pin Gu
 models/lease/check.sh one HigherTermOnly RaftLease none NoTermRiseWithoutVote NoTermRiseWithoutVote
 ```
 
-The runner fetches the official GitHub release asset
-[839645666](https://api.github.com/repos/tlaplus/tlaplus/releases/assets/839645666)
-by binary asset ID, with its published SHA-256
-`28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b`.
-The actual build reports TLC `2026.12.06.053005`, revision
-`ee917f66ce5cd75fe18845f5fdd9aa0dbdf41e9c`. The mutable nightly
+The runner fetches [TLA+ v1.8.0](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0)
+by binary asset ID [862888427](https://api.github.com/repos/tlaplus/tlaplus/releases/assets/862888427),
+with its published SHA-256
+`0ea00a9703ec46b0e15ed14338cfb423f63a30a156896e417dc85424f1a7b503`.
+The actual build reports TLC `2026.12.10.234943`, revision
+`3302db96234a417748a8135db958ac3209622bcb`. The mutable nightly
 tag is not used. Re-uploading a binary creates a different asset ID.
 If the original asset is deleted, bootstrap fails closed. The JAR's
 `License.txt` identifies the TLA+ tools license as MIT, and bundled
@@ -767,8 +767,8 @@ violation of `Progress`.
 
 ### Measurements
 
-Measured for this revision on a local arm64 Mac with the pinned TLC,
-Java 21, two workers and a 2 GiB heap, running each suite as the
+Measured on a local arm64 Mac with TLC build `2026.12.06.053005`, Java 21,
+two workers and a 2 GiB heap, running each suite as the
 hosted job does. The suites took 229 s for `proofs` (84 checks), 197 s
 for `projection` (3), 183 s for `mutations` (153) and 75 s for
 `witnesses` (61); the scheduled `soak` took 109 s. TLC reports time in
@@ -1055,7 +1055,7 @@ can be checked alongside membership. Joint recovery remains refused.
 
 ## Measured results
 
-Iteration 9 baseline on a local arm64 Mac with pinned TLC, Java 21,
+Iteration 9 baseline on a local arm64 Mac with the then-pinned TLC, Java 21,
 two workers and a 1 GiB heap. The hosted inventory also includes the
 six-step pair check and the focused cases documented above.
 Its wall times were `full` 64 checks in 281 s, `mutations` 95 checks in 81 s, `witnesses` 35 checks in 29 s; the current suite totals are under [measurements](#measurements). Full contains passing
