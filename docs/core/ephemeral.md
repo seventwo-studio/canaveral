@@ -124,9 +124,12 @@ guarantees.
 A host may report a failed, already-gone environment as destroyed with
 `lease.endedAs = failed`. The same command releases the ledger and quota.
 Admitted leases can end before readiness. Fencing can go straight to
-destroyed. A premature destruction rejection is receipted. Once the lease
-has ended, the host uses a new operation ID and should reuse that ID if it
-retries the same successful report.
+destroyed. Destroy and fail are terminal commands: a rejected or redundant
+one writes no receipt, and the first completion records a fixed-size
+outcome (see
+[Permanent resources](permanent.md#execution-and-receipt-invariants)).
+Once the lease has ended, the host uses a new operation ID and should
+reuse that ID if it retries the same successful report.
 
 The queue compares an unsatisfiable request against the configured nodes at
 submission. A refusal keeps that ID refused while the record is retained.
@@ -396,7 +399,8 @@ must settle one-time secret delivery and recovery before issuing it.
 A project key may manage leases through its grant and cannot serve as the
 credential for an individual environment.
 
-This package uses SQLite schema and state format 9, Raft format 6 and
-snapshot format `CNVSNP04`.
+The ephemeral queue first used SQLite schema and state format 9, Raft
+format 6 and snapshot format `CNVSNP04`. The permanent model raises them to
+35, 32 and `CNVSNP27`.
 Earlier prototype stores are refused before replay. The command envelope
 stays at 2 and the outcome envelope at 1.

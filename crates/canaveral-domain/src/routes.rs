@@ -476,7 +476,169 @@ route!(
     "Mutation::SetEphemeralCeiling",
     [EditOrganisation]
 );
+route!(
+    LIST_VM,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/vms",
+    "listVms",
+    "QueryKind::List(Permanent)",
+    [ReadPermanent]
+);
+route!(
+    GET_VM,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}",
+    "getVm",
+    "QueryKind::Get(Permanent)",
+    [ReadPermanent]
+);
+route!(
+    CREATE_VM,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}",
+    "createVm",
+    "Mutation::CreatePermanent",
+    [WritePermanent]
+);
+route!(
+    EDIT_VM,
+    "PATCH",
+    "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}",
+    "editVm",
+    "Mutation::EditPermanent",
+    [WritePermanent]
+);
+route!(
+    DELETE_VM,
+    "DELETE",
+    "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}",
+    "deleteVm",
+    "Mutation::DeletePermanent",
+    [WritePermanent]
+);
+route!(
+    MANAGE_VM,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}/management",
+    "manageVm",
+    "Mutation::ManagePermanent",
+    [ManagePermanent]
+);
+route!(
+    LIST_SERVICE,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/services",
+    "listServices",
+    "QueryKind::List(Permanent)",
+    [ReadPermanent]
+);
+route!(
+    GET_SERVICE,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}",
+    "getService",
+    "QueryKind::Get(Permanent)",
+    [ReadPermanent]
+);
+route!(
+    CREATE_SERVICE,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}",
+    "createService",
+    "Mutation::CreatePermanent",
+    [WritePermanent]
+);
+route!(
+    EDIT_SERVICE,
+    "PATCH",
+    "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}",
+    "editService",
+    "Mutation::EditPermanent",
+    [WritePermanent]
+);
+route!(
+    DELETE_SERVICE,
+    "DELETE",
+    "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}",
+    "deleteService",
+    "Mutation::DeletePermanent",
+    [WritePermanent]
+);
+route!(
+    MANAGE_SERVICE,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}/management",
+    "manageService",
+    "Mutation::ManagePermanent",
+    [ManagePermanent]
+);
+route!(
+    LIST_ROUTE,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/routes",
+    "listRoutes",
+    "QueryKind::List(Permanent)",
+    [ReadPermanent]
+);
+route!(
+    GET_ROUTE,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}",
+    "getRoute",
+    "QueryKind::Get(Permanent)",
+    [ReadPermanent]
+);
+route!(
+    CREATE_ROUTE,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}",
+    "createRoute",
+    "Mutation::CreatePermanent",
+    [WritePermanent]
+);
+route!(
+    EDIT_ROUTE,
+    "PATCH",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}",
+    "editRoute",
+    "Mutation::EditPermanent",
+    [WritePermanent]
+);
+route!(
+    DELETE_ROUTE,
+    "DELETE",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}",
+    "deleteRoute",
+    "Mutation::DeletePermanent",
+    [WritePermanent]
+);
+route!(
+    MANAGE_ROUTE,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/management",
+    "manageRoute",
+    "Mutation::ManagePermanent",
+    [ManagePermanent]
+);
 pub const HTTP_ROUTES: &[HttpRoute] = &[
+    LIST_VM,
+    GET_VM,
+    CREATE_VM,
+    EDIT_VM,
+    DELETE_VM,
+    MANAGE_VM,
+    LIST_SERVICE,
+    GET_SERVICE,
+    CREATE_SERVICE,
+    EDIT_SERVICE,
+    DELETE_SERVICE,
+    MANAGE_SERVICE,
+    LIST_ROUTE,
+    GET_ROUTE,
+    CREATE_ROUTE,
+    EDIT_ROUTE,
+    DELETE_ROUTE,
+    MANAGE_ROUTE,
     GET_ORG_EPHEMERAL_CEILING,
     SET_ORG_EPHEMERAL_CEILING,
     LIST_EPHEMERAL,
