@@ -110,7 +110,8 @@
       "script/tooling.test.mjs",
       "script/verify_linux_boot_inputs.mjs",
       "script/verify_linux_boot_inputs.test.mjs"
-    ]
+    ],
+    "storage": []
   },
   "cargo": {
     "rust": {
@@ -196,6 +197,11 @@
         "canaveral-domain",
         "canaveral-store",
         "canaverald"
+      ]
+    },
+    "storage": {
+      "packages": [
+        "canaveral-storage"
       ]
     }
   },
@@ -342,6 +348,9 @@
     ],
     "browser-vm-image": [
       "browser"
+    ],
+    "core/storage-local": [
+      "storage"
     ]
   },
   "optionalJobs": {},
