@@ -19,8 +19,9 @@ conflict markers, files over 5 MiB, Python sources, Rust formatting, workflow
 lint and component boundaries. A missing `rustfmt` or `actionlint` is skipped
 with a note. Builds, lints and tests stay in CI.
 
-Before you push, run the checks for what you changed. CI runs everything on
-every pull request, so a full local run is rarely worth its time.
+Before you push, run the checks for what you changed. CI runs the rest (see
+[required CI](docs/core/testing.md#required-ci-and-draft-feedback)), so a full
+local run is rarely worth its time.
 
 | You changed | Run |
 | --- | --- |
@@ -28,7 +29,7 @@ every pull request, so a full local run is rarely worth its time.
 | `coordination/` | `npm --prefix coordination run typecheck`, then the [focused tests](docs/getting-started.md#run-focused-coordination-tests) for that area |
 | `dashboard/` | `npm --prefix dashboard run typecheck`, `npm --prefix dashboard test`, then `npm --prefix dashboard run build` and commit `canaveral/web` with the source |
 | `script/` | `npm run test:tools` |
-| `.github/workflows/` | `actionlint` |
+| `script/core/` or `.github/workflows/` | `npm --prefix script/core ci`, `node --test script/core/*.test.mjs`, `node script/core/check-coverage.mjs` and `actionlint` |
 | Documentation only | Nothing beyond the hooks |
 
 `npm run check` runs the repository checks together. These checks do not prove
@@ -56,16 +57,22 @@ and [reading `check:boundaries` failures](docs/component-boundaries.md#reading-c
   lowercase type, summary up to 72 characters, a blank line before any body.
   The PR message check reads every commit, and the hook applies the same rules.
 - **Title.** Pull requests are squash-merged, so the title becomes the commit
-  subject, and GitHub appends ` (#123)`. Keep the summary to about 64
-  characters.
+  subject, and GitHub appends ` (#123)`. The title check counts that suffix
+  inside the 72 characters, which leaves 65 for the summary of a pull request
+  with a three-digit number.
 - **Never rewrite pushed history.** To update a branch, merge its base with a
   conventional message: `git merge origin/main -m "chore: merge main into <branch>"`.
   Git's default `Merge branch …` message fails the PR message check.
-- **Push when the focused checks pass, not after every commit.** Each push
-  restarts about 40 CI jobs on Linux, macOS and Windows. Work in a draft pull
-  request, and read a failed job's log before pushing a fix or rerunning it;
-  a flaky test is a bug to report, not a retry. Do not use `[skip ci]`:
-  `ci-required` would never report and the pull request could not merge.
+- **Push when the focused checks pass, not after every commit.** Work in a
+  draft pull request: each push runs the jobs its change selects and reports
+  `ci-draft`, which cannot satisfy the merge gate. Marking the pull request
+  ready starts the full run that reports `ci-required`, 35 to 45 jobs on
+  Linux, macOS and Windows, and every later push restarts it. Editing the
+  title, body or labels other than `ci:full` reruns nothing; a carried run
+  reports the last full result. Read a failed job's log before pushing a fix
+  or rerunning it; a flaky test is a bug to report, not a retry. Do not use
+  `[skip ci]`: `ci-required` would never report and the pull request could
+  not merge.
 - **Description.** Follow the template: what changed, wire changes (routes,
   fields, headers, error codes) and package export changes or "None"
   ([compatibility and versioning](docs/component-boundaries.md#compatibility-and-versioning)),
