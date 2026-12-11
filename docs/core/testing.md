@@ -230,8 +230,8 @@ the second is the event's head, and it compares that tree with its first
 parent, so the scope is the exact merge tree against the tested base. The
 event's `base.sha` is not used: GitHub remakes the merge commit when the base
 moves, and on 2026-12-10 run 48636343415 reported base `7d57a79a` for a merge
-commit made on `125f38a2`. The gate's freshness check pins that first parent
-to the live base tip. It reads no earlier
+commit made on `125f38a2`. The gate compares that first parent with the live
+base tip and checks for a merge queue if the base has moved. It reads no earlier
 run: no draft proof, checkpoint or carried job stands in for a job. A fork, the
 `ci:full` label, a rerun, an unverified merge checkout and any change the
 planner cannot classify select every job, as on a draft: a workflow or anything
@@ -275,12 +275,16 @@ Nightly and release validation call this workflow, so their calling jobs grant
 to start a called workflow that requests a permission its caller did not
 grant. The tooling suite checks every caller of every local reusable workflow,
 at every depth, against the permissions the callee requests.
-It fails if the base branch has moved past the tested base, if the head has
-moved, if the PR now targets another branch, or if the API cannot be read
-after two retries. Re-running the job re-reads the base but keeps the old
-merge commit. To test the current base, push, update the branch, or close
-and reopen the PR. A base that moves after the gate has finished is caught
-only by the repository's up-to-date rule.
+The gate fails if the head has moved, if the PR now targets another branch,
+or if it cannot re-read the tested merge commit, pull request or base tip
+after two retries. If the base has moved, the gate reads the target branch's
+active rules with the same token and retries. A confirmed merge queue lets
+the ready run pass the base freshness check because the full `merge_group`
+run validates against the current base. If the queue is absent or the rule
+lookup fails, the base-moved error still applies. Re-running the job re-reads
+the base but keeps the old merge commit. To test the current base, push,
+update the branch, or close and reopen the PR. A base move after the gate
+finishes is covered by the repository's up-to-date rule or merge queue.
 
 Each required job and each job inside a reusable workflow it calls must keep
 every step. `continue-on-error` is rejected at job and step level. A step may
