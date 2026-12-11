@@ -148,8 +148,9 @@ cannot receive reports from the former or replacement incarnation.
 
 Recovery audit records, terminal report reasons, dispatch sizes and
 the updated engine floor records use SQLite schema and state format 39,
-Raft format 36 and snapshot marker `CNVSNP31`. These extend format 37,
-Raft format 34 and `CNVSNP29` with the volume records. The store refuses
+Raft format 36 and snapshot marker `CNVSNP31`. These add volume records to
+38, 35, and `CNVSNP30`, which carry forward the permanent reconcile records
+of 37, 34, and `CNVSNP29` for control replication. The store refuses
 older or mixed markers before replay or snapshot install.
 
 This package defines the domain and host exchange. The local adapter owns

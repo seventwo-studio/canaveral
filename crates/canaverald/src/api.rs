@@ -156,6 +156,8 @@ enum Endpoint {
     ProjectEphemeralPolicy,
     EphemeralQueue,
     Node,
+    NodeUsage,
+    JoinMaterial,
     RemoveNode,
     NodeIdentity,
     NodeDefaults,
@@ -255,6 +257,8 @@ routes! {
     PUT "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities/{capabilityOperation}" => CapabilityInvoke,
     GET "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capability-stream" => CapabilityStream,
     GET "/nodes/{nodeId}" => Node,
+    GET "/nodes/{nodeId}/usage" => NodeUsage,
+    GET "/installation/join-material" => JoinMaterial,
     PATCH "/nodes/{nodeId}" => Node,
     DELETE "/nodes/{nodeId}" => RemoveNode,
     PATCH "/nodes/{nodeId}/identity" => NodeIdentity,
@@ -517,6 +521,8 @@ impl Endpoint {
         matches!(
             self,
             Self::NodeIdentity
+                | Self::NodeUsage
+                | Self::JoinMaterial
                 | Self::NodeDefaults
                 | Self::JoinTokens
                 | Self::JoinToken
@@ -938,6 +944,10 @@ async fn get<S: Store>(
         Endpoint::ProjectEphemeralPolicy => QueryKind::EphemeralPolicy(EphemeralScope::Project {
             project: ids.project()?,
         }),
+        Endpoint::NodeUsage => QueryKind::NodeUsage {
+            node_id: required(ids.node_id)?,
+        },
+        Endpoint::JoinMaterial => QueryKind::JoinMaterial,
         Endpoint::Diagnostics => return diagnostics::get(state, actor).await,
         Endpoint::GrantCandidates => return grant_candidates(state, actor, ids, query).await,
         Endpoint::Nodes
@@ -961,6 +971,8 @@ async fn get<S: Store>(
         }
         View::Me(me) => Ok(Json(me).into_response()),
         View::VolumeRecovery(status) => Ok(Json(status).into_response()),
+        View::NodeUsage(usage) => Ok(Json(usage).into_response()),
+        View::JoinMaterial(material) => Ok(Json(material).into_response()),
         View::Placement(explanation) => Ok(Json(explanation).into_response()),
         View::EphemeralPlacement(explanation) => Ok(Json(explanation).into_response()),
         View::EphemeralPolicy(policy) => Ok(Json(policy).into_response()),

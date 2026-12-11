@@ -1308,6 +1308,7 @@ coverage:
       - job: core/vm-linux
         tests:
           - linux_driver::driver conformance
+          - linux_driver::start retries unconfirmed QMP transition
           - linux_driver::durable startup failures
           - linux_driver::interrupted stop proof persistence
           - linux_driver::launcher death
@@ -6091,6 +6092,90 @@ coverage:
       - job: core/vm-firecracker
         tests: [firecracker_native::deadline_after_launcher_death]
   - capabilities:
+      - feature:vm-windows-boot-spec
+      - state:WindowsPhase.Install
+      - state:WindowsPhase.Run
+    checks:
+      - job: core/vm-driver
+        tests: [contract::windows_spec_roundtrips_and_rejects_unsupported_inputs, contract::complete_wire_vocabulary_roundtrips]
+      - job: core/vm-linux
+        tests: [linux_driver::Windows install phases and persistence]
+  - capabilities:
+      - feature:vm-windows-pinned-uefi-tpm-arguments
+    checks:
+      - job: core/vm-linux
+        tests: [canaveral_vm::qemu::windows::tests::exact_windows_boot_arguments, linux_driver::Windows install phases and persistence]
+  - capabilities:
+      - feature:vm-windows-verified-media-handoff
+      - error:VmErrorCode.WindowsFirmwareUnavailable
+      - error:VmErrorCode.WindowsHardwareUnavailable
+      - error:VmErrorCode.WindowsMediaUnverified
+      - error:VmErrorCode.SwtpmUnavailable
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::Windows host refusal and verified media handoff
+          - linux_driver::Windows verified media survives pathname replacement
+      - job: core/vm-driver
+        tests: [contract::complete_wire_vocabulary_roundtrips]
+  - capabilities:
+      - feature:vm-windows-install-completion
+      - error:VmErrorCode.WindowsInstallUnconfirmed
+      - error:VmErrorCode.WindowsInstallHaltUnverified
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::Windows install phases and persistence
+          - linux_driver::Windows completion recovers after a crash
+          - linux_driver::Windows completion recovers after an owner write failure
+          - linux_driver::Windows no install completion after exit acknowledgement
+      - job: core/vm-driver
+        tests: [contract::complete_wire_vocabulary_roundtrips]
+  - capabilities:
+      - feature:vm-windows-supervised-tpm
+      - feature:vm-windows-launch-journal-recovery
+      - feature:vm-windows-directory-recovery
+    checks:
+      - job: core/vm-linux
+        tests:
+          - "linux_driver::Windows QEMU, TPM and watchdog loss"
+          - linux_driver::Windows launch journal recovery
+          - linux_driver::Windows directory transaction recovery
+          - linux_driver::Windows deadline after launcher loss
+          - linux_driver::Windows real swtpm when available
+          - canaveral_vm::qemu::windows::tests::tpm_socket_requires_a_listener
+  - capabilities:
+      - feature:vm-windows-resume-with-slow-install-receipt
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::Windows deadline after launcher loss
+  - capabilities:
+      - feature:vm-windows-tpm-state-identity
+      - error:VmErrorCode.WindowsTpmStateUnverified
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::Windows TPM state identity
+          - linux_driver::Windows real swtpm when available
+      - job: core/vm-driver
+        tests: [contract::complete_wire_vocabulary_roundtrips]
+  - capabilities:
+      - feature:vm-windows-directory-identity
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::Windows stage substitution is refused
+          - linux_driver::Windows reap substitution is refused
+          - linux_driver::Windows directory transaction recovery
+  - capabilities:
+      - feature:vm-qmp-uncertain-startup-confirms-running
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::start unknown when paused after an uncertain cont
+          - linux_driver::start retries unconfirmed QMP transition
+  - capabilities:
       - query:BulkLease
       - feature:bulk-capability-lease-refusals-and-public-concealment
     checks:
@@ -6405,6 +6490,53 @@ coverage:
         tests:
           - canaverald-bin::cli::permanent::tests::all_permanent_cli_responses_accept_additive_fields_at_each_level
           - canaverald-bin::cli::permanent::tests::cli_edit_preserves_future_intent_and_surfaces_the_conflict_etag
+  - capabilities:
+      - api:getNodeUsage
+      - query:NodeUsage
+      - api:getJoinMaterial
+      - query:JoinMaterial
+    checks:
+      - job: core/foundation
+        tests:
+          - http::openapi_conformance
+          - http::tenant_matrix
+          - canaveral_domain::apply::cluster_tests::operator_node_usage_aggregates_charges_without_exposing_assignments
+  - capabilities:
+      - cli:node usage
+      - cli:join-token material
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::joined_daemon_reports_over_mtls_and_survives_restart
+  - capabilities:
+      - feature:shared-join-string-wire-golden
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::join_string_matches_shared_wire_golden
+  - capabilities:
+      - feature:control-checkpoint-quorum-verification
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::control_proof::tests::rejects_one_former_control_and_conflicting_same_position
+          - canaverald::control_proof::tests::verifies_both_joint_majorities_and_refuses_a_skipped_joint_step
+          - canaverald::control_proof::tests::refuses_sole_pin_expansion_and_preserves_anchor_on_a_fork
+          - canaverald::control_proof::tests::rejects_ca_with_a_non_p256_public_key
+  - capabilities:
+      - feature:replication-enrolment-identity
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::tests::legacy_leaf_can_renew_into_matching_dual_identity
+  - capabilities:
+      - feature:durable-one-voter-daemon-provisioning
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::provisioned_replica_refuses_to_bootstrap_after_database_loss
+          - durable::fresh_daemon_is_standalone_and_expires_setup_credentials
+          - durable::unenrolled_host_only_startup_requires_enrolment
 
   - capabilities:
       - command:AssignPermanent
@@ -7002,6 +7134,235 @@ coverage:
         tests: [canaveral_storage::local::tests::detach_requires_the_original_capability]
 
   - capabilities:
+      - container-operation:create
+      - container-operation:start
+      - container-operation:stop
+      - container-operation:destroy
+      - container-operation:observe
+      - container-operation:seal_operations_through
+      - container-effect:Create
+      - container-effect:Start
+      - container-effect:Stop
+      - container-effect:Destroy
+      - container-outcome:Applied
+      - container-outcome:Observed
+      - container-refusal:OperationConflict
+      - container-refusal:OperationSealed
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::every_operation_replays_and_conflicts_are_refused]
+  - capabilities:
+      - container-lifecycle:Running
+      - container-lifecycle:Exited
+      - container-lifecycle:Absent
+      - container-lifecycle:Unknown
+      - container-readiness:Ready
+      - container-readiness:Unready
+      - container-readiness:Unknown
+      - feature:container-evidence-and-readiness
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::restart_evidence_is_monotonic_and_readiness_only_reports]
+  - capabilities:
+      - container-outcome:Held
+      - container-error:EngineUnavailable
+      - feature:container-ambiguous-replica-and-engine-restart
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::partial_replica_and_lost_engine_are_held
+          - canaveral_container::runtime::tests::matching_object_stamp_is_required_to_clear_a_hold
+  - capabilities:
+      - container-refusal:Ownership
+      - feature:container-dual-ownership-and-foreign-inventory
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::ownership_substitutions_and_foreign_objects_are_never_mutated]
+  - capabilities:
+      - container-outcome:Refused
+      - container-refusal:InvalidSpec
+      - container-refusal:UnsupportedInput
+      - container-refusal:StaleExecution
+      - container-refusal:WrongPhase
+      - container-refusal:Capacity
+      - container-error:PrivateDirectory
+      - container-limit:cpu_millis
+      - container-limit:memory_bytes
+      - container-limit:processes
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::invalid_inputs_and_wrong_phase_have_no_effect]
+  - capabilities:
+      - container-error:Io
+      - container-error:Journal
+      - feature:container-journal-crash-and-freshness
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::every_journal_cut_fences_or_recovers_without_redispatch
+          - canaveral_container::runtime::tests::restoring_checkpoint_or_removing_it_refuses_reopen
+          - canaveral_container::runtime::tests::flushes_precede_each_effect_and_receipt
+  - capabilities:
+      - feature:containerd-runc-native-lifecycle
+      - feature:containerd-private-socket-and-pinned-artifacts
+      - feature:containerd-cgroup-stop-proof
+      - feature:containerd-default-deny-oci-isolation
+    checks:
+      - job: core/container-native
+        tests: [containerd_native::pinned_containerd_replica_lifecycle]
+
+  - capabilities:
+      - feature:container-positive-stop-recovery
+      - feature:container-independent-authority-floors
+      - feature:container-capacity-refusal-binding
+      - container-error:ReceiptCapacity
+      - container-error:AuthorityFloor
+      - container-error:UnacknowledgedOperation
+      - container-lifecycle:Degraded
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::reviewed_predispatch_stop_replays_after_restart
+          - canaveral_container::runtime::tests::already_stopped_tasks_need_complete_cgroup_witness
+          - canaveral_container::runtime::tests::reviewed_restore_cannot_reopen_committed_seal
+          - canaveral_container::runtime::tests::per_call_authority_floor_refuses_destroyed_and_keeps_highest_seal
+          - canaveral_container::runtime::tests::reviewed_capacity_refusal_binds_operation
+          - canaveral_container::runtime::tests::refusal_reserve_exhaustion_is_transport_backpressure
+          - canaveral_container::runtime::tests::conflicting_destroy_floor_and_unacknowledged_seal_fail_closed
+          - canaveral_container::runtime::tests::reviewed_exited_member_does_not_report_replica_exit
+  - capabilities:
+      - container-operation:record_attested_exclusion
+      - container-outcome:ExclusionRecorded
+      - container-refusal:InvalidProof
+      - feature:container-positive-destroy-recovery
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::reviewed_lost_destroy_reply_finishes_from_positive_inventory
+          - canaveral_container::runtime::tests::exclusion_is_scoped_durable_and_survives_sealing
+  - capabilities:
+      - container-operation:prune_cached_image
+      - container-outcome:CachePruned
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::prune_is_journaled_and_refuses_referenced_digest]
+      - job: core/container-native
+        tests: [containerd_native::pinned_containerd_replica_lifecycle]
+  - capabilities:
+      - container-outcome:PruneFailed
+      - feature:container-prune-releases-reservation-after-confirmed-engine-reference
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::prune_failure_after_supervisor_exclusion_releases_creates_and_sealing]
+  - capabilities:
+      - feature:container-organisation-binding
+      - feature:container-spec-input-guards
+      - feature:container-portable-oci-spec
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::reviewed_second_organisation_cannot_create
+          - canaveral_container::runtime::tests::root_organisation_is_checked_at_reopen
+          - canaveral_container::runtime::tests::reviewed_parser_guards_refuse_hash_parent_and_env_injection
+          - canaveral_container::oci::tests::oci_golden
+          - canaveral_container::oci::tests::oci_limits_and_syscalls_are_deny_by_default
+  - capabilities:
+      - feature:containerd-aggregate-cgroup-budget
+      - feature:containerd-owned-image-disk-budget
+      - feature:containerd-in-task-denials
+    checks:
+      - job: core/container-native
+        tests: [containerd_native::pinned_containerd_replica_lifecycle]
+
+  - capabilities:
+      - feature:container-image-manifest-budget
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::image::tests::manifest_budget_checks_digest_size_and_external_layers
+          - canaveral_container::image::tests::image_index_selects_the_local_linux_architecture
+  - capabilities:
+      - container-outcome:Failed
+      - container-error:NoEffect
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::definite_no_effect_is_durable_and_a_fresh_operation_can_proceed]
+  - capabilities:
+      - container-outcome:Superseded
+      - feature:container-stop-and-destroy-converge-from-hold
+      - feature:container-start-replay-requires-every-preceding-stamp
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::partial_start_cannot_redispatch_when_only_one_member_has_the_predecessor
+          - canaveral_container::runtime::tests::interrupted_stop_can_be_superseded_by_destroy
+          - canaveral_container::runtime::tests::partial_replica_and_lost_engine_are_held
+  - capabilities:
+      - container-error:UncommittedSeal
+      - container-error:DestroyFloorConflict
+      - feature:container-compacts-committed-retirements
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::conflicting_destroy_floor_and_unacknowledged_seal_fail_closed
+          - canaveral_container::runtime::tests::committed_slot_floor_compacts_tombstones_and_rejects_retired_permits
+          - canaveral_container::runtime::tests::seal_refuses_to_retire_an_id_beyond_committed_authority
+  - capabilities:
+      - feature:container-start-retries-after-empty-cgroup-preparation
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::interrupted_start_retries_with_the_prepared_replica_cgroup]
+      - job: core/container-native
+        tests: [canaveral_container::native::cgroup::prepare_reuses_only_an_empty_replica_directory]
+  - capabilities:
+      - feature:container-transient-predecessor-errors-hold-dispatch
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::transient_start_predecessor_lookup_keeps_receipt_retryable]
+      - job: core/container-native
+        tests: [canaveral_container::native::predecessor_lookup_preserves_transient_errors]
+  - capabilities:
+      - container-operation:exclusion_challenge
+      - container-refusal:ExclusionVisible
+      - feature:container-verifies-supervisor-stop-proof
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::exclusion_is_scoped_durable_and_survives_sealing]
+  - capabilities:
+      - container-refusal:PruneInFlight
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::in_flight_prune_does_not_bind_create_operation]
+  - capabilities:
+      - container-error:ImageUnpackBudget
+      - feature:container-enforces-unpacked-image-budget
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::unpack::tests::verifies_each_layer_and_caps_the_combined_expanded_archive
+          - canaveral_container::unpack::tests::rejects_metadata_that_can_expand_beyond_the_tar_header
+          - canaveral_container::unpack::tests::hardlink_accounts_for_a_possible_overlay_copy_up
+  - capabilities:
+      - container-error:EngineRejected
+      - feature:containerd-rollback-rejected-task-creation
+      - feature:containerd-keeps-owned-active-snapshots
+      - feature:containerd-netlink-and-readable-path-probes
+      - feature:containerd-services-outside-workload-cgroups
+    checks:
+      - job: core/container-native
+        tests: [containerd_native::pinned_containerd_replica_lifecycle]
+  - capabilities:
+      - feature:containerd-x86-64-fork
+      - feature:containerd-x86-64-legacy-syscall-parity
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::oci::tests::x86_fork_uses_current_profile_and_keeps_previous_ownership
+          - canaveral_container::oci::tests::x86_aliases_follow_the_unfiltered_generic_allowlist
+      - job: core/container-native
+        tests: [containerd_native::pinned_containerd_replica_lifecycle]
+
+  - capabilities:
       - feature:vm-apple-macos-interrupted-launch-recovery
     checks:
       - job: core/vm-driver
@@ -7150,6 +7511,8 @@ unhosted:
     reason: Requires production VM disk wiring and approved Linux and Apple guest I/O trials
   - capability: vm-apple-native-macos-restore-and-fencing
     reason: Requires an authorized physical Apple silicon Mac, an entitled helper, and operator-supplied licensed macOS restore media
+  - capability: vm-windows-native-install-and-reboot
+    reason: Requires an approved x86-64 KVM host, pinned enrolled UEFI firmware and operator-supplied licensed Windows media
   - capability: vm-native-kvm-boot
     reason: Requires approved Linux KVM hardware and pinned native QEMU and boot inputs
   - capability: vm-native-firmware-tap-cgroup
@@ -7190,6 +7553,8 @@ unhosted:
     reason: The hosted job uses x86-64, and the same suite runs on ARM64 in the nested KVM lab
   - capability: firecracker-physical-host-reboot
     reason: Requires an authorized reboot with persistent state on a physical Linux host
+  - capability: container-shared-host-and-macos-native
+    reason: Requires the per-organisation Linux execution VM and authorized Linux and physical Mac trials
 
 uncovered:
   # These packages remain gated in the lease acceptance table.

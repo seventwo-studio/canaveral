@@ -84,6 +84,22 @@ route!(
     [ReadNode]
 );
 route!(
+    GET_NODE_USAGE,
+    "GET",
+    "/nodes/{nodeId}/usage",
+    "getNodeUsage",
+    "QueryKind::NodeUsage",
+    [ReadNode]
+);
+route!(
+    GET_JOIN_MATERIAL,
+    "GET",
+    "/installation/join-material",
+    "getJoinMaterial",
+    "QueryKind::JoinMaterial",
+    [ReadNode]
+);
+route!(
     EDIT_NODE,
     "PATCH",
     "/nodes/{nodeId}",
@@ -777,6 +793,8 @@ pub const HTTP_ROUTES: &[HttpRoute] = &[
     EDIT_INSTALLATION,
     LIST_NODES,
     GET_NODE,
+    GET_NODE_USAGE,
+    GET_JOIN_MATERIAL,
     EDIT_NODE,
     LIST_ORGANISATIONS,
     GET_ORGANISATION,

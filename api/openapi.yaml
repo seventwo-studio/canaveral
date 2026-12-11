@@ -2124,6 +2124,56 @@ paths:
         "410": {$ref: '#/components/responses/Problem410'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
+  /nodes/{nodeId}/usage:
+    parameters:
+      - {$ref: '#/components/parameters/nodeId'}
+    get:
+      operationId: getNodeUsage
+      x-domain-binding: "QueryKind::NodeUsage"
+      summary: Read aggregate node budget usage
+      x-authorization:
+        - action: read_node
+          actors: [operator]
+          scope: visible
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NodeUsage'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /installation/join-material:
+    get:
+      operationId: getJoinMaterial
+      x-domain-binding: "QueryKind::JoinMaterial"
+      summary: Read public join string material
+      x-authorization:
+        - action: read_node
+          actors: [operator]
+          scope: installation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/JoinMaterial'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
   /nodes/{nodeId}:
     parameters:
       - {$ref: '#/components/parameters/nodeId'}
@@ -5090,6 +5140,40 @@ components:
           type: "array"
           uniqueItems: true
           items: {"$ref":"#/components/schemas/HostRoleV1"}
+    NodeUsage:
+      type: object
+      additionalProperties: false
+      required: [ledgerRevision, permanent, ephemeral, headroom]
+      properties:
+        ledgerRevision: {$ref: '#/components/schemas/Version'}
+        permanent: {$ref: '#/components/schemas/BucketUsage'}
+        ephemeral: {$ref: '#/components/schemas/BucketUsage'}
+        headroom: {$ref: '#/components/schemas/ResourceAmounts'}
+    BucketUsage:
+      type: object
+      additionalProperties: false
+      required: [configured, reserved, free]
+      properties:
+        configured: {$ref: '#/components/schemas/ResourceAmounts'}
+        reserved: {$ref: '#/components/schemas/ResourceAmounts'}
+        free:
+          description: Configured budget less charged reservations, clamped to zero in each dimension.
+          $ref: '#/components/schemas/ResourceAmounts'
+    JoinMaterial:
+      type: object
+      additionalProperties: false
+      required: [installationId, endpoints, authorities]
+      properties:
+        installationId: {$ref: '#/components/schemas/Id'}
+        endpoints:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            description: Advertised enrolment address and port.
+        authorities:
+          type: array
+          items: {$ref: '#/components/schemas/PublicControlCa'}
     NodeBudgets:
       type: "object"
       additionalProperties: false

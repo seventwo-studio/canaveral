@@ -4013,6 +4013,18 @@ async fn local_campaign_can_defer_bootstrap() {
     };
     assert_eq!(
         SqliteStore::open(&db, marker).await.err(),
+        Some(crate::OpenError::StoreModeMismatch),
+        "seed {seed}: pending replica accepted standalone startup"
+    );
+    assert_eq!(
+        SqliteStore::create(&db, OpenOptions::default()).await.err(),
+        Some(crate::OpenError::StoreModeMismatch),
+        "seed {seed}: pending replica accepted standalone bootstrap"
+    );
+    assert_eq!(
+        SqliteStore::open_replicated(&db, marker, ReplicationOptions::new(transport.clone()))
+            .await
+            .err(),
         Some(crate::OpenError::BootstrapPending),
         "seed {seed}: denied candidacy still initialized membership"
     );

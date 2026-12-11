@@ -144,6 +144,19 @@ pub(crate) async fn is_only_voter(raft: &Node, id: Uuid) -> Result<bool, crate::
         .map_err(|_| crate::OpenError::RaftStartup)
 }
 
+pub(crate) async fn sole_voter(raft: &Node, id: Uuid) -> StorageResult<bool> {
+    raft.with_raft_state(move |state| {
+        [
+            state.membership_state.committed(),
+            state.membership_state.effective(),
+        ]
+        .into_iter()
+        .all(|membership| standalone(membership) && membership.voter_ids().eq([id]))
+    })
+    .await
+    .map_err(|_| StoreError::Unavailable)
+}
+
 pub(crate) fn running(raft: &Node) -> bool {
     let metrics = raft.metrics();
     let metrics = metrics.borrow_watched();

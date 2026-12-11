@@ -61,6 +61,7 @@
     "not_owned",
     "unknown"
   ],
+  "windows_phases": ["install", "run"],
   "stop_outcomes": [
     "stopped",
     "exited_unverified",
@@ -135,6 +136,13 @@
     "mac_os_restore_unverified",
     "mac_os_restore_unsupported",
     "mac_os_restore_timed_out",
+    "windows_firmware_unavailable",
+    "windows_hardware_unavailable",
+    "windows_media_unverified",
+    "swtpm_unavailable",
+    "windows_install_unconfirmed",
+    "windows_install_halt_unverified",
+    "windows_tpm_state_unverified",
     "wrong_guest_os",
     "launch_was_cancelled",
     "no_live_instance_to_arm",

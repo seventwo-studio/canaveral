@@ -24,11 +24,11 @@ use uuid::Uuid;
 
 /// Format 3 stores failover provenance on each reservation and validates the
 /// node reservation limit by it. Format 2 images, written before that rule,
-/// are refused rather than installed under it. Draft format 5 stored
-/// lease-key records. Format 27 added permanent resource records, report
-/// permits and quota totals. Format 28 added lease-key records to format 27.
-/// Format 29 adds permanent reconcile records to format 28. Format 31 adds
-/// durable volume records to format 29. Older markers are refused.
+/// are refused rather than installed under it. Format 27 added permanent
+/// resource records, report permits and quota totals. Format 28 added
+/// lease-key records, and format 29 added permanent reconcile records.
+/// Format 30 carries that state for control replication. Format 31 adds
+/// durable volume records to format 30 and refuses earlier markers.
 pub(crate) const FORMAT: &str = "CNVSNP31";
 const MAGIC: &[u8; 8] = match FORMAT.as_bytes().first_chunk() {
     Some(magic) if FORMAT.len() == 8 => magic,

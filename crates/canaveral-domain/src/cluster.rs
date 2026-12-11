@@ -153,6 +153,72 @@ fn volume_contribution_disabled(bytes: &u64) -> bool {
     *bytes == 0
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeUsage {
+    pub ledger_revision: Version,
+    pub permanent: BucketUsage,
+    pub ephemeral: BucketUsage,
+    pub headroom: Resources,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BucketUsage {
+    pub configured: Resources,
+    pub reserved: Resources,
+    pub free: Resources,
+}
+
+impl BucketUsage {
+    fn new(configured: Resources, reserved: Resources) -> Self {
+        Self {
+            configured,
+            reserved,
+            free: configured.saturating_subtract(reserved),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JoinMaterial {
+    pub installation_id: Uuid,
+    pub endpoints: Vec<std::net::SocketAddr>,
+    pub authorities: Vec<PublicControlCa>,
+}
+
+impl JoinMaterial {
+    pub fn from_nodes(installation_id: Uuid, nodes: &[crate::Node]) -> Self {
+        let mut endpoints = Vec::new();
+        let mut authorities = Vec::new();
+        for node in nodes
+            .iter()
+            .filter(|node| node.cluster.roles.control && node.cluster.state == NodeState::Active)
+        {
+            let Some(ca) = &node.cluster.control_ca else {
+                continue;
+            };
+            authorities.push(ca.clone());
+            for value in &node.cluster.identity.endpoints {
+                if let Ok(address) = value.parse::<std::net::SocketAddr>() {
+                    if endpoints.len() < 16
+                        && address.port() != 0
+                        && !address.ip().is_unspecified()
+                        && !endpoints.contains(&address)
+                    {
+                        endpoints.push(address);
+                    }
+                }
+            }
+        }
+        Self {
+            installation_id,
+            endpoints,
+            authorities,
+        }
+    }
+}
+
 impl NodeBudgets {
     pub fn validate(self, capacity: Resources) -> Result<(), ErrorCode> {
         if self.volume_bytes > capacity.disk_bytes.min(MAX_API_INTEGER) {
@@ -456,6 +522,16 @@ impl CapacityLedger {
     pub(crate) fn compute_capacity(&self, mut capacity: Resources) -> Resources {
         capacity.disk_bytes = capacity.disk_bytes.saturating_sub(self.volume_bytes());
         capacity
+    }
+
+    pub fn usage_summary(&self, budgets: NodeBudgets) -> NodeUsage {
+        let (permanent, ephemeral, _) = self.usage();
+        NodeUsage {
+            ledger_revision: self.revision,
+            permanent: BucketUsage::new(budgets.permanent, permanent),
+            ephemeral: BucketUsage::new(budgets.ephemeral, ephemeral),
+            headroom: budgets.headroom,
+        }
     }
 
     /// Returns permanent, ephemeral and borrowed usage. A failover claim's

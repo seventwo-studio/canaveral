@@ -7,6 +7,7 @@ mod api;
 mod asset_types;
 mod auth;
 mod capability_host;
+pub mod control_proof;
 mod cursor;
 pub use capability_host::remote as capability_channel;
 mod dashboard;

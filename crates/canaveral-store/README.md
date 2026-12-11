@@ -25,17 +25,19 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 The SQLite application ID identifies Canaveral. Open requires SQLite schema
-and state format 39 and Raft format 36 before replay. These extend schema
-and state format 37 and Raft format 34 with volume resources, copy charges,
-attachment epochs, and engine floors. The store requires both exact markers
-and refuses older formats and mixed pairs.
-Recreate incompatible stores in a fresh state directory. New stores initialize
-the epoch, snapshot storage, bootstrap flag and snapshot size fields added in
-schemas 3 and 4.
+and state format 39 and Raft format 36 before replay. These add volume
+resources, copy charges, attachment epochs, and engine floors to formats 38
+and 35. Schema 38 records whether the database was provisioned for standalone
+or replicated operation, building on the permanent reconcile records of
+formats 37 and 34. An opener for the other mode is refused before Raft starts.
+The store requires both exact markers and refuses earlier formats and mixed pairs. Recreate
+incompatible stores in a fresh state directory. New stores initialize
+the epoch, snapshot storage, bootstrap flag and snapshot size fields added
+in schemas 3 and 4.
 
 | Table | Contents |
 | --- | --- |
-| `identity` | Installation UUID, node UUID, epoch, Raft format and bootstrap flag |
+| `identity` | Installation UUID, node UUID, epoch, Raft format, bootstrap flag and replication mode |
 | `raft_log` | Encoded Raft entries by log position |
 | `raft_state` | Vote, applied log ID, applied membership, published snapshot metadata and size, and purge boundary |
 | `snapshot_chunks` | Published logical snapshot file, split into bounded chunks |
@@ -58,6 +60,7 @@ requests, leases, quotas, policies, the fair queue indexes and the
 replicated logical clock. Raft format 33 combines the permanent model with
 lease-key records bound to the request generation and one-time claim
 receipts. Raft format 34 adds permanent reconcile records to that format.
+Raft format 35 carries those records forward for control replication.
 Raft format 36 adds durable volume accounting and operation records.
 Voter data carries the node ID and an optional address list.
 
@@ -71,13 +74,11 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-Snapshot install requires the exact marker `CNVSNP31`. It extends
-`CNVSNP29` with volume resources, copies, attachments, and engine floors.
-`CNVSNP29` adds permanent
-reconcile records, including execution runs and restart deadlines, to
-`CNVSNP28`, which added lease-key records to the permanent resource records,
-report permits and quota totals of `CNVSNP27`. Older markers are refused.
-Each JSON frame has an eight-byte
+Snapshot install requires the exact marker `CNVSNP31`. It adds volume records
+to `CNVSNP30`, which carries forward the permanent reconcile records, including
+execution runs and restart deadlines, added in `CNVSNP29`. That format builds on the lease-key
+records of `CNVSNP28` and the permanent resource records, report permits and
+quota totals of `CNVSNP27`. Older markers are refused. Each JSON frame has an eight-byte
 big-endian length. The header holds the installation ID, epoch, last applied
 log ID, committed membership with its log ID, retained change floor, latest
 cursor and number of record frames. Records follow in encoded-key order and
@@ -311,6 +312,7 @@ and the union of the voter sets for eligibility.
 | `create_replicated_learner` | Local installer | Transport identity and provisioned marker match, with at least one configured seed and no Raft bootstrap in `start` / `ready` | `replicated_start_checks_provisioning`, `stale_voter_cannot_elect_with_a_wiped_incarnation` |
 | `identity` | Local process, including learners | Reports only the local installation and node from the durable marker | `learner_has_own_node_operations` |
 | `marker` | Local process, including learners | Reports only the durable local marker | `learner_has_own_node_operations` |
+| `is_sole_voter` | Local daemon startup | Both committed and effective Raft membership name only the local voter, with no learner or joint configuration | `provisioned_replica_refuses_to_bootstrap_after_database_loss` |
 | `snapshot_limits` | Local process, including learners | Reads only this receiver's configured limits | `learner_has_own_node_operations` |
 | `set_snapshot_limits` | Local operator, including learners | Updates only this receiver's limits in `Database` | `learner_has_own_node_operations`, `snapshot_install_enforces_configured_receive_limits` |
 | `gate_faulted` | Local process, including learners | Reads only this process's persistence fault flag | `inconsistent_gate_fails_closed_and_recovers_on_restart` |

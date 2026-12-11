@@ -156,10 +156,11 @@ publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
 The store requires schema and state format 39 and Raft format 36 at open
-before replay, and `CNVSNP31` at snapshot install. These formats add volume
-records to format 37, Raft format 34 and `CNVSNP29`. Format 37 added
-permanent reconcile records to schema and state format 36, Raft format 33
-and `CNVSNP28`, which introduced lease-key records and one-time claim
+before replay, and `CNVSNP31` at snapshot install. These add volume records to
+38, 35, and `CNVSNP30`, which carry forward the lease-key and permanent
+reconcile records for control replication.
+Formats 37, 34 and `CNVSNP29` added permanent reconcile records to formats
+36, 33 and `CNVSNP28`, which introduced lease-key records and one-time claim
 receipts. The store refuses all earlier markers. Snapshots include intent,
 observations, report permits, tracked and detached execution runs,
 restart deadlines, quota totals, live-list indexes and final tombstones.

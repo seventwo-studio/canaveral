@@ -464,13 +464,16 @@ async fn foreign_or_newer_store_refused() {
         (8, 5),
         (9, 6),
         (10, 7),
-        (18, 15),
         (35, 32),
         (36, 33),
+        (37, 34),
+        (database::SCHEMA_VERSION, 34),
+        (18, 15),
         (36, database::RAFT_FORMAT),
         (35, database::RAFT_FORMAT),
         (database::SCHEMA_VERSION, 32),
         (database::SCHEMA_VERSION, 33),
+        (37, database::RAFT_FORMAT),
         (database::SCHEMA_VERSION, 7),
         (database::SCHEMA_VERSION, 6),
         (database::SCHEMA_VERSION, 5),
@@ -2579,7 +2582,7 @@ async fn create_resumes_only_pending_bootstrap() {
         installation_id: Some(Uuid::new_v4()),
         node_id: Some(Uuid::new_v4()),
     };
-    let pending = Database::open(path.clone(), OpenMode::Bootstrap(options)).unwrap();
+    let pending = Database::open(path.clone(), OpenMode::Bootstrap(options), false).unwrap();
     let marker = pending.marker();
     pending.close().await.unwrap();
 
@@ -2631,7 +2634,7 @@ async fn create_resumes_only_pending_bootstrap() {
     drop(original);
     let interrupted = tempdir().unwrap();
     let path = interrupted.path().join("store.db");
-    let pending = Database::open(path.clone(), OpenMode::Bootstrap(options)).unwrap();
+    let pending = Database::open(path.clone(), OpenMode::Bootstrap(options), false).unwrap();
     pending
         .run(move |handle| {
             handle
@@ -2851,7 +2854,7 @@ async fn independently_applied_log_produces_identical_snapshot() {
         node_id: Uuid::new_v4(),
         ..source.marker()
     };
-    let mirror = Database::open(mirror_path.clone(), OpenMode::EmptyMember(marker)).unwrap();
+    let mirror = Database::open(mirror_path.clone(), OpenMode::EmptyMember(marker), false).unwrap();
     mirror.run(|handle| {
         handle.connection.execute_batch(
             "PRAGMA foreign_keys=ON;
@@ -3175,7 +3178,7 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
     assert_eq!((version, database::SCHEMA_VERSION), (39, 39));
-    // Schema 3 epoch, schema 4 bootstrap flag, then the lease-key and permanent reconcile Raft format.
+    // Schema 3 epoch, schema 4 bootstrap flag, then the store mode and current Raft format.
     let (epoch, bootstrap_pending, raft_format): (i64, bool, u32) = db
         .query_row(
             "SELECT epoch, bootstrap_pending, raft_format FROM identity WHERE singleton = 1",

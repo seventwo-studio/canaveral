@@ -1890,6 +1890,8 @@ async fn tenant_matrix() {
                 if matches!(
                     name,
                     "getInstallationDiagnostics"
+                        | "getNodeUsage"
+                        | "getJoinMaterial"
                         | "listGrantCandidates"
                         | "removeNode"
                         | "rotateNodeIdentity"
@@ -1902,7 +1904,12 @@ async fn tenant_matrix() {
                 {
                     reply.code(ErrorCode::NotFound);
                 }
-                if !is_allowed(actor) && matches!(name, "getNodeDefaults" | "listJoinTokens") {
+                if !is_allowed(actor)
+                    && matches!(
+                        name,
+                        "getNodeDefaults" | "listJoinTokens" | "getJoinMaterial"
+                    )
+                {
                     // These routes have no addressable resource ID. Compare
                     // their denial to an actual missing node on the same API.
                     let missing = server
@@ -1920,6 +1927,7 @@ async fn tenant_matrix() {
                     && matches!(
                         name,
                         "listNodes"
+                            | "getNodeUsage"
                             | "getNode"
                             | "editNode"
                             | "removeNode"
@@ -1930,6 +1938,7 @@ async fn tenant_matrix() {
                     )
                 {
                     let missing = match name {
+                        "getNodeUsage" => format!("/nodes/{}/usage", id(9999)),
                         "rotateNodeIdentity" | "setNodeDefaults" => {
                             format!("/nodes/{}/identity", id(9999))
                         }

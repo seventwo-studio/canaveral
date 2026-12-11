@@ -133,6 +133,10 @@ pub enum QueryKind {
         node_id: Uuid,
     },
     LocalCluster,
+    NodeUsage {
+        node_id: Uuid,
+    },
+    JoinMaterial,
     PermanentReconcile {
         after: Option<Uuid>,
         limit: u16,
@@ -263,6 +267,8 @@ pub enum View {
         installation_id: Uuid,
         nodes: Vec<crate::Node>,
     },
+    NodeUsage(crate::NodeUsage),
+    JoinMaterial(crate::JoinMaterial),
     CapacityLedger(crate::CapacityLedger),
     EphemeralPolicy(crate::EphemeralPolicy),
     EphemeralQueue(crate::EphemeralQueueSummary),
