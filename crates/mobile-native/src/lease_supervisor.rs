@@ -2740,6 +2740,7 @@ esac
         let sim = prepared.simulator.as_mut().unwrap();
         let (entered, waiting) = mpsc::channel();
         let (release, paused) = mpsc::channel();
+        let (teardown_sampled, teardown_waiting) = mpsc::sync_channel(1);
         let capture = Arc::new(AtomicBool::new(false));
         let group_gone = pause_after_group_stop(sim);
         if timeout {
@@ -2754,27 +2755,31 @@ esac
                 let current = std::thread::current().id();
                 supervisor.get_or_init(|| current);
                 let mut processes = inventory()?;
-                if supervisor.get() != Some(&current) {
-                    let child = std::fs::read_to_string(
-                        dir.join(DEVICE_SET)
-                            .join(UDID)
-                            .join("data/launchd_bootstrap.plist.child"),
-                    )
-                    .ok()
-                    .and_then(|value| value.trim().parse::<i32>().ok());
+                if supervisor.get() == Some(&current) {
                     if capture.load(Ordering::SeqCst) {
+                        let _ = teardown_sampled.try_send(());
+                    }
+                } else {
+                    let device = dir.join(DEVICE_SET).join(UDID);
+                    let root = processes
+                        .iter()
+                        .find(|p| !p.zombie && is_root(&p.command, device.to_str().unwrap()))
+                        .map(|p| p.pid);
+                    if capture.load(Ordering::SeqCst) {
+                        let child = std::fs::read_to_string(
+                            device.join("data/launchd_bootstrap.plist.child"),
+                        )
+                        .ok()
+                        .and_then(|value| value.trim().parse::<i32>().ok());
                         if let (Some(child), Some(paused)) = (child, paused.lock().unwrap().take())
                         {
-                            assert!(processes.iter().any(|p| p.pid == child));
+                            assert!(processes
+                                .iter()
+                                .any(|p| { p.pid == child && !p.zombie && Some(p.ppid) == root }));
                             entered.send(())?;
                             paused.recv_timeout(WATCHDOG)?;
                         }
                     } else {
-                        let device = dir.join(DEVICE_SET).join(UDID);
-                        let root = processes
-                            .iter()
-                            .find(|p| is_root(&p.command, device.to_str().unwrap()))
-                            .map(|p| p.pid);
                         processes.retain(|p| Some(p.ppid) != root);
                     }
                 }
@@ -2800,17 +2805,26 @@ esac
         waiting.recv_timeout(WATCHDOG).unwrap();
         request(&stand.dir, 5000.0, true);
         let continue_stop = await_group_stop(&stand, group_gone);
-        unsafe { libc::kill(root, libc::SIGKILL) };
-        until("the orphan to be reparented", 10, || {
-            inventory()
-                .unwrap()
-                .iter()
-                .any(|p| p.pid == child && !p.zombie && p.ppid != root)
-        });
+        assert_eq!(unsafe { libc::kill(root, libc::SIGKILL) }, 0);
+        until(
+            "the parent to be reaped and the orphan to be reparented",
+            10,
+            || {
+                let processes = inventory().unwrap();
+                !processes.iter().any(|p| p.pid == root)
+                    && processes
+                        .iter()
+                        .any(|p| p.pid == child && !p.zombie && p.ppid != root)
+            },
+        );
+        continue_stop.send(()).unwrap();
         if !timeout {
+            // Hold the sampler until teardown has taken its initial tree snapshot
+            // and inventoried the now-parentless tree. Publication can then finish
+            // within the handoff, without racing the initial snapshot.
+            teardown_waiting.recv_timeout(WATCHDOG).unwrap();
             release.send(()).unwrap();
         }
-        continue_stop.send(()).unwrap();
         if timeout {
             until("the unproven receipt", 10, || {
                 stand.dir.join(STOPPED).exists()
@@ -2825,7 +2839,7 @@ esac
         }
         assert_eq!(stopped["reason"], "fenced");
         assert_eq!(stopped["treeObserved"], true);
-        assert_eq!(stopped["treeAbsent"], !timeout);
+        assert_eq!(stopped["treeAbsent"], !timeout, "stop receipt: {stopped}");
         assert_eq!(orphan_alive, timeout);
         assert_eq!(stand.dir.join(TREE_PENDING).exists(), timeout);
         if timeout {
