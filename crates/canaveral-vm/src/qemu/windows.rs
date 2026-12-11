@@ -391,7 +391,14 @@ pub(super) fn completion(directory: &Path) -> io::Result<Option<Uuid>> {
 }
 
 pub(super) fn phase(owner: &WindowsOwner, directory: &Path) -> io::Result<WindowsPhase> {
-    if completion(directory)? != owner.completed_install {
+    phase_from_receipt(owner, completion(directory)?)
+}
+
+pub(super) fn phase_from_receipt(
+    owner: &WindowsOwner,
+    receipt: Option<Uuid>,
+) -> io::Result<WindowsPhase> {
+    if receipt != owner.completed_install {
         return Err(invalid());
     }
     Ok(if owner.completed_install.is_some() {
@@ -496,6 +503,16 @@ fn verify_directory(dir: &File, expected: &OwnedDirectory) -> Result<bool> {
         return Err(directory_mismatch());
     }
     marker_matches(dir, expected.marker).map_err(|_| directory_mismatch())
+}
+
+pub(super) fn verify_completion_directory(owner: &WindowsOwner, directory: &Path) -> Result<()> {
+    let dir = fd_fs::open(directory, DIRECTORY_FLAGS, Mode::empty())
+        .map(File::from)
+        .map_err(|_| directory_mismatch())?;
+    if !verify_directory(&dir, &owner.directory)? {
+        return Err(directory_mismatch());
+    }
+    Ok(())
 }
 
 fn remove_contents(dir: &File, keep_marker: bool) -> io::Result<()> {

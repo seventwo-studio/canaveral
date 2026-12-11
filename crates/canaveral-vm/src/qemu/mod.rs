@@ -2,7 +2,7 @@
 //! per-installation state directory on a local filesystem.
 use crate::{
     authorize_supervisor,
-    qemu_owner::{OwnedDirectory, Record},
+    qemu_owner::{OwnedDirectory, Record, TpmState},
     OwnerFile, SupervisorToken,
 };
 use crate::{ContinuousInstant, ErrorCode, Prepared, RunRef, StopOutcome, VmState};
@@ -171,6 +171,17 @@ fn read_owner(path: &Path) -> io::Result<Record> {
 }
 
 fn write_owner(path: &Path, record: &Record) -> io::Result<()> {
+    #[cfg(feature = "testing")]
+    if record
+        .windows
+        .as_ref()
+        .is_some_and(|windows| windows.completed_install.is_some())
+        && path
+            .with_file_name("fixture-windows-completion-owner-failure")
+            .exists()
+    {
+        return Err(rustix::io::Errno::NOSPC.into());
+    }
     disk::write(
         path,
         &OwnerFile::new(record, record.supervisor_verifier.is_some()),
@@ -498,15 +509,70 @@ impl QemuDriver {
 
     /// Read the durable installation/media phase for this owned instance.
     pub fn windows_phase(&self, instance: &InstanceHandle) -> Result<crate::WindowsPhase> {
-        let (_lock, dir, owner) = self.lock_owned(instance)?;
-        if !owner.spec.boot.is_windows() {
-            return Err(DriverError::Refused(ErrorCode::WrongGuestOs));
+        let (_lock, dir, mut owner) = self.lock_owned(instance)?;
+        self.recover_windows_phase(&dir, &mut owner)?
+            .ok_or(DriverError::Refused(ErrorCode::WrongGuestOs))
+    }
+
+    fn recover_windows_phase(
+        &self,
+        dir: &Path,
+        owner: &mut Record,
+    ) -> Result<Option<crate::WindowsPhase>> {
+        let Some(windows) = &owner.windows else {
+            return Ok(None);
+        };
+        let unavailable = |_| DriverError::OutcomeUnknown(ErrorCode::CannotReadLaunchRecord);
+        let receipt = windows::completion(dir).map_err(unavailable)?;
+        if let (None, Some(generation)) = (windows.completed_install, receipt) {
+            self.recover_windows_completion(dir, owner, generation)?;
+            return Ok(Some(crate::WindowsPhase::Run));
         }
-        windows::phase(
-            owner.windows.as_ref().expect("Windows owner validated"),
-            &dir,
-        )
-        .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotReadLaunchRecord))
+        windows::phase_from_receipt(windows, receipt)
+            .map(Some)
+            .map_err(unavailable)
+    }
+
+    fn recover_windows_completion(
+        &self,
+        dir: &Path,
+        owner: &mut Record,
+        generation: Uuid,
+    ) -> Result<()> {
+        let unavailable = DriverError::OutcomeUnknown(ErrorCode::CannotReadLaunchRecord);
+        let windows = owner.windows.as_mut().expect("Windows owner validated");
+        windows::verify_completion_directory(windows, dir).map_err(|_| unavailable)?;
+        // The owner records the most recent TPM writer before it can run.
+        // This binds the receipt to this owner even after the journal is cleared.
+        let latest_writer = match windows.tpm_state {
+            TpmState::Fresh => None,
+            TpmState::InUse { generation, .. } | TpmState::Sealed { generation, .. } => {
+                Some(generation)
+            }
+        };
+        // The execution and confirmed halt survive even if an earlier driver
+        // cleared the stopped run before checking the completion receipt.
+        if latest_writer != Some(generation)
+            || !windows::executed(dir, generation).map_err(|_| unavailable)?
+            || !matches!(
+                halt_evidence(dir, generation)?,
+                Some(HaltEvidence::Confirmed)
+            )
+        {
+            return Err(unavailable);
+        }
+        if let Some(run) = read_run(dir)? {
+            if run.generation != generation
+                || run.windows != Some(crate::WindowsPhase::Install)
+                || process_for(&run, self.boot)?.is_some()
+                || absent_state(dir, owner.handle.id, &run, self.boot)? != VmState::Stopped
+            {
+                return Err(unavailable);
+            }
+        }
+        windows.completed_install = Some(generation);
+        write_owner(&dir.join(RECORD), owner)
+            .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotPersistLaunchIntent))
     }
 
     /// The caller attests that installation completed. Only an executed,
@@ -524,11 +590,14 @@ impl QemuDriver {
         if !owner.spec.boot.is_windows() {
             return Err(DriverError::Refused(ErrorCode::WrongGuestOs));
         }
-        let run = matching_run(&dir, reference)?;
         let mut owner = owner;
         let windows = owner.windows.as_mut().expect("Windows owner validated");
         let unavailable = || DriverError::OutcomeUnknown(ErrorCode::CannotReadLaunchRecord);
         let receipt = windows::completion(&dir).map_err(|_| unavailable())?;
+        if windows.completed_install.is_none() && receipt == Some(reference.generation) {
+            return self.recover_windows_completion(&dir, &mut owner, reference.generation);
+        }
+        let run = matching_run(&dir, reference)?;
         if windows
             .completed_install
             .is_some_and(|id| id != run.generation)
@@ -542,8 +611,10 @@ impl QemuDriver {
         {
             return Err(DriverError::Refused(ErrorCode::WindowsInstallUnconfirmed));
         }
-        if !matches!(halt_evidence(&dir, &run)?, Some(HaltEvidence::Confirmed))
-            || absent_state(&dir, reference.instance.id, &run, self.boot)? != VmState::Stopped
+        if !matches!(
+            halt_evidence(&dir, run.generation)?,
+            Some(HaltEvidence::Confirmed)
+        ) || absent_state(&dir, reference.instance.id, &run, self.boot)? != VmState::Stopped
         {
             return Err(DriverError::Refused(
                 ErrorCode::WindowsInstallHaltUnverified,
@@ -552,6 +623,10 @@ impl QemuDriver {
         let persist = |_| DriverError::OutcomeUnknown(ErrorCode::CannotPersistLaunchIntent);
         if receipt.is_none() {
             windows::complete(&dir, run.generation).map_err(persist)?;
+            #[cfg(feature = "testing")]
+            if dir.join("fixture-windows-completion-cut").exists() {
+                std::process::exit(86);
+            }
         }
         if windows.completed_install.is_none() {
             windows.completed_install = Some(run.generation);
@@ -886,7 +961,7 @@ impl QemuDriver {
         // Bounds this call's waits for a run that another call is launching.
         let deadline = BootInstant::after(START_TIMEOUT);
         while !deadline.expired() {
-            let (lock, dir, record) = self.lock_owned_until(handle, lock_deadline(deadline))?;
+            let (lock, dir, mut record) = self.lock_owned_until(handle, lock_deadline(deadline))?;
             authorize_supervisor(record.supervisor_verifier, self.supervisor)?;
             if self.retiring_identity(handle.id)?
                 || windows::reap_pending(&self.config.root, handle.id)?
@@ -899,18 +974,11 @@ impl QemuDriver {
             if deadline.expired() {
                 return Err(unconfirmed_launch());
             }
+            let phase = self.recover_windows_phase(&dir, &mut record)?;
             if let Some(run) = read_run(&dir)? {
                 validate_namespace(&run)?;
                 match process_for(&run, self.boot) {
                     Ok(Some(process)) => {
-                        let phase = record
-                            .windows
-                            .as_ref()
-                            .map(|owner| windows::phase(owner, &dir))
-                            .transpose()
-                            .map_err(|_| {
-                                DriverError::OutcomeUnknown(ErrorCode::CannotReadLaunchRecord)
-                            })?;
                         if run.windows != phase {
                             return Err(DriverError::OutcomeUnknown(
                                 ErrorCode::CannotReadLaunchRecord,
@@ -1601,15 +1669,15 @@ enum HaltRecord {
     Legacy(Uuid),
 }
 
-fn halt_evidence(dir: &Path, run: &Run) -> Result<Option<HaltEvidence>> {
+fn halt_evidence(dir: &Path, expected: Uuid) -> Result<Option<HaltEvidence>> {
     let record = read_optional::<HaltRecord>(&dir.join(HALT))
         .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotReadHaltConfirmation))?;
     Ok(match record {
         Some(HaltRecord::WithEvidence {
             generation,
             evidence,
-        }) if generation == run.generation => Some(evidence),
-        Some(HaltRecord::Legacy(generation)) if generation == run.generation => {
+        }) if generation == expected => Some(evidence),
+        Some(HaltRecord::Legacy(generation)) if generation == expected => {
             Some(HaltEvidence::Legacy)
         }
         _ => None,
@@ -1617,7 +1685,7 @@ fn halt_evidence(dir: &Path, run: &Run) -> Result<Option<HaltEvidence>> {
 }
 
 fn halt_recorded(dir: &Path, run: &Run) -> Result<bool> {
-    Ok(halt_evidence(dir, run)?.is_some())
+    Ok(halt_evidence(dir, run.generation)?.is_some())
 }
 
 fn persist_halt(dir: &Path, run: &Run, evidence: HaltEvidence) -> Result<()> {

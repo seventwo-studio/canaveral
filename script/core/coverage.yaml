@@ -6124,6 +6124,8 @@ coverage:
       - job: core/vm-linux
         tests:
           - linux_driver::Windows install phases and persistence
+          - linux_driver::Windows completion recovers after a crash
+          - linux_driver::Windows completion recovers after an owner write failure
           - linux_driver::Windows no install completion after exit acknowledgement
       - job: core/vm-driver
         tests: [contract::complete_wire_vocabulary_roundtrips]

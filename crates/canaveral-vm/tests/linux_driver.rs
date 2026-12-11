@@ -1196,30 +1196,11 @@ mod linux {
         assert_eq!(scope.force_stop(&run), Ok(StopOutcome::Stopped));
         eventual(|| exited(&qemu) && exited(&tpm));
 
-        let owner = dir.join("owner.json");
-        let initial_owner = fs::read(&owner).unwrap();
         driver
             .complete_windows_install(&run, Some(&fixture.supervisor))
             .unwrap();
-        let complete_owner = fs::read(&owner).unwrap();
         assert_eq!(driver.windows_phase(&handle), Ok(WindowsPhase::Run));
-        // Recreate the crash cut between receipt and owner commit.
-        fs::write(&owner, &initial_owner).unwrap();
         let reopened = windows_driver(&fixture, binary);
-        assert!(matches!(
-            reopened.windows_phase(&handle),
-            Err(DriverError::OutcomeUnknown(_))
-        ));
-        assert!(matches!(
-            reopened
-                .for_supervisor(&fixture.supervisor)
-                .start_paused(&handle),
-            Err(DriverError::OutcomeUnknown(_))
-        ));
-        reopened
-            .complete_windows_install(&run, Some(&fixture.supervisor))
-            .unwrap();
-        assert_eq!(fs::read(owner).unwrap(), complete_owner);
         let receipt = dir.join("windows-installed.json");
         let retained = dir.join("saved-completion");
         fs::rename(&receipt, &retained).unwrap();
@@ -1251,6 +1232,104 @@ mod linux {
         assert_eq!(scope.force_stop(&next), Ok(StopOutcome::Stopped));
         scope.destroy(&handle).unwrap();
         assert!(!dir.exists());
+    }
+
+    fn windows_completion_recovery(crash: bool) {
+        for entry in ["start", "phase", "completion"] {
+            let fixture = FixtureState::new();
+            let executable = std::env::current_exe().unwrap();
+            let driver = windows_driver(&fixture, executable.clone());
+            let id = Uuid::new_v4();
+            let handle = driver
+                .prepare(id, &windows_spec(&fixture, id))
+                .unwrap()
+                .instance;
+            let dir = driver.instance_directory(id);
+            let run = driver.start(&handle).unwrap();
+            assert_eq!(driver.force_stop(&run), Ok(StopOutcome::Stopped));
+            let owner = dir.join("owner.json");
+            let initial_owner = fs::read(&owner).unwrap();
+            let receipt = dir.join("windows-installed.json");
+            let persist_error = Err(DriverError::OutcomeUnknown(
+                ErrorCode::CannotPersistLaunchIntent,
+            ));
+
+            if crash {
+                let cut = dir.join("fixture-windows-completion-cut");
+                fs::write(&cut, b"").unwrap();
+                let status = Command::new(&executable)
+                    .arg("fixture-windows-completion")
+                    .arg(fixture.root())
+                    .arg(serde_json::to_string(&run).unwrap())
+                    .status()
+                    .unwrap();
+                assert_eq!(status.code(), Some(86));
+                fs::remove_file(cut).unwrap();
+            } else {
+                let cut = dir.join("fixture-windows-completion-owner-failure");
+                fs::write(&cut, b"").unwrap();
+                assert_eq!(driver.complete_windows_install(&run, None), persist_error);
+                assert_eq!(
+                    driver.start_paused(&handle),
+                    Err(DriverError::OutcomeUnknown(
+                        ErrorCode::CannotPersistLaunchIntent
+                    ))
+                );
+                assert!(dir.join("run.json").is_file());
+                fs::remove_file(cut).unwrap();
+            }
+            let saved_receipt = fs::read(&receipt).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Uuid>(&saved_receipt).unwrap(),
+                run.generation
+            );
+            assert_eq!(fs::read(&owner).unwrap(), initial_owner);
+            let reopened = windows_driver(&fixture, executable);
+
+            if entry == "phase" {
+                // Refuse an unrelated receipt without destroying the recovery evidence.
+                fs::write(&receipt, serde_json::to_vec(&Uuid::new_v4()).unwrap()).unwrap();
+                let mismatch = DriverError::OutcomeUnknown(ErrorCode::CannotReadLaunchRecord);
+                assert_eq!(reopened.windows_phase(&handle), Err(mismatch));
+                assert_eq!(reopened.start_paused(&handle), Err(mismatch));
+                assert_eq!(fs::read(&owner).unwrap(), initial_owner);
+                assert!(dir.join("run.json").is_file());
+                fs::write(&receipt, saved_receipt).unwrap();
+            }
+            if entry == "completion" && crash {
+                // Recreate a stopped run cleared by a driver predating recovery.
+                fs::remove_file(dir.join("run.json")).unwrap();
+                fs::write(dir.join("windows-launch.json"), b"null").unwrap();
+            }
+            if entry == "completion" {
+                reopened.complete_windows_install(&run, None).unwrap();
+            }
+            if entry == "phase" {
+                assert_eq!(reopened.windows_phase(&handle), Ok(WindowsPhase::Run));
+                reopened.complete_windows_install(&run, None).unwrap();
+            }
+            let next = reopened.start_paused(&handle).unwrap();
+            assert_ne!(next.generation, run.generation);
+            assert_eq!(reopened.windows_phase(&handle), Ok(WindowsPhase::Run));
+            assert_eq!(
+                fs::read_to_string(dir.join("fixture-windows-media")).unwrap(),
+                "2,3"
+            );
+            assert_eq!(reopened.force_stop(&next), Ok(StopOutcome::Stopped));
+            reopened.destroy(&handle).unwrap();
+        }
+    }
+
+    fn windows_completion_child(arguments: &[OsString]) {
+        let [root, reference] = arguments else {
+            panic!("invalid completion case");
+        };
+        let run: RunRef = serde_json::from_str(reference.to_str().unwrap()).unwrap();
+        let mut settings = config(root.into(), run.instance.installation);
+        settings.limits.memory_mib = 8192;
+        let driver = QemuDriver::new(settings).unwrap().with_test_emulation();
+        driver.complete_windows_install(&run, None).unwrap();
+        panic!("completion case did not hit crash cut");
     }
 
     fn windows_media_and_host_refusals() {
@@ -1760,6 +1839,11 @@ mod linux {
     fn windows_real_tpm_when_available() {
         let path = PathBuf::from("/usr/bin/swtpm");
         if !path.is_file() {
+            assert!(
+                std::env::var_os("CANAVERAL_REQUIRE_SWTPM").as_deref()
+                    != Some(std::ffi::OsStr::new("1")),
+                "CANAVERAL_REQUIRE_SWTPM=1 but /usr/bin/swtpm is missing"
+            );
             eprintln!("Windows vTPM: /usr/bin/swtpm absent; stand-in lifecycle exercised");
             return;
         }
@@ -2221,6 +2305,13 @@ mod linux {
             exercise_windows_directory_substitution(true)
         }),
         ("Windows install phases and persistence", windows_lifecycle),
+        ("Windows completion recovers after a crash", || {
+            windows_completion_recovery(true)
+        }),
+        (
+            "Windows completion recovers after an owner write failure",
+            || windows_completion_recovery(false),
+        ),
         (
             "Windows host refusal and verified media handoff",
             windows_media_and_host_refusals,
@@ -2267,6 +2358,7 @@ mod linux {
             Some("-nodefaults") => std::process::exit(i32::from(qemu(&arguments).is_err())),
             Some("fixture-daemon") => daemon(&arguments[1..]),
             Some("fixture-windows-directory") => windows_directory_child(&arguments[1..]),
+            Some("fixture-windows-completion") => windows_completion_child(&arguments[1..]),
             Some("fixture-descendant") => thread::sleep(Duration::from_secs(20)),
             _ if arguments.iter().any(|arg| arg == "--ignored") => {}
             _ => {

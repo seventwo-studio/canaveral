@@ -149,6 +149,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends swtpm
       - run: cargo test -p canaveral-vm --features testing --lib --test linux_driver --test native --locked
+        env:
+          CANAVERAL_REQUIRE_SWTPM: '1'
       - run: node script/core/check-coverage.mjs --job core/vm-linux
 
   mesh-control:

@@ -45,9 +45,11 @@ with the intended guest release.
    committing the operator's outcome. An acknowledged abrupt exit
    (`acknowledge_exit`) is recorded as a different kind of halt: completion
    refuses it with `windows_install_halt_unverified`, the phase stays
-   `Install` and the media stay attached. A crash between completion writes
-   holds admission until the caller repeats completion with the same
-   stopped generation.
+   `Install` and the media stay attached. If the completion receipt was
+   written but the owner update was interrupted, querying the phase,
+   starting the instance, or retrying completion can finish the update.
+   The receipt's generation must match the owned directory's last TPM
+   writer, execution record and confirmed halt.
 4. Start again in `Run` without optical media. Firmware variables and TPM
    files remain private to the instance across stops and restarts. Destroy
    removes that state after containment is established.
