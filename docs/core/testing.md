@@ -277,7 +277,8 @@ cancels the full run for the same head, and it skips every job. GitHub still
 gives it a new check suite for the head commit, and it reads the required
 check only from the newest suite of this workflow. A `ci-required` in the
 full run's older suite no longer counts. PR #217 could not enter the merge
-queue after a body edit landed one second after a push. So the run is titled
+queue after a body edit landed one second after a push, and PR #221 after an
+edit made 42 seconds after its full run had passed. So the run is titled
 `Carry forward ci-required (unchanged input)` and its gate reports
 `ci-required` with the conclusion of the newest full run for the same head.
 It waits up to two hours while that run is in progress. It fails if there is
