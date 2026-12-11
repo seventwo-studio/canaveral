@@ -462,6 +462,10 @@ async fn foreign_or_newer_store_refused() {
         (6, 3),
         (7, 4),
         (8, 5),
+        (9, 6),
+        (10, 7),
+        (database::SCHEMA_VERSION, 7),
+        (database::SCHEMA_VERSION, 6),
         (database::SCHEMA_VERSION, 5),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
@@ -483,13 +487,13 @@ async fn foreign_or_newer_store_refused() {
             error,
             OpenError::UnsupportedRaftFormat {
                 found_schema: schema,
-                expected_schema: 9,
+                expected_schema: database::SCHEMA_VERSION,
                 found_format: found,
-                expected_format: 6,
+                expected_format: database::RAFT_FORMAT,
             }
         );
         assert_eq!(error.to_string(), format!(
-            "store has schema {schema} and Raft format {found}, expected schema 9 and Raft format 6. Recreate the store in a fresh state directory."
+            "store has schema {schema} and Raft format {found}, expected schema 35 and Raft format 32. Recreate the store in a fresh state directory."
         ));
         assert!(before == fs::read(&path).unwrap());
     }
@@ -1473,9 +1477,10 @@ async fn ephemeral_queue_and_lease_survive_sqlite_restart() {
             .await
             .unwrap();
         assert!(
+            // Destroy is terminal, so it replies with the version it wrote.
             matches!(
                 outcome,
-                Outcome::V1(Applied::Resource(Resource::Ephemeral(_)))
+                Outcome::V1(Applied::Resource(Resource::Ephemeral(_)) | Applied::Recorded { .. })
             ),
             "{outcome:?}"
         );
@@ -2046,7 +2051,7 @@ async fn current_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 9 is newer than supported schema 2"
+        "store schema 35 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();
@@ -3162,8 +3167,8 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!((version, database::SCHEMA_VERSION), (9, 9));
-    // Schema 3 epoch, schema 4 bootstrap flag, then the ephemeral queue's Raft format.
+    assert_eq!((version, database::SCHEMA_VERSION), (35, 35));
+    // Schema 3 epoch, schema 4 bootstrap flag, then the permanent model's Raft format.
     let (epoch, bootstrap_pending, raft_format): (i64, bool, u32) = db
         .query_row(
             "SELECT epoch, bootstrap_pending, raft_format FROM identity WHERE singleton = 1",
@@ -3173,7 +3178,7 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
         .unwrap();
     assert_eq!(
         (epoch, bootstrap_pending, raft_format),
-        (database::sql_index(marker.epoch).unwrap(), false, 6)
+        (database::sql_index(marker.epoch).unwrap(), false, 32)
     );
     for table in [
         "identity",
@@ -3216,7 +3221,7 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
 }
 
 #[tokio::test]
-async fn format_six_refuses_the_format_five_store_before_replay() {
+async fn current_format_refuses_the_format_five_store_before_replay() {
     use rusqlite::params;
 
     let directory = tempdir().unwrap();
@@ -3247,9 +3252,49 @@ async fn format_six_refuses_the_format_five_store_before_replay() {
         SqliteStore::open(&path, OpenOptions::default()).await.err(),
         Some(OpenError::UnsupportedRaftFormat {
             found_schema: 8,
-            expected_schema: 9,
+            expected_schema: database::SCHEMA_VERSION,
             found_format: 5,
-            expected_format: 6,
+            expected_format: database::RAFT_FORMAT,
+        })
+    );
+    assert!(fs::read(&path).unwrap() == before);
+}
+
+#[tokio::test]
+async fn current_format_refuses_the_ephemeral_queue_store_before_replay() {
+    use rusqlite::params;
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("store.db");
+    let id = Uuid::new_v4();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("schema_v1.sql")).unwrap();
+    db.execute_batch("ALTER TABLE identity ADD COLUMN raft_format INTEGER NOT NULL DEFAULT 6;")
+        .unwrap();
+    db.execute(
+        "INSERT INTO identity VALUES (1, ?1, ?1, 6)",
+        params![id.as_bytes().as_slice()],
+    )
+    .unwrap();
+    db.execute_batch(include_str!("schema_v3.sql")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE identity ADD COLUMN bootstrap_pending INTEGER NOT NULL DEFAULT 0;",
+    )
+    .unwrap();
+    db.pragma_update(None, "application_id", 0x434e5653)
+        .unwrap();
+    db.pragma_update(None, "user_version", 9).unwrap();
+    db.execute("INSERT INTO raft_log VALUES (0, x'00')", [])
+        .unwrap();
+    drop(db);
+    let before = fs::read(&path).unwrap();
+    assert_eq!(
+        SqliteStore::open(&path, OpenOptions::default()).await.err(),
+        Some(OpenError::UnsupportedRaftFormat {
+            found_schema: 9,
+            expected_schema: database::SCHEMA_VERSION,
+            found_format: 6,
+            expected_format: database::RAFT_FORMAT,
         })
     );
     assert!(fs::read(&path).unwrap() == before);

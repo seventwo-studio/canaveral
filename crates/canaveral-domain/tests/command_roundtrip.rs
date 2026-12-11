@@ -92,6 +92,8 @@ fn samples() -> Golden {
                         kvm: Some(true),
                         apple_virtualization: None,
                         nested: None,
+                        windows_uefi: None,
+                        windows_vtpm: None,
                     }),
                     health: Some(NodeHealth {
                         healthy: true,
@@ -361,6 +363,7 @@ fn samples() -> Golden {
                     required_node: Some(id),
                     excluded_nodes: Default::default(),
                 },
+                slot: None,
             },
         ),
         (
@@ -562,11 +565,177 @@ fn samples() -> Golden {
             }),
         },
     );
+    let vm_spec = PermanentSpec {
+        schema_version: 1,
+        name: "fixture-vm".into(),
+        workload: PermanentConfig::Vm(VmSpec {
+            architecture: "x86_64".into(),
+            resources: Resources {
+                cpu_millicores: 100,
+                ..Default::default()
+            },
+            boot: VmBoot::Linux {
+                image: ImageRef { id },
+            },
+            volumes: vec![VolumeRef { id }],
+            secrets: vec![SecretRef { id }],
+        }),
+    };
+    let service_spec = PermanentSpec {
+        schema_version: 1,
+        name: "fixture-service".into(),
+        workload: PermanentConfig::Service(ServiceSpec {
+            architecture: "aarch64".into(),
+            replicas: 3,
+            containers: vec![ServiceContainer {
+                name: "web".into(),
+                image: ImageRef { id },
+                resources: Resources {
+                    cpu_millicores: 100,
+                    ..Default::default()
+                },
+                ports: vec![ServicePort {
+                    name: "http".into(),
+                    port: 8080,
+                }],
+                health_check: Some(HealthCheck {
+                    port: "http".into(),
+                    interval_seconds: 10,
+                    timeout_seconds: 2,
+                    failure_threshold: 3,
+                }),
+                restart_policy: RestartPolicy::OnFailure,
+                volumes: vec![],
+                secrets: vec![],
+            }],
+        }),
+    };
+    let route_spec = PermanentSpec {
+        schema_version: 1,
+        name: "fixture-route".into(),
+        workload: PermanentConfig::Route(RouteSpec {
+            listener: RouteListener::Https {
+                hostname: "fixture.example".into(),
+            },
+            backend: RouteBackend::Service {
+                service_id: id,
+                port: "http".into(),
+            },
+            audience: RouteAudience::MeshOnly,
+        }),
+    };
+    let permanent_object = Object {
+        collection: Collection::Permanent {
+            project,
+            resource_kind: PermanentKind::Vm,
+        },
+        id,
+    };
+    let report = ReplicaReport {
+        permit_id: 1,
+        replica: 0,
+        generation: 1,
+        sequence: 2,
+        state: ReplicaState::Stopped,
+        exits: 1,
+        restarts: 0,
+        stop_evidence: Some(StopEvidence::ExitConfirmed),
+    };
+    let permanent_mutations = [
+        (
+            Actor::Node(node),
+            Mutation::FencePermanentExecution {
+                object: permanent_object,
+                replica: 0,
+                permit_id: 1,
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::CreatePermanent {
+                object: permanent_object,
+                spec: Box::new(vm_spec.clone()),
+                manager: PermanentManager::Direct,
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::EditPermanent {
+                object: permanent_object,
+                patch: serde_json::json!({"name":"edited"}),
+                manager: PermanentManager::Stack { id },
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::DeletePermanent {
+                object: permanent_object,
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::ManagePermanent {
+                object: permanent_object,
+                manager: PermanentManager::Stack { id },
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::PermitPermanentReport {
+                object: permanent_object,
+                replica: 0,
+                generation: 1,
+                node,
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::Assign {
+                node,
+                expected_revision: 3,
+                workload_id: permanent_assignment(permanent_object, 0),
+                request: PlacementRequest {
+                    organisation_id: Some(id),
+                    workload_kind: WorkloadKind::IsolatedService,
+                    preemptible: false,
+                    bucket: Bucket::Permanent,
+                    architecture: "aarch64".into(),
+                    role: HostRole::Container,
+                    resources: Resources {
+                        cpu_millicores: 200,
+                        ..Resources::default()
+                    },
+                    failover: false,
+                    required_node: Some(id),
+                    excluded_nodes: Default::default(),
+                },
+                slot: Some(PermanentSlot {
+                    object: permanent_object,
+                    replica: 0,
+                    generation: 1,
+                }),
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::ReportPermanent {
+                object: permanent_object,
+                report: report.clone(),
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::ConfirmPermanentRemoval {
+                object: permanent_object,
+            },
+        ),
+    ];
     let commands = mutations
         .into_iter()
         .chain(cluster_mutations)
         .chain(ephemeral_mutations)
         .chain([relative])
+        .chain(permanent_mutations)
         .map(|(actor, mutation)| {
             Command::V2(CommandV2 {
                 actor,
@@ -581,6 +750,48 @@ fn samples() -> Golden {
         })
         .collect();
 
+    let vm_variant = |architecture: &str, boot: VmBoot| {
+        let mut spec = vm_spec.clone();
+        let PermanentConfig::Vm(vm) = &mut spec.workload else {
+            unreachable!()
+        };
+        vm.architecture = architecture.into();
+        vm.boot = boot;
+        spec
+    };
+    let macos = vm_variant(
+        "aarch64",
+        VmBoot::Macos {
+            image: ImageRef { id },
+        },
+    );
+    let windows = vm_variant(
+        "x86_64",
+        VmBoot::Windows {
+            install_media: ImageRef { id },
+            uefi: true,
+            vtpm: true,
+        },
+    );
+    let permanent_resources = [vm_spec, macos, windows, service_spec, route_spec].map(|spec| {
+        Resource::Permanent(Box::new(PermanentResource {
+            id,
+            project,
+            spec,
+            version,
+            generation: 1,
+            state: PermanentState::Desired,
+            managed_by: PermanentManager::Stack { id },
+            drift: Some(PermanentManager::Direct),
+            observed: vec![report.clone()],
+            conditions: [
+                PermanentConditionType::ReferenceUnresolved.condition(),
+                PermanentConditionType::ManagementDrift.condition(),
+            ]
+            .into_iter()
+            .collect(),
+        }))
+    });
     let resources = [
         Resource::NodeDefaults(NodeDefaults {
             roles,
@@ -684,6 +895,7 @@ fn samples() -> Golden {
     ];
     let outcomes = resources
         .into_iter()
+        .chain(permanent_resources)
         .map(Applied::Resource)
         .chain([EphemeralState::Waiting, EphemeralState::Admitted, EphemeralState::Ready, EphemeralState::Released, EphemeralState::Expired, EphemeralState::PreemptionNotice, EphemeralState::Preempted, EphemeralState::Destroyed, EphemeralState::Cancelled, EphemeralState::DeadlinePassed, EphemeralState::Refused].into_iter().map(|state| {
             let lease = match state {
@@ -707,6 +919,10 @@ fn samples() -> Golden {
             }),
             Applied::EphemeralHold(Some(EphemeralHoldGrant { node_id: id, hold_id: id, expires_at: at + 60, notices: vec![EphemeralNotice { project, request_id: id, generation: 7, lease_id: id, node, hold_id: id, deadline: at + 15 }] })),
             Applied::EphemeralHold(None),
+            Applied::PermanentPermit(ReportPermit { id: 1, reservation_revision: Some(2), node, generation: 1 }),
+            Applied::PermanentReceipt { version: 1 },
+            Applied::Recorded { version: 4 },
+            Applied::PermanentVersionConflict { version: 2 },
             Applied::EphemeralPolicyChanged { waiting: 1, held: 2 },
             Applied::Timed { outcome: Box::new(Applied::Empty), expires_at },
             Applied::Empty,

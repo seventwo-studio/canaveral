@@ -14,7 +14,7 @@ pub(super) struct Page {
 }
 
 impl Page {
-    async fn get(self, api: &Api, path: &str) -> Result<Value, Failure> {
+    pub(super) async fn get(self, api: &Api, path: &str) -> Result<Value, Failure> {
         let mut query = reqwest::Url::parse("http://localhost/").expect("fixed URL");
         {
             let mut query = query.query_pairs_mut();
@@ -300,6 +300,8 @@ pub(super) enum Key {
         id: Option<Uuid>,
         #[arg(long)]
         project_read: bool,
+        #[arg(long)]
+        permanent_write: bool,
     },
     List(Page),
     Show {
@@ -320,14 +322,17 @@ impl Key {
                 name,
                 id,
                 project_read,
+                permanent_write,
             } => {
                 let id = id.unwrap_or_else(Uuid::new_v4);
                 let token = token(CredentialKind::ProjectKey)?;
-                let actions = if project_read {
-                    vec![KeyAction::ProjectRead]
-                } else {
-                    Vec::new()
-                };
+                let actions = [
+                    project_read.then_some(KeyAction::ProjectRead),
+                    permanent_write.then_some(KeyAction::PermanentWrite),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
                 let result = api
                     .put(
                         &format!("{base}/{id}"),

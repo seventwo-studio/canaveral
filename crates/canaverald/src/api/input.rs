@@ -91,6 +91,10 @@ input!(EphemeralSubmit {
     preemptible: bool,
     queue_ttl_seconds: Option<u32>,
 });
+input!(PermanentWrite { spec: serde_json::Value, manager: Option<PermanentManager> });
+input!(PermanentManagementPut {
+    manager: PermanentManager
+});
 input!(KeyPut { name: String, actions: Vec<KeyAction>, token: String });
 input!(NodePatch {
     name: Option<String>,
@@ -230,6 +234,29 @@ pub(super) async fn mutation(
             .ok_or(ErrorCode::Internal)
     };
     Ok(match (endpoint, method) {
+        (PermanentItem(_), &Method::PUT) => {
+            let input: PermanentWrite = body(request).await?;
+            Mutation::CreatePermanent {
+                object: endpoint.object(&ids)?,
+                spec: Box::new(PermanentSpec::decode_write(input.spec)?),
+                manager: input.manager.unwrap_or_default(),
+            }
+        }
+        (PermanentItem(_), &Method::PATCH) => {
+            let input: PermanentWrite = body(request).await?;
+            Mutation::EditPermanent {
+                object: endpoint.object(&ids)?,
+                patch: input.spec,
+                manager: input.manager.unwrap_or_default(),
+            }
+        }
+        (PermanentItem(_), &Method::DELETE) => Mutation::DeletePermanent {
+            object: endpoint.object(&ids)?,
+        },
+        (PermanentManagement(_), &Method::PUT) => Mutation::ManagePermanent {
+            object: endpoint.object(&ids)?,
+            manager: body::<PermanentManagementPut>(request).await?.manager,
+        },
         (Logout, &Method::DELETE) => Mutation::SignOut,
         (EphemeralRequest, &Method::PUT) => {
             let input: EphemeralSubmit = body(request).await?;
@@ -494,9 +521,6 @@ pub(super) async fn mutation(
                 actions,
                 token,
             } = body(request).await?;
-            if actions.len() > 1 {
-                return Err(ErrorCode::InvalidRequest.into());
-            }
             Mutation::CreateProjectKey {
                 project: ids.project()?,
                 key_id: required(ids.key_id)?,

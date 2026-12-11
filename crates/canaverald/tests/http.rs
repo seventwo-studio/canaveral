@@ -173,7 +173,8 @@ impl Reply {
                         &value,
                     );
                 } else {
-                    let optional = name == "Set-Cookie"
+                    let optional = (self.status == 412 && name == "ETag")
+                        || name == "Set-Cookie"
                         || (method == Method::PUT
                             && template == "/organisations/{organisationId}"
                             && name.starts_with("Canaveral-"))
@@ -1040,6 +1041,94 @@ async fn seed_ephemeral_matrix(f: &Fixture, operation: &str) {
     }
 }
 
+fn permanent_kind(path: &str) -> Option<PermanentKind> {
+    [
+        PermanentKind::Vm,
+        PermanentKind::Service,
+        PermanentKind::Route,
+    ]
+    .into_iter()
+    .find(|kind| path.split('/').any(|segment| segment == kind.path()))
+}
+
+fn permanent_spec(kind: PermanentKind) -> PermanentSpec {
+    let image = ImageRef { id: id(990) };
+    let resources = Resources {
+        cpu_millicores: 100,
+        ..Default::default()
+    };
+    let workload = match kind {
+        PermanentKind::Vm => PermanentConfig::Vm(VmSpec {
+            architecture: "aarch64".into(),
+            resources,
+            boot: VmBoot::Linux { image },
+            volumes: vec![],
+            secrets: vec![],
+        }),
+        PermanentKind::Service => PermanentConfig::Service(ServiceSpec {
+            architecture: "aarch64".into(),
+            replicas: 1,
+            containers: vec![ServiceContainer {
+                name: "web".into(),
+                image,
+                resources,
+                ports: vec![ServicePort {
+                    name: "http".into(),
+                    port: 8080,
+                }],
+                health_check: None,
+                restart_policy: RestartPolicy::Never,
+                volumes: vec![],
+                secrets: vec![],
+            }],
+        }),
+        PermanentKind::Route => PermanentConfig::Route(RouteSpec {
+            listener: RouteListener::Https {
+                hostname: "app.example".into(),
+            },
+            backend: RouteBackend::Service {
+                service_id: id(991),
+                port: "http".into(),
+            },
+            audience: RouteAudience::ProjectMembers,
+        }),
+    };
+    PermanentSpec {
+        schema_version: 1,
+        name: "fixture".into(),
+        workload,
+    }
+}
+
+fn session_actor(auth: &Auth) -> Actor {
+    let token = auth.0.as_deref().unwrap().strip_prefix("Bearer ").unwrap();
+    Actor::Session(verifier(CredentialKind::Session, token))
+}
+
+async fn seed_permanent_matrix(f: &mut Fixture, kind: PermanentKind) {
+    let owner = session_actor(f.auth("project_owner"));
+    let project_token = key(&f.s, owner, f.project, 995, vec![KeyAction::PermanentWrite]).await;
+    f.auth.insert("permanent_key", Auth::key(&project_token));
+    proposal(
+        &f.s,
+        owner,
+        Mutation::CreatePermanent {
+            object: Object {
+                collection: Collection::Permanent {
+                    project: f.project,
+                    resource_kind: kind,
+                },
+                id: id(995),
+            },
+            spec: Box::new(permanent_spec(kind)),
+            manager: PermanentManager::Direct,
+        },
+        None,
+        time(),
+    )
+    .await;
+}
+
 fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case {
     let mut ids = HashMap::from([
         ("nodeId", f.node),
@@ -1051,6 +1140,7 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
         ("keyId", id(70)),
         ("sessionId", Uuid::new_v4()),
         ("requestId", ephemeral_request_id(actor)),
+        ("resourceId", id(995)),
         (
             "joinTokenId",
             id(if actor == "operator_member" { 920 } else { 921 }),
@@ -1063,6 +1153,26 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
     };
     let name = || json!({"name": "Changed"});
     let body = match operation {
+        "createVm" | "createService" | "createRoute" => {
+            ids.insert(
+                "resourceId",
+                id(match actor {
+                    "member" => 996,
+                    "permanent_key" => 997,
+                    "multi_org_member" => 998,
+                    _ => 999,
+                }),
+            );
+            Some(json!({"spec": permanent_spec(permanent_kind(template).unwrap())}))
+        }
+        "editVm" | "editService" | "editRoute" => {
+            let mut spec = permanent_spec(permanent_kind(template).unwrap());
+            spec.name = "updated".into();
+            Some(json!({"spec": spec}))
+        }
+        "manageVm" | "manageService" | "manageRoute" => {
+            Some(json!({"manager": {"kind": "stack", "id": id(996)}}))
+        }
         "editInstallation" | "editProject" => Some(name()),
         "editNode" => Some(json!({
             "name": "Changed", "roles": {"control": true, "host": ["vm"]},
@@ -1176,7 +1286,7 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
     Case {
         path,
         body,
-        version: None,
+        version: operation.starts_with("manage").then_some(1),
     }
 }
 
@@ -1513,7 +1623,11 @@ async fn tenant_matrix() {
         if uncovered_operations().contains(operation["operationId"].as_str().unwrap()) {
             continue;
         }
-        let f = Fixture::build().await;
+        let mut f = Fixture::build().await;
+        let kind = permanent_kind(template);
+        if let Some(kind) = kind {
+            seed_permanent_matrix(&mut f, kind).await;
+        }
         let name = operation["operationId"].as_str().unwrap();
         if matches!(name, "removeNode" | "revokeJoinToken") {
             let View::Resource(Resource::Node(local)) =
@@ -1630,6 +1744,7 @@ async fn tenant_matrix() {
                             f.auth("project_owner")
                         }
                         "editMe" => f.auth(actor),
+                        _ if kind.is_some() => f.auth("project_owner"),
                         _ => f.auth("organisation_owner"),
                     };
                     if name == "revokeJoinToken" {
@@ -2624,9 +2739,10 @@ async fn cli(server: &Server, session: &std::path::Path, args: &[&str]) -> Value
             .unwrap();
         assert!(
             output.status.success(),
-            "CLI command {} failed, {}",
+            "CLI command {} failed, {}\n{}",
             args[0],
-            output.status
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
         );
         serde_json::from_slice(&output.stdout).unwrap()
     })
@@ -4296,6 +4412,242 @@ async fn ephemeral_api_refuses_new_work_without_a_clock_driver() {
         )
         .await
         .code(ErrorCode::EphemeralClockUnavailable);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn permanent_cli_and_project_watch_use_the_same_resource_versions() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
+    let directory = tempfile::tempdir().unwrap();
+    let session = directory.path().join("session");
+    let owner = f.auth("project_owner");
+    let token = owner.0.as_deref().unwrap().strip_prefix("Bearer ").unwrap();
+    private_test_file(
+        &session,
+        &json!({"token": token, "origin": server.base}).to_string(),
+    );
+    let filename = directory.path().join("spec.json");
+    let org = f.org.to_string();
+    let project = f.project.project_id.to_string();
+    for kind in [
+        PermanentKind::Vm,
+        PermanentKind::Service,
+        PermanentKind::Route,
+    ] {
+        let noun = kind.path().trim_end_matches('s');
+        let mut spec = permanent_spec(kind);
+        std::fs::write(&filename, json!(spec).to_string()).unwrap();
+        let base = [
+            "permanent",
+            "--organisation",
+            &org,
+            "--project",
+            &project,
+            noun,
+        ];
+        let operation = Uuid::new_v4().to_string();
+        let call = |tail: &[&str]| {
+            base.iter()
+                .copied()
+                .chain(tail.iter().copied())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let chosen = Uuid::new_v4().to_string();
+        let mut output = call(&["create", &chosen, "--spec", filename.to_str().unwrap()]);
+        output.splice(0..0, ["--operation-id".into(), operation]);
+        let created = cli(
+            &server,
+            &session,
+            &output.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        let replay = cli(
+            &server,
+            &session,
+            &output.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        assert_eq!(created, replay);
+        assert_eq!(created["id"], chosen);
+        let object = created["id"].as_str().unwrap();
+        let list = call(&["list"]);
+        let list = cli(
+            &server,
+            &session,
+            &list.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        assert_eq!(list["items"][0], created);
+        let cursor = list["watchCursor"].as_str().unwrap();
+        let show = call(&["show", object]);
+        assert_eq!(
+            cli(
+                &server,
+                &session,
+                &show.iter().map(String::as_str).collect::<Vec<_>>()
+            )
+            .await,
+            created
+        );
+        let stack = id(999).to_string();
+        let adopt = call(&["adopt", object, "--version", "1", "--stack", &stack]);
+        let managed = cli(
+            &server,
+            &session,
+            &adopt.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        assert_eq!(managed["managedBy"]["id"], stack);
+        spec.name = "edited-fixture".into();
+        std::fs::write(&filename, json!({"name": spec.name}).to_string()).unwrap();
+        let edit = call(&[
+            "edit",
+            object,
+            "--version",
+            "2",
+            "--spec",
+            filename.to_str().unwrap(),
+        ]);
+        let edited = cli(
+            &server,
+            &session,
+            &edit.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        assert_eq!(edited["generation"], 2);
+        assert_eq!(edited["drift"]["kind"], "direct");
+        let watch = call(&["watch", "--cursor", cursor]);
+        let event = cli(
+            &server,
+            &session,
+            &watch.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        assert_eq!(event["subject"]["id"], object);
+        assert_eq!(event["resourceVersion"], 2);
+        let release = call(&["release", object, "--version", "3"]);
+        let direct = cli(
+            &server,
+            &session,
+            &release.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        assert!(direct["drift"].is_null());
+        let delete = call(&["delete", object, "--version", "4"]);
+        let deleted = cli(
+            &server,
+            &session,
+            &delete.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        assert_eq!(deleted["state"], "deleting");
+
+        let path = format!("{}/{}/{object}", f.project_path(), kind.path());
+        let foreign = f.auth("foreign_organisation_owner");
+        let hidden = server.send(Method::GET, &path, foreign, None, None).await;
+        let absent = server
+            .send(
+                Method::GET,
+                &format!("{}/{}/{}", f.project_path(), kind.path(), id(444)),
+                foreign,
+                None,
+                None,
+            )
+            .await;
+        hidden.identical_missing(&absent);
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn permanent_partial_writes_require_versions_and_redact_write_only_receipts() {
+    let mut f = Fixture::build().await;
+    seed_permanent_matrix(&mut f, PermanentKind::Service).await;
+    let server = f.serve().await;
+    let path = format!("{}/services/{}", f.project_path(), id(995));
+    let manage = format!("{path}/management");
+    let owner = f.auth("project_owner");
+    let key = f.auth("permanent_key");
+    server
+        .send(Method::GET, &path, key, None, None)
+        .await
+        .code(ErrorCode::NotFound);
+    server
+        .send(Method::DELETE, &path, owner, None, None)
+        .await
+        .code(ErrorCode::PreconditionRequired);
+    server
+        .send(
+            Method::PUT,
+            &manage,
+            owner,
+            Some(json!({"manager":{"kind":"direct"}})),
+            None,
+        )
+        .await
+        .code(ErrorCode::PreconditionRequired);
+    let operation = id(4_000);
+    let patch = Some(json!({"spec":{"workload":{"config":{"replicas":2}}}}));
+    let edited = server
+        .send_id(Method::PATCH, &path, key, patch.clone(), Some(1), operation)
+        .await;
+    edited.assert_status(200);
+    assert_eq!(edited.json(), json!({"version":2}));
+    assert_eq!(edited.headers["etag"], "\"2\"");
+    let replay = server
+        .send_id(Method::PATCH, &path, key, patch, Some(1), operation)
+        .await;
+    assert_eq!(replay.bytes, edited.bytes);
+    let current = server
+        .send(Method::GET, &path, owner, None, None)
+        .await
+        .json();
+    assert_eq!(current["spec"]["name"], "fixture");
+    assert_eq!(current["spec"]["workload"]["config"]["replicas"], 2);
+    assert_eq!(
+        current["spec"]["workload"]["config"]["containers"][0]["name"],
+        "web"
+    );
+    assert_eq!(current["conditions"][0]["type"], "reference_unresolved");
+    let conflict = server.send(Method::DELETE, &path, key, None, Some(1)).await;
+    conflict.code(ErrorCode::VersionConflict);
+    assert_eq!(conflict.headers["etag"], "\"2\"");
+    let removing = server.send(Method::DELETE, &path, key, None, Some(2)).await;
+    assert_eq!(removing.json(), json!({"version":3}));
+
+    let vm_path = format!("{}/vms/{}", f.project_path(), id(496));
+    let vm = permanent_spec(PermanentKind::Vm);
+    let created = server
+        .send(Method::PUT, &vm_path, key, Some(json!({"spec":vm})), None)
+        .await;
+    assert_eq!(created.json(), json!({"version":1}));
+    let win = server.send(Method::PATCH, &vm_path, owner, Some(json!({
+        "spec":{"workload":{"config":{"architecture":"x86_64","boot":{
+            "platform":"windows","image":null,"installMedia":{"id":id(496)},"uefi":true,"vtpm":true
+        }}}}
+    })), Some(1)).await;
+    win.assert_status(200);
+    let intent = win.json();
+    assert!(intent["spec"]["workload"]["config"]["boot"]
+        .get("image")
+        .is_none());
+    assert_eq!(
+        intent["spec"]["workload"]["config"]["resources"]["cpuMillicores"],
+        100
+    );
+    server
+        .send(
+            Method::PATCH,
+            &vm_path,
+            owner,
+            Some(json!({"spec":{"name":null}})),
+            Some(2),
+        )
+        .await
+        .code(ErrorCode::InvalidRequest);
+
     server.stop().await;
 }
 
