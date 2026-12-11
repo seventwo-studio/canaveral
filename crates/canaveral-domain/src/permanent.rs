@@ -203,6 +203,9 @@ pub enum PermanentState {
 #[serde(rename_all = "snake_case")]
 pub enum PermanentConditionType {
     ReferenceUnresolved,
+    VolumeNotReady,
+    VolumeWriterBusy,
+    VolumeDetachHeld,
     PublicationPending,
     ReadinessPending,
     NotReady,
@@ -227,6 +230,9 @@ impl PermanentConditionType {
     pub fn condition(self) -> PermanentCondition {
         let reason = match self {
             Self::ReferenceUnresolved => "resolver_pending",
+            Self::VolumeNotReady => "volume_not_ready",
+            Self::VolumeWriterBusy => "volume_writer_busy",
+            Self::VolumeDetachHeld => "volume_detach_held",
             Self::PublicationPending => "ingress_pending",
             Self::ReadinessPending => "observation_pending",
             Self::NotReady => "replica_unready",
@@ -474,9 +480,23 @@ pub struct PermanentExecution {
     pub protection: PermanentProtection,
     pub runs: Vec<PermanentRun>,
     pub restart_blocked: bool,
+    pub volumes: crate::VolumeRequirements,
 }
 
 impl PermanentSpec {
+    pub fn volume_ids(&self) -> BTreeSet<Uuid> {
+        match &self.workload {
+            PermanentConfig::Vm(vm) => vm.volumes.iter().map(|volume| volume.id).collect(),
+            PermanentConfig::Service(service) => service
+                .containers
+                .iter()
+                .flat_map(|container| &container.volumes)
+                .map(|volume| volume.id)
+                .collect(),
+            PermanentConfig::Route(_) => BTreeSet::new(),
+        }
+    }
+
     pub fn kind(&self) -> PermanentKind {
         match self.workload {
             PermanentConfig::Vm(_) => PermanentKind::Vm,

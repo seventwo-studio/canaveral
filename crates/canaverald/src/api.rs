@@ -131,6 +131,11 @@ impl<S: Store> State<S> {
 enum Endpoint {
     Installation,
     Diagnostics,
+    Volumes,
+    Volume,
+    VolumeRecovery,
+    ClearVolumeHold,
+    DiscardVolumeCopy,
     PermanentList(PermanentKind),
     PermanentItem(PermanentKind),
     PermanentManagement(PermanentKind),
@@ -202,6 +207,14 @@ macro_rules! routes {
 }
 
 routes! {
+    GET "/organisations/{organisationId}/projects/{projectId}/volumes" => Volumes,
+    GET "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}" => Volume,
+    PUT "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}" => Volume,
+    PATCH "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}" => Volume,
+    DELETE "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}" => Volume,
+    GET "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/recovery" => VolumeRecovery,
+    PUT "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/clear-hold" => ClearVolumeHold,
+    PUT "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/discard-copy" => DiscardVolumeCopy,
     GET "/organisations/{organisationId}/projects/{projectId}/vms" => PermanentList(PermanentKind::Vm),
     GET "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}" => PermanentItem(PermanentKind::Vm),
     PUT "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}" => PermanentItem(PermanentKind::Vm),
@@ -525,6 +538,13 @@ impl Endpoint {
                 project: ids.project()?,
                 resource_kind,
             },
+            Self::Volume
+            | Self::Volumes
+            | Self::VolumeRecovery
+            | Self::ClearVolumeHold
+            | Self::DiscardVolumeCopy => Collection::Volumes {
+                project: ids.project()?,
+            },
             Self::Node | Self::Nodes => Collection::Nodes,
             Self::JoinTokens => Collection::JoinTokens,
             Self::EphemeralRequest | Self::EphemeralRequests => Collection::Ephemeral {
@@ -554,7 +574,12 @@ impl Endpoint {
 
     fn object(self, ids: &Ids) -> ApiResult<Object> {
         let id = match self {
-            Self::PermanentItem(_) | Self::PermanentManagement(_) => ids.resource_id,
+            Self::Volume
+            | Self::VolumeRecovery
+            | Self::ClearVolumeHold
+            | Self::DiscardVolumeCopy
+            | Self::PermanentItem(_)
+            | Self::PermanentManagement(_) => ids.resource_id,
             Self::Node => ids.node_id,
             Self::EphemeralRequest => ids.request_id,
             Self::Organisation => ids.organisation_id,
@@ -899,6 +924,9 @@ async fn get<S: Store>(
         Endpoint::Installation => QueryKind::Get(Subject::Installation),
         Endpoint::NodeDefaults => QueryKind::NodeDefaults,
         Endpoint::Me => QueryKind::Me,
+        Endpoint::VolumeRecovery => QueryKind::VolumeRecovery {
+            object: endpoint.object(ids)?,
+        },
         Endpoint::Placement => QueryKind::ExplainPlacement(placement_request(query)?),
         Endpoint::OrganisationEphemeralCeiling => QueryKind::EphemeralCeiling {
             organisation_id: ids.organisation()?,
@@ -923,6 +951,7 @@ async fn get<S: Store>(
         Endpoint::Diagnostics => return diagnostics::get(state, actor).await,
         Endpoint::GrantCandidates => return grant_candidates(state, actor, ids, query).await,
         Endpoint::Nodes
+        | Endpoint::Volumes
         | Endpoint::PermanentList(_)
         | Endpoint::EphemeralRequests
         | Endpoint::JoinTokens
@@ -941,6 +970,7 @@ async fn get<S: Store>(
             timed_resource_response(state, StatusCode::OK, resource, None).await
         }
         View::Me(me) => Ok(Json(me).into_response()),
+        View::VolumeRecovery(status) => Ok(Json(status).into_response()),
         View::NodeUsage(usage) => Ok(Json(usage).into_response()),
         View::JoinMaterial(material) => Ok(Json(material).into_response()),
         View::Placement(explanation) => Ok(Json(explanation).into_response()),

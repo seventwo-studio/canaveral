@@ -309,6 +309,7 @@ pub(crate) fn allocation(
     {
         return Err(ErrorCode::MacosGuestLimit.into());
     }
+    let capacity = ledger.compute_capacity(capacity);
     let needed = request.resources;
     let free_permanent = budgets.permanent.subtract(permanent)?;
     let free_ephemeral = budgets.ephemeral.subtract(ephemeral)?;

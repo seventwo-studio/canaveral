@@ -251,8 +251,8 @@ impl Fake {
 fn format(schema: u32) -> StateFormat {
     StateFormat {
         schema,
-        raft: 5,
-        snapshot: "CNVSNP30".into(),
+        raft: 36,
+        snapshot: "CNVSNP31".into(),
     }
 }
 

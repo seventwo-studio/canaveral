@@ -8,6 +8,7 @@ pub use lease_key::LeaseCredential;
 mod maintenance;
 mod mutation;
 mod permanent;
+mod storage;
 pub use maintenance::{
     Maintenance, PruneTarget, ReceiptQueue, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
@@ -30,6 +31,20 @@ pub enum RecordKey {
     PermanentFence(NodeActor),
     PermanentDrain(NodeActor),
     PermanentRuns(Object),
+    VolumeCopy(Object),
+    VolumeCopyIdentity(Uuid),
+    VolumeRecoveryAudit {
+        actor: Uuid,
+        operation_id: Uuid,
+        object: Object,
+        action: VolumeRecoveryAction,
+        at: Timestamp,
+    },
+    VolumeFloorRevision(Uuid),
+    ExecutionVolumes(Version),
+    VolumeConsumerStopped(Version),
+    VolumeUsage(EphemeralScope),
+    VolumeOperationSequence(Uuid),
     PermanentRestart(Object, u16),
     PermanentProtection(Object),
     PermanentExecutionFence(Version),
@@ -109,6 +124,12 @@ pub enum ReceiptBudget {
 fn terminal(reader: &impl Reader, mutation: &Mutation) -> StorageResult<bool> {
     Ok(match mutation {
         Mutation::ReportPermanent { report, .. } => report.state == ReplicaState::Stopped,
+        // An effect opens a dispatch, and its report consumes that dispatch.
+        // Keep detach and delete available when the scheduler queue is full.
+        Mutation::BeginVolumeOperation { operation, .. } => *operation != VolumeOperation::Observe,
+        Mutation::ReportVolume { report, .. } => {
+            !matches!(report.event, VolumeEvent::Observed { .. })
+        }
         Mutation::Unassign { .. }
         | Mutation::ConfirmPermanentRemoval { .. }
         | Mutation::FencePermanentExecution { .. }
@@ -136,6 +157,21 @@ fn receipt_budget(
     };
     Ok(match mutation {
         _ if terminal(reader, mutation)? => ReceiptBudget::Terminal(node),
+        Mutation::BeginVolumeOperation {
+            operation: VolumeOperation::Observe,
+            ..
+        }
+        | Mutation::ReportVolume {
+            report:
+                VolumeReport {
+                    event: VolumeEvent::Observed { .. },
+                    ..
+                },
+            ..
+        } => ReceiptBudget::Observation(node),
+        Mutation::AllocateVolume { .. }
+        | Mutation::GrantVolumeAttachments { .. }
+        | Mutation::RefreshPermanentVolumes { .. } => ReceiptBudget::Scheduler(node),
         Mutation::ReportPermanent { .. }
         | Mutation::UpdatePermanentRun {
             update: PermanentRunUpdate::Observe(_),
@@ -151,10 +187,11 @@ fn receipt_budget(
     })
 }
 
-/// A terminal command's reply and receipt carry a fixed-size outcome: the
-/// version its write produced, not the resource.
+/// Terminal permanent and cluster replies carry their recorded version.
+/// The volume exchange replays the dispatch or its bounded volume reply.
 fn compact(applied: Applied) -> Applied {
     match applied {
+        reply @ Applied::Resource(Resource::Volume(_)) => reply,
         Applied::Resource(resource) => Applied::Recorded {
             version: resource.version(),
         },
@@ -193,6 +230,12 @@ pub enum Record {
     PermanentReservation(PermanentReservation),
     PermanentPermit(ReportPermit),
     PermanentRuns(Vec<PermanentRun>),
+    VolumeCopy(Box<VolumeCopy>),
+    VolumeCopyOwner(Object),
+    VolumeRecoveryAudit(VolumeRecoveryAudit),
+    VolumeEngineFloor(VolumeEngineFloor),
+    VolumeBytes(u64),
+    VolumeObjects(Vec<Object>),
     PermanentRestart(PermanentRestart),
     PermanentWork(PermanentWork),
     PermanentCleanupRun {
@@ -376,6 +419,7 @@ impl Collection {
     pub fn organisation(self) -> Option<Uuid> {
         match self {
             Self::Nodes
+            | Self::VolumeEngineFloors { .. }
             | Self::PermanentReconcile
             | Self::PermanentRuns { .. }
             | Self::Organisations
@@ -394,6 +438,9 @@ impl Collection {
             | Self::ProjectKeys { project }
             | Self::Permanent { project, .. }
             | Self::PermanentLive { project, .. }
+            | Self::Volumes { project }
+            | Self::LiveVolumes { project }
+            | Self::VolumeReferences { project, .. }
             | Self::Ephemeral { project } => Some(project.organisation_id),
         }
     }
@@ -404,6 +451,9 @@ impl Collection {
             | Self::ProjectKeys { project }
             | Self::Permanent { project, .. }
             | Self::PermanentLive { project, .. }
+            | Self::Volumes { project }
+            | Self::LiveVolumes { project }
+            | Self::VolumeReferences { project, .. }
             | Self::Ephemeral { project } => Some(project),
             _ => None,
         }
@@ -422,6 +472,10 @@ impl Collection {
     fn read_action(self) -> Action {
         match self {
             Self::Permanent { .. } => return Action::ReadPermanent,
+            Self::Volumes { .. } => return Action::ReadVolume,
+            Self::LiveVolumes { .. }
+            | Self::VolumeReferences { .. }
+            | Self::VolumeEngineFloors { .. } => return Action::Internal,
             Self::PermanentLive { .. } | Self::PermanentRuns { .. } | Self::PermanentReconcile => {
                 return Action::Internal
             }
@@ -448,6 +502,10 @@ impl Collection {
     fn list_action(self) -> Action {
         match self {
             Self::Permanent { .. } => return Action::ReadPermanent,
+            Self::Volumes { .. } => return Action::ReadVolume,
+            Self::LiveVolumes { .. }
+            | Self::VolumeReferences { .. }
+            | Self::VolumeEngineFloors { .. } => return Action::Internal,
             Self::PermanentLive { .. } | Self::PermanentRuns { .. } | Self::PermanentReconcile => {
                 return Action::Internal
             }
@@ -773,10 +831,13 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
                                 | Collection::ProjectKeys { .. } => {
                                     project_role == Some(ProjectRole::Owner)
                                 }
-                                Collection::Permanent { .. } | Collection::Ephemeral { .. } => {
-                                    project_role.is_some()
-                                }
-                                Collection::PermanentLive { .. }
+                                Collection::Permanent { .. }
+                                | Collection::Volumes { .. }
+                                | Collection::Ephemeral { .. } => project_role.is_some(),
+                                Collection::LiveVolumes { .. }
+                                | Collection::VolumeReferences { .. }
+                                | Collection::VolumeEngineFloors { .. }
+                                | Collection::PermanentLive { .. }
                                 | Collection::PermanentReconcile
                                 | Collection::PermanentRuns { .. } => false,
                                 Collection::Nodes
@@ -925,6 +986,7 @@ fn settle(tx: &impl Reader, command: &CommandV2) -> Decision<Settled> {
     }
     ephemeral::guard(tx, identity, &command.mutation)?;
     permanent::guard(tx, identity, &command.mutation)?;
+    storage::guard(tx, identity, &command.mutation)?;
     let binding_replay = mutation::cluster_guard(tx, identity, command)?;
     if access.method != Some("INTERNAL")
         && !matches!(command.mutation, Mutation::ReportInventory { .. })
@@ -1543,6 +1605,15 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
                 setup_active,
             }
         }
+        QueryKind::PlanVolume { object } => storage::plan_volume(reader, identity, object)?,
+        QueryKind::VolumeRecovery { object } => storage::recovery(reader, identity, object)?,
+        QueryKind::VolumeCopy { object } => storage::copy_view(reader, identity, object)?,
+        QueryKind::VolumeEngineFloor { volume_id } => {
+            storage::engine_floor(reader, identity, volume_id)?
+        }
+        QueryKind::VolumeEngineFloors { after, limit } => {
+            storage::engine_floors(reader, identity, after, limit)?
+        }
         QueryKind::Me => {
             check(reader, identity, GET_ME.action(), Target::Public)?;
             let Identity::Person { account, .. } = identity else {
@@ -1708,10 +1779,14 @@ fn list(
         | Collection::SetupCredentials { organisation_id } => {
             Some(WatchScope::Organisation { organisation_id })
         }
-        Collection::PermanentLive { .. }
+        Collection::LiveVolumes { .. }
+        | Collection::VolumeReferences { .. }
+        | Collection::PermanentLive { .. }
+        | Collection::VolumeEngineFloors { .. }
         | Collection::PermanentReconcile
         | Collection::PermanentRuns { .. } => None,
-        Collection::Permanent { project, .. }
+        Collection::Volumes { project }
+        | Collection::Permanent { project, .. }
         | Collection::ProjectMembers { project }
         | Collection::ProjectKeys { project } => Some(WatchScope::Project { project }),
     }
@@ -1720,6 +1795,7 @@ fn list(
     let mut items = Vec::new();
     let mut last = None;
     let scan_collection = match collection {
+        Collection::Volumes { project } => Collection::LiveVolumes { project },
         Collection::Permanent {
             project,
             resource_kind: kind,

@@ -98,6 +98,22 @@ pub struct Query {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QueryKind {
+    PlanVolume {
+        object: Object,
+    },
+    VolumeRecovery {
+        object: Object,
+    },
+    VolumeCopy {
+        object: Object,
+    },
+    VolumeEngineFloor {
+        volume_id: Uuid,
+    },
+    VolumeEngineFloors {
+        after: Option<Uuid>,
+        limit: u16,
+    },
     Get(Subject),
     List {
         collection: Collection,
@@ -217,6 +233,14 @@ pub struct GrantCandidatePage {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum View {
+    VolumeAllocation(Option<crate::VolumeAllocation>),
+    VolumeRecovery(crate::VolumeRecovery),
+    VolumeEngineFloor(Option<crate::VolumeEngineFloor>),
+    VolumeEngineFloors(crate::VolumeEngineFloorPage),
+    VolumeCopy {
+        volume: Box<crate::Volume>,
+        copy: Option<Box<crate::VolumeCopy>>,
+    },
     Resource(Resource),
     Me(Me),
     SetupUsable,

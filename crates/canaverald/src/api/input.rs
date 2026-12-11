@@ -91,6 +91,11 @@ input!(EphemeralSubmit {
     preemptible: bool,
     queue_ttl_seconds: Option<u32>,
 });
+input!(VolumeGrow { size_bytes: u64 });
+input!(VolumeRecoveryInput {
+    copy_id: Uuid,
+    epoch: u64
+});
 input!(PermanentWrite { spec: serde_json::Value, manager: Option<PermanentManager> });
 input!(PermanentManagementPut {
     manager: PermanentManager
@@ -234,6 +239,34 @@ pub(super) async fn mutation(
             .ok_or(ErrorCode::Internal)
     };
     Ok(match (endpoint, method) {
+        (ClearVolumeHold, &Method::PUT) | (DiscardVolumeCopy, &Method::PUT) => {
+            let input: VolumeRecoveryInput = body(request).await?;
+            let object = endpoint.object(&ids)?;
+            if matches!(endpoint, ClearVolumeHold) {
+                Mutation::ClearVolumeHold {
+                    object,
+                    copy_id: input.copy_id,
+                    epoch: input.epoch,
+                }
+            } else {
+                Mutation::DiscardVolumeCopy {
+                    object,
+                    copy_id: input.copy_id,
+                    epoch: input.epoch,
+                }
+            }
+        }
+        (Volume, &Method::PUT) => Mutation::CreateVolume {
+            object: endpoint.object(&ids)?,
+            spec: body::<VolumeSpec>(request).await?,
+        },
+        (Volume, &Method::PATCH) => Mutation::GrowVolume {
+            object: endpoint.object(&ids)?,
+            size_bytes: body::<VolumeGrow>(request).await?.size_bytes,
+        },
+        (Volume, &Method::DELETE) => Mutation::DeleteVolume {
+            object: endpoint.object(&ids)?,
+        },
         (PermanentItem(_), &Method::PUT) => {
             let input: PermanentWrite = body(request).await?;
             Mutation::CreatePermanent {

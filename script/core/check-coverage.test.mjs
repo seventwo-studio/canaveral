@@ -18,6 +18,10 @@ test('workload driver methods, reconciliation states and limits are derived from
   assert.deepEqual(trait, ['observe', 'create', 'seal_create', 'start', 'stop', 'destroy'].map(method => `WorkloadDriver.${method}`));
   assert.ok(state.includes('OperationStatus.Indeterminate'));
   assert.ok(state.includes('ReconcileStep.Held'));
+  assert.ok(state.includes('VolumeOperation.ResolveDetach'));
+  assert.ok(state.includes('VolumeExposure.Path'));
+  assert.ok(state.includes('VolumeEvent.DetachUnknown'));
+  assert.ok(state.includes('VolumeEngineState.OwnershipMismatch'));
   assert.ok(state.includes('PermanentRunUpdate.MarkDispatched'));
   assert.deepEqual(limit, ['MAX_RECONCILE_STEPS_PER_WAKE']);
 });

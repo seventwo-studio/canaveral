@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 38;
-pub(crate) const RAFT_FORMAT: u32 = 35;
+pub(crate) const SCHEMA_VERSION: u32 = 39;
+pub(crate) const RAFT_FORMAT: u32 = 36;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -862,8 +862,8 @@ fn migrate(
                 tx.execute("UPDATE identity SET raft_format = 6", [])
                     .map_err(open_sql)?;
             }
-            // Format 38 builds on format 37's lease-key and permanent reconcile
-            // records and adds the standalone or replicated store mode to identity.
+            // Format 39 adds durable volume records to format 38, which added
+            // the store mode to format 37's permanent reconcile and lease-key records.
             SCHEMA_VERSION => {
                 tx.execute_batch("ALTER TABLE identity ADD COLUMN replicated INTEGER NOT NULL DEFAULT 0 CHECK (replicated IN (0,1));")
                     .map_err(open_sql)?;

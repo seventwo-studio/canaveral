@@ -34,6 +34,8 @@ pub enum Action {
     ReadMe,
     ReadEphemeral,
     ReadPermanent,
+    ReadVolume,
+    WriteVolume,
     WritePermanent,
     ManagePermanent,
     UseEphemeral,
@@ -175,14 +177,14 @@ pub fn authorise(
             Session {
                 project: Some(_), ..
             },
-            ReadProject | WatchProject | ReadEphemeral | ReadPermanent,
+            ReadProject | WatchProject | ReadEphemeral | ReadPermanent | ReadVolume,
         ) => true,
         (
             Session {
                 project: Some(ProjectRole::Owner | ProjectRole::Member),
                 ..
             },
-            UseProject | UseEphemeral | WritePermanent,
+            UseProject | UseEphemeral | WritePermanent | WriteVolume,
         ) => true,
         (
             Session {
@@ -202,7 +204,7 @@ pub fn authorise(
                 project_read: true,
                 ..
             },
-            ReadProject | WatchProject | ReadPermanent,
+            ReadProject | WatchProject | ReadPermanent | ReadVolume,
         ) => true,
         (
             ProjectKey {
@@ -218,7 +220,7 @@ pub fn authorise(
                 permanent_write: true,
                 ..
             },
-            WritePermanent,
+            WritePermanent | WriteVolume,
         ) => true,
         _ => false,
     };
@@ -238,11 +240,17 @@ impl KeyAction {
             (self, action),
             (
                 Self::ProjectRead,
-                Action::ReadProject | Action::WatchProject | Action::ReadPermanent
+                Action::ReadProject
+                    | Action::WatchProject
+                    | Action::ReadPermanent
+                    | Action::ReadVolume
             ) | (
                 Self::EphemeralUse,
                 Action::ReadEphemeral | Action::UseEphemeral
-            ) | (Self::PermanentWrite, Action::WritePermanent)
+            ) | (
+                Self::PermanentWrite,
+                Action::WritePermanent | Action::WriteVolume
+            )
         )
     }
 }

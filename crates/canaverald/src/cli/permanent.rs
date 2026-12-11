@@ -72,7 +72,7 @@ pub(super) enum Command {
     },
 }
 
-fn read_spec(path: &Path) -> Result<Value, Failure> {
+pub(super) fn read_spec(path: &Path) -> Result<Value, Failure> {
     use std::io::Read;
     let file =
         std::fs::File::open(path).map_err(|_| crate::local("could not read resource spec"))?;
@@ -128,7 +128,7 @@ impl Command {
                 manage(api, &base, id, version, PermanentManager::Direct).await
             }
             Self::Watch { cursor } => {
-                return watch(api, kind, org, project, cursor.as_deref()).await
+                return watch(api, kind.name(), org, project, cursor.as_deref()).await
             }
         }?;
         validate_response(&response, kind, list)?;
@@ -153,9 +153,9 @@ async fn manage(
     .await
 }
 
-async fn watch(
+pub(super) async fn watch(
     api: &Api,
-    kind: Kind,
+    kind: &str,
     org: Uuid,
     project: Uuid,
     cursor: Option<&str>,
@@ -218,7 +218,7 @@ async fn watch(
         while let Some(message) = stream.next().await {
             if let Message::Text(text) = message.map_err(|_| Failure::Network)? {
                 let value: Value = serde_json::from_str(&text).map_err(|_| Failure::Network)?;
-                if value["type"] == "checkpoint" || value["subject"]["kind"] == kind.name() {
+                if value["type"] == "checkpoint" || value["subject"]["kind"] == kind {
                     if value["type"] == "upsert" {
                         validate_resource(&value["resource"], kind)?;
                     }
@@ -236,10 +236,15 @@ async fn watch(
     .map_err(|_| Failure::Network)?
 }
 
-fn validate_resource(value: &Value, kind: Kind) -> Result<(), Failure> {
+fn validate_resource(value: &Value, kind: &str) -> Result<(), Failure> {
+    if kind == "volume" {
+        serde_json::from_value::<canaveral_domain::Volume>(value.clone())
+            .map_err(|_| crate::local("invalid volume response"))?;
+        return Ok(());
+    }
     let resource: canaveral_domain::PermanentResource =
         serde_json::from_value(value.clone()).map_err(|_| Failure::Network)?;
-    if resource.spec.kind().path().trim_end_matches('s') != kind.name() {
+    if resource.spec.kind().path().trim_end_matches('s') != kind {
         return Err(Failure::Network);
     }
     Ok(())
@@ -249,7 +254,7 @@ fn validate_response(value: &Value, kind: Kind, list: bool) -> Result<(), Failur
     if list {
         let items = value.get("items").ok_or(Failure::Network)?;
         for resource in items.as_array().ok_or(Failure::Network)? {
-            validate_resource(resource, kind)?;
+            validate_resource(resource, kind.name())?;
         }
         for field in ["nextCursor", "watchCursor"] {
             if !value
@@ -261,7 +266,7 @@ fn validate_response(value: &Value, kind: Kind, list: bool) -> Result<(), Failur
         }
         Ok(())
     } else {
-        validate_resource(value, kind)
+        validate_resource(value, kind.name())
     }
 }
 

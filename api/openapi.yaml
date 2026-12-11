@@ -259,6 +259,333 @@ paths:
         "429": {$ref: '#/components/responses/Problem429'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/projects/{projectId}/volumes:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    get:
+      operationId: listVolumes
+      x-domain-binding: "QueryKind::List(Volumes)"
+      summary: List volumes
+      x-authorization:
+        - action: read_volume
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/ListCursor"}
+        - {$ref: "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/VolumePage"}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    get:
+      operationId: getVolume
+      x-domain-binding: "QueryKind::Get(Volumes)"
+      summary: Read volume
+      x-authorization:
+        - action: read_volume
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/VolumeResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    put:
+      operationId: createVolume
+      x-domain-binding: "Mutation::CreateVolume"
+      summary: Create volume
+      x-authorization:
+        - action: write_volume
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/VolumeSpec"}
+      responses:
+        "201":
+          description: Success
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/VolumeResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    patch:
+      operationId: growVolume
+      x-domain-binding: "Mutation::GrowVolume"
+      summary: Grow a volume
+      description: Returns volume_writer_busy while the copy is attached or a dispatch is in flight.
+      x-authorization:
+        - action: write_volume
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/VolumeGrow"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/VolumeResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "422": {$ref: "#/components/responses/Problem422"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    delete:
+      operationId: deleteVolume
+      x-domain-binding: "Mutation::DeleteVolume"
+      summary: Mark for deletion volume
+      x-authorization:
+        - action: write_volume
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      responses:
+        "204":
+          description: The volume had no provisioned copy or outstanding engine operation and was deleted.
+        "200":
+          description: Deletion recorded. The resource remains visible until removal is confirmed.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/VolumeResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/recovery:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    get:
+      operationId: getVolumeRecovery
+      x-domain-binding: "QueryKind::VolumeRecovery"
+      summary: Read recovery status for a volume copy
+      x-authorization:
+        - action: edit_node
+          actors: [operator]
+          scope: visible
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      responses:
+        "200":
+          description: Recovery status
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/VolumeRecovery"}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/clear-hold:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    put:
+      operationId: clearVolumeHold
+      x-domain-binding: "Mutation::ClearVolumeHold"
+      summary: Record an operator clear of a volume hold
+      description: Uses the current copy ID and epoch. Preserves writer ownership and detach proof requirements.
+      x-authorization:
+        - action: edit_node
+          actors: [operator]
+          scope: visible
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/VolumeRecoveryInput"}
+      responses:
+        "204":
+          description: Recovery action recorded
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/discard-copy:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    put:
+      operationId: discardVolumeCopy
+      x-domain-binding: "Mutation::DiscardVolumeCopy"
+      summary: Record operator discard of a stale volume copy
+      description: Releases the charge for the stale copy. The project keeps its logical quota charge until the volume is deleted.
+      x-authorization:
+        - action: edit_node
+          actors: [operator]
+          scope: visible
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/VolumeRecoveryInput"}
+      responses:
+        "204":
+          description: Recovery action recorded
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+
   /organisations/{organisationId}/projects/{projectId}/vms:
     parameters:
       - {$ref: "#/components/parameters/organisationId"}
@@ -3624,7 +3951,7 @@ components:
                   status:
                     const: 400
                   code:
-                    enum: [invalid_request, invalid_path]
+                    enum: [volume_size_invalid, invalid_request, invalid_path]
     Problem401:
       description: Authentication required or credentials invalid
       content:
@@ -3648,7 +3975,7 @@ components:
                   status:
                     const: 403
                   code:
-                    enum: [forbidden, origin_rejected, certificate_change_forbidden, permission_denied]
+                    enum: [volume_report_authority, forbidden, origin_rejected, certificate_change_forbidden, permission_denied]
     Problem404:
       description: Resource not found
       content:
@@ -3696,7 +4023,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [permanent_quota, permanent_busy, permanent_management_conflict, permanent_report_authority, permanent_report_stale, permanent_placement_stale, ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_has_direct_reservations, node_identity_in_use, role_has_reservations, node_not_active, failover_reserve_occupied, lease_key_already_issued, conflict, cancelled]
+                    enum: [volume_shrink, volume_topology_unsupported, volume_quota, volume_contribution, volume_referenced, volume_not_ready, volume_writer_busy, volume_detach_held, volume_report_stale, permanent_quota, permanent_busy, permanent_management_conflict, permanent_report_authority, permanent_report_stale, permanent_placement_stale, ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_has_direct_reservations, node_identity_in_use, role_has_reservations, node_not_active, failover_reserve_occupied, lease_key_already_issued, conflict, cancelled]
     Problem410:
       description: Cursor expired
       content:
@@ -3712,7 +4039,7 @@ components:
     Problem412:
       headers:
         ETag:
-          description: Current resource version on authorized permanent mutations.
+          description: Current resource version on authorized permanent and volume mutations.
           schema: {type: string}
       description: Resource version changed
       content:
@@ -4263,10 +4590,119 @@ components:
       enum: [ desired, deleting ]
     PermanentReplicaState:
       enum: [ starting, ready, not_ready, stopped, uncertain ]
+    VolumeBytes:
+      type: integer
+      minimum: 4096
+      maximum: 1099511627776
+      multipleOf: 4096
+    VolumePlacement:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [kind, nodeId]
+          properties:
+            kind: {const: local}
+            nodeId: {$ref: '#/components/schemas/Id'}
+        - type: object
+          additionalProperties: false
+          required: [kind]
+          properties:
+            kind: {const: scheduled}
+        - type: object
+          description: Reserved placement class, currently refused with volume_topology_unsupported.
+          additionalProperties: false
+          required: [kind, copies]
+          properties:
+            kind: {const: replicated}
+            copies: {type: integer, minimum: 0, maximum: 65535}
+    VolumeSpec:
+      type: object
+      additionalProperties: false
+      required: [sizeBytes, placement]
+      properties:
+        sizeBytes: {$ref: '#/components/schemas/VolumeBytes'}
+        placement: {$ref: '#/components/schemas/VolumePlacement'}
+    VolumeGrow:
+      type: object
+      additionalProperties: false
+      required: [sizeBytes]
+      properties:
+        sizeBytes: {$ref: '#/components/schemas/VolumeBytes'}
+    VolumeRecoveryInput:
+      type: object
+      additionalProperties: false
+      required: [copyId, epoch]
+      properties:
+        copyId: {$ref: '#/components/schemas/Id'}
+        epoch: {$ref: '#/components/schemas/Version'}
+    VolumeRecovery:
+      type: object
+      additionalProperties: false
+      required: [copyId, epoch, stale, held]
+      properties:
+        copyId: {$ref: '#/components/schemas/Id'}
+        epoch: {$ref: '#/components/schemas/Version'}
+        stale: {type: boolean}
+        held: {type: boolean}
+    VolumeState:
+      type: string
+      enum: [desired, deleting]
+    VolumeCondition:
+      type: string
+      description: Allocation pending waits for the storage host allocator to plan and commit a copy. Engine refused and stale copy are recovery conditions.
+      enum: [allocation_pending, provision_pending, growth_pending, deletion_pending, attachment_pending, detach_unconfirmed, unavailable, engine_refused, stale_copy]
+    VolumeObservation:
+      type: object
+      additionalProperties: false
+      required: [copyId, sizeBytes, attached]
+      properties:
+        copyId: {$ref: '#/components/schemas/Id'}
+        sizeBytes:
+          anyOf:
+            - {$ref: '#/components/schemas/VolumeBytes'}
+            - type: "null"
+        attached: {type: boolean}
+    VolumeResource:
+      type: object
+      additionalProperties: false
+      required: [id, project, version, generation, spec, state, observed, conditions]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        project: {$ref: '#/components/schemas/ProjectScope'}
+        version: {$ref: '#/components/schemas/Version'}
+        generation: {$ref: '#/components/schemas/Version'}
+        spec: {$ref: '#/components/schemas/VolumeSpec'}
+        state: {$ref: '#/components/schemas/VolumeState'}
+        observed:
+          anyOf:
+            - {$ref: '#/components/schemas/VolumeObservation'}
+            - type: "null"
+        conditions:
+          type: array
+          items: {$ref: '#/components/schemas/VolumeCondition'}
+    VolumePage:
+      type: object
+      additionalProperties: false
+      required: [items, nextCursor, watchCursor]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/VolumeResource'}
+        nextCursor:
+          anyOf:
+            - {$ref: '#/components/schemas/Cursor'}
+            - type: "null"
+        watchCursor:
+          anyOf:
+            - {$ref: '#/components/schemas/Cursor'}
+            - type: "null"
     PermanentConditionType:
       enum:
         [
           reference_unresolved,
+          volume_not_ready,
+          volume_writer_busy,
+          volume_detach_held,
           publication_pending,
           readiness_pending,
           not_ready,
@@ -4746,6 +5182,11 @@ components:
         permanent: {"$ref":"#/components/schemas/ResourceAmounts"}
         ephemeral: {"$ref":"#/components/schemas/ResourceAmounts"}
         headroom: {"$ref":"#/components/schemas/ResourceAmounts"}
+        volumeBytes:
+          description: Maximum logical bytes contributed to volume copies. Omission disables contribution.
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
         failoverReserve:
           anyOf: [{"$ref":"#/components/schemas/ResourceAmounts"},{"type":"null"}]
     PublicNodeIdentity:
@@ -4967,6 +5408,17 @@ components:
     ErrorCode:
       type: string
       enum:
+        - volume_size_invalid
+        - volume_shrink
+        - volume_topology_unsupported
+        - volume_quota
+        - volume_contribution
+        - volume_referenced
+        - volume_not_ready
+        - volume_writer_busy
+        - volume_detach_held
+        - volume_report_stale
+        - volume_report_authority
         - lease_key_already_issued
         - lease_key_claim_raced
         - capability_not_found
@@ -5727,6 +6179,7 @@ components:
             - vm
             - service
             - route
+            - volume
         id: {$ref: '#/components/schemas/Id'}
         organisationId: {$ref: '#/components/schemas/Id'}
         projectId: {$ref: '#/components/schemas/Id'}
@@ -5914,6 +6367,7 @@ components:
             - {$ref: '#/components/schemas/VmResource'}
             - {$ref: '#/components/schemas/ServiceResource'}
             - {$ref: '#/components/schemas/RouteResource'}
+            - {$ref: '#/components/schemas/VolumeResource'}
         resourceVersion:
           $ref: '#/components/schemas/Version'
     WatchDelete:

@@ -148,6 +148,13 @@ fn node_bound(actor: NodeActor, command: &CommandV2) -> Option<Relay> {
         | Mutation::FailEphemeral { .. }
         | Mutation::DestroyEphemeral { .. }
         | Mutation::ReportPermanent { .. } => Some(Relay::OwnNode),
+        Mutation::AllocateVolume { .. } => Some(Relay::Voter),
+        Mutation::BeginVolumeOperation { .. }
+        | Mutation::ReportVolume { .. }
+        | Mutation::RefreshPermanentVolumes { .. } => Some(Relay::OwnNode),
+        Mutation::GrantVolumeAttachments { work } => {
+            (work.node() == actor).then_some(Relay::OwnNode)
+        }
         Mutation::UpdatePermanentRun { work, .. } => {
             (work.node() == actor).then_some(Relay::OwnNode)
         }
@@ -212,7 +219,12 @@ fn credential_authorized(mutation: &Mutation) -> bool {
         | Mutation::PermitPermanentReport { .. }
         | Mutation::FencePermanentExecution { .. }
         | Mutation::ConfirmPermanentRemoval { .. }
-        | Mutation::ReportPermanent { .. } => false,
+        | Mutation::ReportPermanent { .. }
+        | Mutation::AllocateVolume { .. }
+        | Mutation::BeginVolumeOperation { .. }
+        | Mutation::ReportVolume { .. }
+        | Mutation::RefreshPermanentVolumes { .. }
+        | Mutation::GrantVolumeAttachments { .. } => false,
         // `requirement` unwraps a relative lifetime before this match.
         Mutation::RelativeTime { .. } => false,
         Mutation::EnrolNode { .. }
@@ -250,7 +262,12 @@ fn credential_authorized(mutation: &Mutation) -> bool {
         | Mutation::CreatePermanent { .. }
         | Mutation::EditPermanent { .. }
         | Mutation::DeletePermanent { .. }
-        | Mutation::ManagePermanent { .. } => true,
+        | Mutation::ManagePermanent { .. }
+        | Mutation::CreateVolume { .. }
+        | Mutation::GrowVolume { .. }
+        | Mutation::DeleteVolume { .. }
+        | Mutation::ClearVolumeHold { .. }
+        | Mutation::DiscardVolumeCopy { .. } => true,
     }
 }
 
@@ -266,7 +283,11 @@ mod tests {
         match kind {
             "refresh_operator_setup" => None,
             "initialise" | "report_inventory" | "rotate_node_identity" => Some(Relay::OwnNode),
-            "ready_ephemeral"
+            "begin_volume_operation"
+            | "report_volume"
+            | "grant_volume_attachments"
+            | "refresh_permanent_volumes"
+            | "ready_ephemeral"
             | "fail_ephemeral"
             | "destroy_ephemeral"
             | "update_permanent_run"
@@ -274,7 +295,8 @@ mod tests {
             "advance_clock" => None,
             // The fixture wraps an internal sign-in.
             "relative_time" => Some(Relay::Voter),
-            "admit_ephemeral"
+            "allocate_volume"
+            | "admit_ephemeral"
             | "expire_ephemeral"
             | "notice_ephemeral_preemption"
             | "cancel_ephemeral_preemption"
@@ -291,7 +313,12 @@ mod tests {
             | "confirm_permanent_removal"
             | "sign_in"
             | "unassign" => Some(Relay::Voter),
-            "accept_setup"
+            "create_volume"
+            | "grow_volume"
+            | "delete_volume"
+            | "clear_volume_hold"
+            | "discard_volume_copy"
+            | "accept_setup"
             | "cancel_ephemeral"
             | "configure_node"
             | "create_join_token"
@@ -408,11 +435,13 @@ mod tests {
             | Mutation::ReplaceNodeEnrolmentKey { node, .. }
             | Mutation::RotateNodeIdentity { node, .. }
             | Mutation::AssignPermanent { node, .. }
+            | Mutation::AllocateVolume { node, .. }
             | Mutation::Assign { node, .. }
             | Mutation::SetPlacementHold { node, .. }
             | Mutation::Unassign { node, .. } => *node = other,
             Mutation::Initialise { node_id, .. } => *node_id = other.node_id,
-            Mutation::UpdatePermanentRun { work, .. } => work.permit.node = other,
+            Mutation::UpdatePermanentRun { work, .. }
+            | Mutation::GrantVolumeAttachments { work } => work.permit.node = other,
             _ => {}
         }
         Command::V2(command)
@@ -447,7 +476,7 @@ mod tests {
         let learner = peer(3, 1);
         let commands = fixtures();
         let kinds: BTreeSet<_> = commands.iter().map(|(kind, _)| kind.as_str()).collect();
-        assert_eq!(kinds.len(), 63, "the fixture names every mutation kind");
+        assert_eq!(kinds.len(), 73, "the fixture names every mutation kind");
         for (kind, command) in &commands {
             let rule = table(kind);
             // The originator's own command follows the table.

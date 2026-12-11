@@ -295,6 +295,8 @@ to formats 36 and 33. Those earlier formats combined permanent resource
 records with lease keys and one-time claim receipts and retained the ordinary
 reservation limit, failover provenance, ephemeral queue and leases.
 Snapshot format `CNVSNP30` carries this state for control replication.
+Volume records extend those formats to schema and state 39, Raft 36, and
+`CNVSNP31`.
 `CNVSNP29` added permanent reconcile records to `CNVSNP28`. Open checks the
 exact SQLite schema and Raft markers before
 replay, and snapshot install checks the exact image marker.
