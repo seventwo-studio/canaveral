@@ -928,13 +928,21 @@ test('ready-scoped jobs read only inputs inside their areas', () => {
   assert.ok(copied.includes('qualification/promotions.json'));
   for (const path of ['Dockerfile', '.dockerignore', ...copied]) assert.ok(selects('container-images', path, { allowDocument: false }), `container-images reads ${path}`);
   // The lease suites run only check.sh, which works inside models/lease/ and
-  // checks the downloaded TLC release against a pinned checksum.
+  // verifies the pinned upstream source archive before building TLC.
   const check = readFileSync(join(root, 'models/lease/check.sh'), 'utf8');
   assert.match(check, /^cd "\$\(dirname "\$0"\)"$/m);
   assert.doesNotMatch(check, /\.\.\//);
-  assert.match(check, /^sha=[0-9a-f]{64}$/m);
+  assert.match(check, /^revision=[0-9a-f]{40}$/m);
+  assert.match(check, /^source_sha=[0-9a-f]{64}$/m);
   for (const id of readyScoped.filter(id => id.startsWith('core/lease-'))) {
-    const runs = core.jobs[id.slice(5)].steps.filter(step => step.run).map(step => step.run);
-    assert.deepEqual(runs, [`models/lease/check.sh ${id.slice('core/lease-'.length)}`], id);
+    const steps = core.jobs[id.slice(5)].steps;
+    const runs = steps.filter(step => step.run);
+    assert.equal(runs.length, 2, id);
+    assert.equal(runs[0].id, 'tlc', id);
+    assert.match(runs[0].run, /models\/lease\/check\.sh tlc-revision/, id);
+    assert.equal(runs[1].run, `models/lease/check.sh ${id.slice('core/lease-'.length)}`, id);
+    const cache = steps.find(step => step.uses?.startsWith('actions/cache@'));
+    assert.match(cache?.with.key, /steps\.tlc\.outputs\.revision/, id);
+    assert.match(cache?.with.key, /hashFiles\('models\/lease\/check\.sh'\)/, id);
   }
 });
