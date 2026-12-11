@@ -905,6 +905,9 @@ coverage:
       - job: core/foundation
         tests:
           - canaveral_store::replication::tests::liveness::membership_transitions_stay_live_under_random_faults
+          - canaveral_store::replication::tests::liveness::a_restart_waits_out_a_stopped_nodes_timed_transport_hold
+          - canaveral_store::replication::tests::liveness::a_stalled_run_ends_its_process_with_its_progress
+          - canaveral_store::replication::tests::liveness::a_worker_ending_without_a_result_is_not_a_stall
   - capabilities:
       - feature:replication-leader-finishes-transition
     checks:
@@ -3580,6 +3583,7 @@ coverage:
           - canaveral_agent::processes::tests::unexpected_wait_error_signals_nothing_and_is_unresolved
           - canaveral_agent::processes::tests::post_spawn_setup_failure_is_tracked_and_reported
           - canaveral_agent::processes::tests::shutdown_returns_unresolved_cleanup
+          - canaveral_agent::processes::tests::shutdown_signals_terminal_before_closing_its_pty
           - canaveral_agent::processes::tests::sigchld_disposition_is_checked_and_established
           - canaveral_agent::processes::tests::failed_terminal_spawn_leaves_no_cleanup_entry
           - canaveral_agent::processes::tests::terminal_cleanup_during_unwind_with_no_session
