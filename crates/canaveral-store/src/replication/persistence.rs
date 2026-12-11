@@ -5,12 +5,12 @@ use crate::{
     Database,
 };
 use canaveral_domain::StorageResult;
-use openraft::{raft::AppendEntriesRequest, EntryPayload};
+use openraft::raft::AppendEntriesRequest;
 use rusqlite::{Connection, OptionalExtension};
 use std::io;
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LogPosition {
     pub term: u64,
     pub leader: Uuid,
@@ -135,11 +135,14 @@ pub(crate) fn gate_entries(entries: &[Entry]) -> Vec<GateEntry<'_>> {
         .iter()
         .map(|entry| {
             let (command, voter_sets) = match &entry.payload {
-                EntryPayload::Normal(prepared) => (Some(&prepared.0), None),
-                EntryPayload::Membership(membership) => {
+                crate::raft::Payload::Normal(raft::Prepared::Command { command, .. }) => {
+                    (Some(command.as_ref()), None)
+                }
+                crate::raft::Payload::Membership(membership)
+                | crate::raft::Payload::Control(membership, _) => {
                     (None, Some(membership.get_joint_config().as_slice()))
                 }
-                EntryPayload::Blank => (None, None),
+                _ => (None, None),
             };
             GateEntry {
                 index: Some(entry.log_id.index),
@@ -191,7 +194,7 @@ pub(super) async fn admit_local(
     db: &Database,
     local: PeerIdentity,
     vote: Vote,
-    commands: Vec<raft::Prepared>,
+    payloads: Vec<raft::Payload>,
 ) -> io::Result<Option<(LogId, LogId)>> {
     use openraft::vote::RaftLeaderId;
     admit(db, move |tx, gate| {
@@ -200,12 +203,12 @@ pub(super) async fn admit_local(
         };
         let next = tail.index + 1;
         let leader = vote.leader_id().to_committed();
-        let entries = commands
+        let entries = payloads
             .into_iter()
             .enumerate()
-            .map(|(offset, command)| Entry {
+            .map(|(offset, payload)| Entry {
                 log_id: LogId::new(leader, next + offset as u64),
-                payload: EntryPayload::Normal(command),
+                payload,
             })
             .collect::<Vec<_>>();
         let allowed = permits(

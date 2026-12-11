@@ -13,7 +13,7 @@ use std::{
     os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::Stdio,
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
@@ -24,9 +24,23 @@ const SEED: u64 = 94;
 const PREFIX: &str = "CANAVERAL_TLS_FIXTURE ";
 const LIMIT: Duration = Duration::from_secs(240);
 
+fn timing_seed() -> u64 {
+    std::env::var("CANAVERAL_TLS_TEST_TIMING_SEED").map_or(SEED, |seed| {
+        seed.parse()
+            .expect("invalid CANAVERAL_TLS_TEST_TIMING_SEED")
+    })
+}
+
 fn issuer() -> CertifiedIssuer<'static, KeyPair> {
+    named_issuer("Canaveral TLS fixture CA")
+}
+
+fn named_issuer(name: &str) -> CertifiedIssuer<'static, KeyPair> {
     let mut parameters = CertificateParams::default();
     parameters.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    parameters
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, name);
     CertifiedIssuer::self_signed(parameters, KeyPair::generate().unwrap()).unwrap()
 }
 
@@ -34,7 +48,22 @@ fn certificate(
     issuer: &CertifiedIssuer<'_, KeyPair>,
     identity: PeerIdentity,
 ) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+    certificate_until(issuer, identity, None)
+}
+
+/// A leaf certificate, valid until `not_after` seconds after the Unix epoch
+/// when given.
+fn certificate_until(
+    issuer: &CertifiedIssuer<'_, KeyPair>,
+    identity: PeerIdentity,
+    not_after: Option<u64>,
+) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
     let mut params = CertificateParams::new(vec![identity.certificate_dns_name()]).unwrap();
+    if let Some(seconds) = not_after {
+        params.not_after = x509_parser::time::ASN1Time::from_timestamp(seconds as i64)
+            .unwrap()
+            .to_datetime();
+    }
     params
         .subject_alt_names
         .push(SanType::URI(identity.certificate_uri().try_into().unwrap()));
@@ -178,11 +207,15 @@ impl Process {
         .unwrap_or_else(|_| panic!("seed {SEED}: follower append fault was not reached"));
     }
 
-    async fn ask(&mut self, message: Value) -> Value {
-        let mut line = serde_json::to_vec(&message).unwrap();
+    async fn send(&mut self, message: &Value) {
+        let mut line = serde_json::to_vec(message).unwrap();
         line.push(b'\n');
         self.input.write_all(&line).await.unwrap();
         self.input.flush().await.unwrap();
+    }
+
+    async fn ask(&mut self, message: Value) -> Value {
+        self.send(&message).await;
         let value = next_response(&mut self.output).await;
         assert!(
             value["error"].is_null(),
@@ -250,11 +283,15 @@ async fn tls_child() {
         node_id: identity.node_id,
         epoch: identity.epoch,
     };
-    let mut replication = ReplicationOptions::new(tls);
-    replication.timing_seed = SEED;
+    let mut replication = ReplicationOptions::new(tls.clone());
+    replication.timing_seed = timing_seed();
     replication.advertised_addresses = vec![address];
     replication.seed_peers =
         serde_json::from_str(&std::env::var("CANAVERAL_TLS_TEST_SEEDS").unwrap()).unwrap();
+    let managed = directory.parent().unwrap().join("managed").is_file();
+    if managed {
+        replication.bootstrap_ca = Some(control_ca(0));
+    }
     let state_dir = directory.join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
     let db = state_dir.join("store.db");
@@ -305,6 +342,7 @@ async fn tls_child() {
     while let Some(line) = lines.next_line().await.unwrap() {
         let request: Value = serde_json::from_str(&line).unwrap();
         let result = match request["action"].as_str().unwrap() {
+            "unknownIssuerRejections" => json!(tls.unknown_issuer_rejections()),
             "bootstrap" => {
                 bootstrap(&store).await;
                 json!({"ok":true})
@@ -312,15 +350,87 @@ async fn tls_child() {
             "add" => {
                 let peer: Peer = serde_json::from_value(request["peer"].clone()).unwrap();
                 let revision = store.view().await.unwrap().effective.revision.unwrap();
-                let joined = store.add_learner(peer, revision).await.unwrap();
-                json!({"index":joined.index})
+                let index = if managed {
+                    let index = request["ca"].as_u64().unwrap() as usize;
+                    let intent = MembershipIntent {
+                        operation_id: Uuid::from_u128(u128::from(revision.index) + 1000),
+                        expected_revision: revision,
+                        change: MembershipChange::AddLearner {
+                            peer,
+                            ca: control_ca(index),
+                            endpoints: vec![format!("127.0.0.1:87{index}").parse().unwrap()],
+                        },
+                    };
+                    store.prepare_membership(intent.clone()).await.unwrap();
+                    store
+                        .apply_membership(intent.operation_id, revision)
+                        .await
+                        .unwrap()
+                        .position
+                        .index
+                } else {
+                    store.add_learner(peer, revision).await.unwrap().index
+                };
+                json!({"index":index})
             }
             "promote" => {
                 let voters: BTreeSet<Uuid> =
                     serde_json::from_value(request["voters"].clone()).unwrap();
                 let revision = store.view().await.unwrap().effective.revision.unwrap();
-                let promoted = store.transition(vec![voters], revision).await.unwrap();
-                json!({"index":promoted.index})
+                let index = if managed {
+                    let intent = MembershipIntent {
+                        operation_id: Uuid::from_u128(u128::from(revision.index) + 1000),
+                        expected_revision: revision,
+                        change: MembershipChange::Transition { voters },
+                    };
+                    store.prepare_membership(intent.clone()).await.unwrap();
+                    store
+                        .apply_membership(intent.operation_id, revision)
+                        .await
+                        .unwrap()
+                        .position
+                        .index
+                } else {
+                    store
+                        .transition(vec![voters], revision)
+                        .await
+                        .unwrap()
+                        .index
+                };
+                json!({"index":index})
+            }
+            "prepareControl" => {
+                let intent = serde_json::from_value(request["intent"].clone()).unwrap();
+                json!({"position":store.prepare_membership(intent).await.unwrap()})
+            }
+            "applyControl" => {
+                let operation_id = serde_json::from_value(request["operation"].clone()).unwrap();
+                let revision = serde_json::from_value(request["revision"].clone()).unwrap();
+                match store.apply_membership(operation_id, revision).await {
+                    Ok(receipt) => json!({"receipt":receipt}),
+                    Err(error) => json!({"error":format!("{error:?}")}),
+                }
+            }
+            "revision" => {
+                json!({"revision":store.view().await.unwrap().committed.revision})
+            }
+            "parkControl" => {
+                let point = match request["point"].as_str().unwrap() {
+                    "joint-flush" => crate::tests::Point::AfterJointFlush,
+                    "joint-commit" => crate::tests::Point::AfterJointCommit,
+                    "before-final" => crate::tests::Point::BeforeFinalCommit,
+                    "after-final" => crate::tests::Point::AfterFinalCommit,
+                    _ => panic!("unknown membership crash point"),
+                };
+                store
+                    .database
+                    .run(move |handle| {
+                        handle.fault = Some(crate::tests::Fault::Park(point));
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                json!({"ok":true})
             }
             "wait" => {
                 let position = request["index"].as_u64().unwrap();
@@ -510,7 +620,8 @@ async fn tls_trial(measure: bool, crash_seed: u64) {
             .await;
     }
     println!(
-        "seed {SEED}: {count} writes to three TLS processes {:?}",
+        "timing seed {}: {count} writes to three TLS processes {:?}",
+        timing_seed(),
         start.elapsed()
     );
 
@@ -659,29 +770,51 @@ async fn tls_trial(measure: bool, crash_seed: u64) {
         canonical,
         "seed {SEED}: follower canonical image"
     );
-    refuse_foreign_certificates(&fixture, &leader.peer).await;
+    refuse_foreign_certificates(&fixture, leader).await;
     wiped.close().await;
     second.close().await;
     third.close().await;
 }
 
-async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
+async fn refuse_foreign_certificates(fixture: &Fixture, leader: &mut Process) {
     use rustls::{pki_types::ServerName, ClientConfig};
     use tokio::{io::AsyncReadExt, net::TcpStream};
-    let rogue_ca = issuer();
+    let target = leader.peer.clone();
+    let rogue_ca = named_issuer("Untrusted TLS fixture CA");
     let outsider = PeerIdentity {
         node_id: Uuid::from_u128(900),
         ..target.identity
     };
-    for (ca, identity) in [
-        (&rogue_ca, outsider),
+    // An untrusted leaf fails the handshake, so the target answers with a
+    // fatal alert, or the client's write meets the reset that follows it.
+    // The other two complete it: the installation check or, for the last
+    // leaf, only membership refuses them, and the target closes the
+    // connection without a reply.
+    let unknown_issuer: &[io::ErrorKind] = &[
+        io::ErrorKind::InvalidData,
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::BrokenPipe,
+    ];
+    let closed: &[io::ErrorKind] = &[
+        io::ErrorKind::UnexpectedEof,
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::BrokenPipe,
+    ];
+    let rejected_before = leader
+        .ask(json!({"action":"unknownIssuerRejections"}))
+        .await;
+    for (label, ca, identity, expected) in [
+        ("untrusted authority", &rogue_ca, outsider, unknown_issuer),
         (
+            "other installation",
             &fixture.issuer,
             PeerIdentity {
                 installation_id: Uuid::from_u128(901),
                 ..outsider
             },
+            closed,
         ),
+        ("not a member", &fixture.issuer, outsider, closed),
     ] {
         let (leaf, key) = certificate(ca, identity);
         let mut config =
@@ -691,7 +824,7 @@ async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
                 .with_root_certificates(roots(fixture.issuer.der().clone()))
                 .with_client_auth_cert(vec![leaf], key)
                 .unwrap();
-        config.alpn_protocols = vec![b"canaveral-store/1".to_vec()];
+        config.alpn_protocols = vec![b"canaveral-store/2".to_vec()];
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         let result = tokio::time::timeout(TEST_TIMEOUT, async {
             let socket = TcpStream::connect(target.addresses[0]).await.unwrap();
@@ -705,11 +838,33 @@ async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
             connection.read_u32().await
         })
         .await
-        .unwrap_or_else(|_| panic!("seed {SEED}: foreign peer was not closed"));
+        .unwrap_or_else(|_| panic!("seed {SEED}: {label}: foreign peer was not closed"));
         assert!(
-            result.is_err(),
-            "seed {SEED}: foreign certificate received a reply"
+            matches!(&result, Err(error) if expected.contains(&error.kind())),
+            "seed {SEED}: {label}: expected one of {expected:?}, got {result:?}"
         );
+        if label == "untrusted authority" {
+            let rejected_after = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let count = leader
+                        .ask(json!({"action":"unknownIssuerRejections"}))
+                        .await;
+                    if count != rejected_before {
+                        break count;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("seed {SEED}: the server did not reject the probe's certificate issuer")
+            });
+            assert_eq!(
+                rejected_after,
+                json!(rejected_before.as_u64().unwrap() + 1),
+                "seed {SEED}: the server did not reject the probe's certificate issuer"
+            );
+        }
     }
 }
 
@@ -770,18 +925,162 @@ async fn trust_bundle_replacement_disconnects_removed_authority() {
     );
 }
 
-struct StalledHandshakeClock;
-impl Clock for StalledHandshakeClock {
-    fn now(&self) -> Instant {
-        TokioClock.now()
+#[tokio::test]
+async fn open_channel_closes_when_a_certificate_expires() {
+    let seed = 199;
+    let ca = issuer();
+    let identity = |node| PeerIdentity {
+        installation_id: Uuid::from_u128(199),
+        node_id: Uuid::from_u128(node),
+        epoch: 1,
+        incarnation: 1,
+    };
+    // Certificate validity has whole seconds; leave at least two for the
+    // handshake and the first frames.
+    let expiry = (SystemTime::now() + Duration::from_secs(3))
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let expires = UNIX_EPOCH + Duration::from_secs(expiry);
+    let (lasting, lasting_key) = certificate(&ca, identity(1));
+    let (short, short_key) = certificate_until(&ca, identity(2), Some(expiry));
+    let address = "127.0.0.1:0".parse().unwrap();
+    let first = TlsTransport::bind(address, roots(ca.der().clone()), vec![lasting], lasting_key)
+        .await
+        .unwrap();
+    let second = TlsTransport::bind(address, roots(ca.der().clone()), vec![short], short_key)
+        .await
+        .unwrap();
+    let peer = Peer {
+        identity: first.identity(),
+        addresses: vec![first.local_addr().unwrap()],
+    };
+    let (inbound, outbound) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(first.accept(), second.open(&peer))
+    })
+    .await
+    .unwrap();
+    let mut inbound = inbound.unwrap();
+    let mut outbound = outbound.unwrap();
+    outbound.send.send(vec![1]).await.unwrap();
+    assert_eq!(inbound.receive.receive().await.unwrap(), [1], "seed {seed}");
+    inbound.send.send(vec![2]).await.unwrap();
+    assert_eq!(
+        outbound.receive.receive().await.unwrap(),
+        [2],
+        "seed {seed}"
+    );
+    // The trust bundle stays the same and both ends wait for a frame: the
+    // first closes when the peer's certificate expires, the second when its
+    // own does.
+    let (from_second, from_first) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(inbound.receive.receive(), outbound.receive.receive())
+    })
+    .await
+    .unwrap_or_else(|_| panic!("seed {seed}: an open channel outlived its certificate"));
+    assert!(
+        SystemTime::now() + Duration::from_millis(50) >= expires,
+        "seed {seed}: channel closed before the certificate expired"
+    );
+    for (label, result) in [("first", from_second), ("second", from_first)] {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            REFUSED,
+            "seed {seed}: {label} end received after expiry"
+        );
     }
-    fn sleep(&self, duration: Duration) -> Task<'_, ()> {
-        if duration == DIAL_TIMEOUT {
-            Box::pin(std::future::pending())
-        } else {
-            TokioClock.sleep(duration)
+    for (label, send) in [("first", &mut inbound.send), ("second", &mut outbound.send)] {
+        assert_eq!(
+            send.send(vec![3]).await.unwrap_err().to_string(),
+            REFUSED,
+            "seed {seed}: {label} end sent after expiry"
+        );
+    }
+}
+
+#[tokio::test]
+async fn frames_in_flight_end_when_a_certificate_expires() {
+    use rustls::{pki_types::ServerName, ClientConfig};
+    use tokio::net::TcpStream;
+    let seed = 211;
+    let ca = issuer();
+    let identity = |node| PeerIdentity {
+        installation_id: Uuid::from_u128(211),
+        node_id: Uuid::from_u128(node),
+        epoch: 1,
+        incarnation: 1,
+    };
+    let expiry = (SystemTime::now() + Duration::from_secs(3))
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let expires = UNIX_EPOCH + Duration::from_secs(expiry);
+    let (leaf, key) = certificate(&ca, identity(1));
+    let server = TlsTransport::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        roots(ca.der().clone()),
+        vec![leaf],
+        key,
+    )
+    .await
+    .unwrap();
+    // The peer is a raw TLS client with a short certificate. It starts a
+    // frame and then neither finishes it nor reads.
+    let (short, short_key) = certificate_until(&ca, identity(2), Some(expiry));
+    let mut config =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots(ca.der().clone()))
+            .with_client_auth_cert(vec![short], short_key)
+            .unwrap();
+    config.alpn_protocols = vec![b"canaveral-store/2".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let address = server.local_addr().unwrap();
+    let name = ServerName::try_from(identity(1).certificate_dns_name()).unwrap();
+    let (inbound, peer) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(server.accept(), async {
+            let socket = TcpStream::connect(address).await?;
+            connector.connect(name, socket).await
+        })
+    })
+    .await
+    .unwrap();
+    let mut inbound = inbound.unwrap();
+    let mut peer = peer.unwrap();
+    peer.write_u8(0).await.unwrap();
+    peer.flush().await.unwrap();
+    // The receive holds the first byte of a frame, and the sends fill the
+    // socket buffers until a write is in flight. Both must end at expiry,
+    // well before the 15-second frame deadline.
+    let receive = inbound.receive.receive();
+    let send = async {
+        loop {
+            if let Err(error) = inbound.send.send(vec![0; MAX_FRAME_BYTES]).await {
+                return error;
+            }
         }
-    }
+    };
+    let (received, sent) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(receive, send)
+    })
+    .await
+    .unwrap_or_else(|_| panic!("seed {seed}: a frame in flight outlived the certificate"));
+    assert!(
+        SystemTime::now() + Duration::from_millis(50) >= expires,
+        "seed {seed}: channel closed before the certificate expired"
+    );
+    assert_eq!(
+        received.unwrap_err().to_string(),
+        REFUSED,
+        "seed {seed}: partial frame received after expiry"
+    );
+    assert_eq!(
+        sent.to_string(),
+        REFUSED,
+        "seed {seed}: write in flight after expiry"
+    );
+    drop(peer);
 }
 
 #[tokio::test]
@@ -797,18 +1096,18 @@ async fn stalled_tls_handshake_leaves_capacity_for_a_valid_peer() {
     };
     let (leaf, key) = certificate(&ca, identity(1));
     let address = "127.0.0.1:0".parse().unwrap();
-    let server = Arc::new(
-        TlsTransport::bind(address, roots(ca.der().clone()), vec![leaf], key)
-            .await
-            .unwrap(),
-    );
+    let mut server = TlsTransport::bind(address, roots(ca.der().clone()), vec![leaf], key)
+        .await
+        .unwrap();
+    // Keep the silent connection in its worker throughout the valid peer's dial.
+    server.handshake_timeout = TEST_TIMEOUT * 2;
+    let server = Arc::new(server);
     let endpoint = server.local_addr().unwrap();
     let (leaf, key) = certificate(&ca, identity(2));
     let client = TlsTransport::bind(address, roots(ca.der().clone()), vec![leaf], key)
         .await
         .unwrap();
-    let mut options = ReplicationOptions::new(server);
-    options.clock = Arc::new(StalledHandshakeClock);
+    let mut options = ReplicationOptions::new(server.clone());
     options.seed_peers = vec![Peer {
         identity: client.identity(),
         addresses: Vec::new(),
@@ -824,6 +1123,13 @@ async fn stalled_tls_handshake_leaves_capacity_for_a_valid_peer() {
             .await
             .unwrap();
     let _stalled = TcpStream::connect(endpoint).await.unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while server.active_handshakes() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("silent connection did not reach the TLS handshake");
     let target = Peer {
         identity: identity(1),
         addresses: vec![endpoint],
@@ -843,9 +1149,186 @@ async fn stalled_tls_handshake_leaves_capacity_for_a_valid_peer() {
     assert!(
         matches!(
             wire::Envelope::parse(&reply).unwrap().response(&reply),
-            Ok(Response::Progress(None))
+            Ok(Response::Refused)
         ),
         "seed {seed}"
     );
+    assert_eq!(server.active_handshakes(), 1, "silent handshake ended");
     store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tls_accept_times_out_a_silent_socket_after_waiting_idle() {
+    use tokio::{io::AsyncReadExt, net::TcpStream, time};
+
+    let ca = issuer();
+    let identity = PeerIdentity {
+        installation_id: Uuid::from_u128(223),
+        node_id: Uuid::from_u128(1),
+        epoch: 1,
+        incarnation: 1,
+    };
+    let (leaf, key) = certificate(&ca, identity);
+    let server = TlsTransport::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        roots(ca.der().clone()),
+        vec![leaf],
+        key,
+    )
+    .await
+    .unwrap();
+    let endpoint = server.local_addr().unwrap();
+    let (accepted, ()) = time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(server.accept(), async {
+            // Advance the idle wait without letting paused time skip over TCP I/O.
+            time::pause();
+            time::advance(DIAL_TIMEOUT * 2).await;
+            time::resume();
+            let mut stalled = TcpStream::connect(endpoint).await.unwrap();
+            let started = time::Instant::now();
+            while server.active_handshakes() == 0 {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                stalled.try_read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            time::pause();
+            time::advance(DIAL_TIMEOUT).await;
+            time::resume();
+            assert_eq!(stalled.read(&mut [0]).await.unwrap(), 0);
+            assert!(started.elapsed() >= DIAL_TIMEOUT);
+        })
+    })
+    .await
+    .expect("silent TLS handshake was not closed");
+    assert!(matches!(accepted, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+}
+
+#[tokio::test]
+async fn control_membership_sigkill_preserves_atomic_trust() {
+    for point in ["joint-flush", "joint-commit", "before-final", "after-final"] {
+        println!("seed {SEED}: control membership crash at {point}");
+        let fixture = Fixture::new();
+        std::fs::write(fixture.directory.path().join("managed"), []).unwrap();
+        let mut leader = fixture.start(0, "bootstrap", None, &[]).await;
+        leader.ask(json!({"action":"bootstrap"})).await;
+        let mut victim = fixture
+            .start(1, "empty", None, std::slice::from_ref(&leader.peer))
+            .await;
+        let mut third = fixture
+            .start(2, "empty", None, std::slice::from_ref(&leader.peer))
+            .await;
+        for (index, learner) in [&mut victim, &mut third].into_iter().enumerate() {
+            let joined = leader
+                .ask(json!({"action":"add", "peer":learner.peer, "ca":index + 1}))
+                .await;
+            learner
+                .ask(json!({"action":"wait","index":joined["index"]}))
+                .await;
+        }
+        let current = leader.ask(json!({"action":"status"})).await;
+        victim
+            .ask(json!({"action":"wait","index":current["applied"]}))
+            .await;
+        let promoted = leader
+            .ask(json!({"action":"promote","voters":fixture.identities.map(|id| id.node_id)}))
+            .await;
+        victim
+            .ask(json!({"action":"wait","index":promoted["index"]}))
+            .await;
+        third
+            .ask(json!({"action":"wait","index":promoted["index"]}))
+            .await;
+        let revision = leader.ask(json!({"action":"revision"})).await;
+        let intent = MembershipIntent {
+            operation_id: Uuid::from_u128(500),
+            expected_revision: serde_json::from_value(revision["revision"].clone()).unwrap(),
+            change: MembershipChange::Transition {
+                voters: BTreeSet::from([
+                    fixture.identities[0].node_id,
+                    fixture.identities[1].node_id,
+                ]),
+            },
+        };
+        leader
+            .ask(json!({"action":"prepareControl","intent":intent}))
+            .await;
+        victim
+            .ask(json!({"action":"parkControl","point":point}))
+            .await;
+        leader.send(&json!({"action":"applyControl","operation":intent.operation_id,"revision":intent.expected_revision})).await;
+        victim.await_parked_append().await;
+        victim.kill().await;
+        {
+            let path = fixture.path(1).join("state/store.db");
+            let db = rusqlite::Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let config: crate::raft::Membership =
+                crate::database::raft_state(&db, crate::raft::MEMBERSHIP)
+                    .unwrap()
+                    .unwrap();
+            let applied = crate::raft::last_applied(&db).unwrap().unwrap();
+            let tail = crate::raft::durable_tail(&db).unwrap().unwrap();
+            let state = control_state(&db).unwrap();
+            let evidence = &state.evidence.last_key_value().unwrap().1;
+            assert_eq!(
+                evidence.position.index,
+                config.log_id().unwrap().index,
+                "{point}"
+            );
+            let removed = fixture.identities[2].node_id;
+            let finished = point == "after-final";
+            assert_eq!(config.get_node(&removed).is_none(), finished, "{point}");
+            assert_eq!(
+                !evidence.trust_bundle.contains_key(&removed),
+                finished,
+                "{point}"
+            );
+            assert_eq!(
+                state
+                    .receipts
+                    .values()
+                    .any(|(_, _, receipt)| receipt.operation_id == intent.operation_id),
+                finished,
+                "{point}"
+            );
+            assert_eq!(state.pending.is_none(), finished, "{point}");
+            if matches!(point, "joint-flush" | "before-final") {
+                assert!(applied.index < tail.index, "{point}");
+                assert!(!state.evidence.contains_key(&tail.index), "{point}");
+            }
+        }
+        let address = victim.peer.addresses[0];
+        let mut victim = fixture
+            .start(1, "open", Some(address), std::slice::from_ref(&leader.peer))
+            .await;
+        let result = next_response(&mut leader.output).await;
+        let receipt = if result["error"].is_null() {
+            result["receipt"].clone()
+        } else {
+            // The first caller can time out while the joint step is durable.
+            // Retrying on the same operation converges from the current revision.
+            tokio::time::timeout(TEST_TIMEOUT, async {
+                loop {
+                    let now = leader.ask(json!({"action":"revision"})).await;
+                    leader.send(&json!({"action":"applyControl","operation":intent.operation_id,"revision":now["revision"]})).await;
+                    let retried = next_response(&mut leader.output).await;
+                    if retried["error"].is_null() {
+                        break retried["receipt"].clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }).await.unwrap_or_else(|_| panic!("seed {SEED}: {point} did not resume"))
+        };
+        victim
+            .ask(json!({"action":"wait","index":receipt["position"]["index"]}))
+            .await;
+        leader.close().await;
+        victim.close().await;
+        third.close().await;
+    }
 }

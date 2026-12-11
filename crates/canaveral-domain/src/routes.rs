@@ -84,6 +84,22 @@ route!(
     [ReadNode]
 );
 route!(
+    GET_NODE_USAGE,
+    "GET",
+    "/nodes/{nodeId}/usage",
+    "getNodeUsage",
+    "QueryKind::NodeUsage",
+    [ReadNode]
+);
+route!(
+    GET_JOIN_MATERIAL,
+    "GET",
+    "/installation/join-material",
+    "getJoinMaterial",
+    "QueryKind::JoinMaterial",
+    [ReadNode]
+);
+route!(
     EDIT_NODE,
     "PATCH",
     "/nodes/{nodeId}",
@@ -413,6 +429,38 @@ route!(
     [UseEphemeral]
 );
 route!(
+    ISSUE_LEASE_KEY,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/key",
+    "issueLeaseKey",
+    "Mutation::IssueLeaseKey",
+    [UseEphemeral]
+);
+route!(
+    GET_CAPABILITIES,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities",
+    "getCapabilities",
+    "QueryKind::LeaseTarget",
+    [InvokeCapability]
+);
+route!(
+    INVOKE_CAPABILITY,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities/{capabilityOperation}",
+    "invokeCapability",
+    "CapabilityHop::invoke",
+    [InvokeCapability]
+);
+route!(
+    STREAM_CAPABILITIES,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capability-stream",
+    "streamCapabilities",
+    "CapabilityHop::invoke",
+    [InvokeCapability]
+);
+route!(
     EXPLAIN_EPHEMERAL,
     "GET",
     "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/placement",
@@ -721,6 +769,10 @@ pub const HTTP_ROUTES: &[HttpRoute] = &[
     CANCEL_EPHEMERAL,
     RENEW_EPHEMERAL,
     RELEASE_EPHEMERAL,
+    ISSUE_LEASE_KEY,
+    GET_CAPABILITIES,
+    INVOKE_CAPABILITY,
+    STREAM_CAPABILITIES,
     EXPLAIN_EPHEMERAL,
     GET_ORG_EPHEMERAL_POLICY,
     SET_ORG_EPHEMERAL_POLICY,
@@ -741,6 +793,8 @@ pub const HTTP_ROUTES: &[HttpRoute] = &[
     EDIT_INSTALLATION,
     LIST_NODES,
     GET_NODE,
+    GET_NODE_USAGE,
+    GET_JOIN_MATERIAL,
     EDIT_NODE,
     LIST_ORGANISATIONS,
     GET_ORGANISATION,

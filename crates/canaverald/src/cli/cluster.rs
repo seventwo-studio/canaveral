@@ -1,6 +1,6 @@
 use super::{Api, Failure};
 use crate::{local, node_enrolment::Offer};
-use canaveral_domain::{CredentialKind, NodeBudgets, NodeRoles, PublicControlCa};
+use canaveral_domain::{CredentialKind, JoinMaterial, NodeBudgets, NodeRoles};
 use clap::Subcommand;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -19,6 +19,9 @@ pub(super) enum Node {
         cursor: Option<String>,
     },
     Show {
+        node_id: Uuid,
+    },
+    Usage {
         node_id: Uuid,
     },
     Update {
@@ -65,6 +68,7 @@ pub(super) enum Defaults {
 
 #[derive(Subcommand)]
 pub(super) enum Token {
+    Material,
     List {
         #[arg(long)]
         limit: Option<u16>,
@@ -80,11 +84,7 @@ pub(super) enum Token {
         ttl_seconds: Option<u32>,
         #[arg(long)]
         roles_file: Option<PathBuf>,
-        #[arg(
-            long,
-            required = true,
-            help = "Advertise the control enrolment socket to the joining node"
-        )]
+        #[arg(long, help = "Override the committed control enrolment endpoints")]
         endpoint: Vec<SocketAddr>,
     },
     Revoke {
@@ -124,6 +124,7 @@ impl Node {
             Self::List { limit, cursor } => {
                 api.get(&page("/nodes", limit, cursor.as_deref())?).await
             }
+            Self::Usage { node_id } => api.get(&format!("/nodes/{node_id}/usage")).await,
             Self::Show { node_id } => api.get(&format!("/nodes/{node_id}")).await,
             Self::Update {
                 node_id,
@@ -188,6 +189,7 @@ impl Defaults {
 impl Token {
     pub(super) async fn run(self, api: &Api) -> Result<Value, Failure> {
         match self {
+            Self::Material => api.get("/installation/join-material").await,
             Self::List { limit, cursor } => {
                 api.get(&page("/join-tokens", limit, cursor.as_deref())?)
                     .await
@@ -202,37 +204,17 @@ impl Token {
                 roles_file,
                 endpoint,
             } => {
-                let installation_id = api.get("/installation").await?["id"]
-                    .as_str()
-                    .and_then(|id| id.parse().ok())
-                    .ok_or(Failure::Network)?;
-                let mut authorities = Vec::new();
-                let mut cursor = None;
-                for _ in 0..32 {
-                    let result = api.get(&page("/nodes", None, cursor.as_deref())?).await?;
-                    for node in result["items"].as_array().ok_or(Failure::Network)? {
-                        if let Some(ca) = node["cluster"]
-                            .get("controlCa")
-                            .filter(|value| !value.is_null())
-                        {
-                            authorities.push(
-                                serde_json::from_value::<PublicControlCa>(ca.clone())
-                                    .map_err(|_| Failure::Network)?,
-                            );
-                        }
-                    }
-                    cursor = result["nextCursor"].as_str().map(str::to_owned);
-                    if cursor.is_none() {
-                        break;
-                    }
-                }
-                if cursor.is_some() {
-                    return Err(local("control trust bundle is too large"));
-                }
+                let material: JoinMaterial =
+                    serde_json::from_value(api.get("/installation/join-material").await?)
+                        .map_err(|_| Failure::Network)?;
                 let offer = Offer {
-                    installation_id,
-                    endpoints: endpoint,
-                    authorities,
+                    installation_id: material.installation_id,
+                    endpoints: if endpoint.is_empty() {
+                        material.endpoints
+                    } else {
+                        endpoint
+                    },
+                    authorities: material.authorities,
                     token: super::token(CredentialKind::Join)?,
                 };
                 let join_string = offer.encode()?;

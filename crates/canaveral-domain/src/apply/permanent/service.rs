@@ -128,7 +128,7 @@ pub(super) fn needs_refresh(
     reader: &impl Reader,
     value: &PermanentResource,
     permit: Option<ReportPermit>,
-    runs: &BTreeMap<Version, PermanentRun>,
+    runs: &[PermanentRun],
 ) -> StorageResult<bool> {
     let (PermanentConfig::Service(service), Some(permit)) = (&value.spec.workload, permit) else {
         return Ok(false);
@@ -140,7 +140,10 @@ pub(super) fn needs_refresh(
     {
         return Ok(false);
     }
-    Ok(!runs.get(&permit.id).is_some_and(running)
+    Ok(!runs
+        .iter()
+        .find(|run| run.work.permit.id == permit.id)
+        .is_some_and(running)
         || !ready(
             service,
             &health(reader, permit)?,

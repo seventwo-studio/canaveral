@@ -1,0 +1,32 @@
+[Unit]
+Description=Canaveral Core
+After=network.target
+
+[Service]
+Type=exec
+User=canaveral-core
+ExecStart=/usr/lib/canaveral-core/canaverald serve --system --config /etc/canaveral-core/config.json --bind 127.0.0.1:8080 --state-dir /var/lib/canaveral-core --runtime-dir /run/canaveral-core --origin http://127.0.0.1:8080
+Restart=on-failure
+RestartSec=2s
+UMask=0077
+StateDirectory=canaveral-core
+StateDirectoryMode=0700
+RuntimeDirectory=canaveral-core
+RuntimeDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LimitCORE=0
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

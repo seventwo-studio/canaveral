@@ -52,6 +52,16 @@ pub fn advance_fixture_clock(tx: &mut impl Transaction, at: Timestamp) -> Storag
     crate::apply::advance_fixture_clock(tx, at)
 }
 
+/// Panics if `rows`, a store's complete committed record set, breaks a
+/// state invariant. Durable stores call this in their tests after every
+/// command they apply, as the memory store does.
+pub fn assert_ephemeral_invariants(
+    rows: impl IntoIterator<Item = (RecordKey, Record)>,
+    after: &dyn std::fmt::Debug,
+) {
+    crate::apply::assert_invariants(&crate::store::MemoryTransaction::from_rows(rows), after);
+}
+
 /// Advance a prepared memory fixture by one maintenance batch.
 pub fn advance_memory_fixture_clock(store: &MemoryStore, at: Timestamp) {
     store.advance_fixture_clock(at).expect("advance test clock");
@@ -831,10 +841,12 @@ pub async fn store_conformance_at_with_clock<S: Store>(
         active_org.cursor
     );
 
-    verify_cluster(store, at, operator, owner_a, owner_b).await;
-    verify_service_receipts(store, at, operator).await;
+    // These fixtures each carry many prepared mutations across awaits.
+    // Keep their futures out of the parent conformance test's stack frame.
+    Box::pin(verify_cluster(store, at, operator, owner_a, owner_b)).await;
+    Box::pin(verify_service_receipts(store, at, operator)).await;
     let at = at + 60;
-    verify_volume_limits(store, at, operator).await;
+    Box::pin(verify_volume_limits(store, at, operator)).await;
     verify_member_names(store, at, operator, owner_a, owner_b, b_project).await;
     assert_eq!(
         send(store, at, owner_b, 112, None, Mutation::SignOut).await,
@@ -1989,6 +2001,7 @@ async fn verify_cluster(
                 expected_revision: 1,
                 workload_id: id(30_007),
                 request: request.clone(),
+                slot: None,
             }
         )
         .await,
@@ -2066,6 +2079,7 @@ async fn verify_cluster(
                 expected_revision: node.cluster.ledger_revision,
                 workload_id: id(30_017),
                 request,
+                slot: None,
             }
         )
         .await,
@@ -2100,7 +2114,7 @@ async fn verify_cluster(
             }
         )
         .await,
-        Applied::Resource(Resource::Node(_))
+        Applied::Recorded { .. }
     ));
     assert_eq!(
         send(
@@ -2661,7 +2675,7 @@ async fn verify_service_receipts(store: &impl Store, at: Timestamp, operator: Ac
         Mutation::FinishServiceScaleDown { object, replica: 1 },
     );
     let outcome = propose(store, finish.clone()).await;
-    assert!(matches!(outcome, Applied::Resource(_)));
+    assert!(matches!(outcome, Applied::Recorded { .. }));
     assert_eq!(propose(store, finish).await, outcome);
 
     let View::CapacityLedger(ledger) = get(QueryKind::CapacityLedger { node }, Actor::Internal)

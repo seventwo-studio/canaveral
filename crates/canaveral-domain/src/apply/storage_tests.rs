@@ -298,7 +298,7 @@ fn volume_plans_reserve_against_revisions_and_keep_fenced_copy_bytes() {
                 },
             }
         ),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     let retained = f.ledger(HOST);
     let mut host = fixture_node(&f.tx, HOST);
@@ -559,7 +559,7 @@ fn volume_attachment_requires_exact_committed_dispatch_and_detach_proof() {
                 },
             }
         ),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     let workload_id = permanent_assignment(object, 0);
     f.tx.put(
@@ -661,6 +661,68 @@ fn volume_attachment_requires_exact_committed_dispatch_and_detach_proof() {
         ),
         Applied::Rejected(ErrorCode::VolumeReferenced)
     );
+}
+
+#[test]
+fn ready_observation_preserves_an_undispatched_attachment_grant() {
+    let mut f = Volumes::new();
+    let (volume, _) = f.create(300, 8192);
+    f.allocate(volume, id(400), HOST);
+    f.begin(volume, VolumeOperation::Provision);
+    f.complete(volume, VolumeEvent::Provisioned { size_bytes: 8192 });
+
+    let mut host = fixture_node(&f.tx, HOST);
+    host.cluster.budgets.permanent.disk_bytes = 4096;
+    put_node(&mut f.tx, host);
+    let workload = f.workload(volume, 1);
+    let work = f.grant(workload, 0);
+    assert_eq!(
+        f.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::GrantVolumeAttachments { work },
+        ),
+        Applied::Empty
+    );
+    let grant = f.copy(volume).attachment.unwrap();
+    let epoch = f.copy(volume).epoch;
+    assert!(!grant.attached);
+    assert!(grant.first_dispatch.is_none());
+
+    let attach = VolumeOperation::Attach {
+        exposure: VolumeExposure::Descriptor,
+    };
+    for (state, size_bytes) in [
+        (VolumeEngineState::Ready, Some(8192)),
+        (VolumeEngineState::Missing, None),
+        (VolumeEngineState::Ready, Some(16384)),
+        (VolumeEngineState::Ready, Some(4096)),
+        (VolumeEngineState::Ready, Some(8192)),
+    ] {
+        f.begin(volume, VolumeOperation::Observe);
+        f.complete(volume, VolumeEvent::Observed { state, size_bytes });
+        let copy = f.copy(volume);
+        assert_eq!(copy.epoch, epoch);
+        if state == VolumeEngineState::Ready && size_bytes == Some(8192) {
+            assert_eq!(copy.attachment, Some(grant));
+            assert_eq!(copy.observed_bytes, Some(8192));
+            assert_eq!(
+                f.volume(volume).conditions,
+                [VolumeCondition::AttachmentPending]
+            );
+        } else {
+            assert_eq!(copy.observed_bytes, None);
+            assert!(copy.attachment.unwrap().held);
+            assert_eq!(
+                f.begin(volume, attach),
+                Applied::Rejected(ErrorCode::VolumeNotReady)
+            );
+        }
+    }
+    assert!(matches!(
+        f.begin(volume, attach),
+        Applied::VolumeDispatch(_)
+    ));
 }
 
 #[test]
@@ -799,7 +861,7 @@ fn volume_observations_retain_ownership_and_the_confirmed_detach_releases_it() {
                 }
             }
         ),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     assert!(matches!(
         f.begin(volume, VolumeOperation::Detach),
@@ -1007,7 +1069,10 @@ fn path_attachment_replay_and_detach_use_the_exact_committed_identity() {
     let Applied::VolumeDispatch(marked) = f.begin(volume, path) else {
         panic!("no attach")
     };
+    let terminal = ReceiptBudget::Terminal(HOST);
+    let receipts = maintenance::count(&f.tx, terminal).unwrap();
     assert_eq!(f.begin(volume, path), Applied::VolumeDispatch(marked));
+    assert_eq!(maintenance::count(&f.tx, terminal).unwrap(), receipts);
     assert_eq!(
         f.copy(volume).attachment.unwrap().exposure,
         Some(VolumeExposure::Path)
@@ -1050,7 +1115,7 @@ fn path_attachment_replay_and_detach_use_the_exact_committed_identity() {
                 }
             }
         ),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     let Applied::VolumeDispatch(detach) = f.begin(volume, VolumeOperation::Detach) else {
         panic!("no detach")
@@ -1424,7 +1489,7 @@ fn final_attachment_refusals_require_proof_before_releasing_the_writer() {
                 },
             }
         ),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     assert!(matches!(
         f.begin(volume, VolumeOperation::Detach),
@@ -1758,7 +1823,7 @@ fn undelivered_attach_recovers_with_stop_and_owned_detached_evidence() {
                 },
             }
         ),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     f.begin(volume, VolumeOperation::Observe);
     f.complete(

@@ -1,0 +1,100 @@
+[
+  {
+    "name": "Unarmed control loss and late recovery",
+    "supervised": false,
+    "steps": [
+      {"event":"parentLoss","phase":"detached","guest":"running","rotated":true},
+      {"event":"silence","phase":"detached","guest":"running","seconds":120},
+      {"event":"replay","phase":"detached","guest":"running","reply":"error"},
+      {"event":"attach","phase":"unconfirmed","guest":"running","reply":"attached","rotated":true},
+      {"event":"stdioEOF","phase":"unconfirmed","guest":"running"},
+      {"event":"stdioHello","phase":"unconfirmed","guest":"running","reply":"error"},
+      {"event":"hello","phase":"attached","guest":"running","reply":"hello"},
+      {"event":"otherParent","phase":"attached","guest":"running","reply":"error"},
+      {"event":"silence","phase":"attached","guest":"running","seconds":29},
+      {"event":"silence","phase":"detached","guest":"running","seconds":1,"rotated":true},
+      {"event":"attach","phase":"unconfirmed","guest":"running","reply":"attached","rotated":true},
+      {"event":"hello","phase":"attached","guest":"running","reply":"hello"},
+      {"event":"transportFailure","phase":"detached","guest":"running","rotated":true},
+      {"event":"transportFailure","phase":"detached","guest":"running"},
+      {"event":"silence","phase":"detached","guest":"running","seconds":120},
+      {"event":"attach","phase":"unconfirmed","guest":"running","reply":"attached","rotated":true},
+      {"event":"hello","phase":"attached","guest":"running","reply":"hello"},
+      {"event":"replace","phase":"unconfirmed","guest":"running","reply":"attached","rotated":true},
+      {"event":"staleHello","phase":"unconfirmed","guest":"running","reply":"error"},
+      {"event":"silence","phase":"unconfirmed","guest":"running","seconds":4},
+      {"event":"silence","phase":"detached","guest":"running","seconds":1,"rotated":true},
+      {"event":"attach","phase":"unconfirmed","guest":"running","reply":"attached","rotated":true},
+      {"event":"hello","phase":"attached","guest":"running","reply":"hello"},
+      {"event":"stop","phase":"stopped","guest":"stopped","reply":"stopped"}
+    ]
+  },
+  {
+    "name": "Silent launch channel releases without stopping the guest",
+    "supervised": false,
+    "steps": [
+      {"event":"silence","phase":"launch","guest":"running","seconds":29},
+      {"event":"silence","phase":"detached","guest":"running","seconds":1,"rotated":true},
+      {"event":"silence","phase":"detached","guest":"running","seconds":120},
+      {"event":"attach","phase":"unconfirmed","guest":"running","reply":"attached","rotated":true},
+      {"event":"hello","phase":"attached","guest":"running","reply":"hello"}
+    ]
+  },
+  {
+    "name": "Only arm renews the lease and late attach is refused",
+    "supervised": true,
+    "steps": [
+      {"event":"arm","phase":"launch","guest":"configured","reply":"ack","seconds":10},
+      {"event":"resume","phase":"launch","guest":"running","reply":"ack"},
+      {"event":"parentLoss","phase":"detached","guest":"running","rotated":true},
+      {"event":"silence","phase":"detached","guest":"running","seconds":8},
+      {"event":"attach","phase":"unconfirmed","guest":"running","reply":"attached","rotated":true},
+      {"event":"hello","phase":"attached","guest":"running","reply":"hello"},
+      {"event":"arm","phase":"attached","guest":"running","reply":"ack","seconds":12},
+      {"event":"silence","phase":"attached","guest":"running","seconds":3},
+      {"event":"transportFailure","phase":"detached","guest":"running","rotated":true},
+      {"event":"lateAttach","phase":"stopped","guest":"stopped","reply":"error","seconds":9}
+    ]
+  },
+  {
+    "name": "An armed guest hard-exits without proof when stop fails",
+    "supervised": true,
+    "steps": [
+      {"event":"arm","phase":"launch","guest":"configured","reply":"ack","seconds":10},
+      {"event":"resume","phase":"launch","guest":"running","reply":"ack"},
+      {"event":"attach","phase":"unconfirmed","guest":"running","reply":"attached","rotated":true},
+      {"event":"hello","phase":"attached","guest":"running","reply":"hello"},
+      {"event":"failStop","phase":"attached","guest":"running"},
+      {"event":"silence","phase":"stopping","guest":"paused","seconds":10},
+      {"event":"attach","phase":"stopping","guest":"paused","reply":"error"},
+      {"event":"silence","phase":"stopping","guest":"paused","seconds":1,"rotated":false,"hardExits":1},
+      {"event":"silence","phase":"stopping","guest":"paused","seconds":60,"rotated":false,"hardExits":1}
+    ]
+  },
+  {
+    "name": "Ticket publication failure preserves an unarmed guest",
+    "supervised": false,
+    "steps": [
+      {"event":"blockPublish","phase":"launch","guest":"running"},
+      {"event":"attach","phase":"detached","guest":"running","reply":"error"},
+      {"event":"attach","phase":"detached","guest":"running","reply":"error"},
+      {"event":"restorePublish","phase":"detached","guest":"running","seconds":1,"rotated":true},
+      {"event":"replay","phase":"detached","guest":"running","reply":"error"},
+      {"event":"attach","phase":"unconfirmed","guest":"running","reply":"attached","rotated":true},
+      {"event":"hello","phase":"attached","guest":"running","reply":"hello"},
+      {"event":"pause","phase":"attached","guest":"paused","reply":"ack"},
+      {"event":"start","phase":"attached","guest":"paused","reply":"error"},
+      {"event":"resume","phase":"attached","guest":"running","reply":"ack"},
+      {"event":"stop","phase":"stopped","guest":"stopped","reply":"stopped"}
+    ]
+  },
+  {
+    "name": "Unproved explicit stop reports uncertainty",
+    "supervised": false,
+    "steps": [
+      {"event":"failStop","phase":"launch","guest":"running"},
+      {"event":"stop","phase":"stopping","guest":"running","reply":"error"},
+      {"event":"recoverStop","phase":"stopped","guest":"stopped"}
+    ]
+  }
+]
