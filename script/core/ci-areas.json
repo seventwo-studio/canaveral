@@ -111,8 +111,12 @@
       "script/verify_linux_boot_inputs.mjs",
       "script/verify_linux_boot_inputs.test.mjs"
     ],
-    "image-cache": [],
-    "storage": []
+    "storage": [],
+    "container": [
+      "script/core/container-fixture.sh",
+      "crates/host-installer/src/pins.json"
+    ],
+    "image-cache": []
   },
   "cargo": {
     "rust": {
@@ -200,14 +204,19 @@
         "canaverald"
       ]
     },
-    "image-cache": {
-      "packages": [
-        "canaveral-image-cache"
-      ]
-    },
     "storage": {
       "packages": [
         "canaveral-storage"
+      ]
+    },
+    "container": {
+      "packages": [
+        "canaveral-container"
+      ]
+    },
+    "image-cache": {
+      "packages": [
+        "canaveral-image-cache"
       ]
     }
   },
@@ -351,11 +360,17 @@
     "browser-vm-image": [
       "browser"
     ],
-    "core/storage-image": [
-      "image-cache"
-    ],
     "core/storage-local": [
       "storage"
+    ],
+    "core/container": [
+      "container"
+    ],
+    "core/container-native": [
+      "container"
+    ],
+    "core/storage-image": [
+      "image-cache"
     ]
   },
   "optionalJobs": {},
@@ -497,6 +512,7 @@
     "script/core/ci-integration.test.mjs",
     "script/core/ci-plan.mjs",
     "script/core/ci-plan.test.mjs",
+    "script/core/container-fixture.sh",
     "script/core/coverage.yaml",
     "script/core/linux-mesh-fixture.test.mjs",
     "script/core/repeat-tests.sh",
@@ -630,6 +646,12 @@
         "lab"
       ],
       "reason": "Runs script/lab/lab and its helpers (apple, apple-host, apple-disk, provision.sh, container-runtime.sh) by computed paths, with a stubbed limactl and fixture tools built in temporary directories. Its literal Cargo commands are guest recipes it expects the lab to send to stubbed Lima guests; it starts no Cargo command on the runner."
+    },
+    "script/core/container-fixture.sh": {
+      "areas": [
+        "container"
+      ],
+      "reason": "Sourced by core/container-native. Runs the containerd, ctr and runc release binaries it downloads and checks against the digests pinned in crates/host-installer/src/pins.json, and an isolation probe it compiles from crates/canaveral-container/tests/fixtures/isolation.c. It starts no Cargo command; the job step runs cargo test itself."
     }
   }
 }
