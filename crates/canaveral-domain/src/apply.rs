@@ -133,10 +133,16 @@ fn receipt_budget(
     };
     Ok(match mutation {
         _ if terminal(reader, mutation)? => ReceiptBudget::Terminal(node),
-        Mutation::ReportPermanent { .. } => ReceiptBudget::Observation(node),
+        Mutation::ReportPermanent { .. }
+        | Mutation::UpdatePermanentRun {
+            update: PermanentRunUpdate::Observe(_),
+            ..
+        } => ReceiptBudget::Observation(node),
         Mutation::Assign { .. }
         | Mutation::AssignPermanent { .. }
-        | Mutation::PermitPermanentReport { .. } => ReceiptBudget::Scheduler(node),
+        | Mutation::PermitPermanentReport { .. }
+        | Mutation::SetPermanentProtection { .. }
+        | Mutation::UpdatePermanentRun { .. } => ReceiptBudget::Scheduler(node),
         _ if ephemeral::internal_command(mutation) => ReceiptBudget::Scheduler(node),
         _ => ReceiptBudget::Ordinary(principal),
     })

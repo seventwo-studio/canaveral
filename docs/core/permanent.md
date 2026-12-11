@@ -410,6 +410,8 @@ can issue a fresh attempt ID after that proof. It observes before deciding
 and never reuses a completed or sealed ID for another effect. Control
 proposals with an operation ID still replay it after a lost commit reply.
 Internal engine samples use the execution sequence as their replay watermark.
+Run control commands use the five-minute scheduler receipt budget. The
+terminal budget stays reserved for one-time facts such as a stop or fence.
 
 A failover-protected class is committed alongside the resource and captured
 by every permit. Changing that class advances desired generation. Ordinary
