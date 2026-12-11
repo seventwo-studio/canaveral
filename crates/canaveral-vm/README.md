@@ -63,10 +63,11 @@ then leaves the run `ExitedUnverified`. Only scheduling delay after a final
 check and the exec call itself are not covered.
 
 The deadline caps the start's waits after it has launched the watchdog: the
-handover, the instance lock and QMP. After each wait an expired deadline yields
-`OutcomeUnknown(LaunchNotConfirmedWithinStartupWindow)`. It does not bound the
-time `start` takes to return. Earlier lock waits, hashing the base, the
-synchronous intent write and the watchdog spawn are outside it. After the
+handover, the instance lock and QMP. Expiry before confirmation yields
+`OutcomeUnknown(LaunchNotConfirmedWithinStartupWindow)`, or
+`OutcomeUnknown(QmpStateChangeUnconfirmed)` if a submitted QMP change loses
+its reply or readback. Earlier lock waits, hashing the base, the synchronous
+intent write and the watchdog spawn are outside the startup window. After the
 handover the start takes the instance lock with the ordinary 250 ms timeout.
 Any other holder, including an instance whose ID shares the lock file's first
 byte, or any lock error,
@@ -75,12 +76,17 @@ generation this start recorded can succeed. A different current generation
 yields `Failed(LaunchWasCancelled)`. An ordinary start succeeds only after QMP
 reports that generation running, and a halted or suspended report yields
 `Failed(HypervisorDidNotChangeState)`. QMP discovery uses short, retryable
-attempts. Once discovery reports prelaunch, the driver holds the instance lock
-while it sends `cont` once and reads back the resulting status, bounded by the
-remaining startup window. A start that adopts another call's run returns it
-without resuming a paused or suspended guest.
+attempts. Once discovery reports prelaunch, the driver submits `cont` once
+under the instance lock with a short write budget. The driver records the
+submission claim first so an ambiguous reply cannot trigger a second startup
+`cont` for the same generation. It releases the instance lock while waiting for
+the reply and running readback within the remaining startup window, then
+reacquires it to check the generation, halt record and process before succeeding. Adopting a pending launch uses that run's recorded
+startup deadline. A start can also adopt an established run, leaving a paused
+or suspended guest in its current state.
 
-Force-stop has a two-second caller budget. A timeout yields uncertainty and a
+Force-stop has a two-second caller budget and can acquire the instance lock
+while startup waits for QMP confirmation. A timeout yields uncertainty and a
 stop worker may still be finishing. A finite QMP attempt requests halt, queries
 status, then requests quit. Independent signal escalation proceeds if QMP or
 its filesystem lookup stalls. SIGTERM, SIGKILL and optional `cgroup.kill`

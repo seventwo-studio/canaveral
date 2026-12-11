@@ -65,6 +65,7 @@ const FIRECRACKER_PENDING: &str = ".fc-pending";
 
 const LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 const QMP_TIMEOUT: Duration = Duration::from_millis(125);
+const QMP_SUBMIT_TIMEOUT: Duration = Duration::from_millis(50);
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_BOUND: Duration = Duration::from_secs(2);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -201,6 +202,8 @@ struct Run {
     base_stamp: disk::BaseStamp,
     supervised: bool,
     startup_deadline_ns: u64,
+    #[serde(default)]
+    startup_cont_submitted: bool,
     #[cfg(feature = "testing")]
     cut: Option<crate::testing::LaunchCut>,
 }
@@ -634,6 +637,7 @@ impl QemuDriver {
                 .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::PidNamespaceUnverified))?,
             supervised,
             startup_deadline_ns: deadline.nanos().expect("local timeout is representable"),
+            startup_cont_submitted: false,
             #[cfg(feature = "testing")]
             cut,
         };
@@ -700,7 +704,7 @@ impl QemuDriver {
     /// Adopt the current run or launch a new one.
     fn start_inner(&self, handle: &InstanceHandle, paused: bool) -> Result<RunRef> {
         // Bounds this call's waits for a run that another call is launching.
-        let deadline = BootInstant::after(START_TIMEOUT);
+        let mut deadline = BootInstant::after(START_TIMEOUT);
         while !deadline.expired() {
             let (lock, dir, record) = self.lock_owned_until(handle, lock_deadline(deadline))?;
             authorize_supervisor(record.supervisor_verifier, self.supervisor)?;
@@ -715,6 +719,7 @@ impl QemuDriver {
             }
             if let Some(run) = read_run(&dir)? {
                 validate_namespace(&run)?;
+                let startup_deadline = BootInstant::from_nanos(run.startup_deadline_ns);
                 match process_for(&run, self.boot) {
                     Ok(Some(process)) => {
                         if run.supervised && !paused {
@@ -723,11 +728,25 @@ impl QemuDriver {
                         if halt_recorded(&dir, &run)? {
                             return Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress));
                         }
-                        let probe_deadline = BootInstant::after(QMP_TIMEOUT).min(deadline);
+                        // An established run can be adopted long after startup.
+                        // Give it one short probe even if its startup window has closed.
+                        let probe_deadline = if startup_deadline.expired() {
+                            BootInstant::after(QMP_TIMEOUT).min(deadline)
+                        } else {
+                            BootInstant::after(QMP_TIMEOUT)
+                                .min(deadline)
+                                .min(startup_deadline)
+                        };
                         if let Ok(mut qmp) = process.qmp(&dir, probe_deadline) {
                             let status = match qmp.status(probe_deadline) {
                                 Ok(Status::Prelaunch) if !paused => {
-                                    Some(confirm_status_change(&mut qmp, "cont", true, deadline))
+                                    return self.continue_launch(
+                                        handle,
+                                        run,
+                                        lock,
+                                        qmp,
+                                        deadline.min(startup_deadline),
+                                    );
                                 }
                                 Ok(Status::Running) if paused => Some(Err(DriverError::Refused(
                                     ErrorCode::InstanceAlreadyRunning,
@@ -764,6 +783,9 @@ impl QemuDriver {
                         _ => {}
                     },
                     Err(_) => {}
+                }
+                if run.boot == self.boot {
+                    deadline = deadline.min(startup_deadline);
                 }
             } else {
                 crate::firecracker::reject_legacy_isolated_attachment(&record.spec)?;
@@ -885,24 +907,17 @@ impl QemuDriver {
                         return Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress));
                     }
                     let probe_deadline = BootInstant::after(QMP_TIMEOUT).min(deadline);
-                    let observed = process.qmp(&dir, probe_deadline).ok().and_then(|mut qmp| {
-                        match qmp.status(probe_deadline) {
-                            // Discovery can be retried. Once we send cont, use the
-                            // remaining startup window to confirm its effect.
-                            Ok(Status::Prelaunch) if !paused => Some(
-                                confirm_status_change(&mut qmp, "cont", true, deadline)
-                                    .map(|()| Status::Running),
-                            ),
-                            Ok(status) => Some(Ok(status)),
-                            Err(_) => None,
+                    let observed = process
+                        .qmp(&dir, probe_deadline)
+                        .and_then(|mut qmp| qmp.status(probe_deadline).map(|status| (qmp, status)));
+                    if let Ok((qmp, status)) = observed {
+                        if status == Status::Prelaunch && !paused {
+                            return self.continue_launch(handle, run, lock, qmp, deadline);
                         }
-                    });
-                    if let Some(observed) = observed {
                         self.start_step(StartStep::AfterStatus, &mut deadline);
                         if deadline.expired() {
                             return Err(unconfirmed_launch());
                         }
-                        let status = observed?;
                         #[cfg(feature = "testing")]
                         if !paused
                             && run.cut == Some(crate::testing::LaunchCut::AfterExecutionBeforeAck)
@@ -956,6 +971,63 @@ impl QemuDriver {
             drop(lock);
             deadline.sleep_slice();
         }
+    }
+
+    fn continue_launch(
+        &self,
+        handle: &InstanceHandle,
+        mut run: Run,
+        lock: File,
+        mut qmp: Qmp,
+        mut deadline: BootInstant,
+    ) -> Result<RunRef> {
+        let unconfirmed = || DriverError::OutcomeUnknown(ErrorCode::QmpStateChangeUnconfirmed);
+        if deadline.expired() {
+            return Err(unconfirmed_launch());
+        }
+        // Claim the submission before sending. A lost reply can leave
+        // prelaunch visible, so another start must not submit it again.
+        if run.startup_cont_submitted {
+            return Err(unconfirmed());
+        }
+        run.startup_cont_submitted = true;
+        let generation = run.generation;
+        disk::write(&self.instance_directory(handle.id).join(RUN), &run)
+            .map_err(|_| unconfirmed())?;
+        // Serialize submission with lifecycle mutations. Waiting for the peer
+        // must not keep force-stop from escalating against the process.
+        qmp.send("cont", BootInstant::after(QMP_SUBMIT_TIMEOUT).min(deadline))
+            .map_err(|_| unconfirmed())?;
+        drop(lock);
+        qmp.reply(deadline).map_err(|_| unconfirmed())?;
+        let status = qmp.status(deadline).map_err(|_| unconfirmed())?;
+        drop(qmp);
+        self.start_step(StartStep::AfterStatus, &mut deadline);
+        if deadline.expired() {
+            return Err(unconfirmed_launch());
+        }
+
+        let owned = self.lock_owned_until(handle, lock_deadline(deadline));
+        if deadline.expired() {
+            return Err(unconfirmed());
+        }
+        let (_lock, dir, owner) = owned?;
+        authorize_supervisor(owner.supervisor_verifier, self.supervisor)?;
+        let run = read_run(&dir)?
+            .filter(|run| run.generation == generation)
+            .ok_or(DriverError::Failed(ErrorCode::LaunchWasCancelled))?;
+        validate_namespace(&run)?;
+        if halt_recorded(&dir, &run)? || process_for(&run, self.boot)?.is_none() {
+            return Err(DriverError::Failed(ErrorCode::LaunchWasCancelled));
+        }
+        if status != Status::Running {
+            return Err(DriverError::Failed(ErrorCode::HypervisorDidNotChangeState));
+        }
+        #[cfg(feature = "testing")]
+        if run.cut == Some(crate::testing::LaunchCut::AfterExecutionBeforeAck) {
+            return Err(DriverError::OutcomeUnknown(ErrorCode::InterruptedLaunch));
+        }
+        Ok(run.reference(handle))
     }
 
     fn stop_inner(&self, reference: &RunRef, deadline: BootInstant) -> Result<StopOutcome> {
