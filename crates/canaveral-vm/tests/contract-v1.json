@@ -135,6 +135,7 @@
     "mac_os_restore_required",
     "mac_os_restore_unverified",
     "mac_os_restore_unsupported",
+    "mac_os_restore_timed_out",
     "windows_firmware_unavailable",
     "windows_hardware_unavailable",
     "windows_media_unverified",

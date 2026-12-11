@@ -1,0 +1,427 @@
+use crate::{
+    files::{json, Files, Precondition, Refusal},
+    processes::{Processes, UnresolvedCleanup},
+    ServedTarget, StartError, OPERATIONS,
+};
+use canaveral_agent_protocol::Binding;
+use canaveral_capability::*;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::Path as OsPath;
+use tokio::time::Instant;
+use uuid::Uuid;
+
+pub struct Agent {
+    target: Uuid,
+    generation: u64,
+    files: Files,
+    processes: Processes,
+    advertisement: Advertisement,
+    receipts: BTreeMap<u64, (String, Reply)>,
+    watermark: u64,
+}
+
+impl Agent {
+    /// The supervisor launches this process under the configured identity.
+    /// No elevation or identity change is performed by capability requests.
+    /// The workspace root must be the root of its own mount; see
+    /// [`StartError::WorkspaceNotMountRoot`].
+    pub fn new(
+        root: &OsPath,
+        uid: u32,
+        gid: u32,
+        target: Uuid,
+        generation: u64,
+    ) -> std::result::Result<Self, StartError> {
+        Self::with_limits(root, uid, gid, target, generation, Limits::default())
+    }
+
+    pub fn with_limits(
+        root: &OsPath,
+        uid: u32,
+        gid: u32,
+        target: Uuid,
+        generation: u64,
+        limits: Limits,
+    ) -> std::result::Result<Self, StartError> {
+        Self::build(
+            root,
+            uid,
+            gid,
+            target,
+            generation,
+            limits,
+            Precondition::Verify,
+        )
+    }
+
+    /// Test builds only: serve a temporary directory that is not a mount
+    /// root, where the test itself is the only party that could rename a
+    /// directory out of it. No build without the `unverified-workspace`
+    /// feature has this constructor.
+    #[cfg(any(test, feature = "unverified-workspace"))]
+    pub fn with_unverified_workspace(
+        root: &OsPath,
+        uid: u32,
+        gid: u32,
+        target: Uuid,
+        generation: u64,
+        limits: Limits,
+    ) -> std::result::Result<Self, StartError> {
+        Self::build(
+            root,
+            uid,
+            gid,
+            target,
+            generation,
+            limits,
+            Precondition::Unverified,
+        )
+    }
+
+    fn build(
+        root: &OsPath,
+        uid: u32,
+        gid: u32,
+        target: Uuid,
+        generation: u64,
+        limits: Limits,
+        precondition: Precondition,
+    ) -> std::result::Result<Self, StartError> {
+        use rustix::process;
+        if uid == 0
+            || process::geteuid().as_raw() != uid
+            || process::getegid().as_raw() != gid
+            || process::getuid().as_raw() != uid
+            || process::getgid().as_raw() != gid
+        {
+            return Err(StartError::Identity);
+        }
+        if target.is_nil() || generation == 0 || !valid_limits(&limits) {
+            return Err(StartError::Arguments);
+        }
+        let files = Files::new(root, precondition).map_err(start_error)?;
+        let mut operations = OPERATIONS.to_vec();
+        operations.extend([Operation::NetworkTunnel, Operation::NetworkForward]);
+        Ok(Self {
+            target,
+            generation,
+            files,
+            processes: Processes::default(),
+            advertisement: Advertisement {
+                version: VERSION,
+                operations,
+                limits: Limits {
+                    network: Some(limits.network.unwrap_or_default()),
+                    ..limits
+                },
+            },
+            receipts: BTreeMap::new(),
+            watermark: 0,
+        })
+    }
+
+    /// Process cleanup this incarnation could not complete and left to the
+    /// supervisor, which reaps the workload. Each record also answers the
+    /// resource's `commands.inspect` or terminal read with its failure.
+    pub fn unresolved_cleanup(&self) -> Vec<UnresolvedCleanup> {
+        self.processes.unresolved()
+    }
+
+    /// Stop every command and terminal, collect what exits within the
+    /// bounded window, and return every cleanup that is the supervisor's,
+    /// including those recorded earlier. Call this before dropping the
+    /// agent: `Drop` only signals and polls, and its handed-over processes
+    /// are recorded nowhere, so for a dropped agent the supervisor's
+    /// containment teardown is the required backstop.
+    pub fn shutdown(&mut self) -> Vec<UnresolvedCleanup> {
+        self.processes.shutdown()
+    }
+
+    fn call(&mut self, request: &Request, id: u64) -> Result<Value> {
+        use Operation::*;
+        let limits = &self.advertisement.limits;
+        let files = &mut self.files;
+        let processes = &mut self.processes;
+        match request.operation {
+            FilesList => json(files.list(request.args()?, limits)?),
+            FilesStat => json(files.stat(&request.args::<Path>()?.path)?),
+            FilesRead => json(files.read(request.args()?, limits)?),
+            FilesWrite => json(files.write(request.args()?, limits)?),
+            FilesUpload => files.upload(request.args()?, id, limits),
+            FilesDownload => files.download(request.args()?, id, limits),
+            FilesMkdir => json(files.mkdir(request.args()?)?),
+            FilesDelete => json(files.delete(&request.args::<Path>()?.path)?),
+            CommandsRun => {
+                let spec: Process = request.args()?;
+                let directory = files.directory(&spec.cwd)?;
+                json(processes.run(spec, directory, limits, id)?)
+            }
+            CommandsInspect => json(processes.inspect(request.args()?, limits)?),
+            CommandsCancel => json(processes.cancel(request.args()?)?),
+            TerminalOpen => {
+                let args: canaveral_capability::TerminalOpen = request.args()?;
+                let directory = files.directory(&args.process.cwd)?;
+                json(processes.open_terminal(args, directory, limits, id)?)
+            }
+            TerminalAttach | TerminalReconnect => json(processes.read_terminal(
+                request.args()?,
+                request.operation == TerminalReconnect,
+                limits.chunk_bytes,
+            )?),
+            TerminalResize => json(processes.resize(request.args()?)?),
+            TerminalWrite => json(processes.write_terminal(request.args()?, limits)?),
+            TerminalClose => json(processes.close_terminal(request.args()?)?),
+            _ => Err(Error::CapabilityUnsupported),
+        }
+    }
+
+    fn invoke_checked(&mut self, request: Request) -> Result<Reply> {
+        match ContractVersion::from_wire(request.version) {
+            Some(ContractVersion::V1) => {}
+            None => return Err(Error::InvalidRequest),
+        }
+        if !self.advertisement.supports(request.operation) {
+            return Err(Error::CapabilityUnsupported);
+        }
+        let mutating = request.requires_mutation()?;
+        let id = match (mutating, request.mutation) {
+            (false, None) => return Ok(Reply::from_result(self.call(&request, 0))),
+            (true, Some(id)) if id > 0 => id,
+            _ => return Err(Error::InvalidRequest),
+        };
+        let encoded = serde_json::to_vec(&request).map_err(|_| Error::InvalidRequest)?;
+        let fingerprint = Manifest::of(&encoded).sha256;
+        if id <= self.watermark {
+            return match self.receipts.get(&id) {
+                Some((old, reply)) if old == &fingerprint => Ok(reply.clone()),
+                _ => Err(Error::Conflict),
+            };
+        }
+        let reply = Reply::from_result(self.call(&request, id));
+        self.watermark = id;
+        self.receipts.insert(id, (fingerprint, reply.clone()));
+        if self.receipts.len() > self.advertisement.limits.receipts as usize {
+            self.receipts.pop_first();
+        }
+        Ok(reply)
+    }
+}
+
+fn valid_limits(limits: &Limits) -> bool {
+    let defaults = Limits::default();
+    macro_rules! bounded {
+        ($($field:ident),+ $(,)?) => {
+            $(limits.$field > 0 && limits.$field <= defaults.$field)&&+
+        };
+    }
+    bounded!(
+        list_entries,
+        list_bytes,
+        directory_scan_entries,
+        file_bytes,
+        transfer_bytes,
+        chunk_bytes,
+        concurrent_transfers,
+        concurrent_commands,
+        concurrent_terminals,
+        process_output_bytes,
+        terminal_replay_bytes,
+        timeout_ms,
+        idle_ms,
+        absolute_ms,
+        env_entries,
+        env_bytes,
+        stdin_bytes,
+        reconnect_ms,
+        receipts,
+    ) && limits.idle_ms <= limits.absolute_ms
+        && limits.network.is_none_or(NetworkLimits::is_valid)
+}
+
+impl Target for Agent {
+    fn advertisement(&self) -> &Advertisement {
+        &self.advertisement
+    }
+
+    fn invoke(&mut self, request: Request) -> Reply {
+        self.tick()
+            .and_then(|()| self.invoke_checked(request))
+            .unwrap_or_else(Reply::Error)
+    }
+}
+
+impl ServedTarget for Agent {
+    fn accepts(&self, binding: &Binding) -> bool {
+        binding.target == self.target && binding.generation == self.generation
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        let now = Instant::now();
+        self.files.tick(now);
+        self.processes.tick(now, &self.advertisement.limits)
+    }
+
+    fn disconnected(&mut self) {
+        self.processes.detach(&self.advertisement.limits);
+    }
+
+    fn detach_terminal(&mut self, session: u64) {
+        self.processes
+            .detach_one(session, &self.advertisement.limits);
+    }
+
+    fn terminal_output(&mut self, args: TerminalRead, cap: u32) -> Result<ByteRange> {
+        self.processes
+            .read_terminal(args, false, cap)
+            .map(|terminal| terminal.output)
+    }
+}
+
+fn start_error(refusal: Refusal) -> StartError {
+    match refusal {
+        Refusal::Open(error) => StartError::Workspace(error),
+        Refusal::NotMountRoot => StartError::WorkspaceNotMountRoot,
+        Refusal::MountUnverified => StartError::WorkspaceMountUnverified,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canaveral_agent_protocol::{self as wire, Message, NodeDriver, IO_TIMEOUT};
+
+    /// The agent refuses to start on a workspace that is not the root of its
+    /// own mount, with a typed error, and starts on a mount root.
+    #[test]
+    fn agent_refuses_a_workspace_that_is_not_a_mount_root() {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let (uid, gid) = (
+            rustix::process::getuid().as_raw(),
+            rustix::process::getgid().as_raw(),
+        );
+        let target = Uuid::from_u128(1);
+        assert_eq!(
+            Agent::new(root.path(), uid, gid, target, 1).err(),
+            Some(StartError::WorkspaceNotMountRoot)
+        );
+        assert!(Agent::new(OsPath::new("/dev"), uid, gid, target, 1).is_ok());
+    }
+
+    /// A root the kernel could not verify refuses with its own typed error,
+    /// distinct from a root the kernel reports is not a mount root.
+    #[test]
+    fn unverified_mount_root_refuses_with_a_typed_error() {
+        assert_eq!(
+            start_error(Refusal::MountUnverified),
+            StartError::WorkspaceMountUnverified
+        );
+        assert_eq!(
+            start_error(Refusal::NotMountRoot),
+            StartError::WorkspaceNotMountRoot
+        );
+        assert!(StartError::WorkspaceMountUnverified
+            .to_string()
+            .contains("could not be verified"));
+    }
+
+    #[tokio::test]
+    async fn cleanup_error_is_replied_to_and_status_survives_on_wire() {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let target = Uuid::from_u128(1);
+        let mut agent = Agent::with_unverified_workspace(
+            root.path(),
+            rustix::process::getuid().as_raw(),
+            rustix::process::getgid().as_raw(),
+            target,
+            1,
+            Limits::default(),
+        )
+        .unwrap();
+        let call = Request::new(
+            Operation::CommandsRun,
+            Some(1),
+            Process {
+                program: "/bin/cat".to_owned(),
+                args: vec!["/dev/zero".to_owned()],
+                cwd: String::new(),
+                env: BTreeMap::new(),
+                stdin: Bytes::default(),
+                timeout_ms: 10_000,
+            },
+        )
+        .unwrap();
+        let command = agent.invoke(call).decode::<CommandId>().unwrap();
+        agent.processes.fail_command_cleanup(command.command);
+        let agent = crate::Shared::new(agent);
+
+        let binding = Binding {
+            target,
+            generation: 1,
+            session: Uuid::from_u128(2),
+        };
+        let (guest, node) = tokio::io::duplex(8192);
+        let (guest_read, guest_write) = tokio::io::split(guest);
+        let (node_read, node_write) = tokio::io::split(node);
+        let (served, ()) = tokio::time::timeout(IO_TIMEOUT, async {
+            tokio::join!(
+                crate::serve(&agent, binding.clone(), guest_read, guest_write),
+                async {
+                    let mut driver = NodeDriver::connect(
+                        node_read,
+                        node_write,
+                        binding.clone(),
+                        vec![VERSION],
+                        wire::Deadlines::default(),
+                    )
+                    .await
+                    .unwrap();
+                    let cancel =
+                        Request::new(Operation::CommandsCancel, Some(2), &command).unwrap();
+                    driver
+                        .send(Message::Request {
+                            id: 1,
+                            request: cancel,
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        driver.next().await.unwrap(),
+                        Message::Reply {
+                            id: 1,
+                            reply: Reply::Error(Error::PermissionDenied)
+                        }
+                    );
+                    let inspect = Request::new(
+                        Operation::CommandsInspect,
+                        None,
+                        Inspect {
+                            command: command.command,
+                            stdout: 0,
+                            stderr: 0,
+                        },
+                    )
+                    .unwrap();
+                    driver
+                        .send(Message::Request {
+                            id: 2,
+                            request: inspect,
+                        })
+                        .await
+                        .unwrap();
+                    let Message::Reply { id: 2, reply } = driver.next().await.unwrap() else {
+                        panic!("expected command status")
+                    };
+                    let status = reply.decode::<CommandStatus>().unwrap();
+                    assert_eq!(
+                        (status.state, status.failure),
+                        (ProcessState::Failed, Some(Error::PermissionDenied))
+                    );
+                }
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(served, Err(wire::Fault::Disconnected));
+    }
+}

@@ -3,7 +3,7 @@ use super::{
     process::{self, Identity, Process, PROCESS_TOKEN_ENV},
     quiet_command, remove_socket,
     wire::{self, BootInstant, Status},
-    AGENT_SOCKET, QMP_SOCKET, QMP_TIMEOUT, RECORD, WATCH_SOCKET,
+    AGENT_SOCKET, QMP_SOCKET, QMP_TIMEOUT, RECORD, RUN, WATCH_SOCKET,
 };
 use crate::{DriverError, Result};
 use crate::{ErrorCode, StopOutcome};
@@ -165,7 +165,9 @@ fn tpm_bootstrap(arguments: &[OsString]) -> io::Result<()> {
 }
 
 fn bootstrap(arguments: &[OsString]) -> io::Result<()> {
-    let [cgroup, fd, stamp, generation, binary, windows, arguments @ ..] = arguments else {
+    let [cgroup, fd, stamp, generation, startup_deadline, binary, windows, arguments @ ..] =
+        arguments
+    else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
     let base = process::take_inherited_base(fd)?;
@@ -173,6 +175,11 @@ fn bootstrap(arguments: &[OsString]) -> io::Result<()> {
     let generation = generation
         .to_str()
         .and_then(|value| value.parse().ok())
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let startup_deadline = startup_deadline
+        .to_str()
+        .and_then(|value| value.parse().ok())
+        .map(BootInstant::from_nanos)
         .ok_or(io::ErrorKind::InvalidInput)?;
     if !cgroup.is_empty() {
         // "0" moves only this process. A numeric PID supplied by the
@@ -189,6 +196,11 @@ fn bootstrap(arguments: &[OsString]) -> io::Result<()> {
     }
     let token = std::env::var_os(PROCESS_TOKEN_ENV).ok_or(io::ErrorKind::PermissionDenied)?;
     authorize_exec()?;
+    #[cfg(feature = "testing")]
+    hold_for_fixture(
+        Path::new("fixture-block-exec"),
+        Path::new("fixture-exec-held"),
+    )?;
     os_process::umask(Mode::from_raw_mode(0o077));
     let mut command = quiet_command(Path::new(binary));
     command.args(arguments).env(PROCESS_TOKEN_ENV, token);
@@ -246,6 +258,18 @@ fn bootstrap(arguments: &[OsString]) -> io::Result<()> {
             error,
         )
     })?;
+    // Opening and checking the executable and base can block. The watchdog
+    // authorized this exec within the startup window, so never start the
+    // workload after it: the launching start may already have given up.
+    if startup_deadline.expired() {
+        return Err(record_failure(
+            Path::new("."),
+            generation,
+            ErrorCode::LaunchNotConfirmedWithinStartupWindow,
+            "startup window ended before exec",
+            io::ErrorKind::TimedOut.into(),
+        ));
+    }
     let error = executable.exec();
     drop(base);
     Err(record_failure(
@@ -255,6 +279,20 @@ fn bootstrap(arguments: &[OsString]) -> io::Result<()> {
         "cannot execute workload",
         error,
     ))
+}
+
+/// Block while `marker` exists, after creating `held`. Bounded so a failed
+/// test cannot leave the process behind.
+#[cfg(feature = "testing")]
+fn hold_for_fixture(marker: &Path, held: &Path) -> io::Result<()> {
+    if marker.exists() {
+        fs::write(held, b"")?;
+        let limit = BootInstant::after(Duration::from_secs(15));
+        while marker.exists() && !limit.expired() {
+            limit.sleep_slice();
+        }
+    }
+    Ok(())
 }
 
 fn record_failure(
@@ -401,6 +439,15 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
     } else {
         None
     };
+    // Everything since the intent was read can block. Never spawn a workload
+    // bootstrap once the window has ended.
+    if BootInstant::from_nanos(run.startup_deadline_ns).expired() {
+        return Err(window_ended(
+            dir,
+            generation,
+            "startup window ended before spawn",
+        ));
+    }
     let token = Uuid::new_v4();
     let mut command = quiet_command(&run.helper);
     command
@@ -413,6 +460,7 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
         .arg(base.as_raw_fd().to_string())
         .arg(serde_json::to_string(&run.base_stamp)?)
         .arg(generation.to_string())
+        .arg(run.startup_deadline_ns.to_string())
         .arg(&run.qemu)
         .arg(
             if let Some(windows) = owner.windows.as_ref().zip(run.windows) {
@@ -481,11 +529,28 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
         Err(error) => {
             drop(child.stdin.take());
             let _ = child.kill();
-            let _ = child.wait();
+            // The bootstrap never received the exec byte, and once reaped it
+            // cannot receive it. Its generation is stopped. Without a reap
+            // the run stays unverified. The lock is still held. Write the
+            // records only while the intent names this generation and no
+            // process other than this bootstrap.
+            if child.wait().is_ok()
+                && super::read_run(dir).ok().flatten().is_some_and(|current| {
+                    current.generation == generation
+                        && current
+                            .identity
+                            .as_ref()
+                            .is_none_or(|identity| identity.token == token)
+                })
+            {
+                let _ = super::record_end(dir, &run);
+                let _ = super::persist_halt(dir, &run, super::HaltEvidence::CancelledBeforeExec);
+            }
             return Err(error);
         }
     };
     drop(lock);
+    hand_over();
     if let Err(error) = supervise(dir, root, id, &run, &process, &mut child, &listener) {
         drop(kill_workload);
         #[cfg(feature = "testing")]
@@ -501,6 +566,31 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+/// Tell the launching start that the launch is recorded and the instance
+/// lock is released. Standard output is the start's end of a socket pair,
+/// and exiting closes it instead. Never block or raise SIGPIPE here.
+fn hand_over() {
+    // SAFETY: descriptor 1 stays open for the life of this process.
+    let output = unsafe { rustix::fd::BorrowedFd::borrow_raw(1) };
+    while let Err(rustix::io::Errno::INTR) = rustix::net::send(
+        output,
+        &[1],
+        rustix::net::SendFlags::NOSIGNAL | rustix::net::SendFlags::DONTWAIT,
+    ) {}
+    // End of file also reports the handover, even if the byte was not sent.
+    let _ = rustix::net::shutdown(output, rustix::net::Shutdown::Write);
+}
+
+fn window_ended(dir: &Path, generation: Uuid, detail: &'static str) -> io::Error {
+    record_failure(
+        dir,
+        generation,
+        ErrorCode::LaunchNotConfirmedWithinStartupWindow,
+        detail,
+        io::ErrorKind::TimedOut.into(),
+    )
 }
 
 fn permit_exec(
@@ -546,6 +636,11 @@ fn permit_exec(
     if run.cut == Some(crate::testing::LaunchCut::AfterIdentityBeforeExec) {
         std::process::exit(1);
     }
+    #[cfg(feature = "testing")]
+    hold_for_fixture(
+        &dir.join("fixture-block-identity-write"),
+        &dir.join("fixture-identity-write-held"),
+    )?;
     let mut tpm = tpm;
     if let Some(sidecar) = &mut tpm {
         let fresh = owner
@@ -553,6 +648,13 @@ fn permit_exec(
             .as_ref()
             .is_some_and(|windows| windows.tpm_state == crate::qemu_owner::TpmState::Fresh);
         super::windows::reserve_tpm(dir, owner, run.generation, !fresh)?;
+        if BootInstant::from_nanos(run.startup_deadline_ns).expired() {
+            return Err(window_ended(
+                dir,
+                run.generation,
+                "startup window ended before TPM authorization",
+            ));
+        }
         send_permit(&mut sidecar.0)?;
         let deadline = BootInstant::from_nanos(run.startup_deadline_ns);
         loop {
@@ -592,7 +694,24 @@ fn permit_exec(
             std::process::exit(86);
         }
     }
-    send_permit(child)?;
+    let mut gate = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    // The durable write above can stall past the window that the launching
+    // start waits for. Recheck the persisted intent last: only a clock read
+    // and a one-byte write to an empty pipe follow it.
+    let current: super::Run = disk::read(&dir.join(RUN))?;
+    if current.generation != run.generation
+        || current.identity.as_ref().map(|identity| identity.token) != Some(token)
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if BootInstant::from_nanos(current.startup_deadline_ns).expired() {
+        return Err(window_ended(
+            dir,
+            run.generation,
+            "startup window ended before authorization",
+        ));
+    }
+    gate.write_all(&[1])?;
     Ok((process, tpm))
 }
 
@@ -990,6 +1109,13 @@ fn stop_inner(
     let qmp_process = process.clone();
     let qmp_dir = dir.to_owned();
     let root = watchdog_root.map(Path::to_owned);
+    #[cfg(feature = "testing")]
+    if root.is_some() {
+        let _ = hold_for_fixture(
+            &dir.join("fixture-block-watchdog-stop"),
+            &dir.join("fixture-watchdog-stop-held"),
+        );
+    }
     let qmp_end = BootInstant::after(2 * QMP_TIMEOUT);
     // Disk access (even Unix socket path resolution) can block. Signals
     // are issued by this thread without waiting indefinitely for QMP.
@@ -1042,7 +1168,16 @@ fn stop_inner(
         return Err(unknown());
     }
     let (halted, lock) = confirmation.unwrap_or((false, None));
-    if exclusive || lock.is_some() {
+    // A caller with `exclusive` holds the lock and has matched the run. The
+    // watchdog's lock can come late, after this run was stopped and another
+    // generation started or ended. Its records must never replace those.
+    let current = exclusive
+        || (lock.is_some()
+            && super::read_run(dir)
+                .ok()
+                .flatten()
+                .is_some_and(|current| current.generation == run.generation));
+    if current {
         let _ = super::windows::seal_tpm(dir, run);
         let _ = super::record_end(dir, run);
         if halted {

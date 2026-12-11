@@ -65,10 +65,35 @@ struct MacOperatorStop: Codable {
 }
 
 private struct MacInstanceOwner: Decodable {
+    struct Launch: Decodable {
+        let previous_generation: UUID?
+        let committed: Bool?
+    }
+
     let instance: Reference.Instance
     let spec: Spec
     let macos_generation: UUID?
     let macos_session: MacHostBoot?
+    let macos_launch: Launch?
+}
+
+private struct MacInstanceRun: Decodable {
+    let reference: Reference
+    let supervised: Bool
+    let macos: Bool
+    let state: String
+    let framework_stop_confirmed: Bool?
+    let never_launched: Bool?
+
+    var stopped: Bool {
+        state == "stopped" && (framework_stop_confirmed == true || never_launched == true)
+    }
+
+    var incompleteLaunch: Bool {
+        framework_stop_confirmed != true
+            && ((state == "launch_unknown" && never_launched != true)
+                || (state == "stopped" && never_launched == true))
+    }
 }
 
 private struct MacInstanceOwnerFile: Decodable {
@@ -293,7 +318,7 @@ struct MacGuestSlots: Sendable {
         }
     }
 
-    private func owner(in instance: URL) throws -> (run: Reference, session: MacHostBoot?)? {
+    private func macOwner(in instance: URL) throws -> MacInstanceOwner? {
         try privateDirectory(instance)
         guard let file = try read(MacInstanceOwnerFile.self, at: instance.appendingPathComponent("owner.json"))
         else { throw ConfigurationError.slotJournalUnavailable }
@@ -301,7 +326,11 @@ struct MacGuestSlots: Sendable {
             if let spec = file.spec, spec.macOSRestore == nil { return nil }
             throw ConfigurationError.slotJournalUnavailable
         }
-        guard owner.spec.macOSRestore != nil else { return nil }
+        return owner.spec.macOSRestore == nil ? nil : owner
+    }
+
+    private func owner(in instance: URL) throws -> (run: Reference, session: MacHostBoot?)? {
+        guard let owner = try macOwner(in: instance) else { return nil }
         guard let generation = owner.macos_generation else {
             var info = stat()
             guard lstat(instance.appendingPathComponent("run.json").path, &info) != 0, errno == ENOENT
@@ -313,15 +342,42 @@ struct MacGuestSlots: Sendable {
 
     private func unprovedOwner(in instance: URL, current: MacHostBoot) throws -> Bool {
         do {
-            guard let owner = try owner(in: instance) else { return false }
-            return !instanceStopProof(owner.run, in: instance, current: current)
+            guard let owner = try macOwner(in: instance) else { return false }
+            let run = try read(MacInstanceRun.self, at: instance.appendingPathComponent("run.json"))
+            if let run, !run.macos || !run.supervised || run.reference.instance != owner.instance {
+                return true
+            }
+            if let launch = owner.macos_launch, launch.committed != true {
+                // Match Rust's owner-first repair. The reservation census
+                // independently requires proof for every charged generation.
+                let safe = owner.macos_generation == run?.reference.generation
+                    ? run?.incompleteLaunch == true
+                    : launch.previous_generation == run?.reference.generation && (run?.stopped ?? true)
+                guard owner.macos_generation != nil, owner.macos_session == nil,
+                      safe
+                else { return true }
+                return (try? syncVMReceiptDirectory(instance)) == nil
+            }
+            if owner.macos_launch != nil, owner.macos_generation != run?.reference.generation { return true }
+            if let run, owner.macos_generation != run.reference.generation {
+                guard run.incompleteLaunch else { return true }
+                return (try? syncVMReceiptDirectory(instance)) == nil
+            }
+            if run?.stopped == true { return (try? syncVMReceiptDirectory(instance)) == nil }
+            guard let generation = owner.macos_generation else { return false }
+            let reference = Reference(instance: owner.instance, generation: generation)
+            return !instanceStopProof(reference, in: instance, current: current)
         } catch { return true }
     }
 
     private func instanceStopProof(_ run: Reference, in instance: URL, current: MacHostBoot) -> Bool {
-        let stopped = try? read(UUID.self, at: instance.appendingPathComponent("framework-stopped.json"))
+        let proof = try? read(StopProof.self, at: instance.appendingPathComponent(StopProof.fileName(for: run.generation)))
+        let process = try? read(MacStopHelperIdentity.self, at: instance.appendingPathComponent("helper-process.json"))
+        let stopped = proof.flatMap { UUID(uuidString: $0.generation) } == run.generation
+            && process?.generation == run.generation && process?.pid == proof?.helper_pid
+        let recovered = try? read(Reference.self, at: instance.appendingPathComponent(macRecoveryProofName(run.generation)))
         let operatorStop = try? read(MacOperatorStop.self, at: instance.appendingPathComponent("macos-operator-stop.json"))
-        guard stopped == run.generation || (operatorStop?.run == run && operatorStop?.session.host == current.host
+        guard stopped || recovered == run || (operatorStop?.run == run && operatorStop?.session.host == current.host
                     && operatorStop?.session.boot.isZero == false
                     && operatorStop.map { MacOperatorStop.validReason($0.reason) } == true)
         else { return false }
@@ -356,7 +412,7 @@ struct MacGuestSlots: Sendable {
             guard try rebootProvesStop(slot, current: current) else { return false }
             // Preserve a generation-bound stop proof before retiring the
             // slot whose authenticated boot record established containment.
-            try persistFrameworkStopProof(slot.run.generation, in: instance)
+            try persistMacRecoveryStopProof(slot.run, in: instance)
             return true
         } catch { return false }
     }
@@ -394,7 +450,7 @@ struct MacGuestSlots: Sendable {
                 guard let slot = journal.reservations.first(where: { $0.run == run && $0.directory == instance.path }),
                       slot.session == current, !slot.started
                 else { throw PolicyError.unproven }
-                try persistFrameworkStopProof(run.generation, in: instance)
+                try persistMacRecoveryStopProof(run, in: instance)
                 journal.reservations.removeAll { $0.run == run }
             }
         }
@@ -476,4 +532,26 @@ final class MacSlotLease {
     }
 
     deinit { close(descriptor) }
+}
+
+
+func macRecoveryProofName(_ generation: UUID) -> String {
+    "macos-recovered-stop-\(generation.uuidString.lowercased()).json"
+}
+
+func persistMacRecoveryStopProof(_ run: Reference, in directory: URL) throws {
+    try persistVMReceipt(run, named: macRecoveryProofName(run.generation), in: directory)
+}
+
+private struct MacStopHelperIdentity: Decodable {
+    let generation: UUID
+    let pid: Int32
+
+    private struct Process: Decodable { let pid: Int32 }
+
+    init(from decoder: Decoder) throws {
+        var tuple = try decoder.unkeyedContainer()
+        generation = try tuple.decode(UUID.self)
+        pid = try tuple.decode(Process.self).pid
+    }
 }

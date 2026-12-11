@@ -483,6 +483,7 @@ pub enum ErrorCode {
     MacOsRestoreRequired,
     MacOsRestoreUnverified,
     MacOsRestoreUnsupported,
+    MacOsRestoreTimedOut,
     WrongGuestOs,
     WindowsFirmwareUnavailable,
     WindowsHardwareUnavailable,

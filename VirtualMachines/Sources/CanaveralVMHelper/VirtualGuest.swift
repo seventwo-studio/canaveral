@@ -15,6 +15,7 @@ enum ConfigurationError: String, Error {
     case restoreUnverified = "mac_os_restore_unverified"
     case restoreCloneUnavailable = "mac_os_restore_clone_unavailable"
     case restoreUnsupported = "mac_os_restore_unsupported"
+    case restoreTimedOut = "mac_os_restore_timed_out"
     case wrongOS = "wrong_guest_os"
     case guestLimit = "mac_os_guest_limit_reached"
     case slotJournalUnavailable = "mac_os_slot_journal_unavailable"
@@ -330,11 +331,11 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
         agent?.resume()
     }
     func pause() async throws { try await vm.pause() }
-    func disconnectRelay() { agent?.suspend() }
     func resume() async throws {
         try await vm.resume()
         agent?.resume()
     }
+    func disconnectRelay() { agent?.suspend() }
     func stop() async throws {
         agent?.suspend()
         if vm.state == .stopped { return }

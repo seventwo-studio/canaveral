@@ -4,7 +4,7 @@ fn main() {}
 #[cfg(target_os = "linux")]
 mod linux {
     use canaveral_vm::{
-        qemu::{run_helper, Config, QemuDriver},
+        qemu::{run_helper, Config, QemuDriver, StartStep},
         testing::{driver_conformance, Fixture, LaunchCut, RecoveryCut, StopCut},
         Architecture, Boot, BootDisk, Driver, DriverError, ErrorCode, InstanceHandle, Limits,
         Network, PinnedWindowsMedia, RunRef, StopOutcome, SupervisorToken, VmSpec, VmState,
@@ -86,7 +86,10 @@ mod linux {
         }
 
         fn prepare(&self, mode: &str) -> (InstanceHandle, PathBuf) {
-            let id = Uuid::new_v4();
+            self.prepare_id(mode, Uuid::new_v4())
+        }
+
+        fn prepare_id(&self, mode: &str, id: Uuid) -> (InstanceHandle, PathBuf) {
             let driver = self.driver();
             let handle = driver.prepare(id, &self.spec(id)).unwrap().instance;
             let directory = driver.instance_directory(id);
@@ -357,40 +360,6 @@ mod linux {
             ))
         );
         driver.destroy(&handle).unwrap();
-    }
-
-    fn expired_intent_waits_for_watchdog_handoff() {
-        let fixture = FixtureState::new();
-        let (handle, dir) = fixture.prepare("");
-        let driver = fixture.driver();
-        driver.interrupt_next_launch(LaunchCut::AfterIntent);
-        assert_eq!(
-            driver.start(&handle),
-            Err(DriverError::OutcomeUnknown(ErrorCode::InterruptedLaunch))
-        );
-        let stale = driver.observe(&handle).unwrap().generation.unwrap();
-        fixture.interrupt_recovery(&handle, RecoveryCut::ExpireUnlaunchedIntent);
-        assert_eq!(state(&driver, &handle), Ok(VmState::Stopped));
-
-        let marker = dir.join("fixture-block-base-handoff");
-        fs::write(&marker, b"").unwrap();
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
-        let run = thread::scope(|scope| {
-            scope.spawn(|| send.send(driver.start(&handle)).unwrap());
-            eventual(|| dir.join("fixture-base-handoff").exists());
-            // The watchdog owns the lock during handoff. Keep it parked beyond
-            // the 250 ms budget used for independent driver operations.
-            let while_held = receive.recv_timeout(Duration::from_millis(600));
-            fs::remove_file(marker).unwrap();
-            assert_eq!(while_held, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
-            receive
-                .recv_timeout(Duration::from_secs(8))
-                .unwrap()
-                .unwrap()
-        });
-        assert_ne!(run.generation, stale);
-        assert_eq!(state(&driver, &handle), Ok(VmState::Running));
-        assert_eq!(driver.force_stop(&run), Ok(StopOutcome::Stopped));
     }
 
     fn rejects_script_executable() {
@@ -686,6 +655,304 @@ mod linux {
                 assert_eq!(state(&driver, &handle), Ok(VmState::Stopped));
             }
             other => panic!("unexpected base swap result: {other:?}"),
+        }
+    }
+
+    fn start_waits_for_launch_lock() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("");
+        let driver = fixture.driver();
+        let marker = dir.join("fixture-block-base-handoff");
+        fs::write(&marker, b"").unwrap();
+        let starting = {
+            let driver = driver.clone();
+            let handle = handle.clone();
+            thread::spawn(move || driver.start(&handle))
+        };
+        // The watchdog holds the instance lock while it is blocked here.
+        eventual(|| dir.join("fixture-base-handoff").exists());
+        // Release it only once the start has timed out on that lock at least
+        // once, or has already returned.
+        eventual(|| driver.launch_handover_waits() > 0 || starting.is_finished());
+        fs::remove_file(marker).unwrap();
+        let run = starting.join().unwrap().unwrap();
+        assert_eq!(state(&driver, &handle), Ok(VmState::Running));
+        driver.force_stop(&run).unwrap();
+    }
+
+    /// The current run, once QMP answers for it.
+    fn run_of(driver: &QemuDriver, handle: &InstanceHandle) -> RunRef {
+        let mut generation = None;
+        eventual(|| {
+            generation = driver
+                .observe(handle)
+                .ok()
+                .and_then(|observed| observed.generation);
+            generation.is_some()
+        });
+        RunRef {
+            instance: handle.clone(),
+            generation: generation.unwrap(),
+        }
+    }
+
+    fn neighbour_lock_after_handover() {
+        let fixture = FixtureState::new();
+        let (handle, _) = fixture.prepare("");
+        // The neighbour's ID shares the first byte and so the lock file.
+        let mut id = *handle.id.as_bytes();
+        id[15] ^= 1;
+        let (neighbour, neighbour_dir) = fixture.prepare_id("", Uuid::from_bytes(id));
+        let driver = fixture.driver();
+        let hold = driver.hold_start_at(StartStep::AfterHandover);
+        let starting = {
+            let driver = driver.clone();
+            let handle = handle.clone();
+            thread::spawn(move || driver.start(&handle))
+        };
+        assert!(hold.reached());
+        // The neighbour's watchdog holds the shared lock during its launch.
+        let marker = neighbour_dir.join("fixture-block-base-handoff");
+        fs::write(&marker, b"").unwrap();
+        let neighbour_start = {
+            let driver = fixture.driver();
+            let neighbour = neighbour.clone();
+            thread::spawn(move || driver.start(&neighbour))
+        };
+        eventual(|| neighbour_dir.join("fixture-base-handoff").exists());
+        hold.release();
+        assert_eq!(
+            starting.join().unwrap(),
+            Err(DriverError::OutcomeUnknown(
+                ErrorCode::InstanceLockUnavailable
+            ))
+        );
+        fs::remove_file(marker).unwrap();
+        let neighbour_run = neighbour_start.join().unwrap().unwrap();
+        // The launch itself went ahead and was never continued.
+        assert_eq!(state(&driver, &handle), Ok(VmState::Paused));
+        assert_eq!(
+            driver.force_stop(&run_of(&driver, &handle)),
+            Ok(StopOutcome::Stopped)
+        );
+        driver.force_stop(&neighbour_run).unwrap();
+    }
+
+    fn permanent_lock_error_after_handover() {
+        let fixture = FixtureState::new();
+        let (handle, _) = fixture.prepare("");
+        let driver = fixture.driver();
+        let hold = driver.hold_start_at(StartStep::AfterHandover);
+        let starting = {
+            let driver = driver.clone();
+            let handle = handle.clone();
+            thread::spawn(move || driver.start(&handle))
+        };
+        assert!(hold.reached());
+        // The lock is opened without following links, so this never clears.
+        let lock = fixture
+            .root()
+            .join(format!(".lock-{:02x}", handle.id.as_bytes()[0]));
+        let saved = fixture.temp.path().join("saved-lock");
+        fs::rename(&lock, &saved).unwrap();
+        std::os::unix::fs::symlink(&saved, &lock).unwrap();
+        hold.release();
+        let result = starting.join().unwrap();
+        fs::remove_file(&lock).unwrap();
+        fs::rename(&saved, &lock).unwrap();
+        assert_eq!(
+            result,
+            Err(DriverError::OutcomeUnknown(
+                ErrorCode::InstanceLockUnavailable
+            ))
+        );
+        assert_eq!(
+            driver.force_stop(&run_of(&driver, &handle)),
+            Ok(StopOutcome::Stopped)
+        );
+    }
+
+    fn window_ends_during_lock_wait() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("");
+        // The watchdog records this failure and exits, so a late start would
+        // otherwise report it as a known result.
+        fs::write(dir.join("fixture-no-delegation"), b"").unwrap();
+        let driver = fixture.driver();
+        driver.expire_start_window_at(StartStep::AfterLock);
+        assert_eq!(
+            driver.start(&handle),
+            Err(DriverError::OutcomeUnknown(
+                ErrorCode::LaunchNotConfirmedWithinStartupWindow
+            ))
+        );
+        assert_eq!(state(&driver, &handle), Ok(VmState::Stopped));
+    }
+
+    fn window_ends_during_launch_result() {
+        let fixture = FixtureState::new();
+        let (handle, _) = fixture.prepare("");
+        let driver = fixture.driver();
+        driver.expire_start_window_at(StartStep::AfterStatus);
+        assert_eq!(
+            driver.start(&handle),
+            Err(DriverError::OutcomeUnknown(
+                ErrorCode::LaunchNotConfirmedWithinStartupWindow
+            ))
+        );
+        // The continue was confirmed before the window ended. Observation
+        // reports the truthful state.
+        assert_eq!(state(&driver, &handle), Ok(VmState::Running));
+        driver.force_stop(&run_of(&driver, &handle)).unwrap();
+    }
+
+    fn start_after_replacement() {
+        let fixture = FixtureState::new();
+        let (handle, _) = fixture.prepare("");
+        let driver = fixture.driver();
+        let hold = driver.hold_start_at(StartStep::AfterHandover);
+        let starting = {
+            let driver = driver.clone();
+            let handle = handle.clone();
+            thread::spawn(move || driver.start(&handle))
+        };
+        assert!(hold.reached());
+        let other = fixture.driver();
+        let launched = run_of(&other, &handle);
+        assert_eq!(other.force_stop(&launched), Ok(StopOutcome::Stopped));
+        let replacement = other.start(&handle).unwrap();
+        assert_ne!(replacement, launched);
+        hold.release();
+        assert_eq!(
+            starting.join().unwrap(),
+            Err(DriverError::Failed(ErrorCode::LaunchWasCancelled))
+        );
+        assert_eq!(
+            driver.observe(&handle).unwrap().generation,
+            Some(replacement.generation)
+        );
+        assert_eq!(state(&driver, &handle), Ok(VmState::Running));
+        other.force_stop(&replacement).unwrap();
+    }
+
+    fn unconfirmed() -> canaveral_vm::Result<RunRef> {
+        Err(DriverError::OutcomeUnknown(
+            ErrorCode::LaunchNotConfirmedWithinStartupWindow,
+        ))
+    }
+
+    /// Start in another thread, and hold the launch at a fixture marker
+    /// until the start has given up at the end of its startup window.
+    fn start_past_window(driver: &QemuDriver, handle: &InstanceHandle, marker: &Path, held: &Path) {
+        fs::write(marker, b"").unwrap();
+        let starting = {
+            let driver = driver.clone();
+            let handle = handle.clone();
+            thread::spawn(move || driver.start(&handle))
+        };
+        eventual(|| held.exists());
+        assert_eq!(starting.join().unwrap(), unconfirmed());
+        fs::remove_file(marker).unwrap();
+    }
+
+    fn no_authorization_after_window() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("");
+        let driver = fixture.driver();
+        // The watchdog's durable identity write stalls past the window.
+        start_past_window(
+            &driver,
+            &handle,
+            &dir.join("fixture-block-identity-write"),
+            &dir.join("fixture-identity-write-held"),
+        );
+        // The watchdog kills the bootstrap it never authorized, so the
+        // workload never runs and the generation is known to be stopped.
+        eventual(|| state(&driver, &handle) == Ok(VmState::Stopped));
+        assert!(!dir.join("fixture-read-base").exists());
+        let record: Value =
+            serde_json::from_slice(&fs::read(dir.join("launch-failure.json")).unwrap()).unwrap();
+        assert_eq!(
+            record["code"],
+            json!(ErrorCode::LaunchNotConfirmedWithinStartupWindow)
+        );
+        driver.destroy(&handle).unwrap();
+    }
+
+    fn no_exec_after_window() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("");
+        let driver = fixture.driver();
+        // The bootstrap is authorized in time but reaches exec too late.
+        start_past_window(
+            &driver,
+            &handle,
+            &dir.join("fixture-block-exec"),
+            &dir.join("fixture-exec-held"),
+        );
+        // The bootstrap exits instead. Its recorded identity can no longer
+        // be told apart from an exited workload.
+        eventual(|| state(&driver, &handle) == Ok(VmState::ExitedUnverified));
+        assert!(!dir.join("fixture-read-base").exists());
+        driver.acknowledge_exit(&run_of(&driver, &handle)).unwrap();
+        driver.destroy(&handle).unwrap();
+    }
+
+    fn late_deadline_stop_keeps_newer_records() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("");
+        let driver = fixture.driver();
+        let first = driver.start(&handle).unwrap();
+        let watchdog = pidfd_open(
+            Pid::from_raw(watchdog_pid(&dir)).unwrap(),
+            PidfdFlags::empty(),
+        )
+        .unwrap();
+        // Hold the first watchdog's deadline stop before it takes the lock.
+        let marker = dir.join("fixture-block-watchdog-stop");
+        fs::write(&marker, b"").unwrap();
+        let expiry = driver
+            .continuous_now()
+            .unwrap()
+            .checked_add(Duration::from_millis(100))
+            .unwrap();
+        driver.arm_deadline(&first, expiry, 1).unwrap();
+        eventual(|| dir.join("fixture-watchdog-stop-held").exists());
+        assert_eq!(driver.force_stop(&first), Ok(StopOutcome::Stopped));
+        let second = driver.start(&handle).unwrap();
+        assert_eq!(driver.force_stop(&second), Ok(StopOutcome::Stopped));
+        fs::remove_file(&marker).unwrap();
+        // The first watchdog still contains its own process, then exits
+        // without replacing the second generation's records.
+        eventual(|| exited(&watchdog));
+        let ended: Value =
+            serde_json::from_slice(&fs::read(dir.join("ended.json")).unwrap()).unwrap();
+        assert_eq!(ended["generation"], json!(second.generation));
+        let halt: Uuid = serde_json::from_slice(&fs::read(dir.join("halt.json")).unwrap()).unwrap();
+        assert_eq!(halt, second.generation);
+        assert_eq!(state(&driver, &handle), Ok(VmState::Stopped));
+        driver.destroy(&handle).unwrap();
+    }
+
+    fn start_needs_running_launch() {
+        for (mode, observed) in [
+            ("report-paused", VmState::Paused),
+            ("report-suspended", VmState::Suspended),
+        ] {
+            let fixture = FixtureState::new();
+            let (handle, _) = fixture.prepare(mode);
+            let driver = fixture.driver();
+            assert_eq!(
+                driver.start(&handle),
+                Err(DriverError::Failed(ErrorCode::HypervisorDidNotChangeState)),
+                "{mode}"
+            );
+            assert_eq!(state(&driver, &handle), Ok(observed), "{mode}");
+            assert_eq!(
+                driver.force_stop(&run_of(&driver, &handle)),
+                Ok(StopOutcome::Stopped),
+                "{mode}"
+            );
         }
     }
 
@@ -1741,7 +2008,11 @@ mod linux {
         listener.set_nonblocking(true)?;
         fs::write(dir.join("fixture-pid"), std::process::id().to_string())?;
         let limit = Instant::now() + Duration::from_secs(20);
-        let mut state = "prelaunch";
+        let mut state = match mode.as_str() {
+            "report-paused" => "paused",
+            "report-suspended" => "suspended",
+            _ => "prelaunch",
+        };
         while Instant::now() < limit {
             match listener.accept() {
                 Ok((stream, _)) => {
@@ -1862,10 +2133,6 @@ mod linux {
     }
 
     const CASES: &[(&str, fn())] = &[
-        (
-            "expired intent waits for watchdog handoff",
-            expired_intent_waits_for_watchdog_handoff,
-        ),
         ("driver conformance", || {
             driver_conformance(&FixtureState::new())
         }),
@@ -1887,6 +2154,40 @@ mod linux {
         (
             "verified descriptor after pathname swap",
             descriptor_survives_path_swap,
+        ),
+        ("start during the launch lock", start_waits_for_launch_lock),
+        (
+            "neighbour lock after the launch handover",
+            neighbour_lock_after_handover,
+        ),
+        (
+            "permanent lock error after the launch handover",
+            permanent_lock_error_after_handover,
+        ),
+        (
+            "startup window ends during the lock wait",
+            window_ends_during_lock_wait,
+        ),
+        (
+            "startup window ends during the launch result",
+            window_ends_during_launch_result,
+        ),
+        ("start after a replacement launch", start_after_replacement),
+        (
+            "start requires a running launch",
+            start_needs_running_launch,
+        ),
+        (
+            "no exec authorization after the startup window",
+            no_authorization_after_window,
+        ),
+        (
+            "no workload exec after the startup window",
+            no_exec_after_window,
+        ),
+        (
+            "late deadline stop keeps newer records",
+            late_deadline_stop_keeps_newer_records,
         ),
         ("digest cache across reopen", does_not_rehash_unchanged_base),
         ("observation during hashing", observe_during_hash),

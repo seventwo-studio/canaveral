@@ -1,5 +1,6 @@
 use super::*;
 use canaveral_vm::{Observation, StopOutcome};
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 const STEP: u64 = SECOND / 5;
@@ -27,6 +28,18 @@ enum Action {
     Regress(u64),
     HelperMissing(bool),
     TimerBlocked(bool),
+    ResumeAckLost(bool),
+    // One-shot faults: the next start creates a run but loses its reply, and
+    // the next observation outside a restart fails.
+    LoseStartReply,
+    FailObserve,
+    // The next stop blocks past the wait budget, and the escalation worker
+    // then stops the run without a clock reading.
+    StopTimesOut,
+    // Outside the supervisor, the current run halts and the driver's slot
+    // moves to a new, stopped generation. Mutations of the old run are then
+    // refused as stale.
+    Supersede,
 }
 
 impl Action {
@@ -122,6 +135,14 @@ struct Authority {
     due: u64,
 }
 
+/// Physical facts about one run on the current boot's clock.
+#[derive(Clone, Copy)]
+struct Ledger {
+    created: u64,
+    last_ran: Option<u64>,
+    halted: Option<u64>,
+}
+
 #[derive(Clone, Copy)]
 struct Execution {
     run: Uuid,
@@ -159,6 +180,29 @@ struct Scenario {
     crashed: bool,
     missing_helper: bool,
     timer_blocked: bool,
+    // A resume that executes but whose acknowledgement is lost.
+    resume_ack_lost: bool,
+    lose_start_reply: bool,
+    fail_observe: bool,
+    // A start ran with its reply lost and no observation has named the run.
+    launch_uncertain: bool,
+    // Creation, latest execution and halt of every physical run.
+    runs: HashMap<Uuid, Ledger>,
+    // When each run last received, while live, an operation that could halt
+    // it. Halt proof can never be dated before the operation that produced
+    // it. A dispatch to a run already halted produces no new halt, so earlier
+    // proof of that halt stays valid.
+    mutated: HashMap<Uuid, u64>,
+    stop_times_out: bool,
+    // Runs replaced outside the supervisor, whose mutations are refused.
+    replaced: HashSet<Uuid>,
+    // Every run the driver refused as stale, and those refused to this
+    // process. Retrying one cannot succeed.
+    refused: HashSet<Uuid>,
+    refused_here: HashSet<Uuid>,
+    // The supervisor holds a run it could not prove halted.
+    unresolved: bool,
+    // A refused run awaiting the observation that reconciles it.
     interlocks: bool,
     mutate_denial_stop: bool,
     halt_required: bool,
@@ -215,6 +259,17 @@ impl Scenario {
             crashed: false,
             missing_helper: false,
             timer_blocked: false,
+            resume_ack_lost: false,
+            lose_start_reply: false,
+            fail_observe: false,
+            launch_uncertain: false,
+            runs: HashMap::new(),
+            mutated: HashMap::new(),
+            stop_times_out: false,
+            replaced: HashSet::new(),
+            refused: HashSet::new(),
+            refused_here: HashSet::new(),
+            unresolved: false,
         }
     }
 
@@ -277,12 +332,170 @@ impl Scenario {
         if self.halt_required && self.physical.state == VmState::Running && !self.missing_helper {
             return Err("guest kept executing after the scripted authority was revoked");
         }
+        self.check_evidence()
+    }
+
+    /// Every reported fact must hold for the run the report names, checked
+    /// against that run's own physical ledger. A mismatch is never skipped.
+    fn check_evidence(&self) -> Result<(), &'static str> {
+        let report = self.machine.report();
+        let inventory = report.inventory;
+        if inventory.state() == VmState::Stopped && self.physical.state != VmState::Stopped {
+            return Err("report claims a halt while a run exists");
+        }
+        if report.superseded.is_empty() == self.unresolved {
+            return Err("superseded run diverged from the driver's stale refusals");
+        }
+        for superseded in report.superseded {
+            if superseded.state() == VmState::Stopped
+                || superseded
+                    .generation()
+                    .is_none_or(|run| !self.refused.contains(&run))
+            {
+                return Err("superseded value is not an unresolved, refused run");
+            }
+            if superseded.generation() == inventory.generation() {
+                return Err("superseded run's evidence moved to the current run");
+            }
+            self.check_run(superseded)?;
+        }
+        self.check_run(inventory)
+    }
+
+    fn check_run(&self, inventory: Inventory) -> Result<(), &'static str> {
+        let bound = inventory.last_execution_by();
+        let completed = inventory.stop_completed();
+        let Some(run) = inventory.generation() else {
+            if inventory.paused_at().is_some()
+                || inventory.stop_initiated_at().is_some()
+                || bound.is_some()
+                || completed.is_some()
+            {
+                return Err("run evidence reported without a run");
+            }
+            return Ok(());
+        };
+        let ledger = self
+            .runs
+            .get(&run)
+            .ok_or("report names a run that never existed")?;
+        let current = self.physical.generation == Some(run);
+        if [
+            inventory.observed_at(),
+            inventory.paused_at(),
+            inventory.stop_initiated_at(),
+            bound,
+            completed,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|at| at.0 < ledger.created)
+        {
+            return Err("evidence predates the run it names");
+        }
+        if let Some(bound) = bound {
+            if current && self.physical.state == VmState::Running {
+                return Err("last-execution bound reported for a running guest");
+            }
+            if ledger.last_ran.is_some_and(|at| at > bound.0) {
+                return Err("last-execution bound precedes the guest's execution");
+            }
+        }
+        if let Some(completed) = completed {
+            if current && self.physical.state != VmState::Stopped {
+                return Err("stop completion reported for a live run");
+            }
+            if ledger.halted.is_none_or(|at| at > completed.0) {
+                return Err("stop completion precedes the run's halt");
+            }
+        }
+        if inventory.state() == VmState::Stopped {
+            let mutated = self.mutated.get(&run).copied().unwrap_or(0);
+            for at in [inventory.observed_at(), completed].into_iter().flatten() {
+                if at.0 < mutated {
+                    return Err("halt time precedes the operation that proved it");
+                }
+                if ledger.halted.is_none_or(|halted| at.0 < halted) {
+                    return Err("halt time precedes the run's halt");
+                }
+            }
+        }
         Ok(())
+    }
+
+    fn reconciled(&mut self) {
+        let previous = self.machine.report().inventory;
+        if self.physical.generation.is_some()
+            && previous.generation().is_some()
+            && previous.generation() != self.physical.generation
+            && previous.state() != VmState::Stopped
+        {
+            self.refused.insert(previous.generation().unwrap());
+            self.unresolved = true;
+        }
+    }
+
+    fn mutate(&mut self, run: Uuid) {
+        if self.physical.generation == Some(run) && self.physical.state != VmState::Stopped {
+            self.mutated.insert(run, self.host);
+        }
+    }
+
+    /// The driver refuses a mutation of a run that is no longer current.
+    fn stale(&mut self, run: Uuid) -> Option<Completion> {
+        if self.physical.generation == Some(run) || !self.replaced.contains(&run) {
+            return None;
+        }
+        self.refused.insert(run);
+        self.refused_here.insert(run);
+        Some(Completion::StaleRun)
+    }
+
+    /// What the binding persists before it dispatches a start or resume.
+    fn check_dispatch(&self, command: Command) -> Result<(), &'static str> {
+        let inventory = self.machine.report().inventory;
+        match command {
+            Command::StartPaused
+                if inventory.state() == VmState::Stopped || inventory.generation().is_some() =>
+            {
+                Err("report before a start still names the previous run")
+            }
+            Command::Resume(_)
+                if inventory.state() == VmState::Paused
+                    || inventory.last_execution_by().is_some() =>
+            {
+                Err("report before a resume still bounds execution")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn note_execution(&mut self) {
+        if self.physical.state == VmState::Running {
+            if let Some(run) = self.physical.generation {
+                let host = self.host;
+                if let Some(ledger) = self.runs.get_mut(&run) {
+                    ledger.last_ran = Some(host);
+                }
+            }
+        }
+    }
+
+    fn halt(&mut self) {
+        self.physical.state = VmState::Stopped;
+        self.execution = None;
+        if let Some(run) = self.physical.generation {
+            let host = self.host;
+            if let Some(ledger) = self.runs.get_mut(&run) {
+                ledger.halted.get_or_insert(host);
+            }
+        }
     }
 
     fn advance(&mut self, host: u64, physical: u64) -> Result<(), &'static str> {
         self.host += host;
         self.elapsed += physical;
+        self.note_execution();
         // The modeled watchdog only drives physical state. The command oracle
         // below runs with it disabled in a second variant.
         if self.interlocks
@@ -291,8 +504,7 @@ impl Scenario {
                 self.host >= arm.authority.due + self.parameters.local_latency() + S
             })
         {
-            self.physical.state = VmState::Stopped;
-            self.execution = None;
+            self.halt();
         }
         if self.interlocks && self.physical.state == VmState::Running {
             if self.asleep {
@@ -313,7 +525,29 @@ impl Scenario {
 
     fn execute(&mut self, mut decision: Decision, pause_delay: u64) -> Result<bool, &'static str> {
         let mut issued_stop = false;
+        let mut refused = false;
         while let Some(command) = decision.command {
+            self.check_dispatch(command)?;
+            if std::mem::take(&mut refused) && command != Command::Observe {
+                return Err("stale refusal was not reconciled against a fresh observation");
+            }
+            let named = match command {
+                Command::ForceStop(run) | Command::Pause(run) | Command::Resume(run) => Some(run),
+                Command::Arm { generation, .. } => Some(generation),
+                _ => None,
+            };
+            if named.is_some_and(|run| self.refused_here.contains(&run)) {
+                return Err("supervisor retried a run the driver refused as stale");
+            }
+            if let Some(run) = named {
+                if let Some(completion) = self.stale(run) {
+                    refused = true;
+                    self.unresolved = true;
+                    decision = self.machine.complete(Instant(self.host), completion);
+                    continue;
+                }
+                self.mutate(run);
+            }
             let completion = match command {
                 Command::Persist => {
                     if std::mem::take(&mut self.fail_write) {
@@ -332,8 +566,15 @@ impl Scenario {
                         Completion::Persisted
                     }
                 }
+                Command::Observe if std::mem::take(&mut self.fail_observe) => {
+                    // A failed reconciliation waits for the next observation.
+                    self.gate();
+                    Completion::Failed
+                }
                 Command::Observe if self.missing_helper => {
+                    self.reconciled();
                     self.unknown_inventory = true;
+                    self.launch_uncertain = false;
                     self.gate();
                     Completion::Observed(Observation::new(
                         VmState::ExitedUnverified,
@@ -341,7 +582,9 @@ impl Scenario {
                     ))
                 }
                 Command::Observe => {
+                    self.reconciled();
                     self.unknown_inventory = false;
+                    self.launch_uncertain = false;
                     if self.physical.state == VmState::Stopped {
                         self.armed = None;
                     }
@@ -354,10 +597,28 @@ impl Scenario {
                     }
                     self.next_run += 1;
                     let generation = Uuid::from_u128(self.next_run);
+                    self.mutated.insert(generation, self.host);
                     self.physical = Observation::new(VmState::Paused, Some(generation));
+                    self.runs.insert(
+                        generation,
+                        Ledger {
+                            created: self.host,
+                            last_ran: None,
+                            halted: None,
+                        },
+                    );
                     self.armed = None;
                     self.execution = None;
-                    Completion::Started(generation)
+                    if std::mem::take(&mut self.lose_start_reply) {
+                        // The run exists, but the supervisor cannot name it
+                        // until an observation succeeds.
+                        self.gate();
+                        self.launch_uncertain = true;
+                        self.reconcile_required = true;
+                        Completion::Failed
+                    } else {
+                        Completion::Started(generation)
+                    }
                 }
                 Command::Arm {
                     generation,
@@ -410,7 +671,12 @@ impl Scenario {
                     }
                     self.physical.state = VmState::Running;
                     self.execution = Some(arm);
-                    Completion::Acknowledged
+                    self.note_execution();
+                    if self.resume_ack_lost {
+                        Completion::Failed
+                    } else {
+                        Completion::Acknowledged
+                    }
                 }
                 Command::Pause(generation) => {
                     if self.physical.generation != Some(generation) {
@@ -431,24 +697,59 @@ impl Scenario {
                     if self.physical.generation != Some(generation) {
                         return Err("stop for foreign run");
                     }
+                    if std::mem::take(&mut self.stop_times_out) {
+                        // The wait budget elapses with the stop unanswered.
+                        self.advance(STEP, STEP)?;
+                        self.failed = true;
+                        decision = self.machine.driver_timed_out();
+                        continue;
+                    }
                     self.unknown_inventory = self.missing_helper;
                     if self.missing_helper {
                         Completion::Stopped(StopOutcome::ExitedUnverified)
                     } else {
-                        self.physical.state = VmState::Stopped;
-                        self.execution = None;
+                        self.halt();
                         self.armed = None;
                         Completion::Stopped(StopOutcome::Stopped)
                     }
                 }
-                Command::EmergencyStop(_) => {
+                Command::EmergencyStop(named) => {
                     self.failed = true;
                     self.gate();
-                    if !self.missing_helper {
-                        self.physical.state = VmState::Stopped;
-                        self.execution = None;
-                        self.armed = None;
+                    // The worker observes first and stops the current run.
+                    let run = self.physical.generation.or(named);
+                    let result = match run {
+                        None => EmergencyStopResult::GenerationUnknown,
+                        Some(_) if self.missing_helper => {
+                            EmergencyStopResult::Driver(StopOutcome::ExitedUnverified)
+                        }
+                        Some(run) => {
+                            self.mutate(run);
+                            self.halt();
+                            self.armed = None;
+                            EmergencyStopResult::Driver(StopOutcome::Stopped)
+                        }
+                    };
+                    if run.is_some()
+                        && self
+                            .machine
+                            .report()
+                            .inventory
+                            .generation()
+                            .is_some_and(|known| {
+                                Some(known) != run
+                                    && self.machine.report().inventory.state() != VmState::Stopped
+                            })
+                    {
+                        // The worker names another current run: the named
+                        // one is kept apart as unresolved.
+                        let known = self.machine.report().inventory.generation().unwrap();
+                        self.refused.insert(known);
+                        self.unresolved = true;
                     }
+                    let clock_valid =
+                        self.machine.report().condition != Some(Condition::ClockUncertain);
+                    self.machine.emergency_result(run, result, clock_valid);
                     return Ok(true);
                 }
             };
@@ -478,18 +779,42 @@ impl Scenario {
             self.host = 0;
             self.elapsed = 0;
             self.missing = 0;
-            self.physical = Observation::new(VmState::Stopped, None);
+            // A previous boot's generation is stopped, so nothing it held
+            // stays unresolved, and the new clock origin restarts dispatch times.
+            self.unresolved = false;
+            self.mutated.clear();
+            // The reboot halts the surviving run, which keeps its identity.
+            self.physical = Observation::new(VmState::Stopped, self.physical.generation);
+            // Everything every run did precedes the new boot's clock origin.
+            for ledger in self.runs.values_mut() {
+                ledger.created = 0;
+                ledger.last_ran = ledger.last_ran.map(|_| 0);
+                ledger.halted = Some(0);
+            }
             self.execution = None;
             self.armed = None;
         } else if self.interlocks && self.physical.state == VmState::Running {
+            // The service-level supervisor-loss interlock. Driver control
+            // loss alone leaves the guest running, as the mode without
+            // interlocks models.
             self.physical.state = VmState::Paused;
             self.execution = None;
         }
+        // This process has not been refused anything, and only a run the
+        // durable report kept apart on this boot stays unresolved.
+        self.refused_here.clear();
+        self.unresolved = self.record.last_report.as_ref().is_some_and(|report| {
+            report.origin.boot == self.config.boot && !report.superseded.is_empty()
+        });
         self.machine = Machine::recover(self.config, Instant(self.host), Some(&self.record));
         self.record = self.machine.startup_record().unwrap();
         self.machine.startup_committed();
         self.require_halt();
-        self.event(Event::Tick, 0)
+        // A pending observation fault applies to the next ordinary event.
+        let fail_observe = std::mem::take(&mut self.fail_observe);
+        let result = self.event(Event::Tick, 0);
+        self.fail_observe |= fail_observe;
+        result
     }
 
     fn event(&mut self, event: Event<'_>, delay: u64) -> Result<(), &'static str> {
@@ -514,7 +839,13 @@ impl Scenario {
             return Ok(());
         }
         self.check_boundary()?;
-        if must_stop && !stopped && self.physical.state != VmState::Stopped {
+        // Only a run the supervisor cannot name may outlive a required stop,
+        // and the next tick that observes it must stop it.
+        if must_stop
+            && !stopped
+            && self.physical.state != VmState::Stopped
+            && !self.launch_uncertain
+        {
             return Err("supervisor omitted a required fencing command");
         }
         self.reconcile_required = (self.reconcile_required || self.halt_required || stopped)
@@ -535,7 +866,9 @@ impl Scenario {
                 let can_send = !self.failed
                     && !self.sleep_requested
                     && !self.expired()
-                    && !self.unknown_inventory;
+                    && !self.unknown_inventory
+                    && !self.launch_uncertain
+                    && !self.unresolved;
                 let prepared = self.machine.prepare_request(Instant(self.host));
                 if prepared.is_ok() != can_send {
                     return Err("request issuance diverged from the scripted inventory and clock");
@@ -550,7 +883,7 @@ impl Scenario {
                         self.execute(decision, 0)?;
                         return Ok(());
                     }
-                    self.record = staged;
+                    self.record = staged.clone();
                     self.request_number += 1;
                     let sent = Request {
                         origin: ClockOrigin {
@@ -626,12 +959,15 @@ impl Scenario {
             Action::FailWrite => self.fail_write = true,
             Action::CrashAfterWrite => self.crash_write = true,
             Action::Regress(ticks) if self.host > 0 => {
+                // The tick may time out a stop and let host time pass that the
+                // machine never read, so regress from the machine's last reading.
+                let read = self.host;
                 self.event(Event::Tick, 0)?;
                 self.require_halt();
                 self.failed = true;
                 let decision = self
                     .machine
-                    .step(Instant(self.host.saturating_sub(ticks)), Event::Tick);
+                    .step(Instant(read.saturating_sub(ticks)), Event::Tick);
                 if !self.execute(decision, 0)? {
                     return Err("supervisor omitted emergency stop on clock regression");
                 }
@@ -641,6 +977,32 @@ impl Scenario {
             Action::Regress(_) => {}
             Action::HelperMissing(missing) => self.missing_helper = missing,
             Action::TimerBlocked(blocked) => self.timer_blocked = blocked,
+            Action::ResumeAckLost(lost) => self.resume_ack_lost = lost,
+            Action::LoseStartReply => self.lose_start_reply = true,
+            Action::FailObserve => self.fail_observe = true,
+            Action::StopTimesOut => self.stop_times_out = true,
+            Action::Supersede => {
+                if let Some(old) = self.physical.generation {
+                    if self.physical.state != VmState::Stopped {
+                        self.halt();
+                    }
+                    // The supervisor keeps the old arm until it observes.
+                    self.next_run += 1;
+                    let generation = Uuid::from_u128(self.next_run);
+                    self.runs.insert(
+                        generation,
+                        Ledger {
+                            created: self.host,
+                            last_ran: None,
+                            halted: Some(self.host),
+                        },
+                    );
+                    self.physical = Observation::new(VmState::Stopped, Some(generation));
+                    // Mutations of the old run are refused before they run,
+                    // so placement authority itself is unaffected.
+                    self.replaced.insert(old);
+                }
+            }
         }
         if self.crashed {
             self.crashed = false;
@@ -674,7 +1036,7 @@ fn history(seed: u64) -> (Parameters, Vec<Action>) {
         Action::Reply(0),
         Action::Start,
     ];
-    actions.extend((0..110).map(|_| match number() % 28 {
+    actions.extend((0..110).map(|_| match number() % 34 {
         0..=4 => Action::Request {
             field: (number() % 3) as u8,
             epoch: 2 + number() % 4,
@@ -698,6 +1060,12 @@ fn history(seed: u64) -> (Parameters, Vec<Action>) {
         24 => Action::HelperMissing(false),
         25 => Action::TimerBlocked(true),
         26 => Action::TimerBlocked(false),
+        27 => Action::ResumeAckLost(true),
+        28 => Action::ResumeAckLost(false),
+        29 => Action::LoseStartReply,
+        30 => Action::FailObserve,
+        31 => Action::StopTimesOut,
+        32 => Action::Supersede,
         _ => Action::LostTime(number() % 8 + 1),
     }));
     (parameters, actions)
@@ -816,5 +1184,190 @@ fn oracle_rejects_a_machine_that_omits_stop_after_admission_denial() {
                 assert_eq!(scenario.physical.state, VmState::Stopped);
             }
         }
+    }
+}
+
+#[test]
+fn oracle_checks_the_bound_after_a_resume_whose_reply_is_lost() {
+    let parameters = Parameters {
+        lost: 0,
+        quantum: 1,
+        fast: 1_000_000,
+    };
+    let request = Action::Request {
+        field: 0,
+        epoch: 2,
+        ticks: 20,
+        applied: 4,
+        admitted: true,
+    };
+    let trace = [
+        Action::Poll,
+        request,
+        Action::Reply(0),
+        Action::Start,
+        Action::Sleep(0),
+        Action::Wake,
+        Action::Advance(1),
+        request,
+        Action::Reply(0),
+        Action::ResumeAckLost(true),
+        Action::Advance(1),
+        Action::Start,
+        Action::Poll,
+    ];
+    // Generated histories rarely pause, resume and lose the reply in order.
+    for interlocks in [false, true] {
+        assert_eq!(run(parameters, interlocks, &trace), Ok(()));
+    }
+}
+
+#[test]
+fn oracle_covers_a_lost_start_reply_and_a_failed_observation() {
+    let parameters = Parameters {
+        lost: 0,
+        quantum: 1,
+        fast: 1_000_000,
+    };
+    let request = |applied, admitted| Action::Request {
+        field: 0,
+        epoch: 2,
+        ticks: 20,
+        applied,
+        admitted,
+    };
+    // Stop the first run, then start another whose reply and following
+    // observation are both lost before the next tick reconciles it.
+    let trace = [
+        Action::Poll,
+        request(4, true),
+        Action::Reply(0),
+        Action::Start,
+        request(4, false),
+        Action::Reply(0),
+        request(5, true),
+        Action::Reply(0),
+        Action::LoseStartReply,
+        Action::FailObserve,
+        Action::Start,
+        request(5, true),
+        Action::Poll,
+        Action::Advance(1),
+        Action::Poll,
+    ];
+    for interlocks in [false, true] {
+        let mut scenario = Scenario::new(parameters, interlocks);
+        scenario.event(Event::Tick, 0).unwrap();
+        for action in &trace[..11] {
+            scenario.apply(*action).unwrap();
+        }
+        assert!(scenario.launch_uncertain);
+        assert_eq!(scenario.physical.state, VmState::Paused);
+        assert_ne!(
+            scenario.machine.report().inventory.state(),
+            VmState::Stopped
+        );
+        assert_eq!(run(parameters, interlocks, &trace), Ok(()));
+    }
+}
+
+#[test]
+fn oracle_dates_an_escalated_halt_no_earlier_than_the_escalation() {
+    let parameters = Parameters {
+        lost: 0,
+        quantum: 1,
+        fast: 1_000_000,
+    };
+    let request = |admitted| Action::Request {
+        field: 0,
+        epoch: 2,
+        ticks: 20,
+        applied: 4,
+        admitted,
+    };
+    // A denial forces a stop that times out. The escalation proves the halt
+    // a wait budget later and has no clock reading of its own.
+    let trace = [
+        Action::Poll,
+        request(true),
+        Action::Reply(0),
+        Action::Start,
+        Action::StopTimesOut,
+        request(true),
+        request(false),
+        Action::Reply(0),
+    ];
+    for interlocks in [false, true] {
+        let mut scenario = Scenario::new(parameters, interlocks);
+        scenario.event(Event::Tick, 0).unwrap();
+        for action in trace {
+            scenario.apply(action).unwrap();
+        }
+        let report = scenario.machine.report();
+        assert_eq!(report.inventory.state(), VmState::Stopped);
+        assert_eq!(report.inventory.observed_at(), None);
+        assert_eq!(report.inventory.stop_completed(), None);
+        assert!(report.inventory.stop_initiated_at().is_some());
+        assert_eq!(
+            report.emergency_stop,
+            Some(EmergencyStopResult::Driver(StopOutcome::Stopped))
+        );
+        let mut trace = trace.to_vec();
+        trace.extend([Action::Advance(1), Action::Poll]);
+        assert_eq!(run(parameters, interlocks, &trace), Ok(()));
+    }
+}
+
+#[test]
+fn oracle_requires_progress_after_a_stale_generation_refusal() {
+    let parameters = Parameters {
+        lost: 0,
+        quantum: 1,
+        fast: 1_000_000,
+    };
+    let request = Action::Request {
+        field: 0,
+        epoch: 2,
+        ticks: 20,
+        applied: 4,
+        admitted: true,
+    };
+    // The run is replaced outside the supervisor. Its stop is refused as
+    // stale, and later ticks must neither retry it nor admit a new start.
+    let trace = [
+        Action::Poll,
+        request,
+        Action::Reply(0),
+        Action::Start,
+        Action::Supersede,
+        Action::FailObserve,
+        Action::Poll,
+        Action::Advance(1),
+        Action::Poll,
+        Action::Poll,
+        request,
+        Action::Start,
+    ];
+    for interlocks in [false, true] {
+        let mut scenario = Scenario::new(parameters, interlocks);
+        scenario.event(Event::Tick, 0).unwrap();
+        for action in &trace[..4] {
+            scenario.apply(*action).unwrap();
+        }
+        let first = scenario.physical.generation;
+        for action in &trace[4..] {
+            scenario.apply(*action).unwrap();
+        }
+        assert_eq!(scenario.refused.len(), 1);
+        assert!(scenario.unresolved);
+        let report = scenario.machine.report();
+        assert_eq!(
+            report.superseded.first().map(|run| run.generation()),
+            Some(first)
+        );
+        assert_eq!(report.condition, Some(Condition::RunSuperseded));
+        assert_eq!(report.inventory.state(), VmState::Stopped);
+        assert_ne!(report.inventory.generation(), first);
+        assert_eq!(run(parameters, interlocks, &trace), Ok(()));
     }
 }

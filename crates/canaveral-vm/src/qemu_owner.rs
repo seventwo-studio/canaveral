@@ -13,6 +13,9 @@ pub(crate) struct Record {
     pub(crate) firmware_code: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) base_stamp: Option<BaseStamp>,
+    /// Identity of the instance directory the Firecracker driver created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) directory: Option<OwnedDirectory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) windows: Option<WindowsOwner>,
 }

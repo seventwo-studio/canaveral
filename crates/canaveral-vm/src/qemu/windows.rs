@@ -48,15 +48,6 @@ const COMPLETION: &str = "windows-installed.json";
 const INSTALL_EXECUTION: &str = "windows-install-executed.json";
 pub(super) const LAUNCH_FENCE: &str = "windows-launch.json";
 
-impl From<fs::Metadata> for OwnedPath {
-    fn from(metadata: fs::Metadata) -> Self {
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        }
-    }
-}
-
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }

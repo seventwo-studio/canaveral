@@ -48,6 +48,7 @@
     ],
     "supervisor": [],
     "capability": [],
+    "installer": [],
     "images": [
       "Dockerfile",
       ".dockerignore",
@@ -118,7 +119,12 @@
         "canaveral-store",
         "canaverald",
         "canaveral-vm",
-        "canaveral-supervisor"
+        "canaveral-mesh",
+        "canaveral-supervisor",
+        "canaveral-capability",
+        "canaveral-agent-protocol",
+        "canaveral-agent",
+        "canaveral-install"
       ]
     },
     "images": {
@@ -158,8 +164,7 @@
       ],
       "prefixes": [
         "canaveral-mesh-"
-      ],
-      "optional": true
+      ]
     },
     "vm": {
       "packages": [
@@ -179,8 +184,12 @@
         "canaveral-capability",
         "canaveral-agent-protocol",
         "canaveral-agent"
-      ],
-      "optional": true
+      ]
+    },
+    "installer": {
+      "packages": [
+        "canaveral-install"
+      ]
     },
     "foundation": {
       "packages": [
@@ -217,7 +226,8 @@
       "rust"
     ],
     "core/foundation": [
-      "foundation"
+      "foundation",
+      "capability"
     ],
     "core/linux-capabilities": [
       "core",
@@ -232,6 +242,12 @@
     "core/vm-linux": [
       "vm"
     ],
+    "core/mesh-control": [
+      "mesh"
+    ],
+    "core/linux-mesh-wire": [
+      "mesh"
+    ],
     "core/apple-helper": [
       "vm",
       "swift"
@@ -239,8 +255,46 @@
     "core/host-supervisor": [
       "supervisor"
     ],
+    "core/macos-mesh-wire": [
+      "mesh"
+    ],
     "core/vm-firecracker": [
       "vm"
+    ],
+    "core/lab-linux": [
+      "lab",
+      "foundation"
+    ],
+    "core/lab-macos": [
+      "lab",
+      "foundation"
+    ],
+    "core/lease-proofs": [
+      "lease-model"
+    ],
+    "core/lease-projection": [
+      "lease-model"
+    ],
+    "core/lease-mutations": [
+      "lease-model"
+    ],
+    "core/lease-witnesses": [
+      "lease-model"
+    ],
+    "core/capability-agent": [
+      "capability"
+    ],
+    "core/capability-windows": [
+      "capability"
+    ],
+    "core/installer": [
+      "installer",
+      "foundation",
+      "capability"
+    ],
+    "core/installer-windows": [
+      "installer",
+      "foundation"
     ],
     "legacy-validation": [
       "typescript",
@@ -286,38 +340,7 @@
       "browser"
     ]
   },
-  "optionalJobs": {
-    "core/lab": [
-      "lab"
-    ],
-    "core/mesh-control": [
-      "mesh"
-    ],
-    "core/linux-mesh-wire": [
-      "mesh"
-    ],
-    "core/macos-mesh-wire": [
-      "mesh"
-    ],
-    "core/lease-proofs": [
-      "lease-model"
-    ],
-    "core/lease-projection": [
-      "lease-model"
-    ],
-    "core/lease-mutations": [
-      "lease-model"
-    ],
-    "core/lease-witnesses": [
-      "lease-model"
-    ],
-    "core/capability-agent": [
-      "capability"
-    ],
-    "core/capability-windows": [
-      "capability"
-    ]
-  },
+  "optionalJobs": {},
   "sharedInputs": [
     ".github/workflows/browser-image.yaml",
     ".github/workflows/coordination-shard.yaml",
@@ -372,6 +395,9 @@
     "crates/canaveral-domain/tests/fixtures/control-ca-1.b64",
     "crates/canaveral-domain/tests/fixtures/control-ca-2.b64",
     "crates/canaveral-supervisor/tests/supervision/goldens/heartbeat.json",
+    "crates/canaveral-vm/Cargo.toml",
+    "crates/canaveral-vm/src/apple.rs",
+    "crates/canaveral-vm/src/lib.rs",
     "crates/canaveral-vm/tests/apple-control-transitions.json",
     "crates/canaveral-vm/tests/apple-protocol-v1.json",
     "crates/canaveral-vm/tests/macos-restore-spec.json",
@@ -574,6 +600,18 @@
         "typescript"
       ],
       "reason": "Its run() helper starts `node --test` on coordination/dist/test/control/guest-bootstrap.test.js and `swift test` on a scratch package linking VirtualMachines/ sources."
+    },
+    "script/test_mesh_linux.sh": {
+      "areas": [
+        "mesh"
+      ],
+      "reason": "Runs the local arrays probe (ip netns exec ... ping) and command (ip netns exec ... timeout ... tcpdump). Its one Cargo command is read and is on canaveral-mesh."
+    },
+    "script/lab/lab.test.mjs": {
+      "areas": [
+        "lab"
+      ],
+      "reason": "Runs script/lab/lab and its helpers (apple, apple-host, apple-disk, provision.sh, container-runtime.sh) by computed paths, with a stubbed limactl and fixture tools built in temporary directories. Its literal Cargo commands are guest recipes it expects the lab to send to stubbed Lima guests; it starts no Cargo command on the runner."
     }
   }
 }

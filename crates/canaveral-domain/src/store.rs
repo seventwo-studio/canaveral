@@ -58,6 +58,10 @@ pub enum Subject {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the public change payload inline and avoid allocating for every upsert"
+)]
 pub enum Change {
     Upsert {
         resource: Resource,
@@ -109,7 +113,45 @@ pub enum QueryKind {
     /// Validate an Actor::Setup credential before preparing a redemption.
     CheckSetup,
     /// Phase 0 has exactly one local node. Only internal actors may query it.
-    LocalNode,
+    LocalNode {
+        node_id: Uuid,
+    },
+    LocalCluster,
+    Clock,
+    LeaseKeyPrevious {
+        scope: crate::LeaseScope,
+    },
+    LeaseTarget {
+        scope: crate::LeaseScope,
+        verifier: crate::Verifier,
+    },
+    /// A live lease with no outstanding termination notice.
+    LifecycleLeaseTarget {
+        scope: crate::LeaseScope,
+        verifier: crate::Verifier,
+    },
+    EphemeralPolicy(crate::EphemeralScope),
+    EphemeralCeiling {
+        organisation_id: Uuid,
+    },
+    EphemeralQueue,
+    ExplainEphemeral {
+        project: crate::ProjectScope,
+        request_id: Uuid,
+    },
+    PlanEphemeralAdmission,
+    NodeDefaults,
+    ExplainPlacement(crate::PlacementRequest),
+    PlanPlacement {
+        workload_id: Uuid,
+        request: crate::PlacementRequest,
+    },
+    AssignmentNode {
+        workload_id: Uuid,
+    },
+    CapacityLedger {
+        node: crate::NodeActor,
+    },
     /// Local status and bootstrap cleanup, available only to the daemon.
     LocalInstallationStatus {
         setup: Option<crate::Verifier>,
@@ -119,6 +161,10 @@ pub enum QueryKind {
     },
     Session,
     WatchCheckpoint(WatchScope),
+    /// The recorded outcome of this command's operation, if it committed.
+    /// Runs the same authentication, authorisation and receipt lookup as
+    /// apply and changes nothing.
+    Replay(Box<crate::CommandV2>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -146,6 +192,21 @@ pub enum View {
     Resource(Resource),
     Me(Me),
     SetupUsable,
+    Clock(Timestamp),
+    LeaseKeyPrevious(Option<crate::Fingerprint>),
+    LeaseTarget(crate::LeaseTarget),
+    LocalCluster {
+        installation_id: Uuid,
+        nodes: Vec<crate::Node>,
+    },
+    CapacityLedger(crate::CapacityLedger),
+    EphemeralPolicy(crate::EphemeralPolicy),
+    EphemeralQueue(crate::EphemeralQueueSummary),
+    EphemeralPlacement(crate::EphemeralPlacement),
+    EphemeralAdmission(Option<crate::EphemeralAdmission>),
+    Placement(crate::PlacementExplanation),
+    PlacementDecision(crate::PlacementDecision),
+    AssignmentNode(Option<crate::NodeActor>),
     LocalInstallationStatus {
         name: String,
         setup_active: bool,
@@ -159,6 +220,7 @@ pub enum View {
     },
     Session(Session),
     WatchCheckpoint(WatchGrant),
+    Replay(Option<Outcome>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -189,6 +251,11 @@ pub type ReadResult<T> = StorageResult<Result<T, ErrorCode>>;
 /// All reads (including changes) acquire a linearizable barrier before opening
 /// their read snapshot. Committed rejections are ordinary proposal outcomes.
 pub trait Store: Send + Sync {
+    /// Whether this store can commit ticks through its local clock driver.
+    fn ephemeral_clock_available(&self) -> impl Future<Output = StorageResult<bool>> + Send {
+        std::future::ready(Ok(false))
+    }
+
     fn propose(&self, command: Command) -> impl Future<Output = StorageResult<Outcome>> + Send;
     fn read(&self, query: Query) -> impl Future<Output = ReadResult<Versioned<View>>> + Send;
     fn changes(
@@ -210,11 +277,49 @@ pub struct MemoryStore {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct MemoryTransaction {
+pub(crate) struct MemoryTransaction {
     rows: BTreeMap<RecordKey, Record>,
     changes: VecDeque<ChangeRecord>,
     cursor: Cursor,
     floor: Cursor,
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl MemoryTransaction {
+    pub(crate) fn rows(&self) -> &BTreeMap<RecordKey, Record> {
+        &self.rows
+    }
+
+    pub(crate) fn from_rows(rows: impl IntoIterator<Item = (RecordKey, Record)>) -> Self {
+        Self {
+            rows: rows.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+}
+
+#[cfg(test)]
+impl MemoryTransaction {
+    /// Every row except receipts, their pruning schedule and the clock, so a
+    /// test can assert that a refused or replayed command changed nothing.
+    pub(crate) fn domain_rows(&self) -> BTreeMap<RecordKey, Record> {
+        self.rows
+            .iter()
+            .filter(|(key, _)| {
+                !matches!(
+                    key,
+                    RecordKey::Receipt(_)
+                        | RecordKey::ReceiptQueue(_)
+                        | RecordKey::BudgetReceipt(..)
+                        | RecordKey::Maintenance
+                        | RecordKey::PruneQueue(_)
+                        | RecordKey::SchedulerMaintenance
+                        | RecordKey::SchedulerPruneQueue(_)
+                )
+            })
+            .map(|(key, row)| (key.clone(), row.clone()))
+            .collect()
+    }
 }
 
 impl Reader for MemoryTransaction {
@@ -279,11 +384,35 @@ impl crate::Transaction for MemoryTransaction {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
+impl MemoryStore {
+    pub(crate) fn advance_fixture_clock(&self, at: Timestamp) -> StorageResult<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| crate::StoreError::Unavailable)?;
+        let mut tx = state.clone();
+        crate::apply::advance_fixture_clock(&mut tx, at)?;
+        crate::apply::assert_invariants(&tx, &"a fixture clock step");
+        *state = tx;
+        Ok(())
+    }
+}
+
 impl Store for MemoryStore {
+    async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
+        Ok(true)
+    }
+
     async fn propose(&self, command: Command) -> StorageResult<Outcome> {
         let mut tx = self.state.lock().map_err(|_| StoreError::Unavailable)?;
         let mut candidate = tx.clone();
         let outcome = apply(&mut candidate, command)?;
+        // Every test and fixture proposal is checked against the whole
+        // ephemeral and permanent state, as the domain tests check each
+        // applied command.
+        #[cfg(any(test, feature = "testing"))]
+        crate::apply::assert_invariants(&candidate, &outcome);
         *tx = candidate;
         Ok(outcome)
     }
@@ -303,7 +432,7 @@ impl Store for MemoryStore {
 mod tests {
     use super::*;
     use crate::{
-        CommandV1, CredentialKind, HostPlatform, Maintenance, Mutation, NodeInventory, SetupGrant,
+        CommandV2, CredentialKind, HostPlatform, Maintenance, Mutation, NodeInventory, SetupGrant,
     };
     use std::task::{Context, Poll, Waker};
 
@@ -325,7 +454,7 @@ mod tests {
         };
         let kind = CredentialKind::Setup;
         let verifier = kind.verifier(&kind.generate().unwrap()).unwrap();
-        let command = Command::V1(CommandV1 {
+        let command = Command::V2(CommandV2 {
             actor: Actor::Internal,
             at: 2,
             operation: None,
@@ -340,6 +469,7 @@ mod tests {
                     architecture: "aarch64".into(),
                     logical_cpus: 1,
                     memory_bytes: 4096,
+                    gpu_memory_bytes: None,
                     reported_at: 2,
                     disk: None,
                     os_name: None,

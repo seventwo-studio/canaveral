@@ -10,6 +10,11 @@ requires the source and each staging destination to support APFS cloning.
 Preflight stages in the account's temporary directory and configuration stages
 in the instance directory. A clone refusal yields `mac_os_restore_clone_unavailable`
 and removes the failed stage in either path.
+At preflight start the helper removes abandoned, account-owned stages older
+than five minutes. It skips active stages and symlinks. A preflight timeout
+at 300 seconds or a framework metadata timeout returns
+`mac_os_restore_timed_out`. The same code reports a 120-second configure
+RPC timeout, with the configuration outcome unknown until reconciled.
 
 Compatibility inspection and installation use a private hash-verified copy.
 Compatibility inspection allows up to 60 seconds for the framework metadata
@@ -78,6 +83,15 @@ services. A live or unidentifiable writer, an unavailable census, or an
 identity mismatch returns `mac_os_slot_journal_unavailable` and holds
 admission. The existing per-generation stop proofs still apply.
 
+Darwin's shared-memory namespace is global. Another local account can
+create the predictable `/cnv-mac-slots-<euid>` name before the service
+account does. Ownership and permission checks hold admission with
+`mac_os_slot_journal_unavailable` if the name is occupied by a foreign
+object. Check for competing local accounts if the error persists after
+journal repair. A host reboot clears the object. Preserve the journal
+and ownership inventory and run the provisioning checks again before
+admitting guests.
+
 For repair, retain the ownership inventory, independently account for
 every writer, and move the unreadable or rolled-back journal aside before
 provisioning. Use generation-matched stop receipts or operator attestations
@@ -100,7 +114,9 @@ current kernel reports a different boot on the same host. The helper's attach fi
 and provides no macOS reboot proof. A force-stop can recover an abandoned
 reservation if it acquires the old helper's exclusive lease and the
 ownership inventory proves that generation never entered the framework's
-install or start path.
+install or start path. The current helper writes a per-generation stop
+receipt bound to its recorded PID. Slot recovery after a verified reboot or
+under an exclusive lease writes a separate receipt naming the full run.
 
 An operator who has independently proved a writer quiescent can run the
 signed helper as the service account from the exact instance directory
