@@ -463,9 +463,14 @@ async fn foreign_or_newer_store_refused() {
         (7, 4),
         (8, 5),
         (9, 6),
-        (35, 32),
-        (database::SCHEMA_VERSION, 32),
         (10, 7),
+        (18, 15),
+        (35, 32),
+        (36, 33),
+        (36, database::RAFT_FORMAT),
+        (35, database::RAFT_FORMAT),
+        (database::SCHEMA_VERSION, 32),
+        (database::SCHEMA_VERSION, 33),
         (database::SCHEMA_VERSION, 7),
         (database::SCHEMA_VERSION, 6),
         (database::SCHEMA_VERSION, 5),
@@ -495,7 +500,7 @@ async fn foreign_or_newer_store_refused() {
             }
         );
         assert_eq!(error.to_string(), format!(
-            "store has schema {schema} and Raft format {found}, expected schema 36 and Raft format 33. Recreate the store in a fresh state directory."
+            "store has schema {schema} and Raft format {found}, expected schema 37 and Raft format 34. Recreate the store in a fresh state directory."
         ));
         assert!(before == fs::read(&path).unwrap());
     }
@@ -2053,7 +2058,7 @@ async fn current_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 36 is newer than supported schema 2"
+        "store schema 37 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();
@@ -3169,8 +3174,8 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!((version, database::SCHEMA_VERSION), (36, 36));
-    // Schema 3 epoch, schema 4 bootstrap flag, then the combined permanent and lease-key Raft format.
+    assert_eq!((version, database::SCHEMA_VERSION), (37, 37));
+    // Schema 3 epoch, schema 4 bootstrap flag, then the lease-key and permanent reconcile Raft format.
     let (epoch, bootstrap_pending, raft_format): (i64, bool, u32) = db
         .query_row(
             "SELECT epoch, bootstrap_pending, raft_format FROM identity WHERE singleton = 1",
@@ -3180,7 +3185,7 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
         .unwrap();
     assert_eq!(
         (epoch, bootstrap_pending, raft_format),
-        (database::sql_index(marker.epoch).unwrap(), false, 33)
+        (database::sql_index(marker.epoch).unwrap(), false, 34)
     );
     for table in [
         "identity",

@@ -1,6 +1,7 @@
 use crate::{
     Bucket, EphemeralCapacity, ErrorCode, Fingerprint, HostPlatform, HostRole, Node, NodeActor,
-    NodeTenancy, Object, PlacementRequest, ProjectScope, Resources, Version, WorkloadKind,
+    NodeTenancy, Object, PlacementRequest, ProjectScope, Resources, Timestamp, Version,
+    WorkloadKind,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -287,11 +288,156 @@ pub struct PermanentResource {
     pub conditions: Vec<PermanentCondition>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermanentProtection {
+    #[default]
+    Local,
+    FailoverProtected,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermanentWork {
+    pub object: Object,
+    pub replica: u16,
+    pub permit: ReportPermit,
+}
+
+impl PermanentWork {
+    pub fn node(self) -> crate::NodeActor {
+        self.permit.node
+    }
+    pub fn generation(self) -> Version {
+        self.permit.generation
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermanentHold {
+    Create,
+    Start,
+    Stop,
+    Destroy,
+    Observe,
+}
+
+impl PermanentHold {
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Create => "execution_create_indeterminate",
+            Self::Start => "execution_start_indeterminate",
+            Self::Stop => "execution_stop_indeterminate",
+            Self::Destroy => "execution_destroy_indeterminate",
+            Self::Observe => "execution_observation_indeterminate",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermanentResolution {
+    Running,
+    Stopped,
+    Absent,
+    Operator,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum PermanentRunUpdate {
+    Track { retiring: bool },
+    MarkDispatched { operation_id: Uuid, unstarted: bool },
+    Hold(PermanentHold),
+    Resolve(PermanentResolution),
+    Observe(PermanentObservation),
+    Cleaned,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermanentRun {
+    pub work: PermanentWork,
+    pub retiring: bool,
+    pub first_dispatch: Option<Uuid>,
+    pub hold: Option<PermanentHold>,
+    pub resolution: Option<PermanentResolution>,
+    pub sample: Option<PermanentObservation>,
+    pub exit: Option<PermanentExit>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermanentObservation {
+    pub sequence: Version,
+    pub exits: u32,
+    pub restarts: u32,
+    pub state: PermanentObservationState,
+    /// A known absence or stop outside initial creation is uncertain unless
+    /// it matches an accepted exit or a retiring permit.
+    pub uncertain_if_live: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum PermanentObservationState {
+    Running {
+        ready: bool,
+    },
+    Stopped,
+    Absent,
+    Exited {
+        container: Option<u16>,
+        failed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending_hold: Option<PermanentHold>,
+    },
+    Indeterminate {
+        reason: PermanentHold,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermanentExit {
+    pub count: u32,
+    pub observed_at: Timestamp,
+    pub restart: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermanentRestart {
+    pub generation: Version,
+    /// Exit attempts accumulated across permits at this generation.
+    #[serde(default)]
+    pub attempts: u32,
+    /// None means the policy suppresses another execution at this generation.
+    pub retry_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PermanentReconcileItem {
+    pub object: Object,
+    pub replicas: u16,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReportPermit {
     pub id: Version,
     pub reservation_revision: Option<Version>,
+    pub protection: PermanentProtection,
     pub node: NodeActor,
     pub generation: Version,
 }
@@ -305,6 +451,29 @@ pub struct PermanentSlot {
     pub object: Object,
     pub replica: u16,
     pub generation: Version,
+}
+
+/// Immutable identity of a committed declarative reservation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermanentReservation {
+    pub object: Object,
+    pub replica: u16,
+    pub generation: Version,
+    pub node: NodeActor,
+}
+
+/// Linearizable view for a scheduler or the node holding this execution grant.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PermanentExecution {
+    pub resource: PermanentResource,
+    pub permit: Option<ReportPermit>,
+    pub runnable: bool,
+    pub reservation: Option<PermanentReservation>,
+    pub reservation_revision: Option<Version>,
+    pub protection: PermanentProtection,
+    pub runs: Vec<PermanentRun>,
+    pub restart_blocked: bool,
 }
 
 impl PermanentSpec {

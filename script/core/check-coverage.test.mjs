@@ -4,14 +4,26 @@ import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFile
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import {
   assertFixtureRequiresSetup, checkRegistry, checkRunners, checkSkippedTests, configLimits, deriveCapabilities, leaseInventories,
   parseLeaseInventory, registeredRunners, replicationCapabilities, repositoryWorkflows, rustInventory, rustMembers,
-  selectRustTests, swiftTestNames, triggerIssues,
+  selectRustTests, swiftTestNames, triggerIssues, workloadCapabilities,
 } from './check-coverage.mjs';
+
+test('workload driver methods, reconciliation states and limits are derived from Rust', () => {
+  const { trait, state, limit } = workloadCapabilities();
+  assert.deepEqual(trait, ['observe', 'create', 'seal_create', 'start', 'stop', 'destroy'].map(method => `WorkloadDriver.${method}`));
+  assert.ok(state.includes('OperationStatus.Indeterminate'));
+  assert.ok(state.includes('ReconcileStep.Held'));
+  assert.ok(state.includes('PermanentRunUpdate.MarkDispatched'));
+  assert.deepEqual(limit, ['MAX_RECONCILE_STEPS_PER_WAKE']);
+});
+
 import { concurrencyGroup, condition, coreJobsInput, coreResultsOutput, gateEnv, gateName } from './ci-plan.mjs';
+import { derive as deriveContainer, rustRuns as containerRuns } from './container.coverage.mjs';
 import { rustRuns as vmRuns } from './vm.coverage.mjs';
 
 test('Swift inventory selects the workflow filter within the registered target', () => {
@@ -78,6 +90,18 @@ function addCoreJob(data, id, job) {
 
 test('complete registry passes', () => {
   assert.doesNotThrow(() => checkRegistry(fixture()));
+});
+
+test('pinned hosted evidence rejects omitted capabilities and unrelated tests', () => {
+  const setup = fixture();
+  const job = 'core/foundation';
+  setup.requiredEvidence = { 'feature:stop-proof': { job, test: 'http::positive_stop' } };
+  setup.inventories[job].tests.add('http::positive_stop');
+  assert.throws(() => checkRegistry(setup), /feature:stop-proof requires http::positive_stop/);
+  setup.map.coverage[0].capabilities.push('feature:stop-proof');
+  assert.throws(() => checkRegistry(setup), /feature:stop-proof requires http::positive_stop/);
+  setup.map.coverage[0].checks[0].tests.push('http::positive_stop');
+  checkRegistry(setup);
 });
 
 test('a registered platform job must keep every runner in its matrix', () => {
@@ -398,6 +422,22 @@ test('supervisor registration derives the Rust surface and requires mapped proof
   const data = fixture();
   data.sources = { ...data.sources, ...sources };
   assert.throws(() => checkRegistry(data), /Missing capability supervisor-command:Arm/);
+});
+
+test('container registration derives its contract and requires a real native fixture', () => {
+  const sources = {};
+  deriveContainer((kind, names) => {
+    sources[kind] = names.map(name => kind + ':' + name);
+  }, rustMembers);
+  assert.ok(sources['container-operation'].includes('container-operation:seal_operations_through'));
+  assert.ok(sources['container-lifecycle'].includes('container-lifecycle:Unknown'));
+  assert.ok(sources['container-limit'].includes('container-limit:processes'));
+  const native = containerRuns.find(run =>
+    run.job === 'core/container-native' && run.targets.includes('containerd_native'));
+  assert.deepEqual(native.requiredSetup, { containerd_native: ['CNV_CONTAINER_FIXTURE'] });
+  const data = fixture();
+  data.sources = { ...data.sources, ...sources };
+  assert.throws(() => checkRegistry(data), /Missing capability container-lifecycle:Unknown/);
 });
 
 test('native inventory rejects fixtures that silently skip missing setup', () => {

@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 36;
-pub(crate) const RAFT_FORMAT: u32 = 33;
+pub(crate) const SCHEMA_VERSION: u32 = 37;
+pub(crate) const RAFT_FORMAT: u32 = 34;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -843,8 +843,8 @@ fn migrate(
                 tx.execute("UPDATE identity SET raft_format = 6", [])
                     .map_err(open_sql)?;
             }
-            // The permanent resource model and lease-key records together
-            // require a new replicated format.
+            // Format 37 adds permanent reconcile records to schema 36, which
+            // introduced lease-key records. Raft format 34 carries both.
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;

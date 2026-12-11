@@ -174,6 +174,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Advertisement {
+    /// Opt-in reported on the private guest channel only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_staging: bool,
     pub version: u16,
     pub operations: Vec<Operation>,
     pub limits: Limits,
@@ -207,6 +210,16 @@ impl Request {
             mutation,
             arguments: serde_json::to_value(args).map_err(|_| Error::InvalidRequest)?,
         })
+    }
+
+    pub fn managed_file_work(&self) -> bool {
+        matches!(
+            (
+                self.operation,
+                self.arguments.get("step").and_then(Value::as_str)
+            ),
+            (Operation::FilesUpload, Some("finish")) | (Operation::FilesDownload, Some("open"))
+        )
     }
 
     pub fn requires_mutation(&self) -> Result<bool> {

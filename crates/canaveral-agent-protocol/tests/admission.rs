@@ -172,6 +172,7 @@ impl Model {
             version: VERSION,
             binding: binding(),
             advertisement: Advertisement {
+                managed_staging: false,
                 version: canaveral_capability::VERSION,
                 operations: vec![Operation::NetworkTunnel, Operation::NetworkForward],
                 limits: Limits::default(),

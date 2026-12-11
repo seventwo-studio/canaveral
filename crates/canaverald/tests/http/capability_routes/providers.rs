@@ -49,6 +49,7 @@ impl TargetConnector for HostConnector {
 impl HostCapabilityProvider for HostFixture {
     fn advertisement(&self, _: LeaseTarget) -> cap::Advertisement {
         cap::Advertisement {
+            managed_staging: false,
             version: cap::VERSION,
             operations: operations(),
             limits: Default::default(),
@@ -148,6 +149,7 @@ impl HostCapabilityProvider for BlockedHost {
     fn advertisement(&self, target: LeaseTarget) -> cap::Advertisement {
         self.ready.send(target.scope.lease_id).unwrap();
         cap::Advertisement {
+            managed_staging: false,
             version: cap::VERSION,
             operations: vec![cap::Operation::FilesStat],
             limits: Default::default(),
@@ -191,6 +193,7 @@ struct UnknownHost {
 impl HostCapabilityProvider for UnknownHost {
     fn advertisement(&self, _: LeaseTarget) -> cap::Advertisement {
         cap::Advertisement {
+            managed_staging: false,
             version: cap::VERSION,
             operations: vec![cap::Operation::InputText],
             limits: Default::default(),
