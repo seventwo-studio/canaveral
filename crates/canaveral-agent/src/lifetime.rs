@@ -22,6 +22,13 @@ impl Lifetime {
         self.idle_until = Instant::now() + self.idle;
     }
 
+    pub fn check_absolute(&self) -> canaveral_capability::Result<()> {
+        if Instant::now() >= self.absolute {
+            return Err(canaveral_capability::Error::DeadlineExceeded);
+        }
+        Ok(())
+    }
+
     pub fn live(&self, now: Instant) -> bool {
         now < self.idle_until && now < self.absolute
     }

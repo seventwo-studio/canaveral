@@ -4784,3 +4784,6 @@ async fn ephemeral_api_replays_committed_work_while_the_clock_is_frozen() {
         .code(ErrorCode::EphemeralClockUnavailable);
     server.stop().await;
 }
+
+#[path = "http/reconcile.rs"]
+mod reconcile_cases;

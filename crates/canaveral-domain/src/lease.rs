@@ -17,3 +17,17 @@ pub struct LeaseTarget {
     pub scope: LeaseScope,
     pub node: NodeActor,
 }
+
+/// Diagnostic outcomes restricted to the authenticated bulk capability hop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BulkLeaseRefusal {
+    WrongTenant,
+    WrongExecution,
+    StaleIncarnation,
+    Expired,
+    Revoked,
+    Fenced,
+    ControlAuthorityRevoked,
+    TargetUnavailable,
+}

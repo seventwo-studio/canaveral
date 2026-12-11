@@ -1,7 +1,7 @@
 use crate::{
     apply, read_view, scan_changes, Actor, Applied, Collection, Command, ErrorCode, Object,
     Organisation, Outcome, PasswordHash, ProjectScope, Reader, Record, RecordKey, Resource,
-    Session, Timestamp,
+    Session, Timestamp, Version,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -117,12 +117,36 @@ pub enum QueryKind {
         node_id: Uuid,
     },
     LocalCluster,
+    PermanentReconcile {
+        after: Option<Uuid>,
+        limit: u16,
+    },
+    PermanentRunScan {
+        after: Option<Uuid>,
+    },
+    PermanentScanAfter {
+        after: Option<Uuid>,
+        runs: bool,
+    },
+    PermanentExecution {
+        object: Object,
+        replica: u16,
+    },
+    PermanentCleanupRun {
+        work: crate::PermanentWork,
+    },
     Clock,
     LeaseKeyPrevious {
         scope: crate::LeaseScope,
     },
     LeaseTarget {
         scope: crate::LeaseScope,
+        verifier: crate::Verifier,
+    },
+    /// Validate a bulk capability hop against the current committed lease.
+    BulkLease {
+        control: crate::NodeActor,
+        target: crate::LeaseTarget,
         verifier: crate::Verifier,
     },
     /// A live lease with no outstanding termination notice.
@@ -192,9 +216,25 @@ pub enum View {
     Resource(Resource),
     Me(Me),
     SetupUsable,
+    PermanentReconcile {
+        items: Vec<crate::PermanentReconcileItem>,
+        next_after: Option<Uuid>,
+    },
+    PermanentExecution(Box<crate::PermanentExecution>),
+    PermanentCleanupRun {
+        run: crate::PermanentRun,
+        revision: Version,
+        reported: bool,
+    },
+    PermanentScanAfter(Option<Uuid>),
+    PermanentRunScan {
+        work: Option<crate::PermanentWork>,
+        next_after: Option<Uuid>,
+    },
     Clock(Timestamp),
     LeaseKeyPrevious(Option<crate::Fingerprint>),
     LeaseTarget(crate::LeaseTarget),
+    BulkLease(Result<Timestamp, crate::BulkLeaseRefusal>),
     LocalCluster {
         installation_id: Uuid,
         nodes: Vec<crate::Node>,

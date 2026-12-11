@@ -3,6 +3,9 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub const DEFAULT_MANAGED_TRANSFER_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_MANAGED_TRANSFER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 pub const CHUNK_BYTES: usize = 32 * 1024;
 pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_COMPONENT_BYTES: usize = 255;

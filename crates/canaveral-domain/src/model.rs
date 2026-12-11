@@ -31,6 +31,10 @@ pub enum Collection {
         project: ProjectScope,
         resource_kind: PermanentKind,
     },
+    PermanentReconcile,
+    PermanentRuns {
+        node: NodeActor,
+    },
     PermanentLive {
         project: ProjectScope,
         resource_kind: PermanentKind,
@@ -487,6 +491,14 @@ pub enum Mutation {
         object: Object,
         report: ReplicaReport,
     },
+    SetPermanentProtection {
+        object: Object,
+        protection: crate::PermanentProtection,
+    },
+    UpdatePermanentRun {
+        work: crate::PermanentWork,
+        update: crate::PermanentRunUpdate,
+    },
     FencePermanentExecution {
         object: Object,
         replica: u16,
@@ -572,6 +584,13 @@ pub enum Mutation {
     RotateNodeIdentity {
         node: NodeActor,
         identity: PublicNodeIdentity,
+    },
+    AssignPermanent {
+        object: Object,
+        replica: u16,
+        generation: Version,
+        node: NodeActor,
+        expected_revision: Version,
     },
     Assign {
         node: NodeActor,
@@ -926,6 +945,7 @@ errors! {
     CapabilityBusy => ("capability_busy", 429, "Target capability session at capacity"),
     CapabilityLeaseEnded => ("capability_lease_ended", 410, "Capability lease ended"),
     CapabilityChannelLost => ("capability_channel_lost", 503, "Target capability channel lost"),
+    CapabilityPublishUncertain => ("capability_publish_uncertain", 503, "Capability upload publication is uncertain"),
     CapabilityInvalidPath => ("invalid_path", 400, "Invalid capability path"),
     CapabilityPermissionDenied => ("permission_denied", 403, "Capability permission denied"),
     CapabilityConflict => ("conflict", 409, "Capability state conflict"),

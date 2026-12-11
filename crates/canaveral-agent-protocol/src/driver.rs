@@ -10,6 +10,8 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{sleep_until, Instant};
 
+pub const MANAGED_FILE_WORK_TIMEOUT: Duration = Duration::from_secs(120);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeadlineKind {
     RequestCancel,
@@ -261,11 +263,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
         };
         self.session.outgoing(message)?;
         match message {
-            Message::Request { id, .. } => {
-                self.requests.insert(
-                    *id,
-                    (now + self.deadlines.request, DeadlineKind::RequestCancel),
-                );
+            Message::Request { id, request } => {
+                let budget = if self.advertisement.managed_staging && request.managed_file_work() {
+                    MANAGED_FILE_WORK_TIMEOUT
+                } else {
+                    self.deadlines.request
+                };
+                self.requests
+                    .insert(*id, (now + budget, DeadlineKind::RequestCancel));
             }
             Message::Cancel { id } => {
                 if let Some(request) = self.requests.get_mut(id) {

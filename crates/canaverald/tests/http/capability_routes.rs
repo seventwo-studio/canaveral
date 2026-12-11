@@ -1031,6 +1031,7 @@ impl TargetConnector for FixturePeer {
                         version: wire::VERSION,
                         binding,
                         advertisement: cap::Advertisement {
+                            managed_staging: false,
                             version: cap::VERSION,
                             limits: cap::Limits::default(),
                             operations: vec![cap::Operation::FilesStat],
@@ -1720,6 +1721,7 @@ impl TargetConnector for ErrorPeer {
                         binding,
                         version: wire::VERSION,
                         advertisement: cap::Advertisement {
+                            managed_staging: false,
                             version: cap::VERSION,
                             limits: cap::Limits::default(),
                             operations: vec![cap::Operation::FilesStat],
@@ -2773,6 +2775,7 @@ impl TargetConnector for LateNetworkFailure {
                         version: wire::VERSION,
                         binding,
                         advertisement: cap::Advertisement {
+                            managed_staging: false,
                             version: cap::VERSION,
                             operations: vec![cap::Operation::NetworkTunnel],
                             limits: cap::Limits {

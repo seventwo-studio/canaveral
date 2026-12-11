@@ -411,6 +411,25 @@ fn samples() -> Golden {
                 workload_id: id,
             },
         ),
+        (
+            Actor::Node(node),
+            Mutation::AssignPermanent {
+                object: Object {
+                    collection: Collection::Permanent {
+                        project: ProjectScope {
+                            organisation_id: id,
+                            project_id: id,
+                        },
+                        resource_kind: PermanentKind::Vm,
+                    },
+                    id,
+                },
+                replica: 0,
+                generation: 1,
+                node,
+                expected_revision: 2,
+            },
+        ),
     ];
     let spec = EphemeralSpec {
         kind: EphemeralKind::LinuxSandbox,
@@ -667,7 +686,91 @@ fn samples() -> Golden {
         restarts: 0,
         stop_evidence: Some(StopEvidence::ExitConfirmed),
     };
+    let work = PermanentWork {
+        object: permanent_object,
+        replica: 0,
+        permit: ReportPermit {
+            id: 1,
+            generation: 1,
+            node,
+            reservation_revision: Some(2),
+            protection: PermanentProtection::Local,
+        },
+    };
     let permanent_mutations = [
+        (
+            Actor::Node(node),
+            Mutation::SetPermanentProtection {
+                object: permanent_object,
+                protection: PermanentProtection::FailoverProtected,
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::UpdatePermanentRun {
+                work,
+                update: PermanentRunUpdate::Track { retiring: true },
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::UpdatePermanentRun {
+                work,
+                update: PermanentRunUpdate::MarkDispatched {
+                    operation_id: work.object.id,
+                    unstarted: true,
+                },
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::UpdatePermanentRun {
+                work,
+                update: PermanentRunUpdate::Hold(PermanentHold::Destroy),
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::UpdatePermanentRun {
+                work,
+                update: PermanentRunUpdate::Resolve(PermanentResolution::Operator),
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::UpdatePermanentRun {
+                work,
+                update: PermanentRunUpdate::Observe(PermanentObservation {
+                    sequence: 4,
+                    exits: 1,
+                    restarts: 0,
+                    state: PermanentObservationState::Absent,
+                    uncertain_if_live: false,
+                }),
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::UpdatePermanentRun {
+                work,
+                update: PermanentRunUpdate::Observe(PermanentObservation {
+                    sequence: 5,
+                    exits: 0,
+                    restarts: 0,
+                    state: PermanentObservationState::Indeterminate {
+                        reason: PermanentHold::Observe,
+                    },
+                    uncertain_if_live: false,
+                }),
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::UpdatePermanentRun {
+                work,
+                update: PermanentRunUpdate::Cleaned,
+            },
+        ),
         (
             Actor::Node(node),
             Mutation::FencePermanentExecution {
@@ -945,7 +1048,7 @@ fn samples() -> Golden {
             }),
             Applied::EphemeralHold(Some(EphemeralHoldGrant { node_id: id, hold_id: id, expires_at: at + 60, notices: vec![EphemeralNotice { project, request_id: id, generation: 7, lease_id: id, node, hold_id: id, deadline: at + 15 }] })),
             Applied::EphemeralHold(None),
-            Applied::PermanentPermit(ReportPermit { id: 1, reservation_revision: Some(2), node, generation: 1 }),
+            Applied::PermanentPermit(ReportPermit { id: 1, reservation_revision: Some(2), node, generation: 1, protection: PermanentProtection::Local }),
             Applied::PermanentReceipt { version: 1 },
             Applied::Recorded { version: 4 },
             Applied::PermanentVersionConflict { version: 2 },
