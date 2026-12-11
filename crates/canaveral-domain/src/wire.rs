@@ -17,7 +17,26 @@ impl Resource {
     pub fn api_body(&self) -> serde_json::Result<Value> {
         match self {
             Self::Installation(value) => serde_json::to_value(value),
-            Self::Node(value) => serde_json::to_value(value),
+            Self::Node(value) => {
+                let mut body = serde_json::to_value(value)?;
+                body["cluster"]["reservationLimit"] = MAX_NODE_RESERVATIONS.into();
+                Ok(body)
+            }
+            Self::NodeDefaults(value) => serde_json::to_value(value),
+            Self::JoinToken(value) => serde_json::to_value(value),
+            Self::Permanent(value) => serde_json::to_value(value),
+            Self::Ephemeral(value) => {
+                let mut body = serde_json::to_value(value)?;
+                let object = body.as_object_mut().expect("ephemeral request object");
+                object.remove("sequence");
+                object.remove("submittedTurn");
+                if let Some(lease) = object.get_mut("lease").and_then(Value::as_object_mut) {
+                    lease.remove("node");
+                    lease.remove("noticeFrom");
+                    lease.remove("noticeHold");
+                }
+                Ok(body)
+            }
             Self::Organisation(value) => {
                 serde_json::to_value(OrganisationProjection::from(value.clone()))
             }
@@ -164,6 +183,30 @@ impl From<Object> for WireSubject {
     fn from(object: Object) -> Self {
         let kind = match object.collection {
             Collection::Nodes => "node",
+            Collection::JoinTokens => "join_token",
+            Collection::Permanent {
+                resource_kind: kind,
+                ..
+            } => match kind {
+                PermanentKind::Vm => "vm",
+                PermanentKind::Service => "service",
+                PermanentKind::Route => "route",
+            },
+            Collection::Ephemeral { .. } => "ephemeral",
+            Collection::PermanentLive { .. }
+            | Collection::PermanentRuns { .. }
+            | Collection::PermanentReconcile
+            | Collection::EphemeralWaiting => {
+                unreachable!("internal row has no watch subject")
+            }
+            Collection::EphemeralHoldDeadline
+            | Collection::EphemeralTerminal
+            | Collection::EphemeralRank { .. }
+            | Collection::EphemeralShapes { .. }
+            | Collection::EphemeralShapeQueue { .. }
+            | Collection::EphemeralPriority { .. } => {
+                unreachable!("internal queue row has no watch subject")
+            }
             Collection::Organisations => "organisation",
             Collection::OrganisationMembers { .. } => "organisation_member",
             Collection::Projects { .. } => "project",

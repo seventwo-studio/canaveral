@@ -1,11 +1,27 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+
 import { fileURLToPath } from 'node:url';
-import { assertFixtureRequiresSetup, checkRegistry, checkSkippedTests, repositoryWorkflows, rustInventory, rustMembers, swiftTestNames, triggerIssues } from './check-coverage.mjs';
+import { parse } from 'yaml';
+import {
+  assertFixtureRequiresSetup, checkRegistry, checkRunners, checkSkippedTests, configLimits, deriveCapabilities, leaseInventories,
+  parseLeaseInventory, registeredRunners, replicationCapabilities, repositoryWorkflows, rustInventory, rustMembers,
+  selectRustTests, swiftTestNames, triggerIssues, workloadCapabilities,
+} from './check-coverage.mjs';
+
+test('workload driver methods, reconciliation states and limits are derived from Rust', () => {
+  const { trait, state, limit } = workloadCapabilities();
+  assert.deepEqual(trait, ['observe', 'create', 'seal_create', 'start', 'stop', 'destroy'].map(method => `WorkloadDriver.${method}`));
+  assert.ok(state.includes('OperationStatus.Indeterminate'));
+  assert.ok(state.includes('ReconcileStep.Held'));
+  assert.ok(state.includes('PermanentRunUpdate.MarkDispatched'));
+  assert.deepEqual(limit, ['MAX_RECONCILE_STEPS_PER_WAKE']);
+});
+
 import { concurrencyGroup, condition, coreJobsInput, coreResultsOutput, gateEnv, gateName } from './ci-plan.mjs';
 import { derive as deriveContainer, rustRuns as containerRuns } from './container.coverage.mjs';
 import { rustRuns as vmRuns } from './vm.coverage.mjs';
@@ -22,6 +38,16 @@ test('Swift inventory selects the workflow filter within the registered target',
     'CanaveralVMHelperTests::ProtocolTests.testWire',
     'CanaveralVMHelperTests::WatchdogProcessTests.testProcess',
   ]);
+});
+
+test('privileged inventory selects only its explicitly launched ignored cases', () => {
+  const all = ['portable', 'preflight', 'wire', 'unrelated'];
+  const ignored = ['preflight', 'wire', 'unrelated'];
+  assert.deepEqual(selectRustTests(all, ignored, ['preflight', 'wire']), {
+    names: ['preflight', 'wire'], skipped: [],
+  });
+  assert.throws(() => selectRustTests(all, ignored, ['missing']), /Missing explicit ignored test/);
+  assert.throws(() => selectRustTests(all, ignored, ['portable']), /Missing explicit ignored test/);
 });
 
 function fixture() {
@@ -49,8 +75,47 @@ function fixture() {
   };
 }
 
+// A core job registered with an area, as every workflow job must be.
+function addCoreJob(data, id, job) {
+  data.core.jobs[id] = { if: condition('core/' + id), ...job };
+  data.scopes.jobs['core/' + id] = ['core'];
+}
+
 test('complete registry passes', () => {
   assert.doesNotThrow(() => checkRegistry(fixture()));
+});
+
+test('pinned hosted evidence rejects omitted capabilities and unrelated tests', () => {
+  const setup = fixture();
+  const job = 'core/foundation';
+  setup.requiredEvidence = { 'feature:stop-proof': { job, test: 'http::positive_stop' } };
+  setup.inventories[job].tests.add('http::positive_stop');
+  assert.throws(() => checkRegistry(setup), /feature:stop-proof requires http::positive_stop/);
+  setup.map.coverage[0].capabilities.push('feature:stop-proof');
+  assert.throws(() => checkRegistry(setup), /feature:stop-proof requires http::positive_stop/);
+  setup.map.coverage[0].checks[0].tests.push('http::positive_stop');
+  checkRegistry(setup);
+});
+
+test('a registered platform job must keep every runner in its matrix', () => {
+  assert.deepEqual(registeredRunners['core/installer'], ['ubuntu-24.04', 'macos-15']);
+  const core = parse(readFileSync(new URL('../../.github/workflows/core.yaml', import.meta.url), 'utf8'));
+  assert.deepEqual(checkRunners(core, registeredRunners), []);
+  const matrix = core.jobs.installer.strategy.matrix;
+  const os = matrix.os;
+  matrix.os = os.filter(runner => !runner.startsWith('macos'));
+  assert.deepEqual(checkRunners(core, registeredRunners), [
+    'Hosted job core/installer must run on exactly ubuntu-24.04, macos-15',
+  ]);
+  matrix.os = os;
+  matrix.include = [{ os: 'macos-15', experimental: true }];
+  assert.equal(checkRunners(core, registeredRunners).length, 1);
+
+  const data = fixture();
+  const runners = { 'core/foundation': ['ubuntu-24.04'] };
+  assert.throws(() => checkRegistry({ ...data, runners }), /core\/foundation must run on exactly ubuntu-24.04/);
+  data.core.jobs.foundation['runs-on'] = 'ubuntu-24.04';
+  assert.doesNotThrow(() => checkRegistry({ ...data, runners }));
 });
 
 test('default pull request events omit required review and retarget runs', () => {
@@ -63,6 +128,56 @@ test('missing derived capability fails', () => {
   const data = fixture();
   data.map.coverage.pop();
   assert.throws(() => checkRegistry(data), /Missing capability api:list/);
+});
+
+test('snapshot receiver and compaction limits are derived from Rust', () => {
+  const limits = configLimits();
+  assert.ok(limits.includes('snapshot_total_bytes'));
+  assert.ok(limits.includes('snapshot_frame_bytes'));
+  assert.ok(limits.includes('compaction.entries'));
+  assert.ok(limits.includes('compaction.bytes'));
+  assert.ok(limits.includes('compaction.retained_entries'));
+});
+
+test('installer public surface is derived from Rust and CLI inventory', () => {
+  const sources = deriveCapabilities({
+    paths: { '/test': { get: { operationId: 'test' } } },
+    components: { schemas: { ErrorCode: { enum: ['test'] }, TestState: { enum: ['ready'] } } },
+  }, { commands: new Set(['install']), installerFlags: new Set(['install --allow-state-format-change']) });
+  assert.ok(sources.cli.includes('cli:install'));
+  assert.ok(sources['installer-cli'].includes('installer-cli:install --allow-state-format-change'));
+  assert.ok(sources.trait.includes('trait:Host.run_as'));
+  assert.ok(sources.trait.includes('trait:FixtureDaemon.state_format'));
+  assert.ok(sources['installer-phase'].includes('installer-phase:RestoreStart'));
+  assert.ok(sources['installer-error'].includes('installer-error:StateFormatChange'));
+  assert.ok(sources['installer-platform'].includes('installer-platform:MacOs'));
+});
+
+test('replication traits, limits, membership and gate changes are derived from Rust', () => {
+  const names = replicationCapabilities();
+  assert.ok(names.trait.includes('ConsensusGate.authorize'));
+  assert.ok(names.trait.includes('ReceiveFrames.receive_frame'));
+  assert.ok(names['membership-op'].includes('transition'));
+  assert.ok(names['membership-error'].includes('LearnerBehind'));
+  assert.ok(names['gate-change'].includes('Purge'));
+  assert.ok(names['replication-limit'].includes('MAX_IN_FLIGHT'));
+});
+
+test('unserved API route can be declared uncovered with an owner and reason', () => {
+  const data = fixture();
+  data.sources.api.push('api:future');
+  data.map.uncovered = [{ capability: 'api:future', package: 'Node enrolment', reason: 'Route not served' }];
+  assert.doesNotThrow(() => checkRegistry(data));
+
+  data.map.uncovered[0].reason = '';
+  assert.throws(() => checkRegistry(data), /needs a package and reason/);
+
+  data.map.uncovered = [{ capability: 'api:list', package: 'Node enrolment', reason: 'Route not served' }];
+  assert.throws(() => checkRegistry(data), /Duplicate capability api:list/);
+
+  data.sources.error = ['error:missing'];
+  data.map.uncovered[0].capability = 'error:missing';
+  assert.throws(() => checkRegistry(data), /Unknown or non-API uncovered capability error:missing/);
 });
 
 test('missing or ignored test fails', () => {
@@ -136,6 +251,104 @@ test('test command removed from the workflow fails', () => {
   assert.throws(() => checkRegistry(data), /A test command is absent or conditional/);
 });
 
+const leaseChecks = [
+  'lease-model::proofs/PinInduction/none/pass',
+  'lease-model::projection/RaftProjectionPairSix/none/pass',
+  'lease-model::mutations/PinInduction/volatile-pin/Retention',
+  'lease-model::witnesses/TargetPin/none/NoUnrelatedCarry/NoUnrelatedCarry',
+];
+
+function leaseFixture() {
+  const data = fixture();
+  const suites = leaseInventories(leaseChecks.join('\n'));
+  Object.assign(data.inventories, suites);
+  for (const [job, suite] of Object.entries(suites)) {
+    addCoreJob(data, job.slice(5), { steps: suite.commands.map(run => ({ run })) });
+  }
+  data.map.coverage.push({
+    capabilities: ['feature:lease-fixture'],
+    checks: Object.entries(suites).map(([job, suite]) => ({ job, tests: [...suite.tests] })),
+  });
+  return data;
+}
+
+test('lease inventory rejects a missing suite or duplicate check', () => {
+  assert.throws(() => parseLeaseInventory(leaseChecks.slice(0, 2).join('\n')), /incomplete lease inventory/);
+  assert.throws(() => parseLeaseInventory([...leaseChecks, leaseChecks[0]].join('\n')), /Duplicate/);
+});
+
+test('lease inventory rejects a missing configuration before starting TLC', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lease-inventory-'));
+  try {
+    const runner = join(directory, 'check.sh');
+    copyFileSync(new URL('../../models/lease/check.sh', import.meta.url), runner);
+    const result = spawnSync('sh', [runner, 'inventory'], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /^Missing TLC configuration or module: \w+\.cfg \/ \w+\.tla\n$/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('lease inventory rejects a configuration that drops a pinned property', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lease-declarations-'));
+  try {
+    const source = new URL('../../models/lease/', import.meta.url);
+    for (const file of readdirSync(source)) {
+      if (/\.(cfg|tla|sh)$/.test(file)) copyFileSync(new URL(file, source), join(directory, file));
+    }
+    const config = join(directory, 'RaftProjectionPairSix.cfg');
+    const original = readFileSync(config, 'utf8');
+    assert.match(original, /^PROPERTY ProjectionStep$/m);
+    assert.equal(spawnSync('sh', [join(directory, 'check.sh'), 'inventory'], { encoding: 'utf8' }).status, 0);
+    writeFileSync(config, original.replace(/^PROPERTY ProjectionStep\n/m, ''));
+    const result = spawnSync('sh', [join(directory, 'check.sh'), 'inventory'], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /^Configuration RaftProjectionPairSix\.cfg declares ".*", pinned ".*prop:ProjectionStep.*"\n$/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('removing a mapped lease mutation fails coverage', () => {
+  const data = leaseFixture();
+  data.inventories['core/lease-mutations'].tests.delete(leaseChecks[2]);
+  assert.throws(() => checkRegistry(data), /Unknown or ignored test .*volatile-pin/);
+});
+
+test('a hosted lease check without a capability mapping fails coverage', () => {
+  const data = leaseFixture();
+  assert.doesNotThrow(() => checkRegistry(data));
+  data.map.coverage.at(-1).checks.pop();
+  assert.throws(() => checkRegistry(data), /Missing coverage mapping .*NoUnrelatedCarry/);
+});
+
+test('a selected lease job checks only its own suite mappings', () => {
+  const data = leaseFixture();
+  const selectedJob = 'core/lease-proofs';
+  // The --job run keeps only the selected job's checks, as main() does.
+  data.sources = {};
+  data.map.coverage = data.map.coverage.flatMap(group => {
+    const checks = group.checks.filter(check => check.job === selectedJob);
+    return checks.length ? [{ ...group, checks }] : [];
+  });
+  assert.doesNotThrow(() => checkRegistry({ ...data, selectedJob }));
+  data.map.coverage.at(-1).checks[0].tests = [];
+  assert.throws(() => checkRegistry({ ...data, selectedJob }), /Missing coverage mapping .*proofs\/PinInduction/);
+  assert.doesNotThrow(() => checkRegistry({ ...data, selectedJob: 'core/foundation', map: fixture().map }));
+});
+
+test('an uncovered capability requires a reason and cannot also be covered', () => {
+  const data = fixture();
+  data.map.uncovered = [{ capability: 'feature:hardware-trial', reason: 'Requires a native host' }];
+  assert.doesNotThrow(() => checkRegistry(data));
+  data.map.uncovered[0].reason = ' ';
+  assert.throws(() => checkRegistry(data), /require a feature capability and a reason/);
+  data.map.uncovered[0].reason = 'Requires a native host';
+  data.map.coverage[0].capabilities.push('feature:hardware-trial');
+  assert.throws(() => checkRegistry(data), /Duplicate capability feature:hardware-trial/);
+});
+
 test('undeclared skipped test fails', () => {
   const declared = { quarantine: [], extended: [] };
   assert.throws(() => checkSkippedTests(declared, new Set(['http::hidden_skip']), '2026-12-01'),
@@ -175,6 +388,20 @@ test('platform inventory must run in its job and rejects missing tests there', (
   assert.doesNotThrow(() => checkRegistry({ ...data, selectedJob: 'core/foundation' }));
 });
 
+test('no workflow runs on pull_request_target or workflow_run', () => {
+  assert.deepEqual(triggerIssues(repositoryWorkflows()), []);
+  assert.deepEqual(triggerIssues({
+    'a.yaml': { on: { pull_request_target: { types: ['opened'] } } },
+    'b.yaml': { on: ['push', 'workflow_run'] },
+    'c.yaml': { on: 'pull_request_target' },
+    'd.yaml': { on: { pull_request: null, push: null } },
+  }), [
+    'Workflow a.yaml must not run on pull_request_target',
+    'Workflow b.yaml must not run on workflow_run',
+    'Workflow c.yaml must not run on pull_request_target',
+  ]);
+});
+
 test('supervisor registration derives the Rust surface and requires mapped proofs', async () => {
   const { derive } = await import('./supervisor.coverage.mjs');
   const sources = {};
@@ -198,7 +425,8 @@ test('container registration derives its contract and requires a real native fix
   assert.ok(sources['container-operation'].includes('container-operation:seal_operations_through'));
   assert.ok(sources['container-lifecycle'].includes('container-lifecycle:Unknown'));
   assert.ok(sources['container-limit'].includes('container-limit:processes'));
-  const native = containerRuns.find(run => run.job === 'core/container-native');
+  const native = containerRuns.find(run =>
+    run.job === 'core/container-native' && run.targets.includes('containerd_native'));
   assert.deepEqual(native.requiredSetup, { containerd_native: ['CNV_CONTAINER_FIXTURE'] });
   const data = fixture();
   data.sources = { ...data.sources, ...sources };
@@ -272,18 +500,4 @@ test('Firecracker setup records its commit and dirty state', {
   } finally {
     rmSync(root, { recursive: true });
   }
-});
-
-test('no workflow runs on pull_request_target or workflow_run', () => {
-  assert.deepEqual(triggerIssues(repositoryWorkflows()), []);
-  assert.deepEqual(triggerIssues({
-    'a.yaml': { on: { pull_request_target: { types: ['opened'] } } },
-    'b.yaml': { on: ['push', 'workflow_run'] },
-    'c.yaml': { on: 'pull_request_target' },
-    'd.yaml': { on: { pull_request: null, push: null } },
-  }), [
-    'Workflow a.yaml must not run on pull_request_target',
-    'Workflow b.yaml must not run on workflow_run',
-    'Workflow c.yaml must not run on pull_request_target',
-  ]);
 });

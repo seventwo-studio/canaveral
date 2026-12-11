@@ -1,0 +1,20 @@
+{
+  "architecture": "aarch64",
+  "vcpus": 4,
+  "memory_mib": 8192,
+  "disk": {
+    "base": "/fixture/blank.raw",
+    "sha256": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  },
+  "boot": {
+    "MacOsRestore": {
+      "restore": {
+        "path": "/fixture/operator.ipsw",
+        "sha256": [42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42]
+      }
+    }
+  },
+  "network": "None",
+  "serial_log": false,
+  "agent_channel": true
+}

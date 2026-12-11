@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {randomUUID, randomBytes, createHash} from 'node:crypto';
-import {mkdtempSync,mkdirSync,chmodSync,realpathSync,writeFileSync,readFileSync,rmSync,existsSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,chmodSync,realpathSync,writeFileSync,readFileSync,rmSync,existsSync,watchFile,unwatchFile} from 'node:fs';
 import {homedir,tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import http from 'node:http';
@@ -55,17 +55,49 @@ try {
  const unsafeModels=await run();assert.equal(unsafeModels.code,1,unsafeModels.errors);assert.equal((await inspect(first)).state,'queued');assert.equal((await inspect(first)).reservationHeld,false);
  chmodSync(config.execution.modelsDir,0o700);
  const firstRun=await run();assert.equal(firstRun.code,0,firstRun.errors);let view=await inspect(first);assert.equal(view.state,'succeeded',firstRun.errors);assert.equal(view.result.text,'fixture output');assert.deepEqual(view.result.usage,{inputTokens:5,outputTokens:2});assert.equal(view.reservationHeld,false);assert(!existsSync(join(dir,'state','workspace')));
- const second=await submit('hang');const c=await start(runner,[path]);let errors='';c.stderr.on('data',b=>errors+=b);for(let i=0;i<200;i++){if((await inspect(second)).assignment==='current')break;await new Promise(r=>setTimeout(r,10));}
- for(let i=0;i<500&&!existsSync(join(dir,'state','workspace','generation.started'));i++)await new Promise(r=>setTimeout(r,10));assert(existsSync(join(dir,'state','workspace','generation.started')));
+ const second=await submit('hang');
+ // Give cancellation delivery scheduling headroom without changing the contact
+ // budget in the other scenarios, which exercise different deadlines.
+ const cancellationPath=join(dir,'cancellation.json');
+ writeFileSync(cancellationPath,JSON.stringify({...config,execution:{...config.execution,contactMs:5000}}),{mode:0o600});
+ const marker=join(dir,'state','workspace','generation.started');
+ const generation=Promise.withResolvers();
+ const onMarker=stat=>{if(stat.isFile())generation.resolve();};
+ watchFile(marker,{interval:10},onMarker);
+ // Hang guard only: early exits fail through the race below. Before generation the
+ // executor copies, hashes and fsyncs the ~24 MB debug fixture binary in a debug
+ // build, which takes about 2 s locally and several times that on a slow runner.
+ const watchdog=setTimeout(()=>generation.reject(new Error('cancellation fixture did not enter generation')),30000);
+ let errors='',exited;
+ try {
+   const c=await start(runner,[cancellationPath]);
+   c.stderr.on('data',b=>errors+=b);
+   exited=once(c,'exit');
+   await Promise.race([generation.promise,exited.then(([code])=>{
+     throw new Error(`executor exited before generation (${code}): ${errors}`);
+   })]);
+ } finally {
+   clearTimeout(watchdog);
+   unwatchFile(marker,onMarker);
+ }
  const cancelledPid=Number(readFileSync(join(dir,'state','workspace','runtime.pid'),'utf8'));
- const binding2={controllerId,runnerId:randomUUID(),generation:1,incarnationId:randomUUID()},enrollment2=randomUUID(),credential2=randomBytes(32).toString('base64url');
- const issued2=await call('/v1/runner-enrollments',{id:enrollment2,...binding2,ttlSeconds:60});
- await call('/v1/runner-enrollments/consume',{id:enrollment2,...binding2,credential:credential2},issued2.enrollmentToken);
- await call('/v1/model-runner-approvals',{binding:binding2,domainId,models:[{model,digest}]});
- writeFileSync(join(dir,'credential2'),credential2,{mode:0o600});const path2=join(dir,'runner2.json');
- writeFileSync(path2,JSON.stringify({...config,binding:binding2,credentialFile:join(dir,'credential2'),execution:{...config.execution,stateDir:join(dir,'state2')}}),{mode:0o600});
- const contender=await submit('success');assert.equal((await run(path2)).code,0);assert.equal((await inspect(contender)).state,'waitingForResources');assert(!existsSync(join(dir,'state2','workspace')));
- await call('/v1/model-jobs/'+second+'/cancel' ,{version:1,applicationId:appId,id:second,message:{type:'cancel'}},app.credential);assert.equal((await once(c,'exit'))[0],0,errors);view=await inspect(second);assert.equal(view.state,'cancelled');assert.equal(view.reservationHeld,false);assert.throws(()=>process.kill(cancelledPid,0),{code:'ESRCH'});assert(!existsSync(join(dir,'state','workspace')));assert.equal((await run(path2)).code,0);assert.equal((await inspect(contender)).state,'succeeded');assert(!existsSync(join(dir,'state2','workspace')));
+ const cancel=await call('/v1/model-jobs/'+second+'/cancel',{version:1,applicationId:appId,id:second,message:{type:'cancel'}},app.credential);
+ assert.equal(cancel.cancelRequested,true,`cancel did not reach active generation: ${cancel.state}`);
+ assert.equal((await exited)[0],0,errors);
+ view=await inspect(second);
+ // Cancelling records intent on the controller. If the executor loses fresh
+ // contact before observing that intent, it must fence instead (model-job-contract.md).
+ if (view.state === 'failed') {
+   assert.match(errors, /^model execution: controller contact deadline$/m);
+ } else {
+   assert.equal(view.state,'cancelled',errors);
+ }
+ assert.equal(view.cancelRequested,true);
+ assert.equal(view.stopped,true);
+ assert.equal(view.cleanup,'complete');
+ assert.equal(view.reservationHeld,false);
+ assert.throws(()=>process.kill(cancelledPid,0),{code:'ESRCH'});
+ assert(!existsSync(join(dir,'state','workspace')));
  // A stalled listing must not hold the generation deadline hostage.
  let delayedListings=0,listingStarted;
  const stalled=http.createServer((req,res)=>{
@@ -80,7 +112,8 @@ try {
    const exited=once(stalledChild,'exit');
    const started=join(dir,'stalled-state','workspace','generation.started');
    let generationStart=performance.now();
-   for(let i=0;i<500&&!existsSync(started);i++){
+   // Allow 30 s to reach generation; staging the debug binary scales with runner speed.
+   for(let i=0;i<3000&&!existsSync(started);i++){
      generationStart=performance.now();
      await new Promise(r=>setTimeout(r,10));
    }
@@ -154,12 +187,22 @@ try {
      }
    }
  }
- // Drop only the report response after the real controller commits it.
+ // Drop a claim response or a report response after the real controller commits it.
+ const binding2={controllerId,runnerId:randomUUID(),generation:1,incarnationId:randomUUID()},enrollment2=randomUUID(),credential2=randomBytes(32).toString('base64url');
+ const issued2=await call('/v1/runner-enrollments',{id:enrollment2,...binding2,ttlSeconds:60});
+ await call('/v1/runner-enrollments/consume',{id:enrollment2,...binding2,credential:credential2},issued2.enrollmentToken);
+ await call('/v1/model-runner-approvals',{binding:binding2,domainId,models:[{model,digest}]});
+ writeFileSync(join(dir,'credential2'),credential2,{mode:0o600});const path2=join(dir,'runner2.json');
+ writeFileSync(path2,JSON.stringify({...config,binding:binding2,credentialFile:join(dir,'credential2'),execution:{...config.execution,stateDir:join(dir,'state2')}}),{mode:0o600});
  let dropRoute='/claim';
  proxy=http.createServer((req,res)=>{const upstream=http.request({hostname:'127.0.0.1',port,path:req.url,method:req.method,headers:req.headers},reply=>{if(req.url.endsWith(dropRoute)){reply.resume();reply.on('end',()=>res.destroy());}else{res.writeHead(reply.statusCode,reply.headers);reply.pipe(res);}});req.pipe(upstream);upstream.on('error',()=>res.destroy());});await new Promise(r=>proxy.listen(0,'127.0.0.1',r));
  config.controller=`http://127.0.0.1:${proxy.address().port}`;save();
- const lostClaimJob=await submit('success');assert.equal((await run()).code,1);assert.equal((await inspect(lostClaimJob)).assignment,'current');assert(!existsSync(join(dir,'state','workspace')));
+ const lostClaimJob=await submit('success');assert.equal((await run()).code,1);
+ view=await inspect(lostClaimJob);assert.equal(view.assignment,'current');assert.equal(view.reservationHeld,true);assert(!existsSync(join(dir,'state','workspace')));
+ // The committed claim holds the shared capacity without a running generation deadline.
+ const contender=await submit('success');assert.equal((await run(path2)).code,0);assert.equal((await inspect(contender)).state,'waitingForResources');assert(!existsSync(join(dir,'state2','workspace')));
  config.controller=origin;save();assert.equal((await run()).code,0);assert.equal((await inspect(lostClaimJob)).state,'succeeded');
+ assert.equal((await run(path2)).code,0);assert.equal((await inspect(contender)).state,'succeeded');assert(!existsSync(join(dir,'state2','workspace')));
  dropRoute='/report';config.controller=`http://127.0.0.1:${proxy.address().port}`;save();const third=await submit('success');assert.equal((await run()).code,1);view=await inspect(third);assert.equal(view.state,'succeeded');assert.equal(view.reservationHeld,false);
  // A deliberately wrong runtime pin proves report recovery never launches again.
  config.controller=origin;config.execution.executableSha256='00'.repeat(32);save();assert.equal((await run()).code,0);assert.deepEqual(await inspect(third),view);
@@ -167,7 +210,6 @@ try {
  // unknown and cannot replay, even after the disposable process is externally stopped.
  config.execution.executableSha256=createHash('sha256').update(readFileSync(runtime)).digest('hex');save();
  const fourth=await submit('hang');const crashed=await start(runner,[path]);crashed.stderr.resume();
- const marker=join(dir,'state','workspace','generation.started');
  for(let i=0;i<500&&!existsSync(marker);i++)await new Promise(r=>setTimeout(r,10));
  assert(existsSync(marker),'fixture generation never started');
  const ownedPid=Number(readFileSync(join(dir,'state','workspace','runtime.pid'),'utf8'));

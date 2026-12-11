@@ -10,8 +10,8 @@ use cgroup::Cgroups;
 mod rpc;
 mod wire;
 
-use crate::runtime::{Engine, EngineMember, ExclusionInventory, Probe, Target};
-use crate::{spec, AuthorityFloors, ContainerSpec, Effect, Error, Id, Runtime};
+use crate::runtime::{Engine, EngineMember, ExclusionInventory, Probe, PruneResult, Target};
+use crate::{spec, AuthorityFloors, ContainerSpec, Effect, Error, Id, PruneFailure, Runtime};
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -203,7 +203,7 @@ impl Engine for Native {
         root: uuid::Uuid,
         execution: crate::Execution,
         image: &crate::ImageDigest,
-    ) -> Result<(), Error> {
+    ) -> Result<PruneResult, Error> {
         self.executor.block_on(async {
             self.check_version().await?;
             self.disk.check_journal()?;
@@ -217,7 +217,7 @@ impl Engine for Native {
                 return Err(Error::EngineUnavailable);
             }
             let Some(registered) = self.registered_image(&org, image).await? else {
-                return Ok(());
+                return Ok(PruneResult::Pruned);
             };
             let target = required(registered.target)?;
             if registered.name != image.as_str()
@@ -235,7 +235,10 @@ impl Engine for Native {
                 .iter()
                 .any(|object| object.image == image.as_str())
             {
-                return Err(Error::EngineUnavailable);
+                // Prune admission excludes every live journal reference.
+                // A positive engine reference therefore needs reconciliation
+                // outside this prune; leave both the image and object intact.
+                return Ok(PruneResult::Failed(PruneFailure::ImageReferenced));
             }
             required(
                 self.rpc::<w::Empty>(
@@ -253,7 +256,7 @@ impl Engine for Native {
             if self.registered_image(&org, image).await?.is_some() {
                 return Err(Error::EngineUnavailable);
             }
-            Ok(())
+            Ok(PruneResult::Pruned)
         })
     }
 
@@ -306,6 +309,35 @@ impl Engine for Native {
 
 fn required<T>(value: Option<T>) -> Result<T, Error> {
     value.ok_or(Error::EngineUnavailable)
+}
+
+fn require_predecessor<T>(
+    lookup: Result<Option<T>, Error>,
+    matches: impl FnOnce(&T) -> Result<bool, Error>,
+) -> Result<T, Error> {
+    let object = required(lookup?)?;
+    if matches(&object)? {
+        Ok(object)
+    } else {
+        Err(Error::NoEffect)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn predecessor_lookup_preserves_transient_errors() {
+    assert!(matches!(
+        require_predecessor::<()>(Err(Error::EngineUnavailable), |_| Ok(true)),
+        Err(Error::EngineUnavailable)
+    ));
+    assert!(matches!(
+        require_predecessor::<()>(Ok(None), |_| Ok(true)),
+        Err(Error::EngineUnavailable)
+    ));
+    assert!(matches!(
+        require_predecessor(Ok(Some(())), |_| Ok(false)),
+        Err(Error::NoEffect)
+    ));
 }
 
 fn labels(target: &Target<'_>) -> BTreeMap<String, String> {
@@ -954,10 +986,7 @@ impl Native {
         prior: uuid::Uuid,
         effect: Effect,
     ) -> Result<(), Error> {
-        let containers = self
-            .preceding_containers(target, prior, effect)
-            .await
-            .map_err(|_| Error::NoEffect)?;
+        let containers = self.preceding_containers(target, prior, effect).await?;
         if effect != Effect::Start {
             return self.contain(target, prior, effect).await;
         }
@@ -1029,21 +1058,26 @@ impl Native {
         effect: Effect,
     ) -> Result<Vec<w::Container>, Error> {
         let org = target.execution.namespace();
-        let namespace = required(self.namespace(&org).await?)?;
-        if !Self::owns_namespace(target, &namespace) {
-            return Err(Error::EngineUnavailable);
-        }
+        require_predecessor(self.namespace(&org).await, |namespace| {
+            Ok(Self::owns_namespace(target, namespace))
+        })?;
         let mut containers = Vec::new();
+        let prior = prior.to_string();
         for member in &target.spec.containers {
             let id = target.execution.object(&member.name);
-            let container = required(self.container(&org, &id).await?)?;
-            let snapshot = required(self.snapshot(&org, &id).await?)?;
-            if !self.owns_container(target, member, &id, &container, effect == Effect::Start)?
-                || !Self::owns_snapshot(target, &id, &snapshot)
-                || container.labels.get(STAMP) != Some(&prior.to_string())
-            {
-                return Err(Error::EngineUnavailable);
-            }
+            let container = require_predecessor(self.container(&org, &id).await, |container| {
+                Ok(container.labels.get(STAMP) == Some(&prior)
+                    && self.owns_container(
+                        target,
+                        member,
+                        &id,
+                        container,
+                        effect == Effect::Start,
+                    )?)
+            })?;
+            require_predecessor(self.snapshot(&org, &id).await, |snapshot| {
+                Ok(Self::owns_snapshot(target, &id, snapshot))
+            })?;
             containers.push(container);
         }
         Ok(containers)

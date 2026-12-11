@@ -77,8 +77,8 @@ Use `serve --config PATH` or `CANAVERAL_CORE_CONFIG` to select the file.
 
 Both roles default to enabled. The host collects inventory without starting
 workloads and reports it using the local node identity. The control role
-serves the API. With the control role disabled there is no listener. This
-phase provides local role supervision on a single node.
+serves the API. A host-only daemon must enrol before starting. An enrolled
+host runs without a local control store or tenant API listener.
 
 The default listener is `http://127.0.0.1:8080`. Set both PEM paths for TLS.
 A non-loopback listener requires TLS. Set `--origin` to the exact address
@@ -131,12 +131,42 @@ scripts, fonts, images and connections from its configured origin,
 including the WebSocket. It permits inline style elements for the dashboard's
 dialog scroll locking and disallows inline style attributes.
 
-The integration build with the `installer` feature exposes
-`install [--allow-state-format-change]` and
-`uninstall [--purge | --purge-all-state-without-confirmation]`.
-Uninstall keeps state by default. `--purge` prompts for the installation
-name. Installation reports the location of the protected setup credential
-file when one is pending.
+## Install and remove the system service
+
+The default build includes the installer. On Apple silicon macOS or Linux
+with systemd, run the verified release executable from a directory outside
+the service installation.
+
+```sh
+sudo ./canaverald install
+```
+
+The installer creates the service account, starts the service on
+`127.0.0.1:8080` and reports the protected setup file's path when it is
+pending. Run the same command to verify or repair the installed version.
+To upgrade, run `sudo ./canaverald-next install` with the newer release.
+The installer checks the state formats and restores the previous binary and
+service definition if activation fails. Use `--allow-state-format-change`
+for a deliberate format change. The installer then copies the stopped state
+first and restores the copy if the upgrade rolls back.
+
+Choose one removal mode and run it from the external release executable.
+
+```sh
+sudo ./canaverald uninstall
+sudo ./canaverald uninstall --purge
+sudo ./canaverald uninstall --purge-all-state-without-confirmation
+```
+
+Ordinary uninstall keeps state and the service account. Interactive purge
+requires the current installation name from a healthy, installed daemon.
+The last command purges without prompting.
+
+The fixture tests generate both service definitions, run the installed daemon
+on ephemeral loopback ports, and verify health, restart and removal against a
+fake system root. Native account provisioning, launchd and systemd behavior,
+permissions under the dedicated account, and cold-boot recovery require the
+[hardware trial](../canaveral-install/TRIAL.md).
 
 ## Paths
 
@@ -171,8 +201,9 @@ is removed durably once the credential is redeemed or expires. The state
 owner can explicitly read a pending credential with `setup-credential`.
 Pass `--state-dir` when the daemon uses a custom directory.
 
-`canaverald --state-format-version` prints the state's format version
-without accessing state or configuration.
+`canaverald --state-format-version` prints the state's SQLite schema, Raft
+log format and snapshot format as `schema=N raft=N snapshot=TAG`, without
+accessing state or configuration.
 
 `status` gets installation, node and local control diagnostics through the API.
 `status --local` uses filesystem permissions and works without a session or
@@ -198,3 +229,151 @@ Apache-2.0).
 
 To measure sequential read and write round trips on a warm connection, run
 `cargo test -p canaverald --release --test durable durable_request_latency -- --ignored --nocapture`.
+
+## Start a one-voter control replica
+
+A fresh control daemon uses a standalone store and advances the logical
+clock by default. To provision a one-voter replica, set
+`serve --replication-bind ADDRESS:PORT` (or `replication_bind` in the
+configuration file) on a fresh state directory. Use a specific IP address
+and a nonzero port. The daemon writes its replication identity and keys
+before creating the store and seals provisioning before serving.
+
+The bind is fixed at creation. On restart, omit it or repeat the saved
+address. Startup refuses missing replica provisioning, a missing provisioned
+database, and requests to open a standalone store with a replication bind.
+
+Replicated mode freezes the logical clock until same-term leader commands
+land ([#206](https://github.com/seventwo-studio/canaveral/issues/206)).
+Credentials, leases and holds do not expire, and clock-driven ephemeral
+maintenance pauses.
+
+## Enrol an inventory-only member
+
+
+Start the control daemon with `serve --enrolment-bind ADDRESS:PORT` to
+enable the dedicated TLS listener. The tenant API still uses its own
+listener and authentication. Choose an address the member can reach.
+For a control node with a usable join listener, the operator runs
+`canaverald join-token create`. Use `join-token material` to inspect the public
+endpoints and CAs, and `node usage NODE_ID` for current bucket totals. The join offer contains
+metadata and the complete join string. Protect that string like a setup
+credential. The list returns metadata without the secret.
+
+The joining machine reads the string from standard input or
+`canaverald join --offer-file PATH --state-dir PATH`. The offer file must be
+user-only. Run `canaverald serve --state-dir PATH` on that machine after join
+succeeds. It reads the saved node identity and reports inventory over mTLS.
+It runs without a tenant API or replica. Join can resume an incomplete
+attempt with the original join string, also after the token has expired
+once the token has bound this node's key: the resumed request proves
+possession of that key. A new claim needs an unexpired token. To enrol a removed ID with a fresh
+token, use `join --node-id UUID --previous-incarnation N` in a fresh state
+directory. The recovery path for previous workloads and data is separate.
+
+The version-one join string is `cnv1.` followed by unpadded base64url JSON.
+It carries `installationId`, `endpoints`, `authorities` (public CA
+certificates and SHA-256 DER fingerprints), and the one-time `token`.
+Node messages use four-byte big-endian lengths followed by UTF-8 JSON.
+The joining client authenticates the server with the pinned authorities
+before sending the token. It sends a PKCS#10 request and a P-256 signature
+over the TLS 1.3 exporter and the SHA-256 hash of the JSON request with its
+proof field empty. This covers the CSR and all claim fields. The control node validates the
+claim in the domain, activates it once and returns a node certificate
+and the current public trust bundle. Inventory and renewal use the
+enrolled certificate with mutual TLS. Fresh connections verify the
+current bundle and node record. The control node does not enable TLS
+resumption for enrolment or member connections. The listener caches its
+server certificate and trust snapshot, rebuilds the trust view on committed
+changes, and checks committed identity again before accepting a report.
+
+A member whose certificate expired or whose issuer was removed opens
+server-authenticated TLS using an authority it already pins. A
+`reanchor` request includes the installation, node and incarnation, a
+CSR for the enrolled signing key, and the same exporter-bound request
+proof. The control node checks the active record and returns a fresh
+certificate and trust view. If the member cannot authenticate any
+reachable control node using a stored authority, the operator must
+restore access to an already trusted control or remove the node and
+issue a new offer for re-enrolment in a fresh state directory.
+
+Control CA keys and member signing keys use ECDSA P-256 from the daemon's
+ring provider. The control CA has zero subordinate CA depth. Member leaves
+support client and server authentication and cannot issue certificates.
+The default leaf lifetime is 12 hours to limit the time an offline cert can
+be used. Members request renewal two hours early to tolerate interruptions.
+Set `--node-certificate-seconds` on the control daemon and
+`--node-renew-before-seconds` on members to override those defaults.
+Set the renewal window below the configured lifetime for normal operation.
+Keep clocks synchronised within 60 seconds. A certificate outside its
+validity interval produces a clock-synchronisation diagnostic.
+
+The logical clock driver requires a standalone Raft voter. On a replicated store, even with one voter,
+the clock stands still until the store can prove the issuing node
+led the term that committed the tick. Leases, sessions, setup credentials,
+join tokens, preemption holds and notices do not expire while it stands
+still. Refusal windows do not reopen. The daemon refuses new ephemeral
+submissions, renewals and placement explanations with
+`ephemeral_clock_unavailable` (503) when the store cannot advance time. A
+retried submission or renewal whose operation already committed still
+returns its recorded outcome: the receipt is looked up before the clock
+check.
+
+The listener permits up to 32 simultaneous TLS handshakes, four per IPv4
+/24 or IPv6 /64, with a two-second deadline. It then allows up to six
+seconds for a 16 KiB request and 128 KiB reply. The post-handshake pools
+allow 16 visitors and 512 authenticated
+members. Join requests have a per-minute budget of 30 per IPv4 /24 or
+IPv6 /64 and 512 across all sources. Before verifying a re-anchoring proof,
+the listener applies a separate budget of 64 per prefix and 256 across all
+sources per second. At 64 requests per window, 512 attempts from one
+prefix consume eight one-second windows of quota. Actual recovery time
+also depends on handshake capacity and retry timing.
+Invalid proofs spend only that visitor budget. Reports and valid re-anchoring
+requests share a separate budget of eight per node per five seconds.
+Members behind one NAT address share the four-handshake and 64-re-anchor
+limits with the rest of the prefix. A fifth simultaneous handshake can
+be refused even when the global pool has spare slots. An unsuccessful
+contact can wait until the member's next 15-second inventory tick.
+One busy prefix can also occupy all 16 shared visitor slots and delay
+re-anchoring from another prefix. Distributed traffic can fill the
+global handshake pool, and a network-level flood can fill the shared TCP
+accept backlog before the daemon can apply its limits.
+Enrolment bind, accept and local CA failures are retried independently
+of the tenant API.
+
+Private keys stay in owner-only files with mode 0600. The control node
+keeps `control-ca.json` in the state directory and publishes only the
+public certificate. Removing or demoting that node clears its trust
+entry and the local supervisor removes its key when it observes the
+committed change. The member persists `node-enrolment.json` before making
+the first request and atomically replaces it on activation and renewal.
+The pending record has a stable operation ID, node ID and key. It carries
+no copy of the token. Only one daemon or join operation can own the state
+directory at a time. The daemon checks the state directory and its parents
+for trusted ownership and refuses symlink traversal through the data tree.
+Whole-directory backups include private keys. Exclude `control-ca.json`,
+`node-enrolment.json` and any protected join offer or bootstrap credential
+files from backups intended to contain cluster state only.
+
+Replication can read the current installation ID, node records and
+trusted public CA entries with `QueryKind::LocalCluster`. A
+`ChangeSignal::subscribe()` receiver marks the trust view stale after a
+committed change. Use the persisted local identity and replace TLS roots
+from a fresh snapshot before a new connection. A contact returns the
+trust bundle and advertised endpoints from the same committed snapshot.
+A member cannot yet verify that the cluster committed a change to the
+bundle or the control endpoints: a removed control keeps its CA key and can
+claim any revision. The member therefore fails closed. It keeps the
+authorities and endpoints from its join string, refuses any differing
+view, verifies issued certificates against its own pins and logs one
+warning per refusal streak. It still renews through any control it pins.
+As a result it does not drop a removed control's CA either, and it learns
+no new control until re-enrolled. Accepting committed changes needs a proof
+that the member can verify from the authorities it already pins, bound to
+the installation, committed log position, control membership and exact
+bundle and endpoints. The architecture does not yet define that proof.
+Store replication, workload recovery, setting
+up WireGuard, and the proof-authorized TLS key replacement exchange are
+separate. The domain supports deliberate replacement of the enrolled TLS
+key independently from ordinary renewal.

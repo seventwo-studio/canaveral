@@ -18,15 +18,22 @@ type Probe<S> =
 /// Local context supplied by the control process, separate from replicated state.
 pub struct Diagnostics<S> {
     pub node_id: Uuid,
+    pub incarnation: u64,
     pub started: Instant,
     pub host_enabled: bool,
     pub health: Probe<S>,
 }
 
 impl Diagnostics<SqliteStore> {
-    pub fn sqlite(store: &SqliteStore, host_enabled: bool, started: Instant) -> Self {
+    pub fn sqlite(
+        store: &SqliteStore,
+        host_enabled: bool,
+        started: Instant,
+        incarnation: u64,
+    ) -> Self {
         Self {
             node_id: store.identity().node_id,
+            incarnation,
             started,
             host_enabled,
             health: |store| Box::pin(store.health()),

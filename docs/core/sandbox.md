@@ -58,6 +58,14 @@ can reclaim an interrupted prepare once it owns that instance's lock and
 finds no published or detached directory. A same-ID retry can keep its
 receipt if it has not been reclaimed. A retry of destroy can use the separate
 identity receipt after the detached directory's inner record is gone.
+Preparation creates the staging directory itself with an ownership
+marker and records its device, inode and marker in the receipt, the
+owner record and, at destroy, the identity receipt. Reclaim, retried
+preparation and destroy open that directory without following links,
+check the identity and remove contents relative to the descriptor,
+without crossing into another mount. Jail teardown removes links and
+device nodes themselves, never their targets. A directory that does not
+match is refused with `instance_not_owned` and left untouched.
 Drain instances created by the earlier fixed-identity driver before
 enabling the range. [Firecracker v1.18.0 production guidance](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/prod-host-setup.md)
 
@@ -74,9 +82,14 @@ the adapter and the engine. [Pinned Jailer documentation](https://github.com/fir
 The optional TAP has no addresses and lives in a private network
 namespace with no host link or routes. The TAP disappears when its
 namespace loses its last process. The guest agent listens on AF_VSOCK
-port 1024. The driver opens the expected Unix socket without following
-symlinks, verifies the peer UID and GID against the reservation, and
-performs the handshake before returning an ordered stream.
+port 1024. Under the instance lock that lifecycle operations use, the
+driver checks the handle's ownership, refuses an instance with a durable
+destroy intent, opens the expected Unix socket beneath the verified
+instance directory without following links, connects to it and verifies
+the peer UID and GID against the reservation. The connected stream stays
+bound to that listener, so a destroy and same-ID replacement after the
+lock is released cannot redirect it. The driver then performs the
+handshake before returning an ordered stream.
 
 Prepare and every mutation use `Driver::for_supervisor(&token)`.
 `start_paused` configures the microVM without executing guest
@@ -122,5 +135,5 @@ deadline test uses that duration to bound task containment after expiry.
 Its watchdog-loss ceiling and readiness windows accommodate test scheduling.
 ARM64 uses the same fixture in the nested-KVM lab. A physical host
 reboot and suspend timing require additional native runs. The Apple
-backend, image store, routed attachments, snapshots, warm pools, and
-ephemeral API remain separate work.
+backend, image store, routed attachments and ephemeral API remain
+separate work.
