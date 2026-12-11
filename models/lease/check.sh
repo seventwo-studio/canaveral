@@ -2,36 +2,58 @@
 set -eu
 cd "$(dirname "$0")"
 
-asset=862888427
-sha=0ea00a9703ec46b0e15ed14338cfb423f63a30a156896e417dc85424f1a7b503
+revision=6926ea7990abf2fbc3f549680b6d9e42c4b1426d
+source_sha=e4dfb8e3fdb7b1a967d71081b9cb5478eb15835bcc4dc1a95be25afd82ffa9b1
 cache=${LEASE_CACHE_DIR:-.cache}
-jar="$cache/tlc-asset-$asset.jar"
+jar="$cache/tlc-$revision.jar"
 workers=${LEASE_WORKERS:-2}
 heap=${LEASE_HEAP_GB:-1}
 case "$workers" in 1|2|3|4|5|6) ;; *) exit 2 ;; esac
 case "$heap" in 1|2|3|4|5|6|7|8) ;; *) exit 2 ;; esac
 
-verify() {
+verify_source() {
     if command -v sha256sum >/dev/null 2>&1; then
-        printf '%s  %s\n' "$sha" "$1" | sha256sum -c -
+        printf '%s  %s\n' "$source_sha" "$1" | sha256sum -c -
     else
-        printf '%s  %s\n' "$sha" "$1" | shasum -a 256 -c -
+        printf '%s  %s\n' "$source_sha" "$1" | shasum -a 256 -c -
     fi
 }
+
+build_tlc() (
+    if ! command -v ant >/dev/null 2>&1; then
+        printf 'Apache Ant is required to build TLC on a cache miss.\n' >&2
+        return 1
+    fi
+    # Stage in the cache directory so the final rename is atomic.
+    build=$(mktemp -d "$cache/.build.XXXXXXXX")
+    trap 'rm -rf "$build"' 0
+    trap 'exit 1' HUP INT TERM
+    archive="$build/tlaplus.tar.gz"
+    curl -q --fail --silent --show-error --location --retry 2 -o "$archive" \
+        "https://codeload.github.com/tlaplus/tlaplus/tar.gz/$revision"
+    verify_source "$archive"
+    tar -xf "$archive" -C "$build"
+    tools="$build/tlaplus-$revision/tlatools/org.lamport.tlatools"
+    started=$(date +%s)
+    printf 'Building TLC from upstream commit %s\n' "$revision"
+    # Upstream's dist target packages some test support classes.
+    ant -noinput -nouserlib -noclasspath -f "$tools/customBuild.xml" \
+        -Dgit.revision="$revision" -Dgit.shortRevision="$(printf '%.7s' "$revision")" \
+        compile compile-test dist
+    mv "$tools/dist/tla2tools.jar" "$jar"
+    printf 'Built TLC in %s s\n' "$(( $(date +%s) - started ))"
+)
 
 prepare() {
     mkdir -p "$cache" .runs
     run=$(mktemp -d .runs/check.XXXXXXXX)
     trap 'rm -rf "$run"' 0
     trap 'exit 1' HUP INT TERM
-    if [ ! -f "$jar" ]; then
-        curl -q --fail --location --retry 2 -H 'Accept: application/octet-stream' \
-            -o "$run/tla2tools.jar" \
-            "https://api.github.com/repos/tlaplus/tlaplus/releases/assets/$asset"
-        verify "$run/tla2tools.jar"
-        mv "$run/tla2tools.jar" "$jar"
+    if [ -f "$jar" ]; then
+        printf 'Using cached TLC for %s\n' "$revision"
+    else
+        build_tlc
     fi
-    verify "$jar"
 }
 
 # Each configuration's specification and checked properties are pinned, so
@@ -502,6 +524,7 @@ dispatch() {
 
 inventory=false
 case "${1:-fast}" in
+    tlc-revision) printf '%s\n' "$revision" ;;
     inventory)
         inventory=true
         dispatch proofs
@@ -518,6 +541,6 @@ case "${1:-fast}" in
         prepare
         dispatch "$@"
         ;;
-    *) printf 'Usage: %s [fast|full|proofs|projection|mutations|witnesses|soak|inventory|one NAME MODULE MUTATION EXPECTED [INVARIANT]]\n' "$0" >&2
+    *) printf 'Usage: %s [fast|full|proofs|projection|mutations|witnesses|soak|inventory|tlc-revision|one NAME MODULE MUTATION EXPECTED [INVARIANT]]\n' "$0" >&2
        exit 2 ;;
 esac

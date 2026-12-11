@@ -3590,6 +3590,7 @@ coverage:
           - canaveral_agent::processes::tests::shutdown_returns_unresolved_cleanup
           - canaveral_agent::processes::tests::shutdown_spreads_failed_rounds_over_its_window
           - canaveral_agent::processes::tests::shutdown_collects_a_live_terminal_without_unresolved_cleanup
+          - canaveral_agent::processes::tests::shutdown_signals_terminal_before_closing_its_pty
           - canaveral_agent::processes::tests::sigchld_disposition_is_checked_and_established
           - canaveral_agent::processes::tests::failed_terminal_spawn_leaves_no_cleanup_entry
           - canaveral_agent::processes::tests::terminal_cleanup_during_unwind_with_no_session
