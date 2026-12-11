@@ -56,6 +56,10 @@ try {
  chmodSync(config.execution.modelsDir,0o700);
  const firstRun=await run();assert.equal(firstRun.code,0,firstRun.errors);let view=await inspect(first);assert.equal(view.state,'succeeded',firstRun.errors);assert.equal(view.result.text,'fixture output');assert.deepEqual(view.result.usage,{inputTokens:5,outputTokens:2});assert.equal(view.reservationHeld,false);assert(!existsSync(join(dir,'state','workspace')));
  const second=await submit('hang');
+ // Give cancellation delivery scheduling headroom without changing the contact
+ // budget in the other scenarios, which exercise different deadlines.
+ const cancellationPath=join(dir,'cancellation.json');
+ writeFileSync(cancellationPath,JSON.stringify({...config,execution:{...config.execution,contactMs:5000}}),{mode:0o600});
  const marker=join(dir,'state','workspace','generation.started');
  const generation=Promise.withResolvers();
  const onMarker=stat=>{if(stat.isFile())generation.resolve();};
@@ -66,7 +70,7 @@ try {
  const watchdog=setTimeout(()=>generation.reject(new Error('cancellation fixture did not enter generation')),30000);
  let errors='',exited;
  try {
-   const c=await start(runner,[path]);
+   const c=await start(runner,[cancellationPath]);
    c.stderr.on('data',b=>errors+=b);
    exited=once(c,'exit');
    await Promise.race([generation.promise,exited.then(([code])=>{

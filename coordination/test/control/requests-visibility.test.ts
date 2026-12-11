@@ -128,6 +128,14 @@ test("generic lease views return the caller's label, including after the lease e
 });
 
 interface Reply { status: number; body: Record<string, any>; elapsedMs: number; retryAfter: string | undefined }
+function beforeDeadline(reply: Reply, limitMs: number): void {
+  assert.ok(reply.elapsedMs < limitMs, `read returned after ${reply.elapsedMs} ms (expected under ${limitMs} ms)`);
+}
+
+// Leave room for the worker and socket to run, while distinguishing a change
+// observed by the polling loop from the final read at the hold deadline.
+const earlyReadMs = (MAX_REQUEST_WAIT_SECONDS - 5) * 1000;
+
 /** One request against a loopback controller. `abandon` drops the connection without reading a reply. */
 function send(port: number, method: string, route: string, token: string, value?: unknown): { reply: Promise<Reply>; abandon(): void } {
   const data = value === undefined ? undefined : Buffer.from(JSON.stringify(value)), started = performance.now();
@@ -186,32 +194,41 @@ test("a held read returns when the request changes, and at its limit when nothin
   assert.equal((await f.call("POST", `/v1/requests/${first}/cancel`, app.credential, {})).body.state, "cancelled");
   const after = await moved;
   assert.equal(after.status, 200); assert.equal(after.body.position, 1);
+  beforeDeadline(after, earlyReadMs);
   // The request itself ends: the hold returns its terminal view.
   const ending = f.call("GET", `/v1/requests/${second}?wait=${MAX_REQUEST_WAIT_SECONDS}`, app.credential);
   await new Promise(resolve => setTimeout(resolve, 300));
   await f.call("POST", `/v1/requests/${second}/cancel`, app.credential, {});
   const ended = await ending;
   assert.equal(ended.body.state, "cancelled"); assert.equal(ended.body.position, null);
+  beforeDeadline(ended, earlyReadMs);
   // A request that is not waiting is never held.
   const settled = await f.call("GET", `/v1/requests/${second}?wait=${MAX_REQUEST_WAIT_SECONDS}`, app.credential);
   assert.equal(settled.body.state, "cancelled");
+  beforeDeadline(settled, MAX_REQUEST_WAIT_SECONDS * 500);
   // Refusals are immediate and unchanged: another application, a bad credential, an unknown request.
   const third = await f.submit(app.credential);
   for (const [token, status] of [[other.credential, 404], [key(), 401]] as const) {
     const refused = await f.call("GET", `/v1/requests/${third}?wait=10`, token);
     assert.equal(refused.status, status);
+    beforeDeadline(refused, 5000);
   }
-  assert.equal((await f.call("GET", `/v1/requests/${randomUUID()}?wait=10`, app.credential)).status, 404);
+  const missing = await f.call("GET", `/v1/requests/${randomUUID()}?wait=10`, app.credential);
+  assert.equal(missing.status, 404);
+  beforeDeadline(missing, 5000);
 });
 
 test("wait is bounded, single and only for one request's read", { timeout: 30_000 }, async t => {
   const f = await httpFixture(t), app = f.application(), id = await f.submit(app.credential);
-  for (const query of ["wait=0", `wait=${MAX_REQUEST_WAIT_SECONDS + 1}`, "wait=abc", "wait=1.5", "wait=-1", "wait=", "wait=1&wait=2", "wait=01", `wait=1&after=${randomUUID()}`]) {
+  for (const query of ["wait=0", `wait=${MAX_REQUEST_WAIT_SECONDS + 1}`, "wait=abc", "wait=10.5", "wait=-1", "wait=", "wait=10&wait=11", "wait=010", `wait=10&after=${randomUUID()}`]) {
     const reply = await f.call("GET", `/v1/requests/${id}?${query}`, app.credential);
     assert.equal(reply.status, 400, query);
+    beforeDeadline(reply, 5000);
   }
   // Only the single read takes the parameter; the list keeps refusing it rather than silently ignoring it.
-  assert.equal((await f.call("GET", "/v1/requests?wait=1", app.credential)).status, 400);
+  const list = await f.call("GET", "/v1/requests?wait=10", app.credential);
+  assert.equal(list.status, 400);
+  beforeDeadline(list, 5000);
 });
 
 test("revoking the application ends a held read with the ordinary refusal", { timeout: 30_000 }, async t => {
@@ -223,6 +240,7 @@ test("revoking the application ends a held read with the ordinary refusal", { ti
   f.revoke(app.id);
   const ended = await held;
   assert.equal(ended.status, 401);
+  beforeDeadline(ended, earlyReadMs);
 });
 
 test("SDK inspectRequest holds one bounded read and validates the wait", { timeout: 30_000 }, async t => {
@@ -251,6 +269,7 @@ test("held reads are bounded per application and across the controller, refused 
     const refused = await f.call("GET", `/v1/requests/${id}?wait=5`, token);
     assert.equal(refused.status, 429); assert.equal(refused.body.code, "request_wait_limit"); assert.equal(refused.body.retryable, true);
     assert.equal(refused.retryAfter, "5");
+    beforeDeadline(refused, 2500);
   }
   // A plain read is never refused for this reason.
   assert.equal((await f.call("GET", `/v1/requests/${extraId}`, extra.credential)).status, 200);
@@ -303,7 +322,10 @@ test("held reads never use the admitting route: one first look each, then one ba
   view = { state: "waiting", position: 2, reason: "capacity_unavailable" };
   t.mock.timers.tick(1000);
   assert.deepEqual(batches, [1, 1, 1, 3, 3]);
-  for (const reply of await Promise.all(held)) { assert.equal(reply.status, 200); assert.equal(reply.body.position, 2); }
+  for (const reply of await Promise.all(held)) {
+    assert.equal(reply.status, 200); assert.equal(reply.body.position, 2);
+    beforeDeadline(reply, earlyReadMs);
+  }
   assert.deepEqual(routed, [], "no held read reached the HTTP route that runs admission passes");
   // A refusal inside a batch ends only that read, with the worker's sanitized refusal.
   const before = batches.length;
@@ -316,6 +338,7 @@ test("held reads never use the admitting route: one first look each, then one ba
   const beforeSettled = batches.length;
   const settled = await send(port, "GET", `/v1/requests/${id}?wait=5`, "first").reply;
   assert.equal(settled.body.state, "admitted");
+  beforeDeadline(settled, 2500);
   assert.deepEqual(batches.slice(beforeSettled), [1]);
   assert.deepEqual(routed, []);
 });

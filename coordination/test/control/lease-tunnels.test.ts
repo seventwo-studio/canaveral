@@ -654,12 +654,16 @@ test("the broker checks a tunnel's authority on an interval, waits out a busy co
   assert.equal(f.state.disconnected, 0, "a busy controller did not end the pair");
   // A definite refusal closes both peers. At most one interval's budget can cross
   // after the controller's state changes.
-  let after = 0, flipped = false;
-  const sink = (async () => { try { for (;;) { const message = await f.consumer.receive(10); if (flipped && message instanceof Uint8Array) after += message.byteLength; } } catch { /* the pair ended */ } })();
+  let after = 0, flippedAt: number | undefined, closedAt: number | undefined;
+  const sink = (async () => { try { for (;;) { const message = await f.consumer.receive(10); if (flippedAt !== undefined && message instanceof Uint8Array) after += message.byteLength; } } catch { closedAt = performance.now(); } })();
   const source = (async () => { try { for (;;) await f.host.sendBytes(large); } catch { /* the pair ended */ } })();
   await sleep(600);
-  flipped = true; f.state.authorized = false;
+  flippedAt = performance.now(); f.state.authorized = false;
   await Promise.all([sink, source]);
+  // The broker polls independently of the relay. Allow several authority
+  // intervals for scheduling and socket delivery under load.
+  assert.ok(closedAt !== undefined && closedAt - flippedAt < 8 * TUNNEL_AUTHORITY_MS,
+    `the broker must close promptly after refusal (closed at ${closedAt}, refusal at ${flippedAt})`);
   assert.ok(after <= TUNNEL_RELAY_BYTES + large.length, `${after} bytes passed after the controller's state changed`);
   await assert.rejects(f.host.receive(1));
 });
@@ -1200,9 +1204,11 @@ test("a tunnel ends with its lease: key rotation, release, supervisor loss and e
 
   // Expiry: the tunnel ends when the lease does, long before its own idle time or any other deadline.
   const expiring = await acquire(h, app, 14), expiry = await open(expiring);
+  const expiryOpenedAt = performance.now();
   const end = await Promise.race([expiry.tunnel.closed, sleep(40000).then(() => undefined)]);
   assert.ok(end && end.reason !== "closed", "the tunnel ended at expiry");
   await expiry.reader.finished(5000);
+  assert.ok(performance.now() - expiryOpenedAt < 20000, "the tunnel must end with the 14-second lease");
   // The runner fences slightly before the controller's expiry; either way the lease is over within moments.
   await until(async () => ["expired", "failed"].includes((await h.api("GET", `/v1/leases/${expiring.id}`, undefined, app)).body.state), "terminal lease", 10000);
   assert.ok(["expired", "revoked", "disconnected"].includes((await client(h, expiring).tunnels.inspect(expiry.tunnel.id)).state));
