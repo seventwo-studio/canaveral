@@ -274,12 +274,21 @@ impl World {
             if let Some(at) = inventory.observed_at() {
                 assert!(guest.created <= at && at <= self.tick, "{inventory:?}");
             }
+            // The driver sees only the deadline and epoch of an arm.
+            let timer = |arm: Arm| Arm {
+                origin: None,
+                request: None,
+                ..arm
+            };
             if let Some(arm) = inventory.arming() {
-                assert!(guest.arms.contains(&arm), "arm belongs to another run");
+                assert!(
+                    guest.arms.contains(&timer(arm)),
+                    "arm belongs to another run"
+                );
             }
             if let Some(arm) = inventory.armed() {
                 assert!(
-                    guest.confirmed.contains(&arm),
+                    guest.confirmed.contains(&timer(arm)),
                     "unconfirmed or misattributed arm"
                 );
             }
@@ -451,7 +460,12 @@ impl Scenario {
                     ..
                 } => {
                     let guest = self.world.guests.get_mut(&generation).unwrap();
-                    guest.arms.push(Arm { deadline, epoch });
+                    guest.arms.push(Arm {
+                        deadline,
+                        epoch,
+                        origin: None,
+                        request: None,
+                    });
                     Some(generation)
                 }
                 Command::ForceStop(run) => {
@@ -491,7 +505,7 @@ impl Scenario {
         if let Ok(record) = self.machine.prepare_request(self.clock()) {
             self.save(record.clone());
             let request = self.machine.request_committed(record);
-            let grant = VerifiedEnvelope::from_verified(
+            let grant = PlacementAuthority::from_verified(
                 Grant {
                     target: TARGET,
                     placement: PLACEMENT,
@@ -642,7 +656,12 @@ impl Scenario {
                         .get_mut(&generation)
                         .unwrap()
                         .confirmed
-                        .push(Arm { deadline, epoch });
+                        .push(Arm {
+                            deadline,
+                            epoch,
+                            origin: None,
+                            request: None,
+                        });
                     result = Completion::Acknowledged;
                 }
             }

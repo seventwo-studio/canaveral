@@ -9,7 +9,7 @@ supervisor contract in `models/lease/refinement.md`.
 
 ## Authority and execution
 
-`DriverBinding::record_request` stamps a challenge with the suspend-inclusive
+`DriverBinding::record_placement_request` stamps an initial placement challenge with the suspend-inclusive
 host clock, then durably writes it before returning it to the sender. A slow
 write can only make the send stamp earlier than network transmission. The
 origin combines the boot clock with a counter incremented and durably saved
@@ -20,7 +20,7 @@ authority. An exact replay of the most recent usable envelope returns its
 original deadline without persisting an extension, arming again, or starting
 the VM. An older response cannot consume a newer challenge.
 
-`VerifiedEnvelope::from_verified` is a trust boundary. The control client
+`PlacementAuthority::from_verified` is a separate placement trust boundary. The control client
 must authenticate the issuing authority and bind its reply to the installation,
 host, workload, epoch, incarnation, placement generation, exact request and
 duration. It must separately establish that the current committed placement
@@ -36,8 +36,14 @@ Revocation watermarks advance within an epoch. A newer placement fences any
 older run and requires another fresh challenge before a new start. A stored
 admission denial for the same placement requires fresh proof at a later applied
 revocation position before readmission. These are conservative rules for the
-independent package. A shorter deadline on an existing arm forces stop because
-the driver interface offers only forward renewal. An equal deadline can reuse a
+independent package. An authenticated message whose purpose is to update only
+admission and revocation positions uses
+`PlacementAuthority::from_verified_watermarks`. Its candidate window bounds
+freshness. Successful updates preserve the arm and its originating request
+and confer no start or resume authority. A shorter deadline in a
+`PlacementAuthority::from_verified` execution grant is a reduction, and the
+supervisor forces stop. Admission denial and incomplete catch-up still fence
+running workloads. An equal deadline can reuse a
 still-valid arm for the same run and epoch. Once an expiry or stop is observed
 or initiated, late replies cannot reopen the run. A subsequent start requires
 stop proof, a fresh grant, and a new explicit start request.
@@ -50,7 +56,7 @@ stateDiagram-v2
     LaunchUnknown --> Paused: the reply names the new run
     LaunchUnknown --> Unknown: an observation names the run, force stop
     Paused --> Running: confirm deadline arm, persist the uncertain resume, then resume
-    Running --> Running: persist and arm a forward renewal
+    Running --> Running: persist placement watermarks or arm a verified renewal
     Running --> Paused: prove pause before planned sleep
     Paused --> Paused: wake and invalidate prior authority
     Running --> Unknown: expire or lose trustworthy state, force stop
@@ -68,6 +74,112 @@ and independent stop initiation, and bounds pause confirmation from the
 supervisor's request in the fixture. A native unannounced-suspend pause bound is
 still unmeasured. Being able to stop within `L` after wake cannot establish
 that no instruction executed in the intervening interval.
+
+## Ordinary renewal
+
+The shared `canaveral_supervisor::renewal` module defines canonical compact
+UTF-8 JSON with the field order in the version 1 goldens. Decoding re-encodes
+the message and requires byte equality. `Message::signing_bytes` prepends
+`canaveral/renewal/v1\0` to those bytes. Replies use ECDSA P-256 with SHA-256
+and ASN.1 signatures. High-S signatures are accepted. Deduplication uses
+request identity and contents. The scripted signer lives in tests.
+
+The request binds the workload and host, authoritative placement generation,
+driver execution UUID, epoch, incarnation, roster log ID, fixed duration,
+and the node's boot/process origin, challenge and original send stamp. Grants
+echo it and add the issuer, committed renewal log ID and required applied
+revocation position. Refusals echo it with the issuer, term and named reason.
+Log positions and term floors are ordinal. Stamps are nanoseconds on the
+node's boot-local continuous clock. `LeaseDuration` is a host duration in
+nanoseconds. The wire carries no controller time or receipt time.
+
+The authenticated configuration owner obtains the digest in
+`ConfigurationInput` from independently verified applied control evidence.
+The internal verifier checks the installation, epoch, roster log ID, fixed
+duration and exact voter map against that digest before creating
+`AppliedRenewalTrust`. The placement owner installs it through
+`FirstPlacement::with_renewal_configuration` during durable provisioning. A record
+without that pin cannot acquire its first one from configuration delivery.
+The supervisor owner holds the binding and supplies current applied trust
+through `DriverBinding::apply_renewal_configuration`. Renewal transport receives only
+`RenewalClient`, with request and deliver methods. The durable policy includes the
+applied roster's log ID and a SHA-256 digest of all voter identities and keys.
+The map is hashed in UUID order with the prefix
+`canaveral/renewal/voter-keys/v1\0` and each voter's UUID bytes, big-endian
+64-bit key length and SEC1 key bytes. The echoed policy is signed with the
+reply. Verification retains the trust revision it actually used. The binding
+compares that revision with applied trust at delivery. An observed mismatch in
+the pinned policy durably disables renewals for the epoch while leaving the
+installed deadline in force. Restore applied trust on restart independently
+of reply verification.
+
+Use `RenewalClient::record_request` at the five-second heartbeat cadence.
+It requires a live armed execution and syncs each new request before sending.
+A retry supplies the original challenge and returns the original request.
+The journal admits up to 32 simultaneous requests and never evicts a still
+eligible request to make room. It expires entries against the continuous
+clock. Restart preserves the on-disk journal until recovery fences it.
+Restart, reboot, sleep fencing and execution changes invalidate it.
+
+`Event::Renewal` accepts a verified reply for the current execution and
+matching persisted request. The local admission proof already applies to the
+exact placement. The signed position is the combined admission/revocation
+barrier required by contract (c). A grant below the highest accepted term
+is refused, and a refusal leaves the installed deadline alone. Following
+`OrdinaryRenewal.Receive`, the supervisor keeps the maximum of the installed
+deadline and the new send-time deadline. `Timing::deadline` charges lost
+elapsed time and timer quantization before arming. Renewal only issues an
+arm. A valid same-placement update advances admission and revocation
+watermarks without extending a running deadline. Wake admission can resume
+a paused execution only within its existing deadline. Phase 3 reconciliation
+must call `DriverBinding::allow_reconciler_start` before ordinary driver start.
+This is advisory until wired into production.
+
+Expiry initiates stop before writing evidence. An occurrence becomes visible
+in `Report::protected_lease_expired` after its own durable write. Until then
+the authority record carries the unpublished evidence, and recovery retries
+it. The binding refuses a new start while
+evidence is pending. `DriverBinding::expiry_evidence` returns up to 32
+unacknowledged occurrences, oldest first, including previous boots. API and
+dashboard consumers key by execution UUID and acknowledge a processed prefix
+through `acknowledge_expiries`. The file store syncs an acknowledgement cursor
+before removing consumed sidecars. Retry acknowledgement to finish interrupted
+compaction. Production watchdogs must supply generation-bound expiry evidence
+through a durable channel independent of the binding. The native drivers
+currently lack that channel. Recovering a different boot alone supplies no
+proof of its cause.
+
+The control signer must meet these obligations:
+
+1. Recover the epoch, pinned configuration, term, disablement and applied
+   authority. Authenticate each request. Verify every echoed field against
+   the request and committed state before proposing, including placement,
+   admission, the pinned roster and keys, duration equal to `D` and the
+   request's term floor. Treat the node's stamp as opaque.
+2. Deduplicate identical requests within a term and refuse an ID reused
+   with different contents. A retry in a new term requires a new committed
+   renewal with the original ID and stamp.
+3. Before signing, durably store the exact renewal on the pinned majority
+   and locally apply a same-term leadership barrier and renewal. Sign the
+   original stamp and committed identifiers. Set `required_revocation` to
+   the applied admission/revocation position at commit. Immediately before
+   signing, recheck leadership and term and exact equality of effective and
+   applied configurations, including learners and snapshot configuration.
+4. Persist signing disablement on a configuration mismatch before any
+   further reply. Keep it through overwrite and restart and use
+   `RenewalMembershipChanged` for the refusal. Serialize loss against renewal
+   in the future loss package.
+5. Persist each replica's own suspend-counting clock cutoff atomically with
+   its applied authority and index. Future loss waits from that cutoff,
+   never from the node's stamp. Wait the full `W` after re-anchoring an
+   uncertain origin. Keep loss disabled until that anchor is durable.
+6. Use the signing key only in the renewal domain. Roll out decoder support
+   to nodes before emitting a new version. Unknown versions fail closed
+   with `UnsupportedVersion`.
+
+The mesh gate needs a verified mapping from committed revocation positions
+to enforced revisions, plus a deadline in the same local boot clock. Mesh
+owns packet enforcement.
 
 ## Timing and durable ordering
 
@@ -142,11 +254,16 @@ the record. A restored older record, missing receipt, or interruption between
 those writes fences the workload and requires operator reconciliation. Keep
 the receipt current when restoring data. Restoring both files from the same
 old snapshot would remove the local rollback protection.
+Within an epoch, a save also refuses a lower renewal term, a cleared renewal
+disablement or a changed renewal pin.
 
 Removing both files is a deliberate operator reset. Before doing so, prove the
 previous placement is stopped, quiesce or contain every supervisor and driver
-worker, and reconcile the placement with the control plane. Reprovision only
-with a fresh verified placement at a current epoch and incarnation.
+worker, and reconcile the placement with the control plane. Archive the
+expiry sidecars and acknowledgement cursor with the retired placement's
+history before reprovisioning.
+Reprovision only with a fresh verified placement at a current epoch and
+incarnation.
 
 Reports carry the current inventory, the set of displaced generations whose
 halt is unproven, and a boot-scoped clock floor. Each inventory carries the
@@ -160,6 +277,8 @@ Before start, arm or resume, the binding persists uncertainty and the
 dispatch floor. A start can create a guest before the driver returns its
 identity. A resume, pause or stop makes the named generation uncertain.
 An arm persists the requested deadline before the driver acknowledges it.
+Each arm also names the supervisor process that set it and the request whose
+send stamp anchors its deadline.
 The binding dispatches start, arm and resume only after the write succeeds.
 Pauses and stops can proceed without a preceding write because saved evidence
 already admits execution and writes would delay containment. A saved report
@@ -234,6 +353,14 @@ multiple instances, so the platform watchdog remains necessary. Each
 synchronous driver call has a bounded wait. Expiry of that wait disables further admission on the binding
 and starts a separate escalation attempt. Rust cannot cancel a blocked driver
 call. Each binding can retain one timed-out driver worker and one escalation worker.
+During a save with an armed generation, a scoped worker polls the
+suspend-counting clock at a configured interval of at most a quarter of `L`.
+It initiates stop only once the installed arm is due, and retries an
+uncertain result while the save remains blocked. The runner joins the worker
+before it can arm again. The binding retains the total attempt count and the
+last 16 results. Native qualification must measure scheduling and dispatch
+within `L` and physical completion within `S`. The native watchdog remains
+necessary if a driver clock read or stop call itself hangs.
 An in-process lease blocks replacement for the same ownership handle while
 either worker remains active. A halt result obtained while a mutation is
 pending leaves inventory unknown. Once the mutation returns, the binding reads
@@ -298,7 +425,9 @@ The finite model assumes generation-scoped driver proof and trusted boot
 identity. A crash can lose an observation before its identity reaches a
 checkpoint. A clock fault that still returns samples at or above the saved
 floor cannot be detected from the record alone. Native hardware trials
-must verify the boot clock, stop evidence and driver timing.
+must verify the boot clock, stop evidence and driver timing. The renewal
+oracle always prints its effective seed. `CANAVERAL_RENEWAL_SEED` sets it for
+replay or soak runs.
 
 Promise carrying, membership activation, recovery and maintenance grants
 return `NotSupportedYet` without changing the deadline while the model

@@ -24,7 +24,7 @@ fn uses_registered_send_time_and_refuses_reordered_or_modified_requests() {
     supervisor.dispatch(Event::Tick);
     let superseded = mint(&mut supervisor, PLACEMENT, 12 * SECOND);
     vm.advance(SECOND);
-    let request = supervisor.record_request().unwrap();
+    let request = supervisor.record_placement_request().unwrap();
     let grant = envelope(request, PLACEMENT, 12 * SECOND, 4, 4, true);
     let modified = envelope(
         Request {
@@ -70,7 +70,7 @@ fn uses_registered_send_time_and_refuses_reordered_or_modified_requests() {
         old.report.inventory.armed().map(|arm| arm.deadline),
         Some(deadline)
     );
-    let request = supervisor.record_request().unwrap();
+    let request = supervisor.record_placement_request().unwrap();
     let expired = envelope(request, PLACEMENT, SECOND, 4, 4, true);
     vm.advance(SECOND);
     assert_eq!(
@@ -131,7 +131,7 @@ fn wake_needs_fresh_authority_and_revocations_and_rejects_all_stale_placement_fi
             Some(Outcome::StartRefused)
         );
     }
-    let request = supervisor.record_request().unwrap();
+    let request = supervisor.record_placement_request().unwrap();
     let missing = envelope(request, PLACEMENT, 12 * SECOND, 3, 5, true);
     assert_eq!(
         supervisor.dispatch(Event::Authority(&missing)).outcome,
@@ -143,7 +143,7 @@ fn wake_needs_fresh_authority_and_revocations_and_rejects_all_stale_placement_fi
     );
     assert_eq!(vm.physical().state, VmState::Paused);
     let fresh = envelope(
-        supervisor.record_request().unwrap(),
+        supervisor.record_placement_request().unwrap(),
         PLACEMENT,
         12 * SECOND,
         5,
@@ -158,6 +158,7 @@ fn wake_needs_fresh_authority_and_revocations_and_rejects_all_stale_placement_fi
         supervisor.dispatch(Event::Start).report.inventory.state(),
         VmState::Running
     );
+    assert_eq!(supervisor.report().armed(), paused.armed());
 }
 
 #[test]
@@ -438,7 +439,7 @@ fn missing_helper_is_reported_as_possible_execution() {
     assert_eq!(report.inventory.state(), VmState::Unknown);
     assert_eq!(report.inventory.stop_completed(), None);
     assert_eq!(vm.physical().state, VmState::Running);
-    assert!(supervisor.record_request().is_err());
+    assert!(supervisor.record_placement_request().is_err());
     assert_eq!(
         supervisor.dispatch(Event::Start).outcome,
         Some(Outcome::StartRefused)
@@ -515,7 +516,7 @@ fn durable_request_precedes_arming_and_survives_write_then_crash() {
         crash_on_request: Some(Request {
             origin: origin(8, 1),
             challenge: 2,
-            sent: Instant(0),
+            sent: Instant(SECOND),
         }),
         ..MemoryStore::default()
     };
@@ -528,13 +529,20 @@ fn durable_request_precedes_arming_and_survives_write_then_crash() {
             true,
             Recovery::Provision,
         );
-        launch(&mut supervisor, SECOND);
-        let renewal = mint(&mut supervisor, PLACEMENT, 10 * SECOND);
-        supervisor.dispatch(Event::Authority(&renewal));
+        launch(&mut supervisor, renewal_tests::POLICY.duration.0);
+        supervisor
+            .apply_renewal_configuration(Some(
+                renewal_tests::ScriptedControl::new().configuration(),
+            ))
+            .unwrap();
+        vm.advance(SECOND);
+        let heartbeat = supervisor.renewal_client().record_request(None).unwrap();
+        let reply = renewal_tests::ScriptedControl::new().grant(heartbeat, 1);
+        supervisor.dispatch(Event::Renewal(&reply));
     }));
     assert!(crash.is_err());
     let saved = store.record.clone().unwrap();
-    assert_eq!(saved.deadline.unwrap().due, Instant(10 * SECOND));
+    assert_eq!(saved.deadline.unwrap().due, Instant(9 * SECOND));
     assert_eq!(
         saved
             .last_report
@@ -545,9 +553,9 @@ fn durable_request_precedes_arming_and_survives_write_then_crash() {
             .unwrap()
             .deadline
             .due,
-        Instant(SECOND)
+        Instant(8 * SECOND)
     );
-    vm.advance(SECOND + PAD);
+    vm.advance(7 * SECOND + PAD);
     let survivor = vm.physical();
     assert_eq!(survivor.state, VmState::Stopped);
     assert_eq!(
@@ -634,7 +642,7 @@ fn record_roundtrip_detects_torn_older_and_corrupt_state() {
     assert_eq!(vm.physical().state, VmState::Running);
     assert_eq!(report.inventory.state(), VmState::Unknown);
     assert_eq!(
-        supervisor.record_request(),
+        supervisor.record_placement_request(),
         Err(Outcome::DurableStateUnavailable)
     );
     assert_eq!(
@@ -646,7 +654,7 @@ fn record_roundtrip_detects_torn_older_and_corrupt_state() {
     let report = supervisor.dispatch(Event::Tick).report;
     assert_eq!(report.inventory.state(), VmState::Stopped);
     assert_eq!(
-        supervisor.record_request(),
+        supervisor.record_placement_request(),
         Err(Outcome::DurableStateUnavailable)
     );
 }
@@ -693,7 +701,7 @@ fn restored_older_record_still_yields_the_token_to_stop_a_survivor() {
     supervisor.dispatch(Event::Tick);
     assert_eq!(vm.physical().state, VmState::Stopped);
     assert_eq!(
-        supervisor.record_request(),
+        supervisor.record_placement_request(),
         Err(Outcome::DurableStateUnavailable)
     );
     assert_eq!(
@@ -811,7 +819,7 @@ fn admission_and_revocation_watermarks_survive_restart() {
         );
         launch(&mut supervisor, 5 * SECOND);
         let denied = envelope(
-            supervisor.record_request().unwrap(),
+            supervisor.record_placement_request().unwrap(),
             PLACEMENT,
             8 * SECOND,
             6,
@@ -837,7 +845,7 @@ fn admission_and_revocation_watermarks_survive_restart() {
     );
     supervisor.dispatch(Event::Tick);
     let rollback = envelope(
-        supervisor.record_request().unwrap(),
+        supervisor.record_placement_request().unwrap(),
         PLACEMENT,
         8 * SECOND,
         6,
@@ -853,7 +861,7 @@ fn admission_and_revocation_watermarks_survive_restart() {
         Some(Outcome::StartRefused)
     );
     let fresh = envelope(
-        supervisor.record_request().unwrap(),
+        supervisor.record_placement_request().unwrap(),
         PLACEMENT,
         8 * SECOND,
         7,
@@ -883,8 +891,8 @@ fn authenticated_grant_does_not_replace_applied_placement_evidence() {
         Recovery::Provision,
     );
     supervisor.dispatch(Event::Tick);
-    let request = supervisor.record_request().unwrap();
-    let grant = VerifiedEnvelope::from_verified(
+    let request = supervisor.record_placement_request().unwrap();
+    let grant = PlacementAuthority::from_verified(
         Grant {
             target: TARGET,
             placement: PLACEMENT,
@@ -984,7 +992,7 @@ fn failed_durable_write_and_unreadable_clock_force_fencing() {
     );
     supervisor.dispatch(Event::Tick);
     assert_eq!(
-        supervisor.record_request(),
+        supervisor.record_placement_request(),
         Err(Outcome::DurableStateUnavailable)
     );
 
@@ -1002,7 +1010,7 @@ fn failed_durable_write_and_unreadable_clock_force_fencing() {
     launch(&mut supervisor, 8 * SECOND);
     fail.store(true, Relaxed);
     assert_eq!(
-        supervisor.record_request(),
+        supervisor.record_placement_request(),
         Err(Outcome::DurableStateUnavailable)
     );
     assert_eq!(
@@ -1107,20 +1115,25 @@ fn arm_with_unknown_ack_fences_and_cannot_replay_into_execution() {
         true,
         Recovery::Provision,
     );
-    launch(&mut supervisor, 5 * SECOND);
-    let renewal = mint(&mut supervisor, PLACEMENT, 12 * SECOND);
+    launch(&mut supervisor, renewal_tests::POLICY.duration.0);
+    supervisor
+        .apply_renewal_configuration(Some(renewal_tests::ScriptedControl::new().configuration()))
+        .unwrap();
+    vm.advance(SECOND);
+    let heartbeat = supervisor.renewal_client().record_request(None).unwrap();
+    let renewal = renewal_tests::ScriptedControl::new().grant(heartbeat, 1);
     // The timer changes, but a lost reply gives no proof the renewal took.
     vm.memory.inject(
         Operation::ArmDeadline,
         Injection::After,
         DriverError::OutcomeUnknown(ErrorCode::WatchdogAcknowledgementUnavailable),
     );
-    let report = supervisor.dispatch(Event::Authority(&renewal)).report;
+    let report = supervisor.dispatch(Event::Renewal(&renewal)).report;
     assert_eq!(report.condition, Some(Condition::DriverOperationFailed));
     assert_eq!(vm.physical().state, VmState::Stopped);
     assert_eq!(
-        supervisor.dispatch(Event::Authority(&renewal)).outcome,
-        Some(Outcome::NoOutstandingRequest)
+        supervisor.dispatch(Event::Renewal(&renewal)).outcome,
+        Some(Outcome::WrongExecution)
     );
     assert_eq!(
         supervisor.dispatch(Event::Start).outcome,
@@ -1128,7 +1141,7 @@ fn arm_with_unknown_ack_fences_and_cannot_replay_into_execution() {
     );
     assert_eq!(
         store.record.clone().unwrap().deadline.unwrap().due,
-        Instant(12 * SECOND)
+        Instant(9 * SECOND)
     );
 }
 
@@ -1195,14 +1208,14 @@ fn crash_between_send_and_reply_rotates_the_durable_process_counter() {
     let same_boot = origin(8, 0).boot;
     let sent = {
         let mut supervisor = open(&vm, &mut store, same_boot, limits(), true, true, timeout);
-        supervisor.record_request().unwrap()
+        supervisor.record_placement_request().unwrap()
     };
     let written = store.load().unwrap();
     assert_eq!(written.outstanding, Some(sent));
     assert_eq!(written.process_counter, 1);
     let fresh = {
         let mut supervisor = open(&vm, &mut store, same_boot, limits(), true, true, timeout);
-        let fresh = supervisor.record_request().unwrap();
+        let fresh = supervisor.record_placement_request().unwrap();
         assert_eq!((fresh.challenge, fresh.sent), (sent.challenge, sent.sent));
         assert_eq!(fresh.origin.supervisor, 2);
         let old = envelope(sent, PLACEMENT, SECOND, 4, 4, true);
@@ -1261,7 +1274,7 @@ fn file_recovery_fences_on_every_load_failure() {
         );
         assert_eq!(vm.physical().state, VmState::Stopped);
         assert_eq!(
-            supervisor.record_request(),
+            supervisor.record_placement_request(),
             Err(Outcome::DurableStateUnavailable)
         );
         assert_eq!(
@@ -1316,8 +1329,8 @@ fn blocked_driver_times_out_while_the_other_instance_stops() {
         true,
         timeout,
     );
-    let request = independent.record_request().unwrap();
-    let grant = VerifiedEnvelope::from_verified(
+    let request = independent.record_placement_request().unwrap();
+    let grant = PlacementAuthority::from_verified(
         Grant {
             target: other_target,
             placement: PLACEMENT,
@@ -1354,7 +1367,10 @@ fn blocked_driver_times_out_while_the_other_instance_stops() {
         let report = blocked.dispatch(Event::Tick);
         timed.send(()).unwrap();
         reported.send(report).unwrap();
-        assert_eq!(blocked.record_request(), Err(Outcome::DriverTimedOut));
+        assert_eq!(
+            blocked.record_placement_request(),
+            Err(Outcome::DriverTimedOut)
+        );
         retry_first.recv().unwrap();
         first_vm.helper_gone.store(false, Relaxed);
         blocked.dispatch(Event::Tick).report
@@ -1450,12 +1466,12 @@ fn rejects_foreign_and_unusable_grants_and_stops_on_a_shorter_renewal() {
         true,
         Recovery::Provision,
     );
-    let request = supervisor.record_request().unwrap();
+    let request = supervisor.record_placement_request().unwrap();
     let foreign = Target {
         host: origin(55, 0).boot,
         ..TARGET
     };
-    let grant = VerifiedEnvelope::from_verified(
+    let grant = PlacementAuthority::from_verified(
         Grant {
             target: foreign,
             placement: PLACEMENT,
@@ -1624,7 +1640,7 @@ fn restored_authority_cannot_lower_the_receipt_floor() {
         std::time::Duration::from_secs(2),
     );
     assert_eq!(
-        binding.record_request(),
+        binding.record_placement_request(),
         Err(Outcome::DurableStateUnavailable)
     );
     assert_eq!(
@@ -1715,7 +1731,10 @@ fn late_start_requires_fresh_inventory_before_a_definitive_stop() {
         std::thread::yield_now();
     }
     assert_eq!(clock.elapsed.load(Relaxed), 300_000_000);
-    assert_eq!(binding.record_request(), Err(Outcome::DriverTimedOut));
+    assert_eq!(
+        binding.record_placement_request(),
+        Err(Outcome::DriverTimedOut)
+    );
 }
 
 #[test]
@@ -1842,7 +1861,10 @@ fn lost_start_reply_and_failed_observation_still_contain_the_new_run() {
         assert_eq!(inventory.last_execution_by(), None);
     }
     assert_eq!(lost.condition, Some(Condition::InventoryUnknown));
-    assert_eq!(supervisor.record_request(), Err(Outcome::StartRefused));
+    assert_eq!(
+        supervisor.record_placement_request(),
+        Err(Outcome::StartRefused)
+    );
     assert_eq!(
         supervisor.dispatch(Event::Start).outcome,
         Some(Outcome::StartRefused)
@@ -2101,7 +2123,10 @@ fn stale_generation_refusal_on_recovery_reconciles_once_and_keeps_the_old_run_ap
     }
     // The driver refuses the first stop and then names the replacement.
     assert_eq!(vm.stops.load(Relaxed) - stops, 1);
-    assert_eq!(supervisor.record_request(), Err(Outcome::StartRefused));
+    assert_eq!(
+        supervisor.record_placement_request(),
+        Err(Outcome::StartRefused)
+    );
     assert_eq!(
         supervisor.dispatch(Event::Start).outcome,
         Some(Outcome::StartRefused)
@@ -2127,7 +2152,10 @@ fn stale_generation_refusal_on_recovery_reconciles_once_and_keeps_the_old_run_ap
         Some(Some(first))
     );
     assert_eq!(restarted.report().condition, Some(Condition::RunSuperseded));
-    assert_eq!(restarted.record_request(), Err(Outcome::StartRefused));
+    assert_eq!(
+        restarted.record_placement_request(),
+        Err(Outcome::StartRefused)
+    );
     assert_eq!(vm.stops.load(Relaxed) - stops, 1);
     drop(restarted);
 
@@ -2142,7 +2170,7 @@ fn stale_generation_refusal_on_recovery_reconciles_once_and_keeps_the_old_run_ap
         Recovery::Restored(&saved),
     );
     assert!(rebooted.report().superseded.is_empty());
-    assert!(rebooted.record_request().is_ok());
+    assert!(rebooted.record_placement_request().is_ok());
 }
 
 /// Encode a record in the version 4 format, which had no supervisor token.
@@ -2216,7 +2244,7 @@ fn earlier_records_are_refused_and_fence() {
     );
     assert_eq!(vm.physical().state, VmState::Stopped);
     assert_eq!(
-        supervisor.record_request(),
+        supervisor.record_placement_request(),
         Err(Outcome::DurableStateUnavailable)
     );
     assert_eq!(
@@ -2258,7 +2286,10 @@ fn stale_refusal_with_unnamed_observations_retains_identity_and_makes_progress()
         let again = supervisor.dispatch(Event::Tick).report;
         assert_eq!(again.superseded[0].generation(), Some(old));
         assert_eq!(vm.stops.load(Relaxed) - previous, 1);
-        assert_eq!(supervisor.record_request(), Err(Outcome::StartRefused));
+        assert_eq!(
+            supervisor.record_placement_request(),
+            Err(Outcome::StartRefused)
+        );
         vm.observations
             .lock()
             .unwrap()
@@ -2359,7 +2390,10 @@ fn same_boot_clock_regression_cannot_date_recovered_halt() {
     assert_eq!(report.inventory.state(), VmState::Stopped);
     assert_eq!(report.inventory.last_execution_by(), None);
     assert_eq!(report.inventory.observed_at(), None);
-    assert_eq!(supervisor.record_request(), Err(Outcome::ClockUncertain));
+    assert_eq!(
+        supervisor.record_placement_request(),
+        Err(Outcome::ClockUncertain)
+    );
     drop(supervisor);
     assert_eq!(
         store.load().unwrap().last_report.unwrap().clock_floor,
@@ -2416,7 +2450,7 @@ fn inconsistent_evidence_in_checksummed_records_fences_on_recovery() {
     );
     assert_eq!(vm.physical().state, VmState::Stopped);
     assert_eq!(
-        supervisor.record_request(),
+        supervisor.record_placement_request(),
         Err(Outcome::DurableStateUnavailable)
     );
 }
@@ -2444,7 +2478,10 @@ fn manual_reset_requires_both_files_removed_and_fresh_provisioning() {
             StopOutcome::Stopped
         );
         assert_eq!(supervisor.dispatch(Event::Tick).report.superseded.len(), 1);
-        assert_eq!(supervisor.record_request(), Err(Outcome::StartRefused));
+        assert_eq!(
+            supervisor.record_placement_request(),
+            Err(Outcome::StartRefused)
+        );
     }
     let fresh = Placement {
         epoch: PLACEMENT.epoch + 1,
@@ -2465,7 +2502,7 @@ fn manual_reset_requires_both_files_removed_and_fresh_provisioning() {
     {
         let mut supervisor = open(&vm, &mut store, boot, limits(), true, true, timeout);
         assert_eq!(
-            supervisor.record_request(),
+            supervisor.record_placement_request(),
             Err(Outcome::DurableStateUnavailable)
         );
     }
@@ -2474,5 +2511,8 @@ fn manual_reset_requires_both_files_removed_and_fresh_provisioning() {
     let mut supervisor = open(&vm, &mut store, boot, limits(), true, true, timeout);
     assert_eq!(supervisor.report().placement, Some(fresh));
     assert!(supervisor.report().superseded.is_empty());
-    assert!(supervisor.record_request().is_ok());
+    assert!(supervisor.record_placement_request().is_ok());
 }
+
+#[path = "supervision/renewal.rs"]
+mod renewal_tests;

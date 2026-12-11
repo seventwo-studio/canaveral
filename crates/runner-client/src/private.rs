@@ -64,6 +64,13 @@ pub(super) struct Directory {
     dir: File,
     lock: File,
 }
+impl Drop for Directory {
+    fn drop(&mut self) {
+        // A concurrent fork can keep this file description open until it execs.
+        // Release ownership explicitly when the owning Directory is dropped.
+        unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
 impl Directory {
     pub fn create(path: &Path) -> Result<Self> {
         let parent = walk(path.parent().ok_or_else(invalid)?)?;
@@ -169,5 +176,25 @@ impl Directory {
             let _ = self.clear_pending();
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_the_directory_releases_an_inherited_lock() {
+        let temp =
+            tempfile::tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let path = temp.path().join("identity");
+        let owner = Directory::create(&path).unwrap();
+        assert!(Directory::open(&path).is_err());
+        // Like a fork before exec, a duplicate keeps the same open file
+        // description alive after the owner's descriptor is closed.
+        let inherited = owner.lock.try_clone().unwrap();
+        drop(owner);
+        Directory::open(&path).unwrap();
+        drop(inherited);
     }
 }

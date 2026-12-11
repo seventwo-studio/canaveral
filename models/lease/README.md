@@ -454,26 +454,28 @@ LEASE_TRACE=1 models/lease/check.sh one InheritedMinority RaftLease timed-pin Gu
 models/lease/check.sh one HigherTermOnly RaftLease none NoTermRiseWithoutVote NoTermRiseWithoutVote
 ```
 
-The runner fetches the official GitHub release asset
-[839645666](https://api.github.com/repos/tlaplus/tlaplus/releases/assets/839645666)
-by binary asset ID, with its published SHA-256
-`28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b`.
-The actual build reports TLC `2026.12.06.053005`, revision
-`ee917f66ce5cd75fe18845f5fdd9aa0dbdf41e9c`. The mutable nightly
-tag is not used. Re-uploading a binary creates a different asset ID.
-If the original asset is deleted, bootstrap fails closed. The JAR's
-`License.txt` identifies the TLA+ tools license as MIT, and bundled
-dependencies carry their own licenses. CI uses a job-local temporary
-cache and verifies the digest before installing or opening a JAR.
+On a cache miss the runner downloads the [source archive](https://codeload.github.com/tlaplus/tlaplus/tar.gz/6926ea7990abf2fbc3f549680b6d9e42c4b1426d)
+for [TLA+ commit `6926ea7990abf2fbc3f549680b6d9e42c4b1426d`](https://github.com/tlaplus/tlaplus/commit/6926ea7990abf2fbc3f549680b6d9e42c4b1426d).
+It verifies SHA-256
+`e4dfb8e3fdb7b1a967d71081b9cb5478eb15835bcc4dc1a95be25afd82ffa9b1`
+before extracting the source. Upstream's Ant `compile compile-test dist`
+sequence builds `tla2tools.jar` offline using dependencies from the archive. The
+runner caches the JAR by commit. The JAR's `License.txt` identifies the
+TLA+ tools license as MIT, and bundled dependencies carry their own licenses.
+
+To repin, download the source archive for the new full commit SHA,
+compute its SHA-256, update both values in `check.sh` and here, and run
+all four CI suites from an empty cache.
 
 ```sh
-lease_home=$(mktemp -d)
-trap 'rm -rf "$lease_home"' EXIT
-HOME="$lease_home" LEASE_CACHE_DIR="$lease_home/cache" models/lease/check.sh fast
-HOME="$lease_home" LEASE_CACHE_DIR="$lease_home/cache" models/lease/check.sh full
+lease_cache=$(mktemp -d)
+trap 'rm -rf "$lease_cache"' EXIT
+LEASE_CACHE_DIR="$lease_cache" models/lease/check.sh fast
+LEASE_CACHE_DIR="$lease_cache" models/lease/check.sh full
 ```
 
-Use Java 21 and curl. The runner defaults to two workers and a 1 GiB
+Use Java 21 and have curl, tar and Apache Ant available for a cold cache.
+The runner defaults to two workers and a 1 GiB
 heap. Full runs `proofs` and then `projection`: unmutated configurations
 expected to pass, including the unrestricted one- and two-voter step
 checks. Mutations check intentionally broken guards; a few diagnostic
@@ -767,8 +769,8 @@ violation of `Progress`.
 
 ### Measurements
 
-Measured for this revision on a local arm64 Mac with the pinned TLC,
-Java 21, two workers and a 2 GiB heap, running each suite as the
+Measured on a local arm64 Mac with TLC build `2026.12.06.053005`, Java 21,
+two workers and a 2 GiB heap, running each suite as the
 hosted job does. The suites took 229 s for `proofs` (84 checks), 197 s
 for `projection` (3), 183 s for `mutations` (153) and 75 s for
 `witnesses` (61); the scheduled `soak` took 109 s. TLC reports time in
@@ -1055,7 +1057,7 @@ can be checked alongside membership. Joint recovery remains refused.
 
 ## Measured results
 
-Iteration 9 baseline on a local arm64 Mac with pinned TLC, Java 21,
+Iteration 9 baseline on a local arm64 Mac with the then-pinned TLC, Java 21,
 two workers and a 1 GiB heap. The hosted inventory also includes the
 six-step pair check and the focused cases documented above.
 Its wall times were `full` 64 checks in 281 s, `mutations` 95 checks in 81 s, `witnesses` 35 checks in 29 s; the current suite totals are under [measurements](#measurements). Full contains passing

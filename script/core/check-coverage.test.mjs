@@ -4,12 +4,30 @@ import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFile
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+
 import { fileURLToPath } from 'node:url';
+import { parse } from 'yaml';
 import {
-  assertFixtureRequiresSetup, checkRegistry, checkSkippedTests, configLimits, leaseInventories, parseLeaseInventory,
-  repositoryWorkflows, rustInventory, rustMembers, selectRustTests, swiftTestNames, triggerIssues,
+  assertFixtureRequiresSetup, checkRegistry, checkRunners, checkSkippedTests, configLimits, deriveCapabilities, leaseInventories,
+  parseLeaseInventory, registeredRunners, replicationCapabilities, repositoryWorkflows, rustInventory, rustMembers,
+  selectRustTests, swiftTestNames, triggerIssues, workloadCapabilities,
 } from './check-coverage.mjs';
-import { concurrencyGroup, condition, coreJobsInput, coreResultsOutput, gateEnv, gateName } from './ci-plan.mjs';
+
+test('workload driver methods, reconciliation states and limits are derived from Rust', () => {
+  const { trait, state, limit } = workloadCapabilities();
+  assert.deepEqual(trait, ['observe', 'create', 'seal_create', 'start', 'stop', 'destroy'].map(method => `WorkloadDriver.${method}`));
+  assert.ok(state.includes('OperationStatus.Indeterminate'));
+  assert.ok(state.includes('ReconcileStep.Held'));
+  assert.ok(state.includes('VolumeOperation.ResolveDetach'));
+  assert.ok(state.includes('VolumeExposure.Path'));
+  assert.ok(state.includes('VolumeEvent.DetachUnknown'));
+  assert.ok(state.includes('VolumeEngineState.OwnershipMismatch'));
+  assert.ok(state.includes('PermanentRunUpdate.MarkDispatched'));
+  assert.deepEqual(limit, ['MAX_RECONCILE_STEPS_PER_WAKE']);
+});
+
+import { concurrencyGroup, condition, coreJobsInput, coreResultsOutput, gateEnv, gateName, gateTimeout, proofUpload, runName } from './ci-plan.mjs';
+import { derive as deriveContainer, rustRuns as containerRuns } from './container.coverage.mjs';
 import { rustRuns as vmRuns } from './vm.coverage.mjs';
 
 test('Swift inventory selects the workflow filter within the registered target', () => {
@@ -36,6 +54,13 @@ test('privileged inventory selects only its explicitly launched ignored cases', 
   assert.throws(() => selectRustTests(all, ignored, ['portable']), /Missing explicit ignored test/);
 });
 
+import { mcpTools } from './mcp.coverage.mjs';
+
+test('MCP tool inventory derives both plain and scoped tool definitions', () => {
+  const sources = ['        tool("environment_status",', '        target_tool(', '            "files_read",'].join('\n');
+  assert.deepEqual(mcpTools(() => sources), ['environment_status', 'files_read']);
+});
+
 function fixture() {
   const command = 'cargo test --locked';
   return {
@@ -43,13 +68,16 @@ function fixture() {
     sources: { api: ['api:list'] },
     inventories: { 'core/foundation': { commands: [command], tests: new Set(['http::verified']) } },
     validate: {
+      'run-name': runName,
       on: { pull_request: { types: ['opened', 'synchronize', 'reopened', 'labeled', 'ready_for_review', 'converted_to_draft', 'edited'] } },
       concurrency: { group: concurrencyGroup, 'cancel-in-progress': "${{ github.event_name == 'pull_request' }}" },
       jobs: {
         detect: {},
         core: { uses: './.github/workflows/core.yaml', needs: 'detect', if: condition('core'), with: { jobs: coreJobsInput } },
-        'ci-required': { name: gateName, needs: ['detect', 'core'], if: '${{ always() }}', permissions: { contents: 'read', 'pull-requests': 'read' }, steps: [
+        'ci-required': { name: gateName, needs: ['detect', 'core'], if: '${{ always() }}', 'timeout-minutes': gateTimeout,
+          permissions: { contents: 'read', actions: 'read', 'pull-requests': 'read' }, steps: [
           { run: 'node script/core/ci-gate.mjs', env: { ...gateEnv } },
+          { uses: 'actions/upload-artifact@' + 'a'.repeat(40), if: proofUpload.if, with: { ...proofUpload.with } },
           { if: 'cancelled()', run: 'exit 1' },
         ] },
       },
@@ -71,6 +99,39 @@ test('complete registry passes', () => {
   assert.doesNotThrow(() => checkRegistry(fixture()));
 });
 
+test('pinned hosted evidence rejects omitted capabilities and unrelated tests', () => {
+  const setup = fixture();
+  const job = 'core/foundation';
+  setup.requiredEvidence = { 'feature:stop-proof': { job, test: 'http::positive_stop' } };
+  setup.inventories[job].tests.add('http::positive_stop');
+  assert.throws(() => checkRegistry(setup), /feature:stop-proof requires http::positive_stop/);
+  setup.map.coverage[0].capabilities.push('feature:stop-proof');
+  assert.throws(() => checkRegistry(setup), /feature:stop-proof requires http::positive_stop/);
+  setup.map.coverage[0].checks[0].tests.push('http::positive_stop');
+  checkRegistry(setup);
+});
+
+test('a registered platform job must keep every runner in its matrix', () => {
+  assert.deepEqual(registeredRunners['core/installer'], ['ubuntu-24.04', 'macos-15']);
+  const core = parse(readFileSync(new URL('../../.github/workflows/core.yaml', import.meta.url), 'utf8'));
+  assert.deepEqual(checkRunners(core, registeredRunners), []);
+  const matrix = core.jobs.installer.strategy.matrix;
+  const os = matrix.os;
+  matrix.os = os.filter(runner => !runner.startsWith('macos'));
+  assert.deepEqual(checkRunners(core, registeredRunners), [
+    'Hosted job core/installer must run on exactly ubuntu-24.04, macos-15',
+  ]);
+  matrix.os = os;
+  matrix.include = [{ os: 'macos-15', experimental: true }];
+  assert.equal(checkRunners(core, registeredRunners).length, 1);
+
+  const data = fixture();
+  const runners = { 'core/foundation': ['ubuntu-24.04'] };
+  assert.throws(() => checkRegistry({ ...data, runners }), /core\/foundation must run on exactly ubuntu-24.04/);
+  data.core.jobs.foundation['runs-on'] = 'ubuntu-24.04';
+  assert.doesNotThrow(() => checkRegistry({ ...data, runners }));
+});
+
 test('default pull request events omit required review and retarget runs', () => {
   const data = fixture();
   data.validate.on.pull_request = null;
@@ -90,6 +151,33 @@ test('snapshot receiver and compaction limits are derived from Rust', () => {
   assert.ok(limits.includes('compaction.entries'));
   assert.ok(limits.includes('compaction.bytes'));
   assert.ok(limits.includes('compaction.retained_entries'));
+});
+
+test('installer public surface is derived from Rust and CLI inventory', () => {
+  const sources = deriveCapabilities({
+    paths: { '/test': { get: { operationId: 'test' } } },
+    components: { schemas: { ErrorCode: { enum: ['test'] }, TestState: { enum: ['ready'] } } },
+  }, { commands: new Set(['install']), installerFlags: new Set(['install --allow-state-format-change']) });
+  assert.ok(sources.cli.includes('cli:install'));
+  assert.ok(sources['installer-cli'].includes('installer-cli:install --allow-state-format-change'));
+  assert.ok(sources.trait.includes('trait:Host.run_as'));
+  assert.ok(sources.trait.includes('trait:FixtureDaemon.state_format'));
+  assert.ok(sources['installer-phase'].includes('installer-phase:RestoreStart'));
+  assert.ok(sources['installer-error'].includes('installer-error:StateFormatChange'));
+  assert.ok(sources['installer-platform'].includes('installer-platform:MacOs'));
+});
+
+test('replication traits, limits, membership and gate changes are derived from Rust', () => {
+  const names = replicationCapabilities();
+  assert.ok(names.trait.includes('ConsensusGate.authorize'));
+  assert.ok(names.trait.includes('MembershipPolicy.allow'));
+  assert.ok(names.trait.includes('ReceiveFrames.receive_frame'));
+  assert.ok(names['membership-op'].includes('transition'));
+  assert.ok(names['membership-op'].includes('committed_trust_evidence'));
+  assert.ok(names['membership-op'].includes('apply_membership'));
+  assert.ok(names['membership-error'].includes('LearnerBehind'));
+  assert.ok(names['gate-change'].includes('Purge'));
+  assert.ok(names['replication-limit'].includes('MAX_IN_FLIGHT'));
 });
 
 test('unserved API route can be declared uncovered with an owner and reason', () => {
@@ -346,6 +434,22 @@ test('supervisor registration derives the Rust surface and requires mapped proof
   assert.throws(() => checkRegistry(data), /Missing capability supervisor-command:Arm/);
 });
 
+test('container registration derives its contract and requires a real native fixture', () => {
+  const sources = {};
+  deriveContainer((kind, names) => {
+    sources[kind] = names.map(name => kind + ':' + name);
+  }, rustMembers);
+  assert.ok(sources['container-operation'].includes('container-operation:seal_operations_through'));
+  assert.ok(sources['container-lifecycle'].includes('container-lifecycle:Unknown'));
+  assert.ok(sources['container-limit'].includes('container-limit:processes'));
+  const native = containerRuns.find(run =>
+    run.job === 'core/container-native' && run.targets.includes('containerd_native'));
+  assert.deepEqual(native.requiredSetup, { containerd_native: ['CNV_CONTAINER_FIXTURE'] });
+  const data = fixture();
+  data.sources = { ...data.sources, ...sources };
+  assert.throws(() => checkRegistry(data), /Missing capability container-lifecycle:Unknown/);
+});
+
 test('native inventory rejects fixtures that silently skip missing setup', () => {
   const setup = 'CNV_FC_STORE';
   const message = `fixture requires ${setup}`;
@@ -413,4 +517,23 @@ test('Firecracker setup records its commit and dirty state', {
   } finally {
     rmSync(root, { recursive: true });
   }
+});
+
+test('image cache derives its public surface and inventories the platform job', async () => {
+  const { derive, rustRuns } = await import('./image-cache.coverage.mjs');
+  const capabilities = new Map();
+  derive((kind, names) => capabilities.set(kind, names), rustMembers);
+  assert.deepEqual(capabilities.get('image-operation'), [
+    'create', 'open', 'retire', 'forget_project', 'inspect', 'fetch', 'pin', 'unpin', 'scrub', 'collect',
+  ]);
+  assert.ok(capabilities.get('image-state').includes('Quarantined'));
+  assert.ok(capabilities.get('image-error').includes('JournalBehind'));
+  assert.ok(capabilities.get('image-limit').includes('fetch_time'));
+  assert.deepEqual(capabilities.get('trait'), ['Origin.open']);
+  assert.deepEqual(rustRuns, [{
+    job: 'core/storage-image',
+    command: 'cargo test -p canaveral-image-cache --all-features --locked',
+    targets: ['canaveral_image_cache'],
+    platformJob: true,
+  }]);
 });

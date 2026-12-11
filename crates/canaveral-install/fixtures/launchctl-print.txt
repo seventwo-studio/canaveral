@@ -1,0 +1,18 @@
+system/com.canaveral.core = {
+	active count = 1
+	path = /Library/LaunchDaemons/com.canaveral.core.plist
+	type = LaunchDaemon
+	state = running
+
+	program = /Library/Application Support/Canaveral Core/canaverald
+	arguments = {
+		/Library/Application Support/Canaveral Core/canaverald
+		serve
+		--system
+	}
+
+	stdout path = /Library/Application Support/Canaveral Core/logs/stdout.log
+	stderr path = /Library/Application Support/Canaveral Core/logs/stderr.log
+	domain = system
+	pid = 100
+}

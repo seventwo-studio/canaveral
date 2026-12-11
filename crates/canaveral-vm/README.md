@@ -63,10 +63,11 @@ then leaves the run `ExitedUnverified`. Only scheduling delay after a final
 check and the exec call itself are not covered.
 
 The deadline caps the start's waits after it has launched the watchdog: the
-handover, the instance lock and QMP. After each wait an expired deadline yields
-`OutcomeUnknown(LaunchNotConfirmedWithinStartupWindow)`. It does not bound the
-time `start` takes to return. Earlier lock waits, hashing the base, the
-synchronous intent write and the watchdog spawn are outside it. After the
+handover, the instance lock and QMP. Expiry before confirmation yields
+`OutcomeUnknown(LaunchNotConfirmedWithinStartupWindow)`, or
+`OutcomeUnknown(QmpStateChangeUnconfirmed)` if a submitted QMP change loses
+its reply or readback. Earlier lock waits, hashing the base, the synchronous
+intent write and the watchdog spawn are outside the startup window. After the
 handover the start takes the instance lock with the ordinary 250 ms timeout.
 Any other holder, including an instance whose ID shares the lock file's first
 byte, or any lock error,
@@ -74,10 +75,20 @@ yields `OutcomeUnknown(InstanceLockUnavailable)` without a retry. Only the
 generation this start recorded can succeed. A different current generation
 yields `Failed(LaunchWasCancelled)`. An ordinary start succeeds only after QMP
 reports that generation running, and a halted or suspended report yields
-`Failed(HypervisorDidNotChangeState)`. A start that adopts another call's run
-returns it without resuming a paused or suspended guest.
+`Failed(HypervisorDidNotChangeState)`. QMP discovery uses short, retryable
+attempts. Once discovery reports prelaunch, the driver submits `cont` once
+under the instance lock with a short write budget. The driver records the
+submission claim first so an ambiguous reply cannot trigger a second startup
+`cont` for the same generation. It releases the instance lock while waiting for
+the reply and running readback within the remaining startup window, then
+reacquires it to check the generation, halt record and process before
+succeeding. Adopting a pending launch uses that run's recorded startup
+deadline. Adoption of an established run retries QMP for up to the normal
+five-second start timeout and leaves a paused or suspended guest in its
+current state.
 
-Force-stop has a two-second caller budget. A timeout yields uncertainty and a
+Force-stop has a two-second caller budget and can acquire the instance lock
+while startup waits for QMP confirmation. A timeout yields uncertainty and a
 stop worker may still be finishing. A finite QMP attempt requests halt, queries
 status, then requests quit. Independent signal escalation proceeds if QMP or
 its filesystem lookup stalls. SIGTERM, SIGKILL and optional `cgroup.kill`
@@ -164,6 +175,7 @@ for wire examples ([v1](tests/apple-protocol-v1.json),
 | `configure` | `run`, `spec`, `supervised`, `supervisor_verifier?` | `ack` |
 | `arm` | `run`, `instant`, `epoch` | `ack` |
 | `start`, `pause`, `resume` | `run` | `ack` |
+| `install` (v2, macOS guest) | `run` | `ack` once scheduled |
 | `observe` | `run` | `observed` carrying `Observation` |
 | `stop` | `run` | `stopped` with generation and `StopOutcome` |
 
@@ -380,6 +392,38 @@ per-generation stop proof or the legacy proof, so they may be missing or
 unreadable. A new launch rewrites `helper-process.json` and removes the
 legacy proof. For a run reported as `UnreadableEvidence`, restore the named
 file first and run the preflight again.
+
+## macOS guests
+
+Use `Boot::MacOsRestore` with a read-only local IPSW and its SHA-256, plus a
+read-only, digest-pinned blank raw disk as `BootDisk`. The helper checks the
+restore image against the Apple silicon host and requested CPU and memory.
+Give the writable instance storage room for the disk and IPSW if cloning is
+unavailable. The macOS shape uses `Network::None` and can expose a raw vsock
+channel. Use a guest-side listener for channel tests.
+
+Prepare with the supervisor token, call `start_paused`, arm the generation,
+then call `AppleDriver::install_macos` for its `RunRef`. Poll
+`observe_macos_install` for the durable installation outcome. While
+`Installing`, renew the deadline as needed. After `Installed`, `resume`
+boots the guest. Replays use the same install operation. An attempted install
+without a durable installed receipt keeps its media for operator inspection.
+A reinstall uses a new instance. The disk, auxiliary storage, hardware model
+copy and machine identifier belong to the instance. Restart after a proved stop uses the installed disk and
+the same machine identifier.
+
+Use one dedicated host service account across all Canaveral workload pools.
+The helper reserves two macOS slots across its instance roots and retains a
+slot until framework stop is proved. Apple's framework can also refuse
+admission when other software occupies the host limit. Keep the service
+account's slot journal and instance state intact while resolving uncertainty.
+See the [macOS recovery guide](../../docs/core/macos-guests.md) for
+provisioning and recovery.
+Use licensed Apple-branded hardware, permitted restore media, an entitled
+helper, and a use permitted by the licence for that release. Check the
+virtualization and service-use terms before offering guest access to others.
+[Apple Virtualization installation guide](https://developer.apple.com/documentation/virtualization/installing-macos-on-a-virtual-machine)
+and [macOS Tahoe licence §§2B(iii), 3](https://www.apple.com/legal/sla/docs/macOSTahoe.pdf#page=2).
 
 ## Supervised instance ownership
 

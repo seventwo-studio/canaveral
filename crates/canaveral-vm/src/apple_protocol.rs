@@ -66,6 +66,9 @@ pub enum Request {
     Start {
         run: RunRef,
     },
+    Install {
+        run: RunRef,
+    },
     Pause {
         run: RunRef,
     },

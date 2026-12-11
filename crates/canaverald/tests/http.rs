@@ -1,3 +1,4 @@
+#![cfg(unix)]
 use canaveral_domain::*;
 use canaveral_store::StoreHealth;
 use canaverald::{
@@ -20,6 +21,9 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
 };
 use uuid::Uuid;
+
+#[path = "http/capability_routes.rs"]
+mod capability_routes;
 
 const PASSWORD: &str = "canaveral test credential password sentinel";
 const PROTOCOL: &str = "canaveral.watch.v1";
@@ -99,11 +103,11 @@ fn check_schema(key: String, schema_value: &Value, value: &Value) {
         .get_or_init(Mutex::default)
         .lock()
         .unwrap()
-        .entry(key)
+        .entry(key.clone())
         .or_insert_with(|| Arc::new(schema(schema_value)))
         .clone();
     // Validation errors can contain credential material. Keep output generic.
-    assert!(validator.is_valid(value), "response violated its schema");
+    assert!(validator.is_valid(value), "response violated schema {key}");
 }
 
 struct Reply {
@@ -173,7 +177,9 @@ impl Reply {
                         &value,
                     );
                 } else {
-                    let optional = name == "Set-Cookie"
+                    let optional = spec["required"] == false
+                        || (self.status == 412 && name == "ETag")
+                        || name == "Set-Cookie"
                         || (method == Method::PUT
                             && template == "/organisations/{organisationId}"
                             && name.starts_with("Canaveral-"))
@@ -277,11 +283,13 @@ impl Server {
         };
         let diagnostics = Diagnostics {
             node_id: node.id,
+            incarnation: node.cluster.incarnation,
             started: Instant::now(),
             host_enabled: node.inventory.health.is_some(),
             health: |_| {
                 Box::pin(async {
                     Ok(StoreHealth {
+                        peer_progress: Default::default(),
                         schema_version: 0,
                         raft_running: true,
                         size_bytes: 0,
@@ -291,6 +299,7 @@ impl Server {
                         snapshot_size_bytes: None,
                         snapshot_install_limit_bytes: 0,
                         snapshot_approaching_limit: false,
+                        pending_transition: None,
                     })
                 })
             },
@@ -935,6 +944,10 @@ fn ephemeral_generation(actor: &str) -> u64 {
 }
 
 async fn seed_ephemeral_matrix(f: &Fixture, operation: &str) {
+    seed_ephemeral_matrix_with_cpu_budget(f, operation, 10).await;
+}
+
+async fn seed_ephemeral_matrix_with_cpu_budget(f: &Fixture, operation: &str, cpu_millicores: u64) {
     if !matches!(
         operation,
         "submitEphemeral"
@@ -976,7 +989,7 @@ async fn seed_ephemeral_matrix(f: &Fixture, operation: &str) {
             }),
             budgets: Some(NodeBudgets {
                 ephemeral: Resources {
-                    cpu_millicores: 10,
+                    cpu_millicores,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -1039,6 +1052,103 @@ async fn seed_ephemeral_matrix(f: &Fixture, operation: &str) {
     }
 }
 
+fn permanent_kind(path: &str) -> Option<PermanentKind> {
+    [
+        PermanentKind::Vm,
+        PermanentKind::Service,
+        PermanentKind::Route,
+    ]
+    .into_iter()
+    .find(|kind| path.split('/').any(|segment| segment == kind.path()))
+}
+
+fn permanent_spec(kind: PermanentKind) -> PermanentSpec {
+    let image = ImageRef { id: id(990) };
+    let resources = Resources {
+        cpu_millicores: 100,
+        ..Default::default()
+    };
+    let workload = match kind {
+        PermanentKind::Vm => PermanentConfig::Vm(VmSpec {
+            architecture: "aarch64".into(),
+            resources,
+            boot: VmBoot::Linux { image },
+            volumes: vec![],
+            secrets: vec![],
+        }),
+        PermanentKind::Service => PermanentConfig::Service(ServiceSpec {
+            architecture: "aarch64".into(),
+            replicas: 1,
+            containers: vec![ServiceContainer {
+                name: "web".into(),
+                image,
+                resources,
+                ports: vec![ServicePort {
+                    name: "http".into(),
+                    port: 8080,
+                }],
+                health_check: None,
+                restart_policy: RestartPolicy::Never,
+                volumes: vec![],
+                secrets: vec![],
+            }],
+        }),
+        PermanentKind::Route => PermanentConfig::Route(RouteSpec {
+            listener: RouteListener::Https {
+                hostname: "app.example".into(),
+            },
+            backend: RouteBackend::Service {
+                service_id: id(991),
+                port: "http".into(),
+            },
+            audience: RouteAudience::ProjectMembers,
+        }),
+    };
+    PermanentSpec {
+        schema_version: 1,
+        name: "fixture".into(),
+        workload,
+    }
+}
+
+fn session_actor(auth: &Auth) -> Actor {
+    let token = auth.0.as_deref().unwrap().strip_prefix("Bearer ").unwrap();
+    Actor::Session(verifier(CredentialKind::Session, token))
+}
+
+async fn seed_permanent_matrix(f: &mut Fixture, kind: PermanentKind) {
+    let owner = session_actor(f.auth("project_owner"));
+    let project_token = key(&f.s, owner, f.project, 995, vec![KeyAction::PermanentWrite]).await;
+    f.auth.insert("permanent_key", Auth::key(&project_token));
+    proposal(
+        &f.s,
+        owner,
+        Mutation::CreatePermanent {
+            object: Object {
+                collection: Collection::Permanent {
+                    project: f.project,
+                    resource_kind: kind,
+                },
+                id: id(995),
+            },
+            spec: Box::new(permanent_spec(kind)),
+            manager: PermanentManager::Direct,
+        },
+        None,
+        time(),
+    )
+    .await;
+}
+
+fn volume_actor_id(actor: &str) -> Uuid {
+    id(match actor {
+        "member" => 996,
+        "permanent_key" => 997,
+        "multi_org_member" => 998,
+        _ => 995,
+    })
+}
+
 fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case {
     let mut ids = HashMap::from([
         ("nodeId", f.node),
@@ -1050,6 +1160,7 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
         ("keyId", id(70)),
         ("sessionId", Uuid::new_v4()),
         ("requestId", ephemeral_request_id(actor)),
+        ("resourceId", id(995)),
         (
             "joinTokenId",
             id(if actor == "operator_member" { 920 } else { 921 }),
@@ -1062,6 +1173,40 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
     };
     let name = || json!({"name": "Changed"});
     let body = match operation {
+        "createVolume" => {
+            ids.insert("resourceId", volume_actor_id(actor));
+            Some(json!({"sizeBytes": 4096, "placement": {"kind":"scheduled"}}))
+        }
+        "growVolume" => Some(json!({"sizeBytes":8192})),
+        "clearVolumeHold" | "discardVolumeCopy" => {
+            let resource = if actor == "operator_member" { 996 } else { 995 };
+            ids.insert("resourceId", id(resource));
+            Some(json!({"copyId":id(resource + 10_000),"epoch":1}))
+        }
+        "deleteVolume" => {
+            ids.insert("resourceId", volume_actor_id(actor));
+            None
+        }
+        "createVm" | "createService" | "createRoute" => {
+            ids.insert(
+                "resourceId",
+                id(match actor {
+                    "member" => 996,
+                    "permanent_key" => 997,
+                    "multi_org_member" => 998,
+                    _ => 999,
+                }),
+            );
+            Some(json!({"spec": permanent_spec(permanent_kind(template).unwrap())}))
+        }
+        "editVm" | "editService" | "editRoute" => {
+            let mut spec = permanent_spec(permanent_kind(template).unwrap());
+            spec.name = "updated".into();
+            Some(json!({"spec": spec}))
+        }
+        "manageVm" | "manageService" | "manageRoute" => {
+            Some(json!({"manager": {"kind": "stack", "id": id(996)}}))
+        }
         "editInstallation" | "editProject" => Some(name()),
         "editNode" => Some(json!({
             "name": "Changed", "roles": {"control": true, "host": ["vm"]},
@@ -1175,7 +1320,7 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
     Case {
         path,
         body,
-        version: None,
+        version: operation.starts_with("manage").then_some(1),
     }
 }
 
@@ -1509,11 +1654,53 @@ async fn first_owner_setup_receipt_replays_after_redemption() {
 #[tokio::test]
 async fn tenant_matrix() {
     for (method, template, operation) in operations() {
-        if uncovered_operations().contains(operation["operationId"].as_str().unwrap()) {
+        let name = operation["operationId"].as_str().unwrap();
+        // These use a lease-key fixture and the live agent in capability_routes.
+        if matches!(
+            name,
+            "issueLeaseKey" | "getCapabilities" | "invokeCapability" | "streamCapabilities"
+        ) || uncovered_operations().contains(name)
+        {
             continue;
         }
-        let f = Fixture::build().await;
-        let name = operation["operationId"].as_str().unwrap();
+        let mut f = Fixture::build().await;
+        let kind = permanent_kind(template);
+        if let Some(kind) = kind {
+            seed_permanent_matrix(&mut f, kind).await;
+        }
+        let volumes = template.contains("/volumes");
+        if volumes {
+            let owner = session_actor(f.auth("project_owner"));
+            let token = key(&f.s, owner, f.project, 995, vec![KeyAction::PermanentWrite]).await;
+            f.auth.insert("permanent_key", Auth::key(&token));
+            if name != "createVolume" {
+                for number in 995..=998 {
+                    proposal(
+                        &f.s,
+                        owner,
+                        Mutation::CreateVolume {
+                            object: volume_object(f.project, id(number)),
+                            spec: VolumeSpec {
+                                size_bytes: 4096,
+                                placement: VolumePlacement::Scheduled,
+                            },
+                        },
+                        None,
+                        time(),
+                    )
+                    .await;
+                }
+            }
+        }
+        if matches!(
+            name,
+            "getVolumeRecovery" | "clearVolumeHold" | "discardVolumeCopy"
+        ) {
+            let host = seed_volume_recovery(&f, &[995, 996]).await;
+            if name == "discardVolumeCopy" {
+                remove_volume_host(&f, host).await;
+            }
+        }
         if matches!(name, "removeNode" | "revokeJoinToken") {
             let View::Resource(Resource::Node(local)) =
                 f.s.read(Query {
@@ -1629,6 +1816,7 @@ async fn tenant_matrix() {
                             f.auth("project_owner")
                         }
                         "editMe" => f.auth(actor),
+                        _ if kind.is_some() || volumes => f.auth("project_owner"),
                         _ => f.auth("organisation_owner"),
                     };
                     if name == "revokeJoinToken" {
@@ -1707,6 +1895,8 @@ async fn tenant_matrix() {
                 if matches!(
                     name,
                     "getInstallationDiagnostics"
+                        | "getNodeUsage"
+                        | "getJoinMaterial"
                         | "listGrantCandidates"
                         | "removeNode"
                         | "rotateNodeIdentity"
@@ -1719,7 +1909,12 @@ async fn tenant_matrix() {
                 {
                     reply.code(ErrorCode::NotFound);
                 }
-                if !is_allowed(actor) && matches!(name, "getNodeDefaults" | "listJoinTokens") {
+                if !is_allowed(actor)
+                    && matches!(
+                        name,
+                        "getNodeDefaults" | "listJoinTokens" | "getJoinMaterial"
+                    )
+                {
                     // These routes have no addressable resource ID. Compare
                     // their denial to an actual missing node on the same API.
                     let missing = server
@@ -1737,6 +1932,7 @@ async fn tenant_matrix() {
                     && matches!(
                         name,
                         "listNodes"
+                            | "getNodeUsage"
                             | "getNode"
                             | "editNode"
                             | "removeNode"
@@ -1747,6 +1943,7 @@ async fn tenant_matrix() {
                     )
                 {
                     let missing = match name {
+                        "getNodeUsage" => format!("/nodes/{}/usage", id(9999)),
                         "rotateNodeIdentity" | "setNodeDefaults" => {
                             format!("/nodes/{}/identity", id(9999))
                         }
@@ -2623,9 +2820,10 @@ async fn cli(server: &Server, session: &std::path::Path, args: &[&str]) -> Value
             .unwrap();
         assert!(
             output.status.success(),
-            "CLI command {} failed, {}",
+            "CLI command {} failed, {}\n{}",
             args[0],
-            output.status
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
         );
         serde_json::from_slice(&output.stdout).unwrap()
     })
@@ -4298,6 +4496,242 @@ async fn ephemeral_api_refuses_new_work_without_a_clock_driver() {
     server.stop().await;
 }
 
+#[tokio::test]
+async fn permanent_cli_and_project_watch_use_the_same_resource_versions() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
+    let directory = tempfile::tempdir().unwrap();
+    let session = directory.path().join("session");
+    let owner = f.auth("project_owner");
+    let token = owner.0.as_deref().unwrap().strip_prefix("Bearer ").unwrap();
+    private_test_file(
+        &session,
+        &json!({"token": token, "origin": server.base}).to_string(),
+    );
+    let filename = directory.path().join("spec.json");
+    let org = f.org.to_string();
+    let project = f.project.project_id.to_string();
+    for kind in [
+        PermanentKind::Vm,
+        PermanentKind::Service,
+        PermanentKind::Route,
+    ] {
+        let noun = kind.path().trim_end_matches('s');
+        let mut spec = permanent_spec(kind);
+        std::fs::write(&filename, json!(spec).to_string()).unwrap();
+        let base = [
+            "permanent",
+            "--organisation",
+            &org,
+            "--project",
+            &project,
+            noun,
+        ];
+        let operation = Uuid::new_v4().to_string();
+        let call = |tail: &[&str]| {
+            base.iter()
+                .copied()
+                .chain(tail.iter().copied())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let chosen = Uuid::new_v4().to_string();
+        let mut output = call(&["create", &chosen, "--spec", filename.to_str().unwrap()]);
+        output.splice(0..0, ["--operation-id".into(), operation]);
+        let created = cli(
+            &server,
+            &session,
+            &output.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        let replay = cli(
+            &server,
+            &session,
+            &output.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        assert_eq!(created, replay);
+        assert_eq!(created["id"], chosen);
+        let object = created["id"].as_str().unwrap();
+        let list = call(&["list"]);
+        let list = cli(
+            &server,
+            &session,
+            &list.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        assert_eq!(list["items"][0], created);
+        let cursor = list["watchCursor"].as_str().unwrap();
+        let show = call(&["show", object]);
+        assert_eq!(
+            cli(
+                &server,
+                &session,
+                &show.iter().map(String::as_str).collect::<Vec<_>>()
+            )
+            .await,
+            created
+        );
+        let stack = id(999).to_string();
+        let adopt = call(&["adopt", object, "--version", "1", "--stack", &stack]);
+        let managed = cli(
+            &server,
+            &session,
+            &adopt.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        assert_eq!(managed["managedBy"]["id"], stack);
+        spec.name = "edited-fixture".into();
+        std::fs::write(&filename, json!({"name": spec.name}).to_string()).unwrap();
+        let edit = call(&[
+            "edit",
+            object,
+            "--version",
+            "2",
+            "--spec",
+            filename.to_str().unwrap(),
+        ]);
+        let edited = cli(
+            &server,
+            &session,
+            &edit.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        assert_eq!(edited["generation"], 2);
+        assert_eq!(edited["drift"]["kind"], "direct");
+        let watch = call(&["watch", "--cursor", cursor]);
+        let event = cli(
+            &server,
+            &session,
+            &watch.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        assert_eq!(event["subject"]["id"], object);
+        assert_eq!(event["resourceVersion"], 2);
+        let release = call(&["release", object, "--version", "3"]);
+        let direct = cli(
+            &server,
+            &session,
+            &release.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        assert!(direct["drift"].is_null());
+        let delete = call(&["delete", object, "--version", "4"]);
+        let deleted = cli(
+            &server,
+            &session,
+            &delete.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        assert_eq!(deleted["state"], "deleting");
+
+        let path = format!("{}/{}/{object}", f.project_path(), kind.path());
+        let foreign = f.auth("foreign_organisation_owner");
+        let hidden = server.send(Method::GET, &path, foreign, None, None).await;
+        let absent = server
+            .send(
+                Method::GET,
+                &format!("{}/{}/{}", f.project_path(), kind.path(), id(444)),
+                foreign,
+                None,
+                None,
+            )
+            .await;
+        hidden.identical_missing(&absent);
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn permanent_partial_writes_require_versions_and_redact_write_only_receipts() {
+    let mut f = Fixture::build().await;
+    seed_permanent_matrix(&mut f, PermanentKind::Service).await;
+    let server = f.serve().await;
+    let path = format!("{}/services/{}", f.project_path(), id(995));
+    let manage = format!("{path}/management");
+    let owner = f.auth("project_owner");
+    let key = f.auth("permanent_key");
+    server
+        .send(Method::GET, &path, key, None, None)
+        .await
+        .code(ErrorCode::NotFound);
+    server
+        .send(Method::DELETE, &path, owner, None, None)
+        .await
+        .code(ErrorCode::PreconditionRequired);
+    server
+        .send(
+            Method::PUT,
+            &manage,
+            owner,
+            Some(json!({"manager":{"kind":"direct"}})),
+            None,
+        )
+        .await
+        .code(ErrorCode::PreconditionRequired);
+    let operation = id(4_000);
+    let patch = Some(json!({"spec":{"workload":{"config":{"replicas":2}}}}));
+    let edited = server
+        .send_id(Method::PATCH, &path, key, patch.clone(), Some(1), operation)
+        .await;
+    edited.assert_status(200);
+    assert_eq!(edited.json(), json!({"version":2}));
+    assert_eq!(edited.headers["etag"], "\"2\"");
+    let replay = server
+        .send_id(Method::PATCH, &path, key, patch, Some(1), operation)
+        .await;
+    assert_eq!(replay.bytes, edited.bytes);
+    let current = server
+        .send(Method::GET, &path, owner, None, None)
+        .await
+        .json();
+    assert_eq!(current["spec"]["name"], "fixture");
+    assert_eq!(current["spec"]["workload"]["config"]["replicas"], 2);
+    assert_eq!(
+        current["spec"]["workload"]["config"]["containers"][0]["name"],
+        "web"
+    );
+    assert_eq!(current["conditions"][0]["type"], "reference_unresolved");
+    let conflict = server.send(Method::DELETE, &path, key, None, Some(1)).await;
+    conflict.code(ErrorCode::VersionConflict);
+    assert_eq!(conflict.headers["etag"], "\"2\"");
+    let removing = server.send(Method::DELETE, &path, key, None, Some(2)).await;
+    assert_eq!(removing.json(), json!({"version":3}));
+
+    let vm_path = format!("{}/vms/{}", f.project_path(), id(496));
+    let vm = permanent_spec(PermanentKind::Vm);
+    let created = server
+        .send(Method::PUT, &vm_path, key, Some(json!({"spec":vm})), None)
+        .await;
+    assert_eq!(created.json(), json!({"version":1}));
+    let win = server.send(Method::PATCH, &vm_path, owner, Some(json!({
+        "spec":{"workload":{"config":{"architecture":"x86_64","boot":{
+            "platform":"windows","image":null,"installMedia":{"id":id(496)},"uefi":true,"vtpm":true
+        }}}}
+    })), Some(1)).await;
+    win.assert_status(200);
+    let intent = win.json();
+    assert!(intent["spec"]["workload"]["config"]["boot"]
+        .get("image")
+        .is_none());
+    assert_eq!(
+        intent["spec"]["workload"]["config"]["resources"]["cpuMillicores"],
+        100
+    );
+    server
+        .send(
+            Method::PATCH,
+            &vm_path,
+            owner,
+            Some(json!({"spec":{"name":null}})),
+            Some(2),
+        )
+        .await
+        .code(ErrorCode::InvalidRequest);
+
+    server.stop().await;
+}
+
 /// A submission or renewal that committed before the clock froze replays its
 /// receipt under the same operation ID. Only new work waits for the clock.
 #[tokio::test]
@@ -4418,5 +4852,485 @@ async fn ephemeral_api_replays_committed_work_while_the_clock_is_frozen() {
         )
         .await
         .code(ErrorCode::EphemeralClockUnavailable);
+    server.stop().await;
+}
+
+#[path = "http/reconcile.rs"]
+mod reconcile_cases;
+
+#[tokio::test]
+async fn volume_http_replay_watch_and_missing_foreign_match() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
+    let owner = f.auth("project_owner");
+    let base = format!("{}/volumes", f.project_path());
+    let path = format!("{base}/{}", id(6000));
+    let operation = id(6001);
+    let spec = json!({"sizeBytes":4096,"placement":{"kind":"scheduled"}});
+    let created = server
+        .send_id(
+            Method::PUT,
+            &path,
+            owner,
+            Some(spec.clone()),
+            None,
+            operation,
+        )
+        .await;
+    created.assert_status(201);
+    assert_eq!(created.headers["etag"], "\"1\"");
+    let replay = server
+        .send_id(Method::PUT, &path, owner, Some(spec), None, operation)
+        .await;
+    assert_eq!(created.bytes, replay.bytes);
+    let page = server
+        .send(Method::GET, &base, owner, None, None)
+        .await
+        .json();
+    assert_eq!(page["items"][0], created.json());
+    let mut watch = server.watch(&watch_path("project", &f), owner).await;
+    assert_eq!(frame(&mut watch).await["type"], "checkpoint");
+
+    let grow_id = id(6002);
+    let grow = json!({"sizeBytes":8192});
+    server
+        .send(Method::PATCH, &path, owner, Some(grow.clone()), None)
+        .await
+        .code(ErrorCode::PreconditionRequired);
+    server
+        .send(
+            Method::PATCH,
+            &path,
+            owner,
+            Some(json!({"sizeBytes":1})),
+            Some(1),
+        )
+        .await
+        .code(ErrorCode::VolumeSizeInvalid);
+    let grown = server
+        .send_id(
+            Method::PATCH,
+            &path,
+            owner,
+            Some(grow.clone()),
+            Some(1),
+            grow_id,
+        )
+        .await;
+    grown.assert_status(200);
+    assert_eq!(grown.headers["etag"], "\"2\"");
+    assert_eq!(grown.json()["generation"], 2);
+    let viewer = f.auth("viewer");
+    server
+        .send(
+            Method::PATCH,
+            &path,
+            viewer,
+            Some(json!({"sizeBytes":12288})),
+            Some(2),
+        )
+        .await
+        .code(ErrorCode::Forbidden);
+    server
+        .send(Method::DELETE, &path, viewer, None, Some(2))
+        .await
+        .code(ErrorCode::Forbidden);
+    let replay = server
+        .send_id(Method::PATCH, &path, owner, Some(grow), Some(1), grow_id)
+        .await;
+    assert_eq!(grown.bytes, replay.bytes);
+    server
+        .send(
+            Method::PATCH,
+            &path,
+            owner,
+            Some(json!({"sizeBytes":4096})),
+            Some(2),
+        )
+        .await
+        .code(ErrorCode::VolumeShrink);
+    let conflict = server
+        .send(
+            Method::PATCH,
+            &path,
+            owner,
+            Some(json!({"sizeBytes":12288})),
+            Some(1),
+        )
+        .await;
+    conflict.code(ErrorCode::VersionConflict);
+    assert_eq!(conflict.headers["etag"], "\"2\"");
+    let event = frame(&mut watch).await;
+    assert_eq!(event["subject"]["kind"], "volume");
+    assert_eq!(event["resource"], grown.json());
+    for name in [
+        "copy",
+        "dispatch",
+        "node",
+        "engineConsumer",
+        "attachmentEpoch",
+    ] {
+        assert!(event["resource"].get(name).is_none());
+    }
+    let missing = format!("{base}/{}", id(6999));
+    let foreign = f.auth("foreign_organisation_owner");
+    for method in [Method::GET, Method::PATCH, Method::DELETE] {
+        let body = (method == Method::PATCH).then(|| json!({"sizeBytes":8192}));
+        let existing = server
+            .send(method.clone(), &path, foreign, body.clone(), Some(2))
+            .await;
+        let absent = server.send(method, &missing, foreign, body, Some(2)).await;
+        existing.code(ErrorCode::NotFound);
+        assert_eq!(existing.bytes, absent.bytes);
+    }
+    let del = id(6003);
+    for _ in 0..2 {
+        server
+            .send_id(Method::DELETE, &path, owner, None, Some(2), del)
+            .await
+            .assert_status(204);
+    }
+    assert_eq!(frame(&mut watch).await["type"], "delete");
+    server
+        .send(Method::GET, &path, owner, None, None)
+        .await
+        .code(ErrorCode::NotFound);
+    let replicated = json!({"sizeBytes":4096,"placement":{"kind":"replicated","copies":2}});
+    server
+        .send(Method::PUT, &missing, owner, Some(replicated), None)
+        .await
+        .code(ErrorCode::VolumeTopologyUnsupported);
+    drop(watch);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn volume_cli_uses_project_versions_and_watch() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
+    let directory = tempfile::tempdir().unwrap();
+    let session = directory.path().join("session");
+    let token = f
+        .auth("project_owner")
+        .0
+        .as_deref()
+        .unwrap()
+        .strip_prefix("Bearer ")
+        .unwrap();
+    private_test_file(
+        &session,
+        &json!({"token":token, "origin":server.base}).to_string(),
+    );
+    let filename = directory.path().join("volume.json");
+    std::fs::write(
+        &filename,
+        json!({"sizeBytes":4096,"placement":{"kind":"scheduled"}}).to_string(),
+    )
+    .unwrap();
+    let org = f.org.to_string();
+    let project = f.project.project_id.to_string();
+    let object = id(6020).to_string();
+    let base = ["volume", "--organisation", &org, "--project", &project];
+    let call = |tail: &[&str]| {
+        base.iter()
+            .copied()
+            .chain(tail.iter().copied())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let invoke = |args: Vec<String>| {
+        let session = &session;
+        let server = &server;
+        async move {
+            cli(
+                server,
+                session,
+                &args.iter().map(String::as_str).collect::<Vec<_>>(),
+            )
+            .await
+        }
+    };
+    let created = invoke(call(&[
+        "create",
+        &object,
+        "--spec",
+        filename.to_str().unwrap(),
+    ]))
+    .await;
+    assert_eq!(created["id"], object);
+    assert_eq!(invoke(call(&["show", &object])).await, created);
+    let list = invoke(call(&["list"])).await;
+    assert_eq!(list["items"][0], created);
+    let grown = invoke(call(&[
+        "grow",
+        &object,
+        "--version",
+        "1",
+        "--size-bytes",
+        "8192",
+    ]))
+    .await;
+    assert_eq!(grown["version"], 2);
+    let event = invoke(call(&[
+        "watch",
+        "--cursor",
+        list["watchCursor"].as_str().unwrap(),
+    ]))
+    .await;
+    assert_eq!(event["resource"], grown);
+    let _ = invoke(call(&["delete", &object, "--version", "2"])).await;
+    assert_eq!(invoke(call(&["list"])).await["items"], json!([]));
+    server.stop().await;
+}
+
+async fn volume_matrix_node(f: &Fixture, node_id: Uuid) -> Node {
+    let View::Resource(Resource::Node(node)) =
+        f.s.read(Query {
+            actor: Actor::Internal,
+            at: time(),
+            kind: QueryKind::LocalNode { node_id },
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("missing volume fixture node");
+    };
+    node
+}
+
+async fn seed_volume_recovery(f: &Fixture, volumes: &[u128]) -> NodeActor {
+    let local = volume_matrix_node(f, f.node).await;
+    let control = NodeActor {
+        node_id: f.node,
+        incarnation: local.cluster.incarnation,
+    };
+    let ca = PublicControlCa::from_base64(include_str!(
+        "../../canaveral-domain/tests/fixtures/control-ca-1.b64"
+    ))
+    .unwrap();
+    let issuer = ControlCaIssuer {
+        node_id: f.node,
+        ca_fingerprint: ca.fingerprint().to_owned(),
+    };
+    proposal(
+        &f.s,
+        Actor::Node(control),
+        Mutation::PublishControlCa { node: control, ca },
+        None,
+        time(),
+    )
+    .await;
+    let token = verifier(CredentialKind::Join, &credential(CredentialKind::Join));
+    let roles = NodeRoles {
+        control: false,
+        host: [HostRole::Volume].into_iter().collect(),
+    };
+    proposal(
+        &f.s,
+        f.operator,
+        Mutation::CreateJoinToken {
+            id: id(9040),
+            verifier: token,
+            ttl_seconds: None,
+            name: None,
+            roles: Some(roles),
+        },
+        None,
+        time(),
+    )
+    .await;
+    let host = NodeActor {
+        node_id: id(9041),
+        incarnation: 1,
+    };
+    proposal(
+        &f.s,
+        Actor::Join(token),
+        Mutation::EnrolNode {
+            node_id: host.node_id,
+            previous_incarnation: None,
+            name: "Fixture volume host".into(),
+            inventory: NodeInventory {
+                disk: Some(DiskInventory {
+                    total_bytes: 16384,
+                    available_bytes: 16384,
+                }),
+                ..local.inventory
+            },
+            mesh_public_key: "volume-fixture-key".into(),
+            enrolment_public_key: None,
+            endpoints: vec![],
+        },
+        None,
+        time(),
+    )
+    .await;
+    let Applied::Resource(Resource::Node(active)) = proposal(
+        &f.s,
+        Actor::Node(control),
+        Mutation::ActivateNode {
+            node: host,
+            certificate_fingerprint: "volume-fixture-cert".into(),
+            certificate_issuer: issuer,
+            control_ca: None,
+        },
+        None,
+        time(),
+    )
+    .await
+    else {
+        panic!("host did not activate")
+    };
+    proposal(
+        &f.s,
+        f.operator,
+        Mutation::ConfigureNode {
+            node: host,
+            name: None,
+            roles: None,
+            budgets: Some(NodeBudgets {
+                volume_bytes: 16384,
+                ..Default::default()
+            }),
+            tenancy: Some(NodeTenancy::Dedicated {
+                organisation_id: f.org,
+            }),
+        },
+        Some(active.version),
+        time(),
+    )
+    .await;
+    for &volume in volumes {
+        let version = volume_matrix_node(f, host.node_id)
+            .await
+            .cluster
+            .ledger_revision;
+        proposal(
+            &f.s,
+            Actor::Node(control),
+            Mutation::AllocateVolume {
+                object: volume_object(f.project, id(volume)),
+                copy_id: id(volume + 10_000),
+                node: host,
+                expected_ledger: version,
+            },
+            Some(1),
+            time(),
+        )
+        .await;
+    }
+    host
+}
+
+async fn remove_volume_host(f: &Fixture, host: NodeActor) {
+    let version = volume_matrix_node(f, host.node_id).await.version;
+    assert_eq!(
+        proposal(
+            &f.s,
+            f.operator,
+            Mutation::RemoveNode {
+                node: host,
+                force: true
+            },
+            Some(version),
+            time()
+        )
+        .await,
+        Applied::Empty
+    );
+}
+
+#[tokio::test]
+async fn volume_operator_cli_recovers_and_discards_an_exact_copy() {
+    let f = Fixture::build().await;
+    let number = 9042;
+    let object = volume_object(f.project, id(number));
+    proposal(
+        &f.s,
+        session_actor(f.auth("project_owner")),
+        Mutation::CreateVolume {
+            object,
+            spec: VolumeSpec {
+                size_bytes: 4096,
+                placement: VolumePlacement::Scheduled,
+            },
+        },
+        None,
+        time(),
+    )
+    .await;
+    let host = seed_volume_recovery(&f, &[number]).await;
+    let server = f.serve().await;
+    let directory = tempfile::tempdir().unwrap();
+    let session = directory.path().join("session");
+    let token = f
+        .auth("operator")
+        .0
+        .as_deref()
+        .unwrap()
+        .strip_prefix("Bearer ")
+        .unwrap();
+    private_test_file(
+        &session,
+        &json!({"token":token, "origin":server.base}).to_string(),
+    );
+    let org = f.org.to_string();
+    let project = f.project.project_id.to_string();
+    let volume_id = object.id.to_string();
+    let copy_id = id(number + 10_000).to_string();
+    let invoke = |tail: &[&str]| {
+        let args = ["volume", "--organisation", &org, "--project", &project]
+            .into_iter()
+            .chain(tail.iter().copied())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let session = &session;
+        let server = &server;
+        async move {
+            cli(
+                server,
+                session,
+                &args.iter().map(String::as_str).collect::<Vec<_>>(),
+            )
+            .await
+        }
+    };
+    let recovery = invoke(&["recovery", &volume_id]).await;
+    assert_eq!(
+        recovery,
+        json!({"copyId":copy_id,"epoch":1,"stale":false,"held":false})
+    );
+    invoke(&[
+        "clear-hold",
+        &volume_id,
+        "--copy-id",
+        &copy_id,
+        "--epoch",
+        "1",
+    ])
+    .await;
+    remove_volume_host(&f, host).await;
+    assert_eq!(invoke(&["recovery", &volume_id]).await["stale"], true);
+    invoke(&[
+        "discard-copy",
+        &volume_id,
+        "--copy-id",
+        &copy_id,
+        "--epoch",
+        "1",
+    ])
+    .await;
+    let reply = server
+        .send(
+            Method::GET,
+            &format!("{}/volumes/{volume_id}/recovery", f.project_path()),
+            f.auth("operator"),
+            None,
+            None,
+        )
+        .await;
+    reply.code(ErrorCode::NotFound);
     server.stop().await;
 }

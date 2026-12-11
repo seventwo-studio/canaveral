@@ -26,8 +26,9 @@
 //!    records the cleanup as unresolved.
 //! 2. No cleanup call blocks without bound. Signalling never waits, and the
 //!    leader is collected with non-blocking waits on later ticks, up to
-//!    `COLLECT_WINDOW`. `Drop` signals and then polls for at most
-//!    `DROP_COLLECT`.
+//!    `COLLECT_WINDOW`. `Drop` and `shutdown` spread the signal rounds and
+//!    their polls over at most `DROP_COLLECT`, and run any round still due
+//!    at its end at once.
 //! 3. Cleanup that cannot be completed is never dropped silently. A process
 //!    is tracked from the moment it is spawned: a later setup failure
 //!    retires it like any other. A process that leaves the API (closed,
@@ -251,6 +252,9 @@ struct Running {
     /// Signal steps that used a process or group number.
     #[cfg(test)]
     numeric_signals: u32,
+    /// Observe the start of the first signal round.
+    #[cfg(test)]
+    on_signal: Option<Box<dyn FnOnce() + Send + Sync + std::panic::UnwindSafe>>,
 }
 
 impl Running {
@@ -351,6 +355,8 @@ impl Running {
             refuse_group: false,
             #[cfg(test)]
             numeric_signals: 0,
+            #[cfg(test)]
+            on_signal: None,
         })
     }
 
@@ -430,6 +436,10 @@ impl Running {
     /// step runs even when an earlier one fails; the first failure is
     /// returned.
     fn signal_round(&mut self) -> Result<()> {
+        #[cfg(test)]
+        if let Some(on_signal) = self.on_signal.take() {
+            on_signal();
+        }
         let mut first = None;
         #[cfg(test)]
         if let Some(error) = self.stop_error.take() {
@@ -648,22 +658,39 @@ impl Drop for Running {
     }
 }
 
-/// Signal every process, then collect them together for at most
-/// `DROP_COLLECT` and hand over the rest.
+/// Stop every process and run their cleanup together for at most
+/// `DROP_COLLECT`, then hand over the rest.
+///
+/// A refused signal round is retried a fraction of the window later, as a
+/// tick would, never back to back: a group signal can be refused while a
+/// killed leader is still exiting (macOS refuses a terminal session's group),
+/// and only once the leader is waitable can a later round accept the refusal
+/// for a group that holds nothing else. The leader stays unreaped while
+/// rounds remain. Rounds still due when the window closes run at once.
 fn settle<'a>(processes: impl IntoIterator<Item = &'a mut Running>) {
     let mut processes: Vec<_> = processes
         .into_iter()
         .filter(|process| process.cleanup != Cleanup::Done)
         .collect();
     for process in &mut processes {
-        process.signal_now();
+        if process.state == ProcessState::Running {
+            let _ = process.finish(ProcessState::Cancelled);
+        } else if process.cleanup == Cleanup::Idle {
+            let _ = process.begin();
+        }
     }
     let start = std::time::Instant::now();
+    let spacing = DROP_COLLECT / u32::from(SIGNAL_ROUNDS);
+    let mut next_round = start + spacing;
     loop {
+        let round_due = std::time::Instant::now() >= next_round;
+        if round_due {
+            next_round += spacing;
+        }
         processes.retain_mut(|process| {
-            process.collect();
-            if process.reaped {
-                process.cleanup = Cleanup::Done;
+            // A due round also collects the leader when it succeeds.
+            if round_due || !matches!(process.cleanup, Cleanup::Signalling { .. }) {
+                let _ = process.advance(Instant::now());
             }
             process.cleanup != Cleanup::Done
         });
@@ -673,6 +700,7 @@ fn settle<'a>(processes: impl IntoIterator<Item = &'a mut Running>) {
         std::thread::sleep(Duration::from_millis(1));
     }
     for process in processes {
+        process.signal_now();
         process.hand_over();
     }
 }
@@ -1090,16 +1118,20 @@ impl Processes {
     /// most `DROP_COLLECT`, record what is left as unresolved and return
     /// every record. Nothing is left to `Drop`.
     pub fn shutdown(&mut self) -> Vec<UnresolvedCleanup> {
-        let commands = std::mem::take(&mut self.commands)
-            .into_iter()
-            .map(|(id, job)| (Resource::Command(id), job.process));
-        let terminals = std::mem::take(&mut self.terminals)
-            .into_iter()
-            .map(|(id, terminal)| (Resource::Terminal(id), terminal.process));
-        for (resource, process) in commands.chain(terminals).collect::<Vec<_>>() {
-            self.retire(resource, process);
+        for (id, job) in std::mem::take(&mut self.commands) {
+            self.retire(Resource::Command(id), job.process);
+        }
+        // Closing the last master sends SIGHUP. Keep the masters open while
+        // cleanup signals and collects the leaders: macOS can refuse a group
+        // signal while the hangup is making its leader exit but it is still
+        // too early to observe that exit with waitid.
+        let mut masters = Vec::with_capacity(self.terminals.len());
+        for (id, terminal) in std::mem::take(&mut self.terminals) {
+            masters.push(terminal.master);
+            self.retire(Resource::Terminal(id), terminal.process);
         }
         settle(self.retiring.iter_mut().map(|(_, process)| process));
+        drop(masters);
         for (resource, process) in &self.retiring {
             if process.handed_over {
                 self.unresolved
@@ -1364,6 +1396,7 @@ pub fn establish_child_reaping() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     fn fixture(program: &str, args: &[&str]) -> Process {
         Process {
@@ -1574,20 +1607,48 @@ mod tests {
     /// a cleanup that cannot finish is recorded.
     #[test]
     fn post_spawn_setup_failure_is_tracked_and_reported() {
+        fn wait_for_group(process: &Running) {
+            let stdout = process.child.stdout.as_ref().unwrap();
+            let mut poll_fd = libc::pollfd {
+                fd: stdout.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll_fd is an initialized entry and stdout owns the fd.
+            let ready = unsafe { libc::poll(&mut poll_fd, 1, 5_000) };
+            assert_eq!(ready, 1, "shell did not announce its group: {ready}");
+            nonblocking(stdout).unwrap();
+            let mut marker = [0];
+            assert_eq!(rustix::io::read(stdout, &mut marker).unwrap(), 1);
+            assert_eq!(&marker, b"R");
+        }
+
         let limits = Limits::default();
         for cleanup_fails in [false, true] {
             let mut processes = Processes::default();
             processes.setup = Some(if cleanup_fails {
                 |process: &mut Running| {
+                    wait_for_group(process);
                     process.step_errors = u8::MAX;
                     Err(Error::Io)
                 }
             } else {
-                |_: &mut Running| Err(Error::Io)
+                |process: &mut Running| {
+                    wait_for_group(process);
+                    // The initial signal round can already reap the leader.
+                    // Hold collection until retirement has been checked.
+                    process.hold = true;
+                    Err(Error::Io)
+                }
             });
             assert_eq!(
                 processes.run(
-                    fixture("/bin/sh", &["-c", "/bin/sleep 30 & /bin/sleep 30; wait"]),
+                    // Report readiness after both children are in the group
+                    // and the shell has no more children to fork.
+                    fixture(
+                        "/bin/sh",
+                        &["-c", "/bin/sleep 30 & /bin/sleep 30 & printf R; wait"]
+                    ),
                     directory(),
                     &limits,
                     1
@@ -1601,6 +1662,7 @@ mod tests {
                 "the spawned process is tracked"
             );
             let group = processes.retiring[0].1.leader().unwrap();
+            processes.retiring[0].1.hold = false;
             tick_until(&mut processes, |processes| processes.retiring.is_empty());
             assert!(group_gone(group), "the command's group survived");
             let expected = cleanup_fails.then_some(UnresolvedCleanup {
@@ -1674,6 +1736,130 @@ mod tests {
         for pid in pids {
             let _ = process::waitpid(Some(pid), process::WaitOptions::empty());
         }
+    }
+
+    /// Invariants 2 and 3: shutdown retries a refused round a fraction of
+    /// the window later instead of exhausting every round at once, stays
+    /// bounded, and still records a cleanup whose rounds all fail.
+    #[test]
+    fn shutdown_spreads_failed_rounds_over_its_window() {
+        let limits = Limits::default();
+        let mut processes = Processes::default();
+        processes
+            .run(fixture("/bin/sleep", &["30"]), directory(), &limits, 1)
+            .unwrap();
+        let pid = processes.commands[&1].process.leader().unwrap();
+        processes.commands.get_mut(&1).unwrap().process.step_errors = u8::MAX;
+        let started = std::time::Instant::now();
+        let unresolved = processes.shutdown();
+        let elapsed = started.elapsed();
+        let spacing = DROP_COLLECT / u32::from(SIGNAL_ROUNDS);
+        assert!(
+            elapsed >= spacing * u32::from(SIGNAL_ROUNDS - 1),
+            "rounds ran back to back: {elapsed:?}"
+        );
+        assert!(elapsed < DROP_COLLECT * 10, "shutdown took {elapsed:?}");
+        assert_eq!(
+            unresolved,
+            vec![UnresolvedCleanup {
+                resource: Resource::Command(1),
+                failure: Error::Io,
+            }]
+        );
+        // Every round still signalled the group; reap the leader if the
+        // window missed it.
+        let _ = process::waitpid(Some(pid), process::WaitOptions::empty());
+    }
+
+    /// Shutdown collects a live terminal and reports nothing unresolved.
+    /// On macOS the kernel refuses the group signal for a terminal's session
+    /// until its killed leader is waitable; shutdown gives the leader that
+    /// time and accepts the refusal only for a group that holds nothing
+    /// else. Rounds run back to back failed here on most attempts.
+    #[test]
+    fn shutdown_collects_a_live_terminal_without_unresolved_cleanup() {
+        let limits = Limits::default();
+        for attempt in 0..5 {
+            let mut processes = Processes::default();
+            let open = TerminalOpen {
+                process: fixture("/bin/sh", &["-c", "exec /bin/sleep 600"]),
+                rows: 24,
+                cols: 80,
+            };
+            let id = processes
+                .open_terminal(open, directory(), &limits, 2)
+                .unwrap()
+                .session;
+            std::thread::sleep(Duration::from_millis(20));
+            let pid = processes.terminals[&id].process.leader().unwrap();
+            assert_eq!(processes.shutdown(), Vec::new(), "attempt {attempt}");
+            assert_eq!(
+                process::test_kill_process(pid),
+                Err(rustix::io::Errno::SRCH),
+                "attempt {attempt}: the leader was collected"
+            );
+        }
+    }
+
+    #[test]
+    fn shutdown_signals_terminal_before_closing_its_pty() {
+        let mut processes = Processes::default();
+        let open = TerminalOpen {
+            process: fixture("/bin/sleep", &["30"]),
+            rows: 24,
+            cols: 80,
+        };
+        let id = processes
+            .open_terminal(open, directory(), &Limits::default(), 1)
+            .unwrap()
+            .session;
+        let terminal = processes.terminals.get_mut(&id).unwrap();
+        let raw_master = terminal.master.as_raw_fd();
+        let slave_name = pty::ptsname(&terminal.master, Vec::new()).unwrap();
+        let (observed, observation) = std::sync::mpsc::channel();
+        let process = &mut terminal.process;
+        process.on_signal = Some(Box::new(move || {
+            // SAFETY: fcntl accepts a possibly closed raw fd. A successful
+            // duplication gives this callback its own descriptor for the
+            // query, and comparing the slave name detects fd reuse.
+            let master_open = unsafe {
+                let duplicate = libc::fcntl(raw_master, libc::F_DUPFD_CLOEXEC, 0);
+                duplicate >= 0
+                    && pty::ptsname(OwnedFd::from_raw_fd(duplicate), Vec::new())
+                        .is_ok_and(|name| name == slave_name)
+            };
+            observed.send(master_open).unwrap();
+        }));
+        let pid = process.leader().unwrap();
+        // Keep the exit status available for this test to collect.
+        process.hold = true;
+
+        let unresolved = processes.shutdown();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some((_, status)) =
+                process::waitpid(Some(pid), process::WaitOptions::NOHANG).unwrap()
+            {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "terminal leader did not exit after shutdown"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            observation.try_recv().unwrap(),
+            "PTY master closed before signalling"
+        );
+        assert_eq!(status.terminating_signal(), Some(libc::SIGKILL));
+        assert_eq!(
+            unresolved,
+            vec![UnresolvedCleanup {
+                resource: Resource::Terminal(id),
+                failure: Error::DeadlineExceeded,
+            }]
+        );
     }
 
     /// The executable's `SIGCHLD` disposition leaves children waitable.

@@ -25,6 +25,9 @@ use std::{
 use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
+mod capabilities;
+mod capability_display;
+mod capability_network;
 pub(crate) mod input;
 
 #[derive(Clone)]
@@ -39,6 +42,11 @@ pub struct ApiConfig {
 pub(crate) struct State<S> {
     pub store: Arc<S>,
     pub diagnostics: Option<Diagnostics<S>>,
+    pub capabilities: Arc<dyn crate::CapabilityHop>,
+    pub capability_sockets: Arc<capabilities::SocketAdmission>,
+    pub capability_clock: Arc<crate::capability_host::ClockProgress>,
+    pub capability_node: Option<NodeActor>,
+    pub capability_remote_files: bool,
     pub config: ApiConfig,
     pub sealer: Sealer,
     pub dummy: PasswordHash,
@@ -123,6 +131,14 @@ impl<S: Store> State<S> {
 enum Endpoint {
     Installation,
     Diagnostics,
+    Volumes,
+    Volume,
+    VolumeRecovery,
+    ClearVolumeHold,
+    DiscardVolumeCopy,
+    PermanentList(PermanentKind),
+    PermanentItem(PermanentKind),
+    PermanentManagement(PermanentKind),
     Nodes,
     Placement,
     EphemeralRequests,
@@ -131,11 +147,17 @@ enum Endpoint {
     RenewEphemeral,
     ReleaseEphemeral,
     ExplainEphemeral,
+    LeaseKey,
+    CapabilityAdvertisement,
+    CapabilityInvoke,
+    CapabilityStream,
     OrganisationEphemeralPolicy,
     OrganisationEphemeralCeiling,
     ProjectEphemeralPolicy,
     EphemeralQueue,
     Node,
+    NodeUsage,
+    JoinMaterial,
     RemoveNode,
     NodeIdentity,
     NodeDefaults,
@@ -163,14 +185,14 @@ enum Endpoint {
 }
 
 macro_rules! routes {
-    ($($method:ident $path:literal => $endpoint:ident),* $(,)?) => {
+    ($($method:ident $path:literal => $endpoint:ident $(($kind:path))?),* $(,)?) => {
         /// Method and path inventory, relative to /api/v1.
         pub const API_ROUTES: &[(&str, &str)] = &[$((stringify!($method), $path)),*];
 
         fn register<S: Store + 'static>() -> Router<Arc<State<S>>> {
             Router::new()$(.route($path, on(MethodFilter::$method,
                 |state, request| async move {
-                    let endpoint = Endpoint::$endpoint;
+                    let endpoint = Endpoint::$endpoint $(($kind))?;
                     dispatch(endpoint, Method::$method, state, request).await.map_err(|error| {
                         if endpoint.hides_unauthenticated() && error.0.status() == 401 {
                             ErrorCode::NotFound.into()
@@ -185,6 +207,32 @@ macro_rules! routes {
 }
 
 routes! {
+    GET "/organisations/{organisationId}/projects/{projectId}/volumes" => Volumes,
+    GET "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}" => Volume,
+    PUT "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}" => Volume,
+    PATCH "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}" => Volume,
+    DELETE "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}" => Volume,
+    GET "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/recovery" => VolumeRecovery,
+    PUT "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/clear-hold" => ClearVolumeHold,
+    PUT "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/discard-copy" => DiscardVolumeCopy,
+    GET "/organisations/{organisationId}/projects/{projectId}/vms" => PermanentList(PermanentKind::Vm),
+    GET "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}" => PermanentItem(PermanentKind::Vm),
+    PUT "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}" => PermanentItem(PermanentKind::Vm),
+    PATCH "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}" => PermanentItem(PermanentKind::Vm),
+    DELETE "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}" => PermanentItem(PermanentKind::Vm),
+    PUT "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}/management" => PermanentManagement(PermanentKind::Vm),
+    GET "/organisations/{organisationId}/projects/{projectId}/services" => PermanentList(PermanentKind::Service),
+    GET "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}" => PermanentItem(PermanentKind::Service),
+    PUT "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}" => PermanentItem(PermanentKind::Service),
+    PATCH "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}" => PermanentItem(PermanentKind::Service),
+    DELETE "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}" => PermanentItem(PermanentKind::Service),
+    PUT "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}/management" => PermanentManagement(PermanentKind::Service),
+    GET "/organisations/{organisationId}/projects/{projectId}/routes" => PermanentList(PermanentKind::Route),
+    GET "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}" => PermanentItem(PermanentKind::Route),
+    PUT "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}" => PermanentItem(PermanentKind::Route),
+    PATCH "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}" => PermanentItem(PermanentKind::Route),
+    DELETE "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}" => PermanentItem(PermanentKind::Route),
+    PUT "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/management" => PermanentManagement(PermanentKind::Route),
     GET "/installation" => Installation,
     GET "/installation/diagnostics" => Diagnostics,
     PATCH "/installation" => Installation,
@@ -204,7 +252,13 @@ routes! {
     GET "/organisations/{organisationId}/ephemeral-ceiling" => OrganisationEphemeralCeiling,
     PUT "/organisations/{organisationId}/ephemeral-ceiling" => OrganisationEphemeralCeiling,
     GET "/ephemeral-queue" => EphemeralQueue,
+    PUT "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/key" => LeaseKey,
+    GET "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities" => CapabilityAdvertisement,
+    PUT "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities/{capabilityOperation}" => CapabilityInvoke,
+    GET "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capability-stream" => CapabilityStream,
     GET "/nodes/{nodeId}" => Node,
+    GET "/nodes/{nodeId}/usage" => NodeUsage,
+    GET "/installation/join-material" => JoinMaterial,
     PATCH "/nodes/{nodeId}" => Node,
     DELETE "/nodes/{nodeId}" => RemoveNode,
     PATCH "/nodes/{nodeId}/identity" => NodeIdentity,
@@ -263,9 +317,58 @@ pub(crate) async fn router_with_shutdown<S: Store + 'static>(
     shutdown: Option<tokio::sync::watch::Receiver<()>>,
     diagnostics: Option<Diagnostics<S>>,
 ) -> Result<Router, ErrorCode> {
+    make_router(store, config, shutdown, diagnostics, None, None).await
+}
+
+/// Build an API with the local host's connector supplied by its supervisor.
+pub async fn router_with_connector<S: Store + 'static>(
+    store: Arc<S>,
+    config: ApiConfig,
+    node: NodeActor,
+    connector: Arc<dyn crate::TargetConnector>,
+    shutdown: tokio::sync::watch::Receiver<()>,
+) -> Result<Router, ErrorCode> {
+    let local = crate::capability_channel::LocalCapabilityHop::start(
+        store.clone(),
+        node,
+        connector,
+        config.change_signal.clone(),
+        shutdown.clone(),
+    )
+    .await;
+    make_router(store, config, Some(shutdown), None, Some(local), None).await
+}
+
+/// Build the control API using the session registry shared with the host listener.
+pub async fn router_with_capability_channel<S: Store + 'static>(
+    mut config: ApiConfig,
+    local: Arc<crate::capability_channel::LocalCapabilityHop<S>>,
+    channel: crate::capability_channel::Client<S>,
+) -> Result<Router, ErrorCode> {
+    config.change_signal = local.changes.clone();
+    make_router(
+        local.store.clone(),
+        config,
+        local.shutdown.clone(),
+        None,
+        Some(local),
+        Some(channel),
+    )
+    .await
+}
+
+async fn make_router<S: Store + 'static>(
+    store: Arc<S>,
+    config: ApiConfig,
+    shutdown: Option<tokio::sync::watch::Receiver<()>>,
+    diagnostics: Option<Diagnostics<S>>,
+    local: Option<Arc<crate::capability_channel::LocalCapabilityHop<S>>>,
+    remote: Option<crate::capability_channel::Client<S>>,
+) -> Result<Router, ErrorCode> {
     let limits = config.limits;
     let dashboard = Dashboard::new(config.dashboard.clone(), &config.origin, config.secure);
-    let state = build_state(store, config, shutdown, diagnostics).await?;
+    let state =
+        build_state_with_connector(store, config, shutdown, diagnostics, local, remote).await?;
     let missing = || async { crate::ApiError(ErrorCode::NotFound) };
     let api = register()
         .fallback(missing)
@@ -282,11 +385,23 @@ pub(crate) async fn router_with_shutdown<S: Store + 'static>(
         .fallback(move |request| async move { dashboard.serve(request).await }))
 }
 
-pub(crate) async fn build_state<S: Store>(
+#[cfg(test)]
+pub(crate) async fn build_state<S: Store + 'static>(
     store: Arc<S>,
     config: ApiConfig,
     shutdown: Option<tokio::sync::watch::Receiver<()>>,
     diagnostics: Option<Diagnostics<S>>,
+) -> Result<Arc<State<S>>, ErrorCode> {
+    build_state_with_connector(store, config, shutdown, diagnostics, None, None).await
+}
+
+async fn build_state_with_connector<S: Store + 'static>(
+    store: Arc<S>,
+    config: ApiConfig,
+    shutdown: Option<tokio::sync::watch::Receiver<()>>,
+    diagnostics: Option<Diagnostics<S>>,
+    local: Option<Arc<crate::capability_channel::LocalCapabilityHop<S>>>,
+    remote: Option<crate::capability_channel::Client<S>>,
 ) -> Result<Arc<State<S>>, ErrorCode> {
     if !config.limits.valid() {
         return Err(ErrorCode::InvalidRequest);
@@ -298,8 +413,38 @@ pub(crate) async fn build_state<S: Store>(
     .await
     .map_err(|_| ErrorCode::Internal)?
     .map_err(|_| ErrorCode::Internal)?;
+    let local = match local {
+        Some(local) => local,
+        None => {
+            let node = diagnostics.as_ref().map(|context| NodeActor {
+                node_id: context.node_id,
+                incarnation: context.incarnation,
+            });
+            let clock =
+                crate::capability_host::ClockProgress::start(&store, shutdown.clone()).await;
+            Arc::new(crate::capability_host::LocalCapabilityHop::new(
+                store.clone(),
+                node,
+                clock,
+                Arc::new(crate::capability_host::RefusingConnector),
+                config.change_signal.clone(),
+                shutdown.clone(),
+            ))
+        }
+    };
+    let capability_clock = local.clock.clone();
+    let node = local.node;
+    let capability_remote_files = remote
+        .as_ref()
+        .is_some_and(|client| client.has_data_route());
+    let capabilities = Arc::new(crate::capability_host::remote::RoutingHop { local, remote });
     Ok(Arc::new(State {
         store,
+        capabilities,
+        capability_sockets: Arc::default(),
+        capability_clock,
+        capability_node: node,
+        capability_remote_files,
         diagnostics,
         config,
         dummy,
@@ -342,6 +487,7 @@ struct Ids {
     node_id: Option<Uuid>,
     join_token_id: Option<Uuid>,
     request_id: Option<Uuid>,
+    resource_id: Option<Uuid>,
     organisation_id: Option<Uuid>,
     organisation_member_id: Option<Uuid>,
     setup_id: Option<Uuid>,
@@ -349,6 +495,8 @@ struct Ids {
     project_member_id: Option<Uuid>,
     key_id: Option<Uuid>,
     session_id: Option<Uuid>,
+    lease_id: Option<Uuid>,
+    capability_operation: Option<String>,
 }
 
 fn required(id: Option<Uuid>) -> ApiResult<Uuid> {
@@ -373,6 +521,8 @@ impl Endpoint {
         matches!(
             self,
             Self::NodeIdentity
+                | Self::NodeUsage
+                | Self::JoinMaterial
                 | Self::NodeDefaults
                 | Self::JoinTokens
                 | Self::JoinToken
@@ -382,6 +532,19 @@ impl Endpoint {
 
     fn collection(self, ids: &Ids) -> ApiResult<Collection> {
         Ok(match self {
+            Self::PermanentList(resource_kind)
+            | Self::PermanentItem(resource_kind)
+            | Self::PermanentManagement(resource_kind) => Collection::Permanent {
+                project: ids.project()?,
+                resource_kind,
+            },
+            Self::Volume
+            | Self::Volumes
+            | Self::VolumeRecovery
+            | Self::ClearVolumeHold
+            | Self::DiscardVolumeCopy => Collection::Volumes {
+                project: ids.project()?,
+            },
             Self::Node | Self::Nodes => Collection::Nodes,
             Self::JoinTokens => Collection::JoinTokens,
             Self::EphemeralRequest | Self::EphemeralRequests => Collection::Ephemeral {
@@ -411,6 +574,12 @@ impl Endpoint {
 
     fn object(self, ids: &Ids) -> ApiResult<Object> {
         let id = match self {
+            Self::Volume
+            | Self::VolumeRecovery
+            | Self::ClearVolumeHold
+            | Self::DiscardVolumeCopy
+            | Self::PermanentItem(_)
+            | Self::PermanentManagement(_) => ids.resource_id,
             Self::Node => ids.node_id,
             Self::EphemeralRequest => ids.request_id,
             Self::Organisation => ids.organisation_id,
@@ -440,6 +609,15 @@ async fn dispatch<S: Store + 'static>(
     let (mut parts, body) = req.into_parts();
     if matches!(endpoint, Endpoint::Watch) {
         return watch::upgrade(state, parts).await;
+    }
+    if matches!(
+        endpoint,
+        Endpoint::LeaseKey
+            | Endpoint::CapabilityAdvertisement
+            | Endpoint::CapabilityInvoke
+            | Endpoint::CapabilityStream
+    ) {
+        return capabilities::dispatch(state, endpoint, parts, body).await;
     }
     let protected = expected != Method::GET;
     if protected {
@@ -491,7 +669,8 @@ async fn dispatch<S: Store + 'static>(
     let id = auth::single_header(&parts.headers, "operation-id", ErrorCode::InvalidRequest)?
         .and_then(|value| Uuid::parse_str(value).ok())
         .ok_or(ErrorCode::InvalidRequest)?;
-    let if_match = if expected == Method::PATCH
+    let if_match = if matches!(endpoint, Endpoint::PermanentManagement(_))
+        || expected == Method::PATCH
         || (expected == Method::DELETE && !matches!(endpoint, Endpoint::Logout))
     {
         version(&parts.headers)?
@@ -562,6 +741,21 @@ async fn dispatch<S: Store + 'static>(
             serde_json::json!({ "waitingOverLimit": waiting, "heldOverLimit": held }),
         )
         .into_response()),
+        Applied::PermanentVersionConflict { version } => {
+            let mut response = crate::ApiError(ErrorCode::VersionConflict).into_response();
+            set_etag(&mut response, version);
+            Ok(response)
+        }
+        Applied::PermanentReceipt { version } => {
+            let status = if expected == Method::PUT {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            let mut response = (status, Json(json!({ "version": version }))).into_response();
+            set_etag(&mut response, version);
+            Ok(response)
+        }
         Applied::Resource(resource) => {
             let status = if expected == Method::PUT
                 && !matches!(
@@ -569,6 +763,7 @@ async fn dispatch<S: Store + 'static>(
                     Endpoint::CancelEphemeral
                         | Endpoint::RenewEphemeral
                         | Endpoint::ReleaseEphemeral
+                        | Endpoint::PermanentManagement(_)
                 ) {
                 StatusCode::CREATED
             } else {
@@ -663,6 +858,10 @@ fn source(request: &Request) -> IpAddr {
 }
 
 pub(crate) async fn body<T: DeserializeOwned>(request: Request) -> ApiResult<T> {
+    bounded_body(request, 16 * 1024).await
+}
+
+async fn bounded_body<T: DeserializeOwned>(request: Request, limit: usize) -> ApiResult<T> {
     let kind = auth::single_header(
         request.headers(),
         header::CONTENT_TYPE.as_str(),
@@ -674,14 +873,13 @@ pub(crate) async fn body<T: DeserializeOwned>(request: Request) -> ApiResult<T> 
     {
         return Err(ErrorCode::UnsupportedMediaType.into());
     }
-    // A valid request contains at most one 1 KiB password, even before JSON escaping.
     let wait = request
         .extensions()
         .get::<Limits>()
         .copied()
         .unwrap_or_default()
         .body_timeout;
-    let bytes = tokio::time::timeout(wait, to_bytes(request.into_body(), 16 * 1024))
+    let bytes = tokio::time::timeout(wait, to_bytes(request.into_body(), limit))
         .await
         .map_err(|_| ErrorCode::RequestTimeout)?
         .map_err(|_| ErrorCode::PayloadTooLarge)?;
@@ -692,11 +890,15 @@ fn resource_response(status: StatusCode, resource: Resource) -> ApiResult<Respon
     let version = resource.version();
     let body = resource.api_body().map_err(|_| ErrorCode::Internal)?;
     let mut response = (status, Json(body)).into_response();
+    set_etag(&mut response, version);
+    Ok(response)
+}
+
+fn set_etag(response: &mut Response, version: Version) {
     response.headers_mut().insert(
         header::ETAG,
         HeaderValue::from_str(&format!("\"{version}\"")).expect("numeric version"),
     );
-    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -722,6 +924,9 @@ async fn get<S: Store>(
         Endpoint::Installation => QueryKind::Get(Subject::Installation),
         Endpoint::NodeDefaults => QueryKind::NodeDefaults,
         Endpoint::Me => QueryKind::Me,
+        Endpoint::VolumeRecovery => QueryKind::VolumeRecovery {
+            object: endpoint.object(ids)?,
+        },
         Endpoint::Placement => QueryKind::ExplainPlacement(placement_request(query)?),
         Endpoint::OrganisationEphemeralCeiling => QueryKind::EphemeralCeiling {
             organisation_id: ids.organisation()?,
@@ -739,9 +944,15 @@ async fn get<S: Store>(
         Endpoint::ProjectEphemeralPolicy => QueryKind::EphemeralPolicy(EphemeralScope::Project {
             project: ids.project()?,
         }),
+        Endpoint::NodeUsage => QueryKind::NodeUsage {
+            node_id: required(ids.node_id)?,
+        },
+        Endpoint::JoinMaterial => QueryKind::JoinMaterial,
         Endpoint::Diagnostics => return diagnostics::get(state, actor).await,
         Endpoint::GrantCandidates => return grant_candidates(state, actor, ids, query).await,
         Endpoint::Nodes
+        | Endpoint::Volumes
+        | Endpoint::PermanentList(_)
         | Endpoint::EphemeralRequests
         | Endpoint::JoinTokens
         | Endpoint::Organisations
@@ -759,6 +970,9 @@ async fn get<S: Store>(
             timed_resource_response(state, StatusCode::OK, resource, None).await
         }
         View::Me(me) => Ok(Json(me).into_response()),
+        View::VolumeRecovery(status) => Ok(Json(status).into_response()),
+        View::NodeUsage(usage) => Ok(Json(usage).into_response()),
+        View::JoinMaterial(material) => Ok(Json(material).into_response()),
         View::Placement(explanation) => Ok(Json(explanation).into_response()),
         View::EphemeralPlacement(explanation) => Ok(Json(explanation).into_response()),
         View::EphemeralPolicy(policy) => Ok(Json(policy).into_response()),

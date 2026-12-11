@@ -3,9 +3,83 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub const DEFAULT_MANAGED_TRANSFER_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_MANAGED_TRANSFER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 pub const CHUNK_BYTES: usize = 32 * 1024;
 pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_COMPONENT_BYTES: usize = 255;
+
+/// TCP access offered by an isolated guest agent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkLimits {
+    pub endpoint: NetworkEndpoint,
+    pub listeners: u8,
+    pub streams: u8,
+    pub window_bytes: u32,
+    pub connect_ms: u32,
+    pub accept_ms: u32,
+    pub idle_ms: u32,
+    pub lifetime_ms: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkEndpoint {
+    Ipv4Loopback,
+}
+
+impl Default for NetworkLimits {
+    fn default() -> Self {
+        Self {
+            endpoint: NetworkEndpoint::Ipv4Loopback,
+            listeners: 4,
+            streams: 16,
+            window_bytes: CHUNK_BYTES as u32,
+            connect_ms: 5_000,
+            accept_ms: 10_000,
+            idle_ms: 900_000,
+            lifetime_ms: 3_600_000,
+        }
+    }
+}
+
+impl NetworkLimits {
+    pub fn is_valid(self) -> bool {
+        let defaults = Self::default();
+        macro_rules! bounded {
+            ($($field:ident),+ $(,)?) => {
+                $(self.$field > 0 && self.$field <= defaults.$field)&&+
+            };
+        }
+        bounded!(
+            listeners,
+            streams,
+            window_bytes,
+            connect_ms,
+            accept_ms,
+            idle_ms,
+            lifetime_ms
+        ) && self.listeners <= self.streams
+            && self.connect_ms <= self.lifetime_ms
+            && self.accept_ms <= self.lifetime_ms
+            && self.idle_ms <= self.lifetime_ms
+    }
+}
+
+fn deserialize_network_limits<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<NetworkLimits>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let limits = NetworkLimits::deserialize(deserializer)?;
+    if !limits.is_valid() {
+        return Err(serde::de::Error::custom("invalid Network limits"));
+    }
+    Ok(Some(limits))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Limits {
@@ -28,6 +102,45 @@ pub struct Limits {
     pub stdin_bytes: u32,
     pub reconnect_ms: u32,
     pub receipts: u32,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_network_limits"
+    )]
+    pub network: Option<NetworkLimits>,
+}
+
+impl Limits {
+    /// Report the common limits across the bound providers. The node merges
+    /// Network limits separately because they describe the bound endpoint.
+    pub fn restrict(&mut self, other: &Self) {
+        macro_rules! restrict {
+            ($($field:ident),+ $(,)?) => {
+                $(self.$field = self.$field.min(other.$field);)+
+            };
+        }
+        restrict!(
+            list_entries,
+            list_bytes,
+            directory_scan_entries,
+            file_bytes,
+            transfer_bytes,
+            chunk_bytes,
+            concurrent_transfers,
+            concurrent_commands,
+            concurrent_terminals,
+            process_output_bytes,
+            terminal_replay_bytes,
+            timeout_ms,
+            idle_ms,
+            absolute_ms,
+            env_entries,
+            env_bytes,
+            stdin_bytes,
+            reconnect_ms,
+            receipts,
+        );
+    }
 }
 
 impl Default for Limits {
@@ -52,6 +165,7 @@ impl Default for Limits {
             stdin_bytes: CHUNK_BYTES as u32,
             reconnect_ms: 30_000,
             receipts: 128,
+            network: None,
         }
     }
 }
