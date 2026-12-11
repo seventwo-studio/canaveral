@@ -43,6 +43,8 @@ pub struct MembershipIntent {
 pub struct MembershipReceipt {
     pub operation_id: Uuid,
     pub position: LogPosition,
+    #[serde(default)]
+    pub aborted: bool,
 }
 
 /// The predecessor and result let a verifier advance from a configuration
@@ -304,6 +306,47 @@ pub(crate) fn commit_control_intent(
     Ok(())
 }
 
+pub(crate) fn abort_control_intent(
+    tx: &Connection,
+    id: LogId,
+    operation_id: Uuid,
+    intent_position: LogPosition,
+) -> StorageResult<()> {
+    let mut state = control_state(tx)?;
+    if state.pending.as_ref().is_some_and(|pending| {
+        pending.intent.operation_id == operation_id
+            && pending.position == intent_position
+            && pending.joint.is_none()
+    }) {
+        state.complete(id, true)?;
+        save_control_state(tx, &state)?;
+    }
+    Ok(())
+}
+
+impl ControlState {
+    fn complete(&mut self, id: LogId, aborted: bool) -> StorageResult<()> {
+        let pending = self.pending.take().ok_or(StoreError::Corrupt)?;
+        let operation_id = pending.intent.operation_id;
+        self.receipts.insert(
+            id.index,
+            (
+                pending.intent,
+                pending.position,
+                MembershipReceipt {
+                    operation_id,
+                    position: LogPosition::from_log_id(&id),
+                    aborted,
+                },
+            ),
+        );
+        if self.receipts.len() > RETAINED_RECEIPTS {
+            self.receipts.pop_first();
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn apply_control_membership(
     tx: &Connection,
     marker: StoreMarker,
@@ -333,21 +376,7 @@ pub(crate) fn apply_control_membership(
         if step == MembershipStep::Joint {
             pending.joint = Some(Revision::from_log_id(id));
         } else {
-            let pending = state.pending.take().ok_or(StoreError::Corrupt)?;
-            state.receipts.insert(
-                position.index,
-                (
-                    pending.intent,
-                    pending.position,
-                    MembershipReceipt {
-                        operation_id: effect.operation_id,
-                        position,
-                    },
-                ),
-            );
-            if state.receipts.len() > RETAINED_RECEIPTS {
-                state.receipts.pop_first();
-            }
+            state.complete(id, false)?;
         }
     } else if old.as_ref().is_some_and(trusted) {
         return Err(StoreError::Corrupt);

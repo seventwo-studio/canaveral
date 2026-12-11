@@ -364,11 +364,7 @@
       "container"
     ]
   },
-  "optionalJobs": {
-    "core/lab": [
-      "lab"
-    ]
-  },
+  "optionalJobs": {},
   "sharedInputs": [
     ".github/workflows/browser-image.yaml",
     ".github/workflows/coordination-shard.yaml",

@@ -58,7 +58,7 @@ pub(super) fn append_relay(payload: &Payload) -> AppendRelay {
     match payload {
         Payload::Blank
         | Payload::Normal(Prepared::Command { .. })
-        | Payload::Normal(Prepared::MembershipIntent(_))
+        | Payload::Normal(Prepared::MembershipIntent(_) | Prepared::MembershipAbort { .. })
         | Payload::Membership(_)
         | Payload::Control(..) => AppendRelay::LeaderOnly,
         Payload::ControlProposal(_) => AppendRelay::LocalOnly,
@@ -417,6 +417,14 @@ mod tests {
                         voters: BTreeSet::from([revision.leader]),
                     },
                 }))),
+                AppendRelay::LeaderOnly,
+            ),
+            (
+                "membership_abort",
+                Payload::Normal(Prepared::MembershipAbort {
+                    operation_id,
+                    intent_position: effect(MembershipStep::Prepare).intent_position,
+                }),
                 AppendRelay::LeaderOnly,
             ),
             (

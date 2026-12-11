@@ -848,17 +848,19 @@ coverage:
   - capabilities:
       - membership-op:prepare_membership
       - membership-op:apply_membership
+      - membership-op:abort_membership
       - membership-error:IntentConflict
       - feature:control-membership-atomic-trust
     checks:
       - job: core/foundation
         tests:
           - canaveral_store::replication::admission::tests::control_entries_have_explicit_relay_classes
+          - canaveral_store::replication::tests::control_proposal_is_refused_on_inbound_append
+          - canaveral_store::replication::tests::abort_before_joint_is_replay_safe_and_survives_snapshot
           - canaveral_store::replication::tests::control_membership_resumes_and_preserves_exact_evidence
           - canaveral_store::replication::tests::tls_processes::control_membership_sigkill_preserves_atomic_trust
   - capabilities:
       - membership-op:committed_trust_evidence
-      - feature:enrolment-committed-endpoints
       - membership-error:EvidenceUnavailable
     checks:
       - job: core/foundation
@@ -2185,9 +2187,6 @@ coverage:
           - durable::joined_daemon_reports_over_mtls_and_survives_restart
   - capabilities:
       - feature:enrolment-member-trust-fails-closed
-      # The current member checks its pinned view and refuses unproven changes.
-      - feature:enrolment-monotonic-trust
-      - feature:enrolment-trust-overlap-known-limit
     checks:
       - job: core/foundation
         tests:

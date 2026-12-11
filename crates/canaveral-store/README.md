@@ -320,6 +320,7 @@ and the union of the voter sets for eligibility.
 | `view` | Committed member, voter or learner | The local incarnation is a member of this replica's committed membership; returns that membership, the effective one and any pending transition from the same observation, and no domain state | `learner_transport_admits_only_its_own_proposals`, `disjoint_transition_resumes_after_an_interruption_at_each_step` |
 | `add_learner` | Leader with control voter authority | Local authority, peer identity, limits and exact membership revision in `membership` | `learner_transport_admits_only_its_own_proposals`, `rejects_lagging_promotion_and_serializes_leader_removal` |
 | `prepare_membership` | Operator authorized by the caller | Current leader, exact revision and one durable intent at a time | `control_membership_resumes_and_preserves_exact_evidence` |
+| `abort_membership` | Operator authorized by the caller | Commits an abort receipt for the exact pending intent before Joint | `abort_before_joint_is_replay_safe_and_survives_snapshot` |
 | `apply_membership` | Operator authorized by the caller | Matches the durable intent and revision before appending each membership step | `control_membership_sigkill_preserves_atomic_trust` |
 | `committed_trust_evidence` | Local process | Exact applied membership position in the retained history | `control_membership_resumes_and_preserves_exact_evidence` |
 | `transition` | Leader with control voter authority. Any Raft leader of a committed joint configuration can finish the pending change or re-target it. | Exact revision, target, progress of joining voters, a re-target naming only voters of the joint configuration, the leader's confirmation that every other target voter stores the joint entry before the final configuration, and Raft leadership in `membership`. A failure after the joint configuration commits returns `Interrupted` with its revision, or `InProgress` while a target voter lacks the joint entry | `joint_leader_in_only_one_set_cannot_serve_clients`, `rejects_lagging_promotion_and_serializes_leader_removal`, `interrupted_transition_resumes_on_the_old_leader`, `interrupted_transition_resumes_after_a_leader_change`, `interrupted_leader_removal_resumes_and_service_returns`, `disjoint_transition_resumes_after_an_interruption_at_each_step`, `disjoint_transition_resumes_after_a_leader_change`, `manual_retry_finishes_a_disjoint_transition_after_the_leader_stops_before_followers_learn_the_joint_commit`, `a_failed_joint_append_reports_a_committed_joint_configuration`, `a_joint_append_whose_reply_outlasts_the_deadline_reports_interrupted`, `final_configuration_waits_for_a_joining_voter_that_missed_the_joint_entry`, `final_configuration_waits_for_a_continuing_voter_that_missed_the_joint_entry`, `a_new_leader_confirms_every_joining_voter_before_the_final_configuration`, `an_operator_retargets_a_joint_configuration_without_a_stranded_voter`, `a_retarget_keeps_every_member_that_stored_the_joint_entry_able_to_follow`, `membership_transitions_stay_live_under_random_faults` |
@@ -753,8 +754,11 @@ and retry with that revision. Only the exact intent
 can finish that joint configuration. The final applied membership, public
 CA removal, control endpoints, receipt and applied position commit together
 at full durability. Use the same operation ID on retries. The store retains
-the latest 128 completed membership receipts. An unfinished intent remains
-pending and can be retried after catch-up or restored quorum.
+the latest 128 completed membership receipts. Before Joint, call
+`abort_membership(operation_id, intent_position)` to clear the pending intent
+and record an aborted receipt. Retrying the same abort returns that receipt.
+After Joint, resume the intent using the joint revision when the target voters
+can catch up. Retargeting a managed joint configuration is deferred.
 
 Set `ReplicationOptions::membership_policy` to screen bootstrap, intent
 preparation, and each individual local configuration proposal. The default

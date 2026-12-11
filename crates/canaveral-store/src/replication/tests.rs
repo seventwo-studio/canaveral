@@ -4932,6 +4932,13 @@ async fn control_membership_resumes_and_preserves_exact_evidence() {
     let pending = group.node(0).view().await.unwrap().pending_intent.unwrap();
     assert_eq!(pending.intent, intent);
     assert_eq!(pending.joint, Some(joint));
+    assert_eq!(
+        group
+            .node(0)
+            .abort_membership(intent.operation_id, prepared)
+            .await,
+        Err(MembershipError::InProgress)
+    );
     assert!(joint_evidence.trust_bundle.contains_key(&removed));
     group.applied(1, joint.index).await;
     group.applied(2, joint.index).await;
@@ -5021,7 +5028,16 @@ async fn control_membership_resumes_and_preserves_exact_evidence() {
             .await,
         Err(MembershipError::EvidenceUnavailable),
     );
-    let snapshot = snapshot::current(&store.database).await.unwrap().unwrap();
+    let next = MembershipIntent {
+        operation_id: Uuid::from_u128(201),
+        expected_revision: store.view().await.unwrap().committed.revision.unwrap(),
+        change: MembershipChange::Transition {
+            voters: BTreeSet::from([group.id(leader)]),
+        },
+    };
+    let next_position = store.prepare_membership(next.clone()).await.unwrap();
+    let before = store.read_control_state().await.unwrap();
+    let snapshot = snapshot::build(&store.database).await.unwrap();
     let marker = StoreMarker {
         node_id: Uuid::from_u128(333),
         ..store.marker()
@@ -5041,7 +5057,172 @@ async fn control_membership_resumes_and_preserves_exact_evidence() {
             .unwrap(),
         trust
     );
+    let after = receiver.read_control_state().await.unwrap();
+    assert_eq!(
+        after.pending,
+        Some(PendingMembership {
+            intent: next,
+            position: next_position,
+            joint: None,
+        })
+    );
+    assert_eq!(after.receipts, before.receipts);
+    assert!(after
+        .receipts
+        .values()
+        .any(|(_, _, saved)| *saved == receipt));
     receiver.shutdown().await.unwrap();
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_before_joint_is_replay_safe_and_survives_snapshot() {
+    let group = Group::start_group(247, 3, GateMode::Test, true).await;
+    let store = group.node(0);
+    let revision = store.view().await.unwrap().committed.revision.unwrap();
+    let intent = MembershipIntent {
+        operation_id: Uuid::from_u128(400),
+        expected_revision: revision,
+        change: MembershipChange::Transition {
+            voters: group.ids(&[0, 1]),
+        },
+    };
+    let position = store.prepare_membership(intent.clone()).await.unwrap();
+    *group.policy.0.lock().unwrap() = Some(MembershipStep::Joint);
+    assert_eq!(
+        store.apply_membership(intent.operation_id, revision).await,
+        Err(MembershipError::PolicyRefused)
+    );
+    let wrong = LogPosition {
+        term: position.term + 1,
+        ..position
+    };
+    assert_eq!(
+        store.abort_membership(intent.operation_id, wrong).await,
+        Err(MembershipError::IntentConflict)
+    );
+    let receipt = store
+        .abort_membership(intent.operation_id, position)
+        .await
+        .unwrap();
+    assert!(receipt.aborted);
+    assert_eq!(
+        store.abort_membership(intent.operation_id, position).await,
+        Ok(receipt)
+    );
+    assert_eq!(
+        store.apply_membership(intent.operation_id, revision).await,
+        Ok(receipt)
+    );
+    assert_eq!(store.prepare_membership(intent.clone()).await, Ok(position));
+    assert_eq!(
+        store.view().await.unwrap().committed.revision,
+        Some(revision)
+    );
+
+    let next = MembershipIntent {
+        operation_id: Uuid::from_u128(401),
+        change: MembershipChange::Transition {
+            voters: group.ids(&[0, 2]),
+        },
+        ..intent.clone()
+    };
+    let next_position = store.prepare_membership(next.clone()).await.unwrap();
+    // A duplicate committed abort must leave the later intent intact.
+    store
+        .raft
+        .client_write(Prepared::MembershipAbort {
+            operation_id: intent.operation_id,
+            intent_position: position,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .view()
+            .await
+            .unwrap()
+            .pending_intent
+            .as_ref()
+            .map(|pending| pending.position),
+        Some(next_position)
+    );
+
+    let image = snapshot::build(&store.database).await.unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let receiver = SqliteStore::create_empty_member(
+        directory.path().join("abort.db"),
+        StoreMarker {
+            node_id: Uuid::from_u128(999),
+            ..store.marker()
+        },
+    )
+    .await
+    .unwrap();
+    snapshot::install(&receiver.database, image.meta, image.snapshot)
+        .await
+        .unwrap();
+    let restored = receiver.read_control_state().await.unwrap();
+    assert_eq!(restored.pending.unwrap().intent, next);
+    assert_eq!(
+        restored.receipts.get(&receipt.position.index),
+        Some(&(intent, position, receipt))
+    );
+    receiver.shutdown().await.unwrap();
+
+    *group.policy.0.lock().unwrap() = None;
+    let completed = store
+        .apply_membership(next.operation_id, revision)
+        .await
+        .unwrap();
+    assert!(!completed.aborted);
+    assert_eq!(
+        store.view().await.unwrap().committed.voter_sets,
+        vec![group.ids(&[0, 2])]
+    );
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn control_proposal_is_refused_on_inbound_append() {
+    let group = Group::start(248, 2).await;
+    let follower = group.node(1);
+    let lane = follower.replication.as_ref().unwrap();
+    let revision = follower.view().await.unwrap().committed.revision.unwrap();
+    let previous = follower
+        .raft
+        .metrics()
+        .borrow_watched()
+        .last_applied
+        .unwrap();
+    let payload = crate::raft::Payload::ControlProposal(MembershipEffect {
+        operation_id: Uuid::from_u128(402),
+        intent_position: log_position(revision),
+        previous: revision,
+        step: MembershipStep::Joint,
+    });
+    let from = group.identities[0];
+    let request = Request::Append(
+        AppendEntriesRequest {
+            vote: Vote::new_committed(revision.term, from.node_id),
+            prev_log_id: Some(previous),
+            entries: vec![crate::raft::Entry {
+                log_id: crate::raft::LogId::new(
+                    *previous.committed_leader_id(),
+                    previous.index + 1,
+                ),
+                payload,
+            }],
+            leader_commit: Some(previous),
+        },
+        false,
+    );
+    assert!(matches!(lane.dispatch(from, request, &mut None).await,
+        Err(error) if error.kind() == io::ErrorKind::InvalidData));
+    assert_eq!(
+        follower.raft.metrics().borrow_watched().last_log_index,
+        Some(previous.index)
+    );
     group.close().await;
 }
 

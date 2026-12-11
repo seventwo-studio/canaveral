@@ -397,6 +397,31 @@ impl Replication {
         self.finish(&joint, Duration::ZERO).await.map(|_| ())
     }
 
+    async fn submit_control(self: &Arc<Self>, command: Prepared) -> Result<(), MembershipError> {
+        use futures_util::StreamExt;
+        let writer = self.clone();
+        let task = tokio::spawn(async move {
+            writer.allow_local(&[]).await?;
+            let (mut responses, first, _replies) = writer
+                .submit_batch(vec![(command, tokio::sync::oneshot::channel().0)])
+                .await?;
+            match first {
+                Some(first) => first,
+                None => responses.next().await,
+            }
+            .and_then(Result::ok)
+            .and_then(Result::ok)
+            .ok_or_else(super::unavailable)?;
+            Ok(())
+        });
+        deadline(self.clock(), RPC_TIMEOUT, async {
+            task.await.map_err(std::io::Error::other)?
+        })
+        .await
+        .map_err(|_| MembershipError::Unavailable)?;
+        Ok(())
+    }
+
     pub(crate) fn check_membership_policy(
         &self,
         step: MembershipStep,
@@ -489,6 +514,29 @@ impl Replication {
                 .ok_or(MembershipError::Unavailable)?;
             (tail, LogId::new(leader, tail.index + 1))
         };
+        if let Some((pending, _)) = intent {
+            // An abort can be in the suffix before its application is visible.
+            // Require that the preconditioned tail is applied, then recheck the intent.
+            let position = pending.position;
+            let ready = self
+                .database
+                .run(move |handle| {
+                    let applied = crate::raft::last_applied(&handle.connection)?;
+                    let current = control::control_state(&handle.connection)?.pending;
+                    Ok((
+                        applied == Some(tail),
+                        current.is_some_and(|intent| intent.position == position),
+                    ))
+                })
+                .await
+                .map_err(|_| MembershipError::Unavailable)?;
+            if !ready.0 {
+                return Err(MembershipError::InProgress);
+            }
+            if !ready.1 {
+                return Err(MembershipError::IntentConflict);
+            }
+        }
         #[cfg(test)]
         super::tests::pause(&self.pause_membership_submission).await;
         preconditions.push(Precondition::CommittedLeaderId {
@@ -750,7 +798,9 @@ impl SqliteStore {
         }
     }
 
-    async fn read_control_state(&self) -> Result<control::ControlState, MembershipError> {
+    pub(super) async fn read_control_state(
+        &self,
+    ) -> Result<control::ControlState, MembershipError> {
         self.database
             .run(|handle| control::control_state(&handle.connection))
             .await
@@ -769,7 +819,6 @@ impl SqliteStore {
         &self,
         intent: MembershipIntent,
     ) -> Result<LogPosition, MembershipError> {
-        use futures_util::StreamExt;
         let cluster = self
             .replication
             .as_ref()
@@ -807,30 +856,9 @@ impl SqliteStore {
             Some(&proposed),
             Some(&intent),
         )?;
-        let request = intent.clone();
-        let writer = cluster.clone();
-        let task = tokio::spawn(async move {
-            writer.allow_local(&[]).await?;
-            let (mut responses, first, _replies) = writer
-                .submit_batch(vec![(
-                    Prepared::MembershipIntent(Box::new(request)),
-                    tokio::sync::oneshot::channel().0,
-                )])
-                .await?;
-            match first {
-                Some(first) => first,
-                None => responses.next().await,
-            }
-            .and_then(Result::ok)
-            .and_then(Result::ok)
-            .ok_or_else(super::unavailable)?;
-            Ok(())
-        });
-        deadline(cluster.clock(), RPC_TIMEOUT, async {
-            task.await.map_err(std::io::Error::other)?
-        })
-        .await
-        .map_err(|_| MembershipError::Unavailable)?;
+        cluster
+            .submit_control(Prepared::MembershipIntent(Box::new(intent.clone())))
+            .await?;
         let pending = self
             .read_control_state()
             .await?
@@ -839,6 +867,51 @@ impl SqliteStore {
         (pending.intent == intent)
             .then_some(pending.position)
             .ok_or(MembershipError::IntentConflict)
+    }
+
+    /// Abort an operator-authorized intent before its joint configuration commits.
+    /// Retrying with the same operation ID and preparation position returns the retained receipt.
+    pub async fn abort_membership(
+        &self,
+        operation_id: Uuid,
+        intent_position: LogPosition,
+    ) -> Result<MembershipReceipt, MembershipError> {
+        let cluster = self
+            .replication
+            .as_ref()
+            .ok_or(MembershipError::Unavailable)?;
+        let _operation = cluster
+            .membership_operation
+            .try_lock()
+            .map_err(|_| MembershipError::InProgress)?;
+        let completed = |state: &control::ControlState| {
+            state.receipts.values().find_map(|(_, prepared, receipt)| {
+                (*prepared == intent_position
+                    && receipt.operation_id == operation_id
+                    && receipt.aborted)
+                    .then_some(*receipt)
+            })
+        };
+        let state = self.read_control_state().await?;
+        if let Some(receipt) = completed(&state) {
+            return Ok(receipt);
+        }
+        let pending = state
+            .pending
+            .filter(|pending| {
+                pending.intent.operation_id == operation_id && pending.position == intent_position
+            })
+            .ok_or(MembershipError::IntentConflict)?;
+        if pending.joint.is_some() {
+            return Err(MembershipError::InProgress);
+        }
+        cluster
+            .submit_control(Prepared::MembershipAbort {
+                operation_id,
+                intent_position,
+            })
+            .await?;
+        completed(&self.read_control_state().await?).ok_or(MembershipError::IntentConflict)
     }
 
     /// Execute a committed intent or resume it with the committed joint revision.
@@ -889,6 +962,7 @@ impl SqliteStore {
             if step != MembershipStep::Joint {
                 return Ok(MembershipReceipt {
                     operation_id,
+                    aborted: false,
                     position: LogPosition {
                         term: revision.term,
                         leader: revision.leader,

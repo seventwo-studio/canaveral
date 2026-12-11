@@ -837,6 +837,15 @@ impl RaftStateMachine<Types> for Backend {
                             })
                         }
 
+                        Payload::Normal(Prepared::MembershipAbort {
+                            operation_id,
+                            intent_position,
+                        }) => {
+                            crate::replication::abort_control_intent(
+                                &tx, entry.log_id, operation_id, intent_position,
+                            )?;
+                            None
+                        }
                         Payload::Normal(Prepared::MembershipIntent(intent)) => {
                             crate::replication::commit_control_intent(&tx, entry.log_id, *intent)?;
                             None
@@ -969,6 +978,10 @@ pub(crate) enum Prepared {
         forwarded_by: Option<crate::replication::PeerIdentity>,
     },
     MembershipIntent(Box<crate::replication::MembershipIntent>),
+    MembershipAbort {
+        operation_id: Uuid,
+        intent_position: crate::replication::LogPosition,
+    },
 }
 
 impl Prepared {
@@ -989,6 +1002,9 @@ enum EncodedCommand {
         command: Command,
     },
     Local(Command),
+    MembershipAbort {
+        membership_abort: (Uuid, crate::replication::LogPosition),
+    },
     MembershipIntent {
         membership_intent: Box<crate::replication::MembershipIntent>,
     },
@@ -1005,6 +1021,12 @@ impl From<EncodedCommand> for Prepared {
                 forwarded_by: Some(forwarded_by),
             },
             EncodedCommand::Local(command) => Self::local(command),
+            EncodedCommand::MembershipAbort {
+                membership_abort: (operation_id, intent_position),
+            } => Self::MembershipAbort {
+                operation_id,
+                intent_position,
+            },
             EncodedCommand::MembershipIntent { membership_intent } => {
                 Self::MembershipIntent(membership_intent)
             }
@@ -1026,6 +1048,12 @@ impl From<Prepared> for EncodedCommand {
                 command,
                 forwarded_by: None,
             } => Self::Local(*command),
+            Prepared::MembershipAbort {
+                operation_id,
+                intent_position,
+            } => Self::MembershipAbort {
+                membership_abort: (operation_id, intent_position),
+            },
             Prepared::MembershipIntent(membership_intent) => {
                 Self::MembershipIntent { membership_intent }
             }

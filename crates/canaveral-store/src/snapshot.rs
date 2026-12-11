@@ -1111,7 +1111,13 @@ async fn install_refuses_an_image_in_the_earlier_format() {
     )
     .await
     .unwrap();
-    for magic in [b"CNVSNP04", b"CNVSNP05", b"CNVSNP27", b"CNVSNP28"] {
+    for magic in [
+        b"CNVSNP04",
+        b"CNVSNP05",
+        b"CNVSNP27",
+        b"CNVSNP28",
+        b"CNVSNP30",
+    ] {
         let earlier = reframe(&mut built.snapshot, magic);
         let error = install(&receiver.database, built.meta.clone(), earlier)
             .await

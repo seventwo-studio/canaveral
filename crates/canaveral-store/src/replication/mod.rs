@@ -57,7 +57,9 @@ pub(crate) mod admission;
 mod control;
 mod diagnostics;
 mod membership;
-pub(crate) use control::{apply_control_membership, commit_control_intent, MembershipEffect};
+pub(crate) use control::{
+    abort_control_intent, apply_control_membership, commit_control_intent, MembershipEffect,
+};
 pub(crate) use control::{
     control_state, save_control_state, valid_control_endpoints, ControlState,
 };
