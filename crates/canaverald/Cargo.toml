@@ -6,18 +6,22 @@ license = "MIT"
 publish = false
 
 [features]
+default = ["installer"]
 embedded-dashboard = ["dep:flate2", "dep:sha2"]
-# Integration adds the optional canaveral-install path dependency.
-installer = []
+installer = ["dep:canaveral-install"]
 
 [dependencies]
+canaveral-install = { path = "../canaveral-install", optional = true }
+clap = { version = "4", features = ["derive", "env"] }
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 canaveral-agent-protocol = { path = "../canaveral-agent-protocol" }
 canaveral-capability = { path = "../canaveral-capability" }
 canaveral-domain = { path = "../canaveral-domain" }
 canaveral-store = { path = "../canaveral-store" }
-clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 getrandom = "0.4"
 libc = "0.2"
@@ -35,7 +39,6 @@ x509-parser = "0.18"
 rustix = { version = "1", features = ["fs", "process"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
-serde_json.workspace = true
 serde_urlencoded = "0.7"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "io-util"] }
@@ -50,8 +53,9 @@ zeroize = "1"
 flate2 = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }
 
-[dev-dependencies]
+[target.'cfg(unix)'.dev-dependencies]
 canaveral-domain = { path = "../canaveral-domain", features = ["testing"] }
+canaveral-install = { path = "../canaveral-install", features = ["testing"] }
 canaveral-store = { path = "../canaveral-store", features = ["test-bootstrap-crash"] }
 jsonschema = { version = "0.46", default-features = false }
 serde_yaml_ng = "0.10"

@@ -147,11 +147,11 @@ test("a view lives while its viewer renews it, expires when it does not, and clo
   stoppedWithin(t, idle.got, lapse, "an unrenewed view's deadline");
   assert.deepEqual([(await live.inspect(idle.id)).state, (await live.inspect(idle.id)).endReason], ["ended", "view_expired"]);
   // The renewed view outlived its original deadline and still streams; renewal never touched the lease.
+  await until(() => Date.now() > initial, "the renewed view's original deadline to pass");
   assert.equal(kept.stream.ended, undefined);
   const renewed = await live.inspect(kept.id);
   assert.equal(renewed.state, "ready"); assert.ok(Date.parse(renewed.authorizationDeadline) > initial + 3000);
   assert.ok(Date.parse(kept.stream.authorizationDeadline) > initial);
-  assert.ok(Date.now() > initial, "the original lifetime has passed");
   const expires = (await h.api("GET", `/v1/leases/${a.id}`, undefined, a.key)).body.expiresAt;
   const count = media(kept.got).length;
   await until(() => media(kept.got).length >= count + 3, "segments after the other view expired");

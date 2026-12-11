@@ -28,7 +28,11 @@ use uuid::Uuid;
 /// lease-key records. Format 27 added permanent resource records, report
 /// permits and quota totals. Format 28 adds lease-key records to format 27
 /// and refuses older markers.
-const MAGIC: &[u8; 8] = b"CNVSNP28";
+pub(crate) const FORMAT: &str = "CNVSNP28";
+const MAGIC: &[u8; 8] = match FORMAT.as_bytes().first_chunk() {
+    Some(magic) if FORMAT.len() == 8 => magic,
+    _ => panic!("snapshot format is eight bytes"),
+};
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;
