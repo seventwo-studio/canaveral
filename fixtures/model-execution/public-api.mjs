@@ -60,7 +60,10 @@ try {
  const generation=Promise.withResolvers();
  const onMarker=stat=>{if(stat.isFile())generation.resolve();};
  watchFile(marker,{interval:10},onMarker);
- const watchdog=setTimeout(()=>generation.reject(new Error('cancellation fixture did not enter generation')),5000);
+ // Hang guard only: early exits fail through the race below. Before generation the
+ // executor copies, hashes and fsyncs the ~24 MB debug fixture binary in a debug
+ // build, which takes about 2 s locally and several times that on a slow runner.
+ const watchdog=setTimeout(()=>generation.reject(new Error('cancellation fixture did not enter generation')),30000);
  let errors='',exited;
  try {
    const c=await start(runner,[path]);
@@ -92,7 +95,8 @@ try {
    const exited=once(stalledChild,'exit');
    const started=join(dir,'stalled-state','workspace','generation.started');
    let generationStart=performance.now();
-   for(let i=0;i<500&&!existsSync(started);i++){
+   // Allow 30 s to reach generation; staging the debug binary scales with runner speed.
+   for(let i=0;i<3000&&!existsSync(started);i++){
      generationStart=performance.now();
      await new Promise(r=>setTimeout(r,10));
    }

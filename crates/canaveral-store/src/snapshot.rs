@@ -5,7 +5,8 @@ use crate::{
     StoreMarker,
 };
 use canaveral_domain::{
-    ChangeRecord, Record, RecordKey, Resource, Subject, Transaction, PHASE_ZERO_CHANGE_RETENTION,
+    ChangeRecord, Record, RecordKey, Resource, Subject, Transaction, MAX_NODE_RESERVATIONS,
+    PHASE_ZERO_CHANGE_RETENTION,
 };
 use openraft::type_config::alias::{SnapshotMetaOf, SnapshotOf};
 use rusqlite::{params, Connection};
@@ -21,7 +22,12 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAGIC: &[u8; 8] = b"CNVSNP09";
+/// Format 3 stores failover provenance on each reservation and validates the
+/// node reservation limit by it. Format 2 images, written before that rule,
+/// are refused rather than installed under it. Format 5 adds permanent
+/// resource records, report permits and their quota totals; format 4 images
+/// lack them and are refused.
+const MAGIC: &[u8; 8] = b"CNVSNP30";
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;
@@ -202,15 +208,12 @@ pub(crate) enum Builder {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Header {
-    raft_format: u32,
     installation: Uuid,
     epoch: u64,
     pub(crate) meta: Meta,
     floor: u64,
     latest: u64,
     records: u64,
-    control: crate::replication::ControlState,
-    leader_command: Option<crate::replication::PendingLeaderCommand>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -311,11 +314,7 @@ fn scan_header(input: &mut io::Take<BufReader<&mut File>>, limit: u64) -> io::Re
     if &magic != MAGIC {
         return Err(invalid("unsupported snapshot format"));
     }
-    let header: Header = read_frame(input, limit)?;
-    if header.raft_format != crate::database::RAFT_FORMAT {
-        return Err(invalid("incompatible snapshot store format"));
-    }
-    Ok(header)
+    read_frame(input, limit)
 }
 
 pub(crate) fn validate(
@@ -381,16 +380,6 @@ fn envelope(
     {
         return Err(invalid("invalid snapshot members"));
     }
-    if header
-        .leader_command
-        .as_ref()
-        .is_some_and(|pending| !pending.valid(identity, id, membership))
-    {
-        return Err(invalid("invalid snapshot leader command"));
-    }
-    if !header.control.valid_snapshot(identity, id, membership) {
-        return Err(invalid("invalid snapshot control state"));
-    }
     Ok((header, body))
 }
 
@@ -417,9 +406,6 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
                 )
                 .map_err(sql)?;
             let header = Header {
-                control: crate::replication::control_state(&tx).map_err(io_error)?,
-                leader_command: crate::replication::pending(&tx).map_err(io_error)?,
-                raft_format: crate::database::RAFT_FORMAT,
                 installation: identity.installation_id,
                 epoch: identity.epoch,
                 meta: Meta {
@@ -681,17 +667,8 @@ pub(crate) async fn install(
                 #[cfg(test)]
                 handle.fault.as_ref(),
             )?;
-            crate::replication::save_control_state(&tx, &header.control).map_err(io_error)?;
-            crate::replication::save_pending(&tx, &header.leader_command).map_err(io_error)?;
             save_raft_state(&tx, APPLIED, &header.meta.last_log_id.unwrap()).map_err(io_error)?;
             save_raft_state(&tx, MEMBERSHIP, &header.meta.last_membership).map_err(io_error)?;
-            crate::replication::renewal::installed(
-                &tx,
-                &gated_db,
-                header.meta.last_log_id.unwrap(),
-                &header.meta.last_membership,
-            )
-            .map_err(io_error)?;
             tx.execute(
                 "UPDATE change_bounds SET floor = ?1, latest = ?2 WHERE singleton = 1",
                 params![
@@ -706,9 +683,6 @@ pub(crate) async fn install(
                 fault.snapshot(crate::tests::Point::SnapshotPublish)?;
             }
             tx.commit().map_err(sql)?;
-            gated_db
-                .reconcile_trust(&handle.connection)
-                .map_err(io_error)?;
             crate::raft::notify_storage(&gated_db, &change);
             #[cfg(test)]
             if let Some(fault) = &handle.fault {
@@ -786,6 +760,23 @@ fn visit(
                 {
                     return Err(invalid("snapshot installation row does not match header"));
                 }
+                // Admission never writes more ordinary reservations than the
+                // limit, so a snapshot cannot add them. Failover claims are
+                // exempt; their stored provenance must have a claim's shape, so
+                // an ordinary reservation cannot be relabelled to escape the
+                // count.
+                if let Record::CapacityLedger(ledger) = value {
+                    if ledger.reservations.iter().any(|(workload, reservation)| {
+                        *workload != reservation.workload_id || reservation.check_shape().is_err()
+                    }) {
+                        return Err(invalid("snapshot ledger holds an invalid reservation"));
+                    }
+                    if ledger.ordinary_reservations() > MAX_NODE_RESERVATIONS {
+                        return Err(invalid(
+                            "snapshot ledger exceeds the node reservation limit",
+                        ));
+                    }
+                }
                 previous_key = encoded;
                 records += 1;
             }
@@ -837,9 +828,18 @@ fn format_version_is_checked_independently_of_checksum() {
         0x6C40_DF5F_0B49_7347
     );
 
-    for magic in [b"CNVSNP03", b"CNVSNP06", b"CNVSNP07", b"CNVSNP08"] {
+    for earlier in [
+        b"CNVSNP01",
+        b"CNVSNP02",
+        b"CNVSNP03",
+        b"CNVSNP04",
+        b"CNVSNP05",
+        b"CNVSNP27",
+        b"CNVSNP28",
+        b"CNVSNP29",
+    ] {
         let mut legacy = tempfile::tempfile().unwrap();
-        legacy.write_all(magic).unwrap();
+        legacy.write_all(earlier).unwrap();
         finish(&mut legacy, || Ok(())).unwrap();
         assert_eq!(
             validate(&mut legacy, identity, crate::SnapshotLimits::default())
@@ -903,53 +903,6 @@ async fn preflight_rejects_malformed_bodies_with_valid_checksums() {
         })
         .await
         .unwrap();
-
-    let mut incompatible = tempfile::tempfile().unwrap();
-    incompatible.write_all(MAGIC).unwrap();
-    let wrong = Header {
-        raft_format: crate::database::RAFT_FORMAT - 1,
-        meta: header.meta.clone(),
-        control: header.control.clone(),
-        leader_command: header.leader_command.clone(),
-        ..header
-    };
-    write_frame(&mut incompatible, &[&encode(&wrong).unwrap()]).unwrap();
-    for row in records.iter().chain(&changes) {
-        write_frame(&mut incompatible, &[row]).unwrap();
-    }
-    finish(&mut incompatible, || Ok(())).unwrap();
-    assert_eq!(
-        install(&store.database, image.meta.clone(), incompatible)
-            .await
-            .unwrap_err()
-            .to_string(),
-        "incompatible snapshot store format"
-    );
-    assert_eq!(store.health().await.unwrap().last_applied, before);
-
-    let mut invalid_control = serde_json::to_value(&header).unwrap();
-    invalid_control["control"]["endpoint_overrides"] = serde_json::json!({
-        "ffffffff-ffff-ffff-ffff-ffffffffffff": {
-            "replication": ["127.0.0.1:8080"],
-            "enrolment": [],
-            "api": null
-        }
-    });
-    let mut tampered = tempfile::tempfile().unwrap();
-    tampered.write_all(MAGIC).unwrap();
-    write_frame(&mut tampered, &[&encode(&invalid_control).unwrap()]).unwrap();
-    for row in records.iter().chain(&changes) {
-        write_frame(&mut tampered, &[row]).unwrap();
-    }
-    finish(&mut tampered, || Ok(())).unwrap();
-    assert_eq!(
-        install(&store.database, image.meta.clone(), tampered)
-            .await
-            .unwrap_err()
-            .to_string(),
-        "invalid snapshot control state"
-    );
-    assert_eq!(store.health().await.unwrap().last_applied, before);
 
     for (record_rows, change_rows, expected) in [
         (
@@ -1082,4 +1035,776 @@ async fn builds_above_the_old_snapshot_and_frame_caps() {
     );
     assert!(store.health().await.unwrap().raft_running);
     store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn install_refuses_an_image_in_the_earlier_format() {
+    use crate::{
+        tests::{bootstrap, create},
+        SqliteStore,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let source = create(&dir.path().join("store.db")).await;
+    bootstrap(&source).await;
+    let mut built = build(&source.database).await.unwrap();
+    // The same body under a given format identifier, with a valid footer.
+    let reframe = |file: &mut File, magic: &[u8; 8]| {
+        file.rewind().unwrap();
+        let mut image = tempfile::tempfile().unwrap();
+        io::copy(file, &mut image).unwrap();
+        let body = image.metadata().unwrap().len() - FOOTER;
+        image.set_len(body).unwrap();
+        image.rewind().unwrap();
+        image.write_all(magic).unwrap();
+        image.seek(SeekFrom::Start(body)).unwrap();
+        finish(&mut image, || Ok(())).unwrap();
+        image.rewind().unwrap();
+        image
+    };
+    let receiver_dir = tempfile::tempdir().unwrap();
+    let receiver = SqliteStore::create_empty_member(
+        receiver_dir.path().join("store.db"),
+        StoreMarker {
+            node_id: Uuid::new_v4(),
+            ..source.marker()
+        },
+    )
+    .await
+    .unwrap();
+    let earlier = reframe(&mut built.snapshot, b"CNVSNP05");
+    let error = install(&receiver.database, built.meta.clone(), earlier)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "unsupported snapshot format");
+    assert_eq!(receiver.health().await.unwrap().last_applied, None);
+    assert!(current(&receiver.database).await.unwrap().is_none());
+    // Only the identifier made the difference.
+    let same = reframe(&mut built.snapshot, MAGIC);
+    install(&receiver.database, built.meta, same).await.unwrap();
+    assert!(current(&receiver.database).await.unwrap().is_some());
+    receiver.shutdown().await.unwrap();
+    source.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
+    use crate::tests::{
+        assert_same_snapshot, bootstrap, command, copy_snapshot, create, operator,
+        seed_ephemeral_queue,
+    };
+    use canaveral_domain::{
+        Actor, Applied, Collection, EphemeralPolicy, EphemeralPreemption, EphemeralScope,
+        EphemeralState, Mutation, Outcome, Query, QueryKind, Store, View,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let source = create(&directory.path().join("store.db")).await;
+    bootstrap(&source).await;
+    let (node, project, _, spec) = seed_ephemeral_queue(&source).await;
+    let lease_id = Uuid::from_u128(110);
+    let waiting_id = Uuid::from_u128(111);
+    let refused_id = Uuid::from_u128(112);
+    let View::EphemeralAdmission(Some(expected)) = source
+        .read(Query {
+            actor: Actor::Node(node),
+            at: 0,
+            kind: QueryKind::PlanEphemeralAdmission,
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("missing candidate")
+    };
+    for (index, (actor, mutation)) in [
+        (
+            operator(),
+            Mutation::SetEphemeralCeiling {
+                organisation_id: project.organisation_id,
+                policy: EphemeralPolicy::default(),
+            },
+        ),
+        (
+            operator(),
+            Mutation::SetEphemeralPolicy {
+                scope: EphemeralScope::Project { project },
+                policy: EphemeralPolicy {
+                    max_queue_seconds: 90,
+                    ..Default::default()
+                },
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::AdmitEphemeral { expected, lease_id },
+        ),
+        (
+            operator(),
+            Mutation::SubmitEphemeral {
+                project,
+                request_id: waiting_id,
+                spec: canaveral_domain::EphemeralSpec {
+                    priority: 7,
+                    ..spec.clone()
+                },
+            },
+        ),
+        (
+            operator(),
+            Mutation::SubmitEphemeral {
+                project,
+                request_id: refused_id,
+                spec: canaveral_domain::EphemeralSpec {
+                    resources: canaveral_domain::Resources {
+                        cpu_millicores: 101,
+                        ..spec.resources
+                    },
+                    ..spec.clone()
+                },
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::NoticeEphemeralPreemption {
+                trigger: EphemeralPreemption::HigherPriority {
+                    project,
+                    request_id: waiting_id,
+                    // The project's second request: the seeded one is first.
+                    generation: 2,
+                },
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::AdvanceClock {
+                expected_at: 10,
+                elapsed_seconds: 1,
+            },
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let Outcome::V1(outcome) = source
+            .propose(command(actor, index as u64 + 500, None, mutation))
+            .await
+            .unwrap();
+        assert!(!matches!(outcome, Applied::Rejected(_)), "{outcome:?}");
+    }
+    let mut image = build(&source.database).await.unwrap();
+    let limits = crate::SnapshotLimits::default();
+    let (header, size) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
+    let mut entries = Vec::new();
+    let mut present = std::collections::BTreeSet::new();
+    visit(
+        &header,
+        &mut image.snapshot,
+        size,
+        limits.frame_bytes,
+        |row| {
+            if let Row::Record { ref key, ref value } = row {
+                let item = match (key, value) {
+                    (RecordKey::EphemeralQueue, _) => Some("queue"),
+                    (RecordKey::EphemeralUsage(_), _) => Some("usage"),
+                    (RecordKey::EphemeralShapeCount(_), Record::EphemeralShapeCount(1)) => {
+                        Some("shape-count")
+                    }
+                    (RecordKey::EphemeralShapeId { .. }, Record::EphemeralShapeId(_)) => {
+                        Some("shape-id")
+                    }
+                    (RecordKey::EphemeralGeneration(_), Record::EphemeralGeneration(n))
+                        if *n >= 1 =>
+                    {
+                        Some("generation")
+                    }
+                    (RecordKey::EphemeralService(_), _) => Some("service"),
+                    (RecordKey::EphemeralPolicy(_), _) => Some("policy"),
+                    (RecordKey::EphemeralCeiling(_), _) => Some("ceiling"),
+                    (RecordKey::EphemeralHistory(_), _) => Some("history"),
+                    (RecordKey::EphemeralRefusals(_), _) => Some("refusals"),
+                    (RecordKey::EphemeralAssignment(id), _) if *id == lease_id => {
+                        Some("assignment")
+                    }
+                    (RecordKey::EphemeralHold(_), _) => Some("hold"),
+                    (RecordKey::EphemeralTrigger(_), _) => Some("trigger"),
+                    (RecordKey::Maintenance, Record::Maintenance(clock)) if clock.at == 11 => {
+                        Some("clock")
+                    }
+                    (RecordKey::Subject(Subject::Object(object)), value) => match object.collection
+                    {
+                        Collection::EphemeralWaiting => Some("waiting-index"),
+                        Collection::EphemeralRank { .. } => Some("rank-index"),
+                        Collection::EphemeralPriority { .. } => Some("priority-index"),
+                        Collection::EphemeralShapes { .. } => Some("fit-shape-index"),
+                        Collection::EphemeralShapeQueue { .. } => Some("fit-shape-fifo"),
+                        Collection::EphemeralTerminal => Some("terminal-index"),
+                        Collection::EphemeralHoldDeadline => Some("hold-index"),
+                        Collection::Ephemeral { .. } => match value {
+                            Record::Resource(Resource::Ephemeral(request))
+                                if request.state == EphemeralState::PreemptionNotice
+                                    && request.lease.is_some_and(|lease| lease.id == lease_id) =>
+                            {
+                                Some("lease")
+                            }
+                            Record::Resource(Resource::Ephemeral(request))
+                                if request.id == waiting_id
+                                    && request.state == EphemeralState::Waiting =>
+                            {
+                                Some("waiting")
+                            }
+                            Record::Resource(Resource::Ephemeral(request))
+                                if request.id == refused_id
+                                    && request.state == EphemeralState::Refused =>
+                            {
+                                Some("refused")
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                present.extend(item);
+            }
+            entries.push(encode(&row).unwrap());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        present,
+        [
+            "queue",
+            "usage",
+            "shape-count",
+            "shape-id",
+            "generation",
+            "service",
+            "policy",
+            "ceiling",
+            "history",
+            "refusals",
+            "assignment",
+            "hold",
+            "trigger",
+            "clock",
+            "waiting-index",
+            "rank-index",
+            "priority-index",
+            "fit-shape-index",
+            "fit-shape-fifo",
+            "terminal-index",
+            "hold-index",
+            "lease",
+            "waiting",
+            "refused",
+        ]
+        .into_iter()
+        .collect()
+    );
+
+    let destination = tempfile::tempdir().unwrap();
+    let receiver = crate::SqliteStore::create_empty_member(
+        destination.path().join("store.db"),
+        StoreMarker {
+            node_id: Uuid::new_v4(),
+            ..source.marker()
+        },
+    )
+    .await
+    .unwrap();
+    install(
+        &receiver.database,
+        image.meta.clone(),
+        copy_snapshot(&mut image.snapshot),
+    )
+    .await
+    .unwrap();
+    let mut restored = build(&receiver.database).await.unwrap();
+    assert_same_snapshot(&mut image.snapshot, &mut restored.snapshot);
+
+    receiver
+        .database
+        .run(|handle| {
+            handle
+                .connection
+                .execute_batch(
+                    "CREATE TEMP TRIGGER refuse_snapshot_write BEFORE DELETE ON records
+             BEGIN SELECT RAISE(ABORT, 'snapshot tried to write before validation'); END;",
+                )
+                .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // The same populated body under the previous snapshot format.
+    let mut wrong = tempfile::tempfile().unwrap();
+    wrong.write_all(b"CNVSNP04").unwrap();
+    write_frame(&mut wrong, &[&encode(&header).unwrap()]).unwrap();
+    for row in entries {
+        write_frame(&mut wrong, &[&row]).unwrap();
+    }
+    finish(&mut wrong, || Ok(())).unwrap();
+    assert_eq!(
+        install(&receiver.database, image.meta.clone(), wrong)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "unsupported snapshot format"
+    );
+    let mut unchanged = current(&receiver.database).await.unwrap().unwrap();
+    assert_same_snapshot(&mut image.snapshot, &mut unchanged.snapshot);
+    let mut rebuilt = build(&receiver.database).await.unwrap();
+    assert_same_snapshot(&mut image.snapshot, &mut rebuilt.snapshot);
+    receiver.shutdown().await.unwrap();
+    source.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
+    use crate::tests::{
+        assert_same_snapshot, bootstrap, command, copy_snapshot, create, operator,
+        seed_ephemeral_queue,
+    };
+    use canaveral_domain::{
+        Actor, Applied, Collection, HostRole, Mutation, NodeBudgets, NodeRoles, NodeTenancy,
+        Object, Outcome, PermanentKind, PermanentManager, PermanentSpec, PermanentState, Query,
+        QueryKind, ReplicaReport, ReplicaState, Resources, Store, View,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let source = create(&directory.path().join("store.db")).await;
+    bootstrap(&source).await;
+    let (node, project, _, _) = seed_ephemeral_queue(&source).await;
+    let View::Resource(Resource::Node(host)) = source
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::LocalNode {
+                node_id: node.node_id,
+            },
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        unreachable!()
+    };
+    let route = |id| Object {
+        collection: Collection::Permanent {
+            project,
+            resource_kind: PermanentKind::Route,
+        },
+        id: Uuid::from_u128(id),
+    };
+    let active = route(120);
+    let tombstone = route(121);
+    let spec: PermanentSpec = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "name": "fixture",
+        "workload": {"kind": "route", "config": {
+            "listener": {"kind": "tcp", "port": 8080},
+            "backend": {"kind": "service", "serviceId": Uuid::from_u128(119), "port": "http"},
+            "audience": "mesh_only"
+        }}
+    }))
+    .unwrap();
+    for (index, (actor, version, mutation)) in [
+        (
+            operator(),
+            Some(host.version),
+            Mutation::ConfigureNode {
+                node,
+                name: None,
+                tenancy: Some(NodeTenancy::Dedicated {
+                    organisation_id: project.organisation_id,
+                }),
+                roles: Some(NodeRoles {
+                    control: true,
+                    host: [HostRole::Vm, HostRole::Ingress, HostRole::Container]
+                        .into_iter()
+                        .collect(),
+                }),
+                budgets: Some(NodeBudgets {
+                    permanent: Resources {
+                        cpu_millicores: 100,
+                        ..Default::default()
+                    },
+                    ..host.cluster.budgets
+                }),
+            },
+        ),
+        (
+            operator(),
+            None,
+            Mutation::CreatePermanent {
+                object: active,
+                spec: Box::new(spec.clone()),
+                manager: PermanentManager::Direct,
+            },
+        ),
+        (
+            Actor::Node(node),
+            None,
+            Mutation::PermitPermanentReport {
+                object: active,
+                replica: 0,
+                generation: 1,
+                node,
+            },
+        ),
+        (
+            Actor::Node(node),
+            None,
+            Mutation::ReportPermanent {
+                object: active,
+                report: ReplicaReport {
+                    permit_id: 1,
+                    replica: 0,
+                    generation: 1,
+                    sequence: 1,
+                    state: ReplicaState::Uncertain,
+                    exits: 0,
+                    restarts: 0,
+                    stop_evidence: None,
+                },
+            },
+        ),
+        (
+            operator(),
+            None,
+            Mutation::CreatePermanent {
+                object: tombstone,
+                spec: Box::new(spec),
+                manager: PermanentManager::Direct,
+            },
+        ),
+        (
+            operator(),
+            Some(1),
+            Mutation::DeletePermanent { object: tombstone },
+        ),
+        (
+            Actor::Node(node),
+            None,
+            Mutation::ConfirmPermanentRemoval { object: tombstone },
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let Outcome::V1(outcome) = source
+            .propose(command(actor, 1_000 + index as u64, version, mutation))
+            .await
+            .unwrap();
+        assert!(!matches!(outcome, Applied::Rejected(_)), "{outcome:?}");
+    }
+    assert_eq!(
+        source
+            .propose(command(
+                Actor::Node(node),
+                1_090,
+                None,
+                Mutation::FencePermanentExecution {
+                    object: active,
+                    replica: 0,
+                    permit_id: 1
+                }
+            ))
+            .await
+            .unwrap(),
+        Applied::Empty.into()
+    );
+    let (vm, service) = (Uuid::from_u128(122), Uuid::from_u128(123));
+    let resources =
+        serde_json::json!({"cpuMillicores":25,"memoryBytes":0,"diskBytes":0,"gpuMemoryBytes":0});
+    let image_ref = serde_json::json!({"id":Uuid::from_u128(1)});
+    let specs = [
+        (
+            vm,
+            PermanentKind::Vm,
+            serde_json::json!({"kind":"vm","config":{"architecture":"aarch64","resources":resources,
+            "boot":{"platform":"linux","image":image_ref},"volumes":[],"secrets":[]}}),
+        ),
+        (
+            service,
+            PermanentKind::Service,
+            serde_json::json!({"kind":"service","config":{"architecture":"aarch64","replicas":1,
+            "containers":[{"name":"web","image":image_ref,"resources":resources,"ports":[],"healthCheck":null,
+                "restartPolicy":"never","volumes":[],"secrets":[]}]}}),
+        ),
+    ];
+    let View::Resource(Resource::Node(host)) = source
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::LocalNode {
+                node_id: node.node_id,
+            },
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        unreachable!()
+    };
+    let mut replay = None;
+    for (offset, (id, resource_kind, workload)) in specs.into_iter().enumerate() {
+        let object = Object {
+            collection: Collection::Permanent {
+                project,
+                resource_kind,
+            },
+            id,
+        };
+        let spec: PermanentSpec = serde_json::from_value(
+            serde_json::json!({"name":"fixture","schemaVersion":1,"workload":workload}),
+        )
+        .unwrap();
+        let base = 1_100 + offset as u64 * 10;
+        let create = command(
+            operator(),
+            base,
+            None,
+            Mutation::CreatePermanent {
+                object,
+                spec: Box::new(spec.clone()),
+                manager: PermanentManager::Direct,
+            },
+        );
+        let result = source.propose(create.clone()).await.unwrap();
+        assert!(matches!(result, Outcome::V1(Applied::Resource(_))));
+        if id == vm {
+            replay = Some((create, result));
+        }
+        let View::CapacityLedger(ledger) = source
+            .read(Query {
+                actor: Actor::Internal,
+                at: 0,
+                kind: QueryKind::CapacityLedger { node },
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+        else {
+            unreachable!()
+        };
+        let result = source
+            .propose(command(
+                Actor::Node(node),
+                base + 1,
+                None,
+                Mutation::Assign {
+                    node,
+                    expected_revision: ledger.revision,
+                    workload_id: canaveral_domain::permanent_assignment(object, 0),
+                    request: spec.placement_for(project, &host).unwrap(),
+                    slot: Some(canaveral_domain::PermanentSlot {
+                        object,
+                        replica: 0,
+                        generation: 1,
+                    }),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, Outcome::V1(Applied::Resource(_))),
+            "{result:?}"
+        );
+        let Outcome::V1(Applied::PermanentPermit(permit)) = source
+            .propose(command(
+                Actor::Node(node),
+                base + 2,
+                None,
+                Mutation::PermitPermanentReport {
+                    object,
+                    node,
+                    replica: 0,
+                    generation: 1,
+                },
+            ))
+            .await
+            .unwrap()
+        else {
+            panic!("permit refused")
+        };
+        assert!(matches!(
+            source
+                .propose(command(
+                    Actor::Node(node),
+                    base + 3,
+                    None,
+                    Mutation::ReportPermanent {
+                        object,
+                        report: ReplicaReport {
+                            permit_id: permit.id,
+                            replica: 0,
+                            generation: 1,
+                            sequence: 1,
+                            state: ReplicaState::Starting,
+                            exits: 0,
+                            restarts: 0,
+                            stop_evidence: None
+                        },
+                    }
+                ))
+                .await
+                .unwrap(),
+            Outcome::V1(Applied::Resource(_))
+        ));
+        if id == service {
+            assert!(matches!(
+                source
+                    .propose(command(
+                        operator(),
+                        base + 4,
+                        Some(2),
+                        Mutation::DeletePermanent { object }
+                    ))
+                    .await
+                    .unwrap(),
+                Outcome::V1(Applied::Resource(_))
+            ));
+        }
+    }
+    let mut image = build(&source.database).await.unwrap();
+    let mut magic = [0; 8];
+    image.snapshot.rewind().unwrap();
+    image.snapshot.read_exact(&mut magic).unwrap();
+    assert_eq!(&magic, b"CNVSNP30");
+    let limits = crate::SnapshotLimits::default();
+    let (header, bytes) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
+    let mut present = std::collections::BTreeSet::new();
+    visit(
+        &header,
+        &mut image.snapshot,
+        bytes,
+        limits.frame_bytes,
+        |row| {
+            if let Row::Record { key, value } = row {
+                match (key, value) {
+                    (RecordKey::PermanentExecutionFence(1), Record::ExecutionRevision(1)) => {
+                        present.insert("fence");
+                    }
+                    (RecordKey::PermanentPermitSequence, Record::ExecutionRevision(3)) => {
+                        present.insert("permit-sequence");
+                    }
+                    (RecordKey::AssignmentRevision(_), Record::ExecutionRevision(revision))
+                        if revision > 0 =>
+                    {
+                        present.insert("reservation-instance");
+                    }
+                    (RecordKey::PermanentUsage(_), Record::PermanentUsage(value))
+                        if value.count == 3 =>
+                    {
+                        present.insert("quota");
+                    }
+                    (RecordKey::PermanentPermit(object, 0), Record::PermanentPermit(permit))
+                        if object == active && permit.node == node =>
+                    {
+                        present.insert("permit");
+                    }
+                    (
+                        RecordKey::Subject(Subject::Object(object)),
+                        Record::Resource(Resource::Permanent(value)),
+                    ) if object.id == active.id
+                        && value
+                            .observed
+                            .first()
+                            .is_some_and(|report| report.state == ReplicaState::Uncertain) =>
+                    {
+                        let label = if object == active {
+                            "resource"
+                        } else {
+                            "live-index"
+                        };
+                        present.insert(label);
+                    }
+                    (
+                        RecordKey::Subject(Subject::Object(object)),
+                        Record::Resource(Resource::Permanent(value)),
+                    ) if object.id == vm
+                        && value
+                            .observed
+                            .first()
+                            .is_some_and(|report| report.state == ReplicaState::Starting) =>
+                    {
+                        present.insert("vm-observed");
+                    }
+                    (
+                        RecordKey::Subject(Subject::Object(object)),
+                        Record::Resource(Resource::Permanent(value)),
+                    ) if object.id == service
+                        && value.state == PermanentState::Deleting
+                        && !value.observed.is_empty() =>
+                    {
+                        present.insert("service-deleting");
+                    }
+                    (RecordKey::Subject(Subject::Object(object)), Record::Tombstone)
+                        if object == tombstone =>
+                    {
+                        present.insert("tombstone");
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        present,
+        [
+            "quota",
+            "permit",
+            "resource",
+            "live-index",
+            "tombstone",
+            "vm-observed",
+            "service-deleting",
+            "fence",
+            "permit-sequence",
+            "reservation-instance"
+        ]
+        .into_iter()
+        .collect()
+    );
+    let destination = tempfile::tempdir().unwrap();
+    let receiver = crate::SqliteStore::create_empty_member(
+        destination.path().join("receiver.db"),
+        StoreMarker {
+            node_id: Uuid::new_v4(),
+            ..source.marker()
+        },
+    )
+    .await
+    .unwrap();
+    install(
+        &receiver.database,
+        image.meta.clone(),
+        copy_snapshot(&mut image.snapshot),
+    )
+    .await
+    .unwrap();
+    let (command, expected) = replay.unwrap();
+    let replayed = receiver
+        .database
+        .run(move |handle| {
+            let transaction = handle
+                .connection
+                .unchecked_transaction()
+                .map_err(sql_error)?;
+            canaveral_domain::apply(&mut Rows::new(&transaction, None), command)
+        })
+        .await
+        .unwrap();
+    assert_eq!(replayed, expected);
+    let mut restored = build(&receiver.database).await.unwrap();
+    assert_same_snapshot(&mut image.snapshot, &mut restored.snapshot);
+    receiver.shutdown().await.unwrap();
+    source.shutdown().await.unwrap();
 }

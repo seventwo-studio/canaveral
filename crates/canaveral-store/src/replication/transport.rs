@@ -70,14 +70,6 @@ pub struct Channel {
 /// returns. The lane independently checks the active Raft membership.
 pub trait Transport: Send + Sync {
     fn identity(&self) -> PeerIdentity;
-    fn active_leaf_pin(&self) -> Option<Vec<u8>> {
-        None
-    }
-    /// Refresh the authenticated issuers after a committed state change.
-    /// Injected transports which authenticate peers out of band may ignore it.
-    fn apply_trust(&self, _trust: &super::AppliedTrust) -> io::Result<()> {
-        Ok(())
-    }
     fn open<'a>(&'a self, peer: &'a Peer) -> Task<'a, io::Result<Channel>>;
     fn accept(&self) -> Task<'_, io::Result<Channel>>;
 }

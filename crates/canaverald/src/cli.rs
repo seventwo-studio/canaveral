@@ -2,7 +2,7 @@ use crate::{
     config::{self, Serve},
     local, private_file,
 };
-use canaveral_domain::{CredentialKind, ErrorCode, MAX_SETUP_LIFETIME};
+use canaveral_domain::{CredentialKind, ErrorCode};
 use clap::{Parser, Subcommand, ValueEnum};
 use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
@@ -10,11 +10,12 @@ use serde_json::{json, Value};
 use std::{
     fmt,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use uuid::Uuid;
 
 mod cluster;
+mod permanent;
 mod resources;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -75,17 +76,6 @@ impl Args {
 enum Operation {
     Serve(Box<Serve>),
     Join(crate::node_enrolment::Join),
-    /// Create a public learner request using this enrolled node's local keys.
-    ControlRequest {
-        #[arg(long)]
-        state_dir: Option<PathBuf>,
-        #[arg(long)]
-        system: bool,
-        #[arg(long)]
-        replication_address: std::net::SocketAddr,
-        #[arg(long)]
-        enrolment_address: Vec<std::net::SocketAddr>,
-    },
     Node {
         #[command(subcommand)]
         command: cluster::Node,
@@ -156,6 +146,16 @@ enum Operation {
         #[command(subcommand)]
         command: resources::Project,
     },
+    Permanent {
+        #[arg(long)]
+        organisation: Uuid,
+        #[arg(long)]
+        project: Uuid,
+        #[arg(value_enum)]
+        kind: permanent::Kind,
+        #[command(subcommand)]
+        command: permanent::Command,
+    },
     Key {
         #[arg(long)]
         organisation: Uuid,
@@ -169,7 +169,7 @@ enum Operation {
 #[derive(Debug)]
 pub enum Failure {
     Api(ErrorCode),
-    ControlLeader(std::net::SocketAddr),
+    CurrentVersion { code: ErrorCode, version: u64 },
     Local(&'static str),
     Startup(String),
     Network,
@@ -179,8 +179,8 @@ impl Failure {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Local(_) | Self::Startup(_) => 2,
-            Self::Network | Self::ControlLeader(_) => 7,
-            Self::Api(code) => match code.status() {
+            Self::Network => 7,
+            Self::Api(code) | Self::CurrentVersion { code, .. } => match code.status() {
                 401 | 403 => 3,
                 404 | 410 => 4,
                 409 | 412 | 428 => 5,
@@ -194,8 +194,10 @@ impl Failure {
     pub fn json(&self) -> Value {
         match self {
             Self::Api(code) => json!(canaveral_domain::Problem::from(*code)),
-            Self::ControlLeader(address) => {
-                json!({"code": "control_leader_required", "leader": address})
+            Self::CurrentVersion { code, version } => {
+                let mut problem = json!(canaveral_domain::Problem::from(*code));
+                problem["etag"] = json!(format!("\"{version}\""));
+                problem
             }
             Self::Network => json!({"code": "network_error", "title": self.to_string()}),
             _ => json!({"code": "local_error", "title": self.to_string()}),
@@ -207,9 +209,11 @@ impl fmt::Display for Failure {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Api(code) => write!(out, "{} ({})", code.title(), code.code()),
-            Self::ControlLeader(address) => write!(
+            Self::CurrentVersion { code, version } => write!(
                 out,
-                "Retry on control leader {address} (control_leader_required)"
+                "{} ({}). Current ETag: \"{version}\"",
+                code.title(),
+                code.code()
             ),
             Self::Local(message) => out.write_str(message),
             Self::Startup(message) => out.write_str(message),
@@ -334,32 +338,29 @@ impl Api {
             req = req.json(&body);
         }
         let res = req.send().await.map_err(|_| Failure::Network)?;
+        let version = res
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix('"')?.strip_suffix('"')?.parse::<u64>().ok());
         if !res.status().is_success() {
-            let leader = res
-                .headers()
-                .get("canaveral-leader")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|address| address.parse().ok());
+            let conflict = res.status() == reqwest::StatusCode::PRECONDITION_FAILED;
             #[derive(Deserialize)]
             struct Code {
                 code: ErrorCode,
             }
             let problem = res.json::<Code>().await.map_err(|_| Failure::Network)?;
-            if let Some(address) =
-                leader.filter(|_| problem.code == ErrorCode::ControlLeaderRequired)
-            {
-                return Err(Failure::ControlLeader(address));
+            if let (true, Some(version)) = (conflict, version) {
+                return Err(Failure::CurrentVersion {
+                    code: problem.code,
+                    version,
+                });
             }
             return Err(Failure::Api(problem.code));
         }
         if res.status() == reqwest::StatusCode::NO_CONTENT {
             return Ok(json!({}));
         }
-        let version = res
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix('"')?.strip_suffix('"')?.parse::<u64>().ok());
         let mut value = res.json::<Value>().await.map_err(|_| Failure::Network)?;
         // Organisation versions are transport metadata. Make them available to
         // CLI callers, which supply the version when they edit an organisation.
@@ -400,37 +401,12 @@ fn token(kind: CredentialKind) -> Result<String, Failure> {
         .map_err(|_| local("could not generate credentials"))
 }
 
-fn expires_at() -> u64 {
-    // Use a margin so ordinary clock skew does not exceed the 24 hour limit.
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        + MAX_SETUP_LIFETIME
-        - 60
-}
-
 pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
     let command = args
         .command
         .expect("subcommand validated before starting the runtime");
     if let Operation::Join(join) = command {
         return crate::node_enrolment::join(join).await.map(Some);
-    }
-    if let Operation::ControlRequest {
-        state_dir,
-        system,
-        replication_address,
-        enrolment_address,
-    } = command
-    {
-        let state = config::state_path(system, state_dir)?;
-        return crate::node_enrolment::BootstrapReplica::learner_request(
-            &state,
-            replication_address,
-            enrolment_address,
-        )
-        .map(Some);
     }
     #[cfg(feature = "installer")]
     match &command {
@@ -462,10 +438,7 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
     };
     let api = Api::open(args.api, file, args.operation_id, args.ca_cert.as_deref())?;
     let result = match command {
-        Operation::Serve(_)
-        | Operation::Join(_)
-        | Operation::SetupCredential { .. }
-        | Operation::ControlRequest { .. } => {
+        Operation::Serve(_) | Operation::Join(_) | Operation::SetupCredential { .. } => {
             unreachable!()
         }
         Operation::Node { command } => command.run(&api).await?,
@@ -558,6 +531,12 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
             organisation,
             command,
         } => command.run(&api, organisation).await?,
+        Operation::Permanent {
+            organisation,
+            project,
+            kind,
+            command,
+        } => command.run(&api, organisation, project, kind).await?,
         Operation::Key {
             organisation,
             project,

@@ -134,7 +134,9 @@ pub struct StoreHealth {
     pub snapshot_build_failures: u32,
     /// Last log index covered by the latest durable snapshot.
     pub snapshot_last_index: Option<u64>,
-    pub peer_progress: std::collections::BTreeMap<Uuid, replication::PeerProgress>,
+    /// A replicated store's membership transition whose final configuration
+    /// has not committed, from this replica's Raft state.
+    pub pending_transition: Option<replication::PendingTransition>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -158,16 +160,34 @@ pub enum OpenError {
     DatabaseExists,
     NonEmptyDirectory,
     MissingDatabase,
-    OrphanedRecoveryFiles,
     EmptyDatabase,
     BootstrapPending,
+    /// A database can only start in the mode in which it was provisioned.
+    StoreModeMismatch,
     ForeignDatabase,
     CorruptDatabase,
-    ForeignNode { expected: Uuid, found: Uuid },
-    ForeignInstallation { expected: Uuid, found: Uuid },
-    ForeignEpoch { expected: u64, found: u64 },
-    NewerSchema { found: u32, supported: u32 },
-    UnsupportedRaftFormat { found: u32, supported: u32 },
+    ForeignNode {
+        expected: Uuid,
+        found: Uuid,
+    },
+    ForeignInstallation {
+        expected: Uuid,
+        found: Uuid,
+    },
+    ForeignEpoch {
+        expected: u64,
+        found: u64,
+    },
+    NewerSchema {
+        found: u32,
+        supported: u32,
+    },
+    UnsupportedRaftFormat {
+        found_schema: u32,
+        expected_schema: u32,
+        found_format: u32,
+        expected_format: u32,
+    },
     InvalidSchema,
     Storage(StoreError),
     RaftStartup,
@@ -180,10 +200,10 @@ impl fmt::Display for OpenError {
             Self::DatabaseExists => f.write_str("store database already exists"),
             Self::NonEmptyDirectory => f.write_str("new store requires an empty directory"),
             Self::MissingDatabase => f.write_str("existing store database is missing"),
-            Self::OrphanedRecoveryFiles => {
-                f.write_str("database recovery files exist without the store ownership lock")
-            }
             Self::EmptyDatabase => f.write_str("existing store database is empty"),
+            Self::StoreModeMismatch => {
+                f.write_str("store replication mode does not match local provisioning")
+            }
             Self::BootstrapPending => f.write_str("store bootstrap is pending; resume with create"),
             Self::ForeignDatabase => f.write_str("database is not a Canaveral store"),
             Self::CorruptDatabase => f.write_str("Canaveral store database is corrupt"),
@@ -206,10 +226,15 @@ impl fmt::Display for OpenError {
                 )
             }
             Self::InvalidSchema => f.write_str("invalid Canaveral store schema"),
-            Self::UnsupportedRaftFormat { found, supported } => {
+            Self::UnsupportedRaftFormat {
+                found_schema,
+                expected_schema,
+                found_format,
+                expected_format,
+            } => {
                 write!(
                     f,
-                    "store Raft format {found} is incompatible with supported format {supported}"
+                    "store has schema {found_schema} and Raft format {found_format}, expected schema {expected_schema} and Raft format {expected_format}. Recreate the store in a fresh state directory."
                 )
             }
             Self::Storage(error) => write!(f, "could not open store: {error:?}"),
@@ -365,9 +390,11 @@ impl SqliteStore {
             }
             let config = config.validate().map_err(|_| OpenError::RaftStartup)?;
             let path = path.to_owned();
-            let database = tokio::task::spawn_blocking(move || Database::open(path, mode))
-                .await
-                .map_err(|_| OpenError::Storage(StoreError::Unavailable))??;
+            let replicated = replication.is_some();
+            let database =
+                tokio::task::spawn_blocking(move || Database::open(path, mode, replicated))
+                    .await
+                    .map_err(|_| OpenError::Storage(StoreError::Unavailable))??;
             #[cfg(feature = "test-bootstrap-crash")]
             if matches!(mode, OpenMode::Bootstrap(_))
                 && std::env::var_os("CANAVERAL_TEST_PARK_BOOTSTRAP").is_some()
@@ -376,22 +403,10 @@ impl SqliteStore {
                 std::future::pending::<()>().await;
             }
             let marker = database.marker();
-            if let Some(options) = &replication {
-                if let Some(effect) = &options.membership_domain_effect {
-                    database.set_membership_domain_effect(Arc::clone(effect));
-                }
-                database
-                    .set_trust_transport(Arc::clone(&options.transport))
-                    .await
-                    .map_err(OpenError::Storage)?;
-            }
             let replication = replication
                 .map(|options| replication::Replication::new(database.clone(), options))
                 .transpose()
                 .map_err(|_| OpenError::RaftStartup)?;
-            replication::renewal::startup(&database)
-                .await
-                .map_err(OpenError::Storage)?;
             let backend = raft::Backend(database.clone());
             let raft = raft::Node::new(
                 marker.node_id,
@@ -446,23 +461,10 @@ impl SqliteStore {
                 .map_err(|_| OpenError::RaftStartup)?
         {
             let member = if let Some(lane) = &self.replication {
-                let member = lane.bootstrap_member();
-                let voters = raft::Voters::new(
-                    vec![std::collections::BTreeSet::from([self.marker.node_id])],
-                    std::collections::BTreeMap::from([(self.marker.node_id, member.clone())]),
-                )
-                .map_err(|_| OpenError::RaftStartup)?;
-                lane.check_membership_policy(
-                    replication::MembershipStep::Bootstrap,
-                    None,
-                    Some(&voters),
-                    None,
-                )
-                .map_err(|_| OpenError::RaftStartup)?;
                 lane.allow_campaign()
                     .await
                     .map_err(|_| OpenError::RaftStartup)?;
-                member
+                lane.bootstrap_member()
             } else {
                 raft::Member::new(self.marker.node_id)
             };
@@ -485,6 +487,11 @@ impl SqliteStore {
         self.barrier().await.map_err(OpenError::Storage)
     }
 
+    /// Confirm bootstrap is still the sole committed voter with no learner or joint change.
+    pub async fn is_sole_voter(&self) -> StorageResult<bool> {
+        raft::sole_voter(&self.raft, self.marker.node_id).await
+    }
+
     pub fn identity(&self) -> Identity {
         Identity {
             installation_id: self.marker.installation_id,
@@ -497,10 +504,6 @@ impl SqliteStore {
     }
 
     /// Return the receive limits configured for this process.
-    pub fn applied_trust(&self) -> tokio::sync::watch::Receiver<replication::AppliedTrust> {
-        self.database.applied_trust()
-    }
-
     pub fn snapshot_limits(&self) -> SnapshotLimits {
         self.database.snapshot_limits()
     }
@@ -520,19 +523,15 @@ impl SqliteStore {
         let (last_applied, schema_version, size_bytes, snapshot_size_bytes, snapshot_last_index) =
             self.database.health().await?;
         let snapshot_install_limit_bytes = self.database.snapshot_limits().total_bytes;
-        let peer_progress = if let Some(lane) = &self.replication {
-            match lane.memberships().await {
-                Ok((committed, effective)) => lane.peer_progress(
-                    &lane.config_view(&effective),
-                    committed.log_id() != effective.log_id(),
-                ),
-                Err(_) => Default::default(),
-            }
-        } else {
-            Default::default()
+        let pending_transition = match &self.replication {
+            Some(lane) => replication::timeout(lane, lane.pending_transition())
+                .await
+                .ok()
+                .flatten(),
+            None => None,
         };
         Ok(StoreHealth {
-            peer_progress,
+            pending_transition,
             last_applied,
             schema_version,
             raft_running: raft::running(&self.raft),
@@ -565,6 +564,7 @@ impl SqliteStore {
     async fn barrier(&self) -> StorageResult<()> {
         if let Some(lane) = &self.replication {
             return Box::pin(async {
+                replication::timeout(lane, lane.require_voter()).await?;
                 if !replication::timeout(lane, lane.local_leader()).await? {
                     return lane.forward_read().await;
                 }
@@ -573,8 +573,8 @@ impl SqliteStore {
                     self.raft
                         .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
                         .await
-                        .map(|_| ())
-                        .map_err(std::io::Error::other)
+                        .map_err(std::io::Error::other)?;
+                    lane.require_voter().await
                 })
                 .await
             })
@@ -589,24 +589,51 @@ impl SqliteStore {
 }
 
 impl Store for SqliteStore {
+    /// Only main's standalone store, as its sole voter, drives the clock. A
+    /// replicated store never does in this release: replicated ticking needs
+    /// durable same-term evidence and a baseline reset after a leader change
+    /// (#198), so it stays closed here whatever this member's role.
+    async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
+        if self.replication.is_some() {
+            return Ok(false);
+        }
+        raft::is_only_voter(&self.raft, self.marker.node_id)
+            .await
+            .map_err(|_| StoreError::Unavailable)
+    }
+
     async fn propose(&self, command: Command) -> StorageResult<Outcome> {
-        if !matches_identity(&command, self.identity()) {
+        // Clock advancement has no authenticated proposer and accepting term
+        // in the replicated command yet. Only the single-voter store may
+        // submit an internal tick, directly to its local Raft; a replicated
+        // store refuses one here, before Raft, and apply refuses a bare tick
+        // under any membership but a sole voter.
+        let internal_tick = raft::is_tick(&command);
+        let local_clock = internal_tick && self.ephemeral_clock_available().await?;
+        if !local_clock && !matches_identity(&command, self.identity()) {
             return Ok(Applied::Rejected(ErrorCode::InvalidRequest).into());
         }
         if let Some(lane) = &self.replication {
-            if !replication::bounded_command(&command) || lane.requires_leader_proof(&command) {
+            if !replication::bounded_command(&command) {
                 return Ok(Applied::Rejected(ErrorCode::InvalidRequest).into());
             }
             return Box::pin(async move {
-                if !replication::timeout(lane, lane.local_leader()).await? {
-                    return lane.forward_write(command).await;
+                use replication::ProposalRoute;
+                match replication::timeout(lane, lane.proposal_route(&command)).await? {
+                    ProposalRoute::Local => {
+                        replication::timeout(lane, lane.write_local(command)).await
+                    }
+                    ProposalRoute::Forward => lane.forward_write(command).await,
+                    ProposalRoute::VoterRequired => {
+                        Ok(Applied::Rejected(ErrorCode::VoterRequired).into())
+                    }
+                    ProposalRoute::Refused => Err(StoreError::Unavailable),
                 }
-                replication::timeout(lane, lane.write_local(command)).await
             })
             .await;
         }
         self.raft
-            .client_write(raft::Prepared::Command(Box::new(command)))
+            .client_write(raft::Prepared::local(command))
             .await
             .map_err(|_| StoreError::Unavailable)?
             .data
@@ -630,6 +657,8 @@ impl Store for SqliteStore {
 
 fn matches_identity(Command::V2(command): &Command, identity: Identity) -> bool {
     match (command.actor, &command.mutation) {
+        // Forwarded proposals use the same identity check.
+        (_, Mutation::AdvanceClock { .. }) => false,
         (
             Actor::Internal,
             Mutation::Initialise {

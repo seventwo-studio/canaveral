@@ -12,11 +12,6 @@ use uuid::Uuid;
 
 #[derive(Subcommand)]
 pub(super) enum Node {
-    ControlSet,
-    /// Submit a prepared membership step from a JSON file using --operation-id.
-    Membership {
-        request_file: PathBuf,
-    },
     List {
         #[arg(long)]
         limit: Option<u16>,
@@ -126,17 +121,6 @@ fn load<T: DeserializeOwned>(path: &Path) -> Result<T, Failure> {
 impl Node {
     pub(super) async fn run(self, api: &Api) -> Result<Value, Failure> {
         match self {
-            Self::ControlSet => api.get("/installation/control-set").await,
-            Self::Membership { request_file } => {
-                if api.operation_id.is_none() {
-                    return Err(local("node membership requires --operation-id"));
-                }
-                api.put(
-                    "/installation/control-membership",
-                    load::<Value>(&request_file)?,
-                )
-                .await
-            }
             Self::List { limit, cursor } => {
                 api.get(&page("/nodes", limit, cursor.as_deref())?).await
             }

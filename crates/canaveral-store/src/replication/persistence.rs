@@ -5,12 +5,12 @@ use crate::{
     Database,
 };
 use canaveral_domain::StorageResult;
-use openraft::raft::AppendEntriesRequest;
+use openraft::{raft::AppendEntriesRequest, EntryPayload};
 use rusqlite::{Connection, OptionalExtension};
 use std::io;
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LogPosition {
     pub term: u64,
     pub leader: Uuid,
@@ -134,35 +134,18 @@ pub(crate) fn gate_entries(entries: &[Entry]) -> Vec<GateEntry<'_>> {
     entries
         .iter()
         .map(|entry| {
-            let (command, voter_sets, leader_command) = match &entry.payload {
-                crate::raft::Payload::Normal(raft::Prepared::Command(command)) => {
-                    (Some(command.as_ref()), None, None)
+            let (command, voter_sets) = match &entry.payload {
+                EntryPayload::Normal(prepared) => (Some(&prepared.command), None),
+                EntryPayload::Membership(membership) => {
+                    (None, Some(membership.get_joint_config().as_slice()))
                 }
-                crate::raft::Payload::Normal(raft::Prepared::LeaderIntent(request)) => (
-                    Some(request.command()),
-                    None,
-                    Some(super::LeaderCommandPhase::Intent),
-                ),
-                crate::raft::Payload::Normal(raft::Prepared::LeaderConfirmation {
-                    intent,
-                    request,
-                }) => (
-                    Some(request.command()),
-                    None,
-                    Some(super::LeaderCommandPhase::Confirmation { intent: *intent }),
-                ),
-                crate::raft::Payload::Membership(membership)
-                | crate::raft::Payload::Control(membership, _) => {
-                    (None, Some(membership.get_joint_config().as_slice()), None)
-                }
-                _ => (None, None, None),
+                EntryPayload::Blank => (None, None),
             };
             GateEntry {
                 index: Some(entry.log_id.index),
                 position: Some(LogPosition::from_log_id(&entry.log_id)),
                 command,
                 voter_sets,
-                leader_command,
             }
         })
         .collect()
@@ -208,7 +191,7 @@ pub(super) async fn admit_local(
     db: &Database,
     local: PeerIdentity,
     vote: Vote,
-    payloads: Vec<raft::Payload>,
+    commands: Vec<raft::Prepared>,
 ) -> io::Result<Option<(LogId, LogId)>> {
     use openraft::vote::RaftLeaderId;
     admit(db, move |tx, gate| {
@@ -217,12 +200,12 @@ pub(super) async fn admit_local(
         };
         let next = tail.index + 1;
         let leader = vote.leader_id().to_committed();
-        let entries = payloads
+        let entries = commands
             .into_iter()
             .enumerate()
-            .map(|(offset, payload)| Entry {
+            .map(|(offset, command)| Entry {
                 log_id: LogId::new(leader, next + offset as u64),
-                payload,
+                payload: EntryPayload::Normal(command),
             })
             .collect::<Vec<_>>();
         let allowed = permits(

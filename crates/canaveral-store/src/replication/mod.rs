@@ -1,49 +1,75 @@
 //! Internal cluster API for control-node replication.
+//!
+//! # The membership invariant
+//!
+//! **Safety.** Raft's guarantees are unchanged. A candidate counts votes
+//! against its own configuration, a majority of every voter set while a
+//! change is joint; a member grants at most one vote per term, to a candidate
+//! whose log is at least as up to date as its own; a member takes a leader's
+//! entries by term and log matching; one change is pending at a time, and
+//! its final configuration follows only its committed joint configuration.
+//! Raft participation is separate from client authority:
+//!
+//! - A member, voter or learner, with durable history grants votes and takes
+//!   the log whatever role its own, possibly older, configuration gives it.
+//!   Whether its vote counts is the candidate's decision.
+//! - It admits votes, appends and snapshots only from a sender that is, with
+//!   its exact incarnation, a Raft voter of its own committed or effective
+//!   configuration, or one that such a voter vouched for, from its own
+//!   committed configuration only, while that configuration is unchanged
+//!   (see `vouch`). An empty learner admits only
+//!   its explicit seeds. A learner therefore cannot campaign, lead or vouch,
+//!   and cannot write the log. Like any authenticated member, it can open a
+//!   channel, ask a voter for the voter list every member holds, forward its
+//!   own node's commands and grant its vote.
+//! - Client authority, which is reads, watches, writes, barriers, forwarding
+//!   for another member, `add_learner` and `transition` from one voter set,
+//!   needs a voter of every set of both the committed and effective
+//!   configurations, read from this replica's own log. Vouching never grants
+//!   it. Learners serve no client API. A command's own time moves nothing:
+//!   apply judges it at committed time. Replicated clock ticks are closed in
+//!   this release: no member proposes one, no rule forwards one, and apply
+//!   refuses a bare tick under any membership but a sole voter (#198).
+//!
+//! **Liveness.** Whenever a majority of the old set and a majority of the
+//! target set are online and mutually connected, a leader is elected and the
+//! pending transition can be completed or re-targeted through the public
+//! API. Four rules carry this:
+//!
+//! - A member votes by term and log, not by its own role.
+//! - A member whose configuration is behind asks the voters it lists for
+//!   theirs, so it admits the voters the cluster added since.
+//! - The final configuration waits until the leader has seen every other
+//!   voter of the target set store the joint entry, so every voter of a
+//!   committed configuration lists every other voter of it.
+//! - A re-target names only voters of the joint configuration, so every
+//!   member that stored that entry lists every voter that can lead after it.
+//!
+//! Finishing needs every target voter; while one is offline, `transition`
+//! re-targets the change to those that are not. A member that is not a voter
+//! of the current configuration, and missed the entries since every voter it
+//! lists left, cannot verify the current voters: it keeps reporting its old
+//! configuration and the others refuse its campaigns. Bring back a voter it
+//! lists, or remove it and enrol a new incarnation.
 
-mod archive;
-pub(crate) use archive::apply_trust_archive;
-pub use archive::TrustCheckpointArchive;
-mod control;
-mod diagnostics;
-mod leader_command;
-pub(crate) use leader_command::{
-    confirmed, pending, pending_survives, rejected as rejected_leader_command, save_pending, stage,
-    LeaderCommand, PendingLeaderCommand,
-};
-pub use leader_command::{LeaderCommandAuthority, LeaderCommandPhase, LeaderCommandReceipt};
+pub(crate) mod admission;
 mod membership;
-pub(crate) use control::{
-    applied_trust, apply_control_membership, commit_control_intent, permits_node_writes,
-    withdraw_control_intent, MembershipEffect,
-};
-pub(crate) use control::{
-    control_state, save_control_state, valid_control_endpoints, valid_pin, ControlState,
-};
-pub use control::{
-    AppliedTrust, CommittedTrustEvidence, ControlEndpoints, DepartingVoter, MembershipChange,
-    MembershipDomainEffect, MembershipIntent, MembershipPolicy, MembershipReceipt, MembershipStep,
-    PendingMembership,
-};
 mod memory;
 mod persistence;
-pub(crate) mod renewal;
-pub use renewal::{RenewalCommitEvidence, RenewalCutoff, RenewalError, RenewalInstant};
 mod session;
 mod tls;
 mod transport;
+mod vouch;
 mod wire;
 
 #[cfg(test)]
 mod tests;
 
-pub use membership::{
-    Configuration, ControlSnapshot, LeaderBarrier, LeaderBarrierError, MembershipError,
-    MembershipView, PeerProgress, PromotionBlocker, Revision,
-};
+pub use membership::{Configuration, MembershipError, MembershipView, PendingTransition, Revision};
 pub use memory::{FaultAction, MemoryNetwork};
 pub(crate) use persistence::{gate_entries, vote_change};
 pub use persistence::{DurableChange, GateState, LogPosition};
-pub use tls::{EnrolledPeers, TlsTransport};
+pub use tls::TlsTransport;
 pub use transport::{Channel, Clock, ReceiveFrames, SendFrames, Task, TokioClock, Transport};
 
 use crate::{
@@ -56,7 +82,7 @@ use openraft::{
     network::{RPCOption, RaftNetworkFactory, RaftNetworkV2},
     raft::{AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse},
     vote::RaftLeaderId,
-    ReadPolicy,
+    EntryPayload, ReadPolicy,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -75,6 +101,7 @@ use tokio::{
 };
 use transport::deadline;
 use uuid::Uuid;
+use vouch::Vouched;
 use wire::{Request, Response};
 
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -140,7 +167,6 @@ pub struct GateEntry<'a> {
     pub position: Option<LogPosition>,
     pub command: Option<&'a Command>,
     pub voter_sets: Option<&'a [std::collections::BTreeSet<Uuid>]>,
-    pub leader_command: Option<LeaderCommandPhase>,
 }
 
 pub enum GateRequest<'a> {
@@ -189,64 +215,6 @@ pub trait ConsensusGate: Send + Sync {
         Ok(GateDecision::Allow)
     }
 
-    /// Select proof-only command kinds. Every voter and learner must use the
-    /// same classification, including during replay. Enable durable admission.
-    fn requires_leader_proof(&self, _command: &Command) -> bool {
-        false
-    }
-
-    /// Observe a newly applied, proven command in the FULL apply transaction.
-    /// Persist local cutoff and clock origin here. Run no network operations.
-    fn apply_leader_command(
-        &self,
-        _authority: LeaderCommandAuthority,
-        _position: LogPosition,
-        _command: &Command,
-        _outcome: &Outcome,
-        _state: &mut GateState<'_>,
-    ) -> io::Result<()> {
-        Ok(())
-    }
-
-    /// Classify renewal commands identically on every replica. This class
-    /// uses the leader proof path and requires durable admission.
-    fn is_renewal(&self, _command: &Command) -> bool {
-        false
-    }
-
-    /// Read this replica's suspend-counting clock. Return None if continuity
-    /// is uncertain. This callback must be fast, local and safe to call in apply.
-    fn renewal_clock(&self) -> Option<RenewalInstant> {
-        None
-    }
-
-    /// Recheck the exact request against applied placement and authority in
-    /// the signing transaction. The caller owns the domain eligibility rule.
-    fn validate_renewal_signing(
-        &self,
-        _command: &Command,
-        _rows: &dyn canaveral_domain::Reader,
-    ) -> bool {
-        false
-    }
-
-    /// Voter relay is explicit and scoped to the exact authenticated sender,
-    /// requested node actor and command. Learners can speak only for themselves.
-    fn allow_node_relay(
-        &self,
-        _sender: PeerIdentity,
-        _actor: canaveral_domain::NodeActor,
-        _command: &Command,
-    ) -> bool {
-        false
-    }
-
-    /// Select commands that require a same-term proof in one stable voter.
-    /// Provision the same classifier on every replica with durable admission.
-    fn requires_single_voter(&self, _command: &Command) -> bool {
-        false
-    }
-
     /// Observe one committed change under the writer lock.
     fn persisted(&self, _change: &DurableChange<'_>) {}
 }
@@ -267,15 +235,12 @@ pub struct ReplicationOptions {
     pub clock: Arc<dyn Clock>,
     pub gate: Arc<dyn ConsensusGate>,
     pub seed_peers: Vec<Peer>,
-    pub bootstrap_ca: Option<canaveral_domain::PublicControlCa>,
-    pub bootstrap_control_endpoints: Vec<SocketAddr>,
-    pub bootstrap_api_address: Option<SocketAddr>,
-    pub bootstrap_leaf_spki: Option<Vec<u8>>,
-    pub membership_policy: Arc<dyn MembershipPolicy>,
-    pub membership_domain_effect: Option<Arc<dyn MembershipDomainEffect>>,
     pub advertised_addresses: Vec<SocketAddr>,
     pub snapshot_limits: SnapshotLimits,
     pub timing_seed: u64,
+    /// Test only: never ask trusted voters to vouch.
+    #[cfg(test)]
+    pub(crate) vouch_disabled: Arc<AtomicBool>,
 }
 
 impl ReplicationOptions {
@@ -285,22 +250,20 @@ impl ReplicationOptions {
             clock: Arc::new(TokioClock),
             gate: Arc::new(AllowConsensus),
             seed_peers: Vec::new(),
-            bootstrap_ca: None,
-            bootstrap_control_endpoints: Vec::new(),
-            bootstrap_api_address: None,
-            bootstrap_leaf_spki: None,
-            membership_policy: Arc::new(control::AllowMembership),
-            membership_domain_effect: None,
             advertised_addresses: Vec::new(),
             snapshot_limits: SnapshotLimits::default(),
             timing_seed: 0,
+            #[cfg(test)]
+            vouch_disabled: Arc::default(),
         }
     }
 }
 
 const WRITE_QUEUE: usize = 64;
 const WRITE_BATCH: usize = 32;
-type QueuedWrite = (Prepared, oneshot::Sender<Outcome>);
+type ProposalReply = oneshot::Sender<io::Result<Outcome>>;
+type QueuedWrite = (Prepared, ProposalReply);
+type SubmittedBatch = (WriteStream, Option<Option<WriteReply>>, Vec<ProposalReply>);
 type WriteReply = Result<openraft::raft::WriteResult<Types>, openraft::errors::Fatal<Types>>;
 type WriteStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = WriteReply> + Send>>;
 
@@ -313,26 +276,22 @@ pub(crate) struct Replication {
     writes: OnceLock<mpsc::Sender<QueuedWrite>>,
     sessions: session::Sessions,
     authority: Arc<Mutex<()>>,
-    membership_operation: Arc<Mutex<()>>,
-    leader_command_operation: Mutex<()>,
     last_contact: StateLock<Instant>,
-    contacts: StateLock<std::collections::BTreeMap<Uuid, PeerContact>>,
     has_history: AtomicBool,
+    vouched: StateLock<Vouched>,
+    /// Set when this node refused a peer of its group that its own
+    /// configurations do not list; the vouching worker then asks its voters.
+    refused_peer: AtomicBool,
     #[cfg(test)]
     pause_install: StateLock<Option<tests::Pause>>,
     #[cfg(test)]
-    pause_membership_submission: StateLock<Option<tests::Pause>>,
-    #[cfg(test)]
-    pause_leader_confirmation: StateLock<Option<tests::Pause>>,
-    #[cfg(test)]
     pause_snapshot_reply: StateLock<Option<tests::Pause>>,
-}
-
-#[derive(Clone, Copy)]
-struct PeerContact {
-    identity: PeerIdentity,
-    at: Instant,
-    applied: Option<LogPosition>,
+    #[cfg(test)]
+    resume_disabled: AtomicBool,
+    /// Test only: append the final configuration without confirming the
+    /// target voters, to show what the confirmation prevents.
+    #[cfg(test)]
+    confirmation_disabled: AtomicBool,
 }
 
 impl Replication {
@@ -342,17 +301,7 @@ impl Replication {
         let mut seeds = std::collections::BTreeSet::new();
         if !local.matches(marker)
             || options.seed_peers.len() >= MAX_PEERS
-            || options
-                .bootstrap_ca
-                .as_ref()
-                .is_some_and(|ca| !archive::can_sign_checkpoints(ca))
             || options.advertised_addresses.len() > 4
-            || !valid_control_endpoints(&options.bootstrap_control_endpoints)
-            || !valid_control_endpoints(options.bootstrap_api_address.as_slice())
-            || options
-                .bootstrap_leaf_spki
-                .as_deref()
-                .is_some_and(|pin| !valid_pin(pin))
             || options
                 .seed_peers
                 .iter()
@@ -375,19 +324,18 @@ impl Replication {
             writes: OnceLock::new(),
             sessions: session::Sessions::default(),
             authority: Arc::new(Mutex::new(())),
-            membership_operation: Arc::new(Mutex::new(())),
-            leader_command_operation: Mutex::new(()),
             last_contact: StateLock::new(started),
-            contacts: StateLock::default(),
             has_history: AtomicBool::new(false),
+            vouched: StateLock::default(),
+            refused_peer: AtomicBool::new(false),
             #[cfg(test)]
             pause_install: StateLock::default(),
             #[cfg(test)]
-            pause_membership_submission: StateLock::default(),
-            #[cfg(test)]
-            pause_leader_confirmation: StateLock::default(),
-            #[cfg(test)]
             pause_snapshot_reply: StateLock::default(),
+            #[cfg(test)]
+            resume_disabled: AtomicBool::new(false),
+            #[cfg(test)]
+            confirmation_disabled: AtomicBool::new(false),
         }))
     }
 
@@ -397,9 +345,13 @@ impl Replication {
         let (writes, queue) = mpsc::channel(WRITE_QUEUE);
         let _ = self.writes.set(writes);
         let writer = self.clone();
+        let resuming = self.clone();
+        let vouching = self.clone();
         let mut workers = vec![
             tokio::spawn(async move { ticking.tick().await }),
             tokio::spawn(async move { writer.write_batches(queue).await }),
+            tokio::spawn(async move { resuming.resume_transitions().await }),
+            tokio::spawn(async move { vouching.vouch().await }),
         ];
         for _ in 0..16 {
             let incoming = self.clone();
@@ -409,19 +361,10 @@ impl Replication {
     }
 
     pub(crate) fn bootstrap_member(&self) -> Member {
-        let mut member = Member::from_peer(&Peer {
+        Member::from_peer(&Peer {
             identity: self.local,
             addresses: self.options.advertised_addresses.clone(),
-        });
-        member.ca.clone_from(&self.options.bootstrap_ca);
-        member.api_address = self.options.bootstrap_api_address;
-        member
-            .leaf_spki
-            .clone_from(&self.options.bootstrap_leaf_spki);
-        member
-            .control_endpoints
-            .clone_from(&self.options.bootstrap_control_endpoints);
-        member
+        })
     }
 
     fn node(&self) -> io::Result<&Node> {
@@ -440,7 +383,7 @@ impl Replication {
         let local = self.local;
         self.node()?
             .with_raft_state(move |state| {
-                state.server_state.is_leader() && local_voter(local, state)
+                state.server_state.is_leader() && voter_authority(local, state)
             })
             .await
             .map_err(|_| unavailable())
@@ -482,29 +425,40 @@ impl Replication {
             .now()
             .saturating_duration_since(*self.last_contact.lock().unwrap())
             >= election_age;
-        let (campaign, leader, established, is_leader) = node
+        let (campaign, leader, basis, is_leader) = node
             .with_raft_state(move |state| {
-                let effective = state.membership_state.effective();
-                let local_voter = local_voter(local, state);
+                let (committed, effective) = memberships(state);
+                let local_voter = consensus_voter(local, state);
                 let leader = state
                     .vote_ref()
                     .is_committed()
                     .then(|| *state.vote_ref().leader_id().node_id());
                 let is_leader = state.server_state.is_leader();
                 let campaign = local_voter && !is_leader && old_contact;
-                let leader = leader
-                    .filter(|id| *id != local.node_id)
-                    .and_then(|id| effective.get_node(&id))
-                    .map(|member| member.peer(local));
+                let leader = leader.filter(|id| *id != local.node_id).map(|id| {
+                    effective
+                        .get_node(&id)
+                        .or_else(|| committed.get_node(&id))
+                        .map(|member| member.peer(local))
+                        .ok_or(id)
+                });
                 (
                     campaign,
                     leader,
-                    effective.log_id().is_some(),
+                    *effective.log_id(),
                     is_leader && local_voter,
                 )
             })
             .await
             .map_err(|_| unavailable())?;
+        let established = basis.is_some();
+        // A leader this node's own configurations do not list, which a
+        // trusted voter vouched for.
+        let leader = leader.and_then(|leader| {
+            leader
+                .or_else(|id| self.vouched.lock().unwrap().peer(basis, id).ok_or(()))
+                .ok()
+        });
 
         if is_leader {
             self.allow_local(&[]).await?;
@@ -537,101 +491,52 @@ impl Replication {
     }
 
     async fn authorize(&self, peer: PeerIdentity) -> io::Result<()> {
-        self.authorize_role(peer, false).await.map(|_| ())
+        self.authorize_role(peer, PeerRole::Connection).await
     }
 
-    async fn authorize_voter(&self, peer: PeerIdentity) -> io::Result<()> {
-        self.authorize_role(peer, true).await.map(|_| ())
-    }
-
-    async fn authorize_role(&self, peer: PeerIdentity, voter_required: bool) -> io::Result<bool> {
+    async fn authorize_role(&self, peer: PeerIdentity, role: PeerRole) -> io::Result<()> {
         if !peer.valid() || !self.local.same_group(peer) || peer.node_id == self.local.node_id {
             return Err(refused());
         }
-        let membership = self
+        let seeded = self
+            .options
+            .seed_peers
+            .iter()
+            .any(|seed| seed.identity == peer);
+        let (allowed, basis) = self
             .node()?
             .with_raft_state(move |state| {
-                let effective = state.membership_state.effective();
-                let committed = state.membership_state.committed();
-                (
-                    effective.log_id().is_some(),
-                    effective
-                        .get_node(&peer.node_id)
-                        .map(|member| member.incarnation()),
-                    !voter_required || effective.voter_ids().any(|id| id == peer.node_id),
-                    committed.voter_ids().any(|id| id == peer.node_id)
-                        && committed
-                            .get_node(&peer.node_id)
-                            .is_some_and(|member| member.incarnation() == peer.incarnation),
-                )
+                let (committed, effective) = memberships(state);
+                let allowed = match role {
+                    PeerRole::Connection | PeerRole::Consensus if effective.log_id().is_none() => {
+                        seeded
+                    }
+                    PeerRole::Connection => {
+                        admission::member(peer, effective) || admission::member(peer, committed)
+                    }
+                    PeerRole::Consensus => consensus_voter(peer, state),
+                    PeerRole::Member => {
+                        admission::member(peer, committed) && admission::member(peer, effective)
+                    }
+                    PeerRole::Control => voter_authority(peer, state),
+                };
+                (allowed, *effective.log_id())
             })
             .await
             .map_err(|_| unavailable())?;
-        let allowed = if membership.0 {
-            membership.1 == Some(peer.incarnation) && membership.2
-        } else {
-            self.options
-                .seed_peers
-                .iter()
-                .any(|seed| seed.identity == peer)
-        };
         if allowed {
-            self.record_contact(peer, None);
-            Ok(membership.3)
-        } else {
-            Err(refused())
-        }
-    }
-
-    async fn authorize_forwarded_command(
-        &self,
-        from: PeerIdentity,
-        command: &Command,
-    ) -> io::Result<()> {
-        let committed_voter = self.authorize_role(from, false).await?;
-        let Command::V2(body) = command;
-        if matches!(body.actor, canaveral_domain::Actor::Node(actor)
-            if actor.node_id == from.node_id && actor.incarnation == from.incarnation)
-        {
             return Ok(());
         }
-        // Require a committed voter. Effective membership alone may contain
-        // a learner that has not yet joined the voting configuration.
-        if !committed_voter
-            || matches!(body.actor, canaveral_domain::Actor::Node(actor)
-            if !self.options.gate.allow_node_relay(from, actor, command))
-        {
-            return Err(refused());
-        }
-        Ok(())
-    }
-
-    fn record_contact(&self, identity: PeerIdentity, applied: Option<crate::raft::LogId>) {
-        let mut contacts = self.contacts.lock().unwrap();
-        if contacts.len() == MAX_PEERS && !contacts.contains_key(&identity.node_id) {
-            if let Some(oldest) = contacts
-                .iter()
-                .min_by_key(|(_, contact)| contact.at)
-                .map(|(id, _)| *id)
-            {
-                contacts.remove(&oldest);
+        // Raft traffic only, never client authority: a voter this node
+        // trusts vouched for the peer while this node's configuration is
+        // behind. See `Vouched`.
+        if matches!(role, PeerRole::Connection | PeerRole::Consensus) && basis.is_some() {
+            if self.vouched.lock().unwrap().admits(basis, peer) {
+                return Ok(());
             }
+            self.refused_peer.store(true, Ordering::Release);
         }
-        let previous = contacts
-            .get(&identity.node_id)
-            .filter(|contact| contact.identity == identity);
-        let applied = applied
-            .as_ref()
-            .map(LogPosition::from_log_id)
-            .or_else(|| previous.and_then(|contact| contact.applied));
-        contacts.insert(
-            identity.node_id,
-            PeerContact {
-                identity,
-                at: self.clock().now(),
-                applied,
-            },
-        );
+        Err(refused())
     }
 
     pub(crate) fn gate(&self, request: GateRequest<'_>) -> io::Result<()> {
@@ -641,6 +546,18 @@ impl Replication {
         }
     }
 
+    pub(crate) async fn require_voter(&self) -> io::Result<()> {
+        let local = self.local;
+        self.node()?
+            .with_raft_state(move |state| voter_authority(local, state))
+            .await
+            .map_err(|_| unavailable())?
+            .then_some(())
+            .ok_or_else(refused)
+    }
+
+    // The Raft gate uses consensus eligibility. Client paths also require
+    // voter authority before reading or submitting domain commands.
     pub(crate) async fn allow_local(&self, entries: &[GateEntry<'_>]) -> io::Result<()> {
         let local = self.local;
         let (term, committed_index, voter) = self
@@ -649,15 +566,12 @@ impl Replication {
                 (
                     state.vote_ref().leader_id().term(),
                     state.local_committed().map(|id| id.index),
-                    local_voter(local, state),
+                    consensus_voter(local, state),
                 )
             })
             .await
             .map_err(|_| unavailable())?;
-        if !voter
-            || (entries.iter().any(|entry| entry.voter_sets.is_some())
-                && renewal::membership_fenced(&self.database).await?)
-        {
+        if !voter {
             return Err(refused());
         }
         self.gate(GateRequest::Append {
@@ -699,31 +613,26 @@ impl Replication {
         Ok(())
     }
 
-    pub(crate) fn requires_leader_proof(&self, command: &Command) -> bool {
-        self.options.gate.requires_leader_proof(command)
-            || self.options.gate.requires_single_voter(command)
-            || self.options.gate.is_renewal(command)
+    pub(crate) async fn write_local(&self, command: Command) -> io::Result<Outcome> {
+        self.write(Prepared::local(command)).await
     }
 
-    pub(crate) async fn write_local(&self, command: Command) -> io::Result<Outcome> {
-        if self.requires_leader_proof(&command) {
-            return Err(refused());
-        }
+    async fn write(&self, prepared: Prepared) -> io::Result<Outcome> {
+        self.require_voter().await?;
         self.allow_local(&[GateEntry {
             index: None,
             position: None,
-            command: Some(&command),
+            command: Some(&prepared.command),
             voter_sets: None,
-            leader_command: None,
         }])
         .await?;
         let (reply, result) = oneshot::channel();
         self.writes
             .get()
             .ok_or_else(unavailable)?
-            .try_send((Prepared::Command(Box::new(command)), reply))
+            .try_send((prepared, reply))
             .map_err(|_| unavailable())?;
-        result.await.map_err(|_| unavailable())
+        result.await.map_err(|_| unavailable())?
     }
 
     async fn write_batches(&self, mut queue: mpsc::Receiver<QueuedWrite>) {
@@ -737,8 +646,7 @@ impl Replication {
                 };
                 batch.push(next);
             }
-            let (commands, replies): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
-            let Ok((mut responses, mut first)) = self.submit_batch(commands).await else {
+            let Ok((mut responses, mut first, replies)) = self.submit_batch(batch).await else {
                 continue;
             };
             let _ = deadline(self.clock(), RPC_TIMEOUT, async {
@@ -748,7 +656,7 @@ impl Replication {
                         None => responses.next().await,
                     } {
                         if let Some(outcome) = result.response {
-                            let _ = reply.send(outcome);
+                            let _ = reply.send(Ok(outcome));
                         }
                     }
                 }
@@ -758,95 +666,49 @@ impl Replication {
         }
     }
 
-    async fn submit_batch(
-        &self,
-        commands: Vec<Prepared>,
-    ) -> io::Result<(WriteStream, Option<Option<WriteReply>>)> {
-        self.submit_batch_bound(commands, None).await
-    }
-
-    async fn submit_batch_bound(
-        &self,
-        commands: Vec<Prepared>,
-        stamped: Option<LeaderCommandAuthority>,
-    ) -> io::Result<(WriteStream, Option<Option<WriteReply>>)> {
+    async fn submit_batch(&self, batch: Vec<QueuedWrite>) -> io::Result<SubmittedBatch> {
         use futures_util::StreamExt;
         use openraft::raft::WriteOption;
         let node = self.node()?;
-        let mut commands_for_policy = commands.iter().filter_map(|prepared| match prepared {
-            Prepared::Command(command) => Some(command.as_ref()),
-            Prepared::LeaderIntent(request) | Prepared::LeaderConfirmation { request, .. } => {
-                Some(request.command())
-            }
-            _ => None,
-        });
-        let single_voter = commands_for_policy
-            .clone()
-            .any(|command| self.options.gate.requires_single_voter(command));
-        let renewal = commands_for_policy.any(|command| self.options.gate.is_renewal(command));
-        if (single_voter || renewal) && stamped.is_none() {
+        // Serialize with inbound Raft operations and membership changes
+        // through submission. With a durable gate, hold through the append.
+        let guard = self.authority.lock().await;
+        let local = self.local;
+        let (vote, tail, can_propose) = node
+            .with_raft_state(move |state| {
+                (
+                    *state.vote_ref(),
+                    state.log_ids.last().copied(),
+                    state.server_state.is_leader() && voter_authority(local, state),
+                )
+            })
+            .await
+            .map_err(|_| unavailable())?;
+        if !can_propose {
             return Err(refused());
         }
-        let guard = if self.database.gate().is_some() || stamped.is_some() {
-            Some(self.authority.lock().await)
-        } else {
-            None
-        };
-        let (expected, mut flushed, options) = if guard.is_some() {
-            let pinned = if renewal {
-                Some(self.signing_roster().await.map_err(|_| refused())?)
-            } else {
-                None
-            };
-            let (vote, membership, stable_single, engine_tail, roster_matches) = node
-                .with_raft_state(move |state| {
-                    let effective = state.membership_state.effective();
-                    let stable_single = matches!(effective.get_joint_config().as_slice(), [voters] if voters.len() == 1)
-                        && state.membership_state.committed().log_id() == effective.log_id();
-                    (*state.vote_ref(), effective.log_id().map(Revision::from_log_id), stable_single,
-                        state.log_ids.last().copied(), pinned.is_none_or(|roster| renewal::agrees(state, &roster)))
-                })
-                .await
-                .map_err(|_| unavailable())?;
-            if !roster_matches {
-                self.refuse_renewal().await.map_err(|_| unavailable())?;
-                return Err(refused());
-            }
-            if !vote.is_committed()
-                || *vote.leader_id().node_id() != self.local.node_id
-                || (single_voter && !stable_single)
-                || stamped.is_some_and(|authority| {
-                    authority.leader != self.local
-                        || authority.term != vote.leader_id().term()
-                        || Some(authority.membership) != membership
-                })
-            {
-                return Err(unavailable());
-            }
+        let (commands, replies): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+        let options = WriteOption::expect_leader(vote.leader_id().to_committed());
+        let (expected, mut flushed, options) = if self.database.gate().is_some() {
             let mut flushed = self.database.flushed_appends();
             flushed.borrow_and_update();
-            let Some((tail, expected)) = persistence::admit_local(
-                &self.database,
-                self.local,
-                vote,
-                commands
-                    .iter()
-                    .cloned()
-                    .map(crate::raft::Payload::Normal)
-                    .collect(),
-            )
-            .await?
+            let Some((tail, expected)) =
+                persistence::admit_local(&self.database, self.local, vote, commands.clone())
+                    .await?
             else {
                 return Err(io::ErrorKind::WouldBlock.into());
             };
-            if (single_voter || renewal) && Some(tail) != engine_tail {
-                return Err(unavailable());
-            }
-            let options =
-                WriteOption::expect_leader(vote.leader_id().to_committed()).with_last_log_id(tail);
-            (Some(expected), Some(flushed), options)
+            (
+                Some(expected),
+                Some(flushed),
+                options.with_last_log_id(tail),
+            )
         } else {
-            (None, None, WriteOption::default())
+            (
+                None,
+                None,
+                options.with_last_log_id(tail.ok_or_else(unavailable)?),
+            )
         };
         let mut responses = node
             .client_write_many(commands, options)
@@ -861,7 +723,7 @@ impl Replication {
             None
         };
         drop(guard);
-        Ok((responses, first))
+        Ok((responses, first, replies))
     }
 
     async fn has_history(&self) -> io::Result<bool> {
@@ -890,40 +752,22 @@ impl Replication {
         Ok(history)
     }
 
-    async fn admits_learner(&self, peer: PeerIdentity) -> io::Result<bool> {
-        let node = self.node()?;
-        let configuration = move |state: &openraft::RaftState<Types>| {
-            let committed = state.membership_state.committed();
-            let effective = state.membership_state.effective();
-            let is_learner = |membership: &crate::raft::Membership| {
-                membership
-                    .get_node(&peer.node_id)
-                    .is_some_and(|member| member.incarnation() == peer.incarnation)
-                    && !membership.voter_ids().any(|id| id == peer.node_id)
-            };
-            if is_learner(committed) && is_learner(effective) {
-                *committed.log_id()
-            } else {
-                None
-            }
-        };
-        let revision = node
-            .with_raft_state(configuration)
+    // Raft updates committed membership as it commits the log. This is
+    // only a bootstrap hint tied to the sending term, never a quorum read.
+    async fn admits_learner(&self, peer: PeerIdentity, vote: Vote) -> io::Result<bool> {
+        self.node()?
+            .with_raft_state(move |state| {
+                let (committed, effective) = memberships(state);
+                let is_learner = |membership: &crate::raft::Membership| {
+                    admission::member(peer, membership) && !raft_voter(peer, membership)
+                };
+                state.server_state.is_leader()
+                    && state.vote_ref() == &vote
+                    && is_learner(committed)
+                    && is_learner(effective)
+            })
             .await
-            .map_err(|_| unavailable())?;
-        if revision.is_none() {
-            return Ok(false);
-        }
-        // A former leader must not use a stale learner configuration to
-        // admit an empty directory after that incarnation became a voter.
-        node.get_read_log_id(ReadPolicy::ReadIndex)
-            .await
-            .map_err(|_| unavailable())?;
-        let current = node
-            .with_raft_state(configuration)
-            .await
-            .map_err(|_| unavailable())?;
-        Ok(revision == current)
+            .map_err(|_| unavailable())
     }
 
     async fn dispatch(
@@ -933,18 +777,27 @@ impl Replication {
         incoming: &mut Option<wire::ReceiveSnapshot>,
     ) -> io::Result<Response> {
         let node = self.node()?;
+        // Vote and append take the guard before evaluating membership. Snapshot
+        // finish rechecks under that guard after validating the received data.
+        let (sender, _, serialize) = request_policy(&request);
+        let guard = if serialize {
+            Some(self.authority.clone().lock_owned().await)
+        } else {
+            None
+        };
+        self.authorize_role(from, sender).await?;
         match request {
             Request::Vote { request, pre_vote } => {
-                let guard = self.authority.clone().lock_owned().await;
-                self.authorize_voter(from).await?;
+                let guard = guard.expect("vote admission guard");
                 let local = self.local;
+                // Whether this node's vote counts is the candidate's
+                // decision, against its own configuration, as in Raft. A
+                // member grants or refuses by term and log alone, whatever
+                // role its own, possibly older, configuration gives it.
                 let may_vote = node
                     .with_raft_state(move |state| {
-                        let committed = state.membership_state.committed();
-                        committed.voter_ids().any(|id| id == local.node_id)
-                            && committed
-                                .get_node(&local.node_id)
-                                .is_some_and(|member| member.incarnation() == local.incarnation)
+                        let (committed, effective) = memberships(state);
+                        admission::member(local, committed) || admission::member(local, effective)
                     })
                     .await
                     .map_err(|_| unavailable())?;
@@ -987,28 +840,25 @@ impl Replication {
                 .await
             }
             Request::Append(request, admit_learner) => {
-                let guard = self.authority.clone().lock_owned().await;
-                self.authorize_voter(from).await?;
+                let guard = guard.expect("append admission guard");
                 let term = verified_vote(from, &request.vote, true)?;
                 if !admit_learner && !self.has_history().await? {
                     return Ok(Response::MissingHistory);
                 }
                 if request.entries.iter().any(|entry| {
-                    matches!(entry.payload, crate::raft::Payload::ControlProposal(_)) || matches!(&entry.payload,
-                    crate::raft::Payload::Membership(membership) | crate::raft::Payload::Control(membership, _)
+                    matches!(&entry.payload,
+                    EntryPayload::Membership(membership)
                         if !valid_members(membership.nodes()))
                 }) {
                     return Err(invalid());
                 }
                 let entries = persistence::gate_entries(&request.entries);
-                if (entries.iter().any(|entry| entry.voter_sets.is_some())
-                    && renewal::membership_fenced(&self.database).await?)
-                    || self.options.gate.check(GateRequest::Append {
-                        leader: from,
-                        term,
-                        committed_index: request.leader_commit.map(|id| id.index),
-                        entries: &entries,
-                    }) == GateDecision::Refuse
+                if self.options.gate.check(GateRequest::Append {
+                    leader: from,
+                    term,
+                    committed_index: request.leader_commit.map(|id| id.index),
+                    entries: &entries,
+                }) == GateDecision::Refuse
                 {
                     return Ok(Response::Deferred);
                 }
@@ -1066,44 +916,72 @@ impl Replication {
                         }
                         *lane.last_contact.lock().unwrap() = lane.clock().now();
                     }
-                    let applied = diagnostics::applied_position(&node);
-                    Ok(Response::Append(result.map_err(Into::into), applied))
+                    Ok(Response::Append(result.map_err(Into::into)))
                 })
                 .await
             }
-            Request::ActiveLeafPin => {
-                self.authorize(from).await?;
-                Ok(Response::ActiveLeafPin(
-                    self.options.transport.active_leaf_pin(),
-                ))
-            }
-            Request::Progress => {
-                self.authorize(from).await?;
-                self.database
-                    .run(|handle| crate::raft::last_applied(&handle.connection))
+            Request::Voters => {
+                let local = self.local;
+                let (basis, voters) = node
+                    .with_raft_state(move |state| {
+                        // Only the committed configuration: it never rolls
+                        // back, so what an asker learns from it cannot
+                        // outlast a proposal that is later abandoned. See
+                        // `Vouched`.
+                        let (committed, _) = memberships(state);
+                        let voters: std::collections::BTreeMap<_, _> = committed
+                            .voter_ids()
+                            .filter_map(|id| committed.get_node(&id).map(|member| (id, member)))
+                            .map(|(id, member)| (id, member.peer(local)))
+                            .collect();
+                        (*committed.log_id(), voters.into_values().collect())
+                    })
                     .await
-                    .map(Response::Progress)
-                    .map_err(|_| unavailable())
+                    .map_err(|_| unavailable())?;
+                Ok(Response::Voters { basis, voters })
             }
+            Request::Progress => self
+                .database
+                .run(|handle| crate::raft::last_applied(&handle.connection))
+                .await
+                .map(Response::Progress)
+                .map_err(|_| unavailable()),
             Request::Barrier => {
-                self.authorize(from).await?;
+                self.require_voter().await?;
                 self.allow_local(&[]).await?;
                 let (boundary, _) = node
                     .get_read_log_id(ReadPolicy::ReadIndex)
                     .await
                     .map_err(|_| unavailable())?;
+                self.require_voter().await?;
+                self.authorize_role(from, PeerRole::Control).await?;
                 Ok(Response::Boundary(*boundary.log_id()))
             }
             Request::Propose(command) => {
-                self.authorize_forwarded_command(from, &command).await?;
-                let identity = crate::Identity {
-                    installation_id: from.installation_id,
-                    node_id: from.node_id,
-                };
-                if !crate::matches_identity(&command, identity) || !bounded_command(&command) {
+                // An early refusal. Every replica checks the rule again at
+                // apply, against the membership committed before the entry.
+                let (committed, effective) = node
+                    .with_raft_state(|state| {
+                        (
+                            state.membership_state.committed().as_ref().clone(),
+                            state.membership_state.effective().as_ref().clone(),
+                        )
+                    })
+                    .await
+                    .map_err(|_| unavailable())?;
+                if !admission::permitted(&command, from, &committed)
+                    || !admission::permitted(&command, from, &effective)
+                    || !bounded_command(&command)
+                {
                     return Err(refused());
                 }
-                Ok(Response::Outcome(self.write_local(command).await?))
+                Ok(Response::Outcome(
+                    self.write(Prepared {
+                        command,
+                        forwarded_by: Some(from),
+                    })
+                    .await?,
+                ))
             }
             Request::SnapshotBegin {
                 vote,
@@ -1114,7 +992,6 @@ impl Replication {
                 if !admit_learner && !self.has_history().await? {
                     return Ok(Response::MissingHistory);
                 }
-                self.authorize_voter(from).await?;
                 verified_vote(from, &vote, true)?;
                 let limits = self.database.snapshot_limits();
                 if size == 0 || size > limits.total_bytes {
@@ -1122,7 +999,7 @@ impl Replication {
                 }
                 {
                     let _guard = self.authority.lock().await;
-                    self.authorize_voter(from).await?;
+                    self.authorize_role(from, PeerRole::Consensus).await?;
                     if !self
                         .admit_snapshot(from, vote, meta.last_log_id.ok_or_else(invalid)?)
                         .await?
@@ -1143,7 +1020,6 @@ impl Replication {
                 Ok(Response::Unit)
             }
             Request::SnapshotChunk { offset, bytes } => {
-                self.authorize_voter(from).await?;
                 incoming
                     .as_mut()
                     .ok_or_else(invalid)?
@@ -1152,7 +1028,6 @@ impl Replication {
                 Ok(Response::Unit)
             }
             Request::SnapshotFinish => {
-                self.authorize_voter(from).await?;
                 let transfer = incoming.take().ok_or_else(invalid)?;
                 let image = transfer
                     .finish(
@@ -1164,7 +1039,7 @@ impl Replication {
                 #[cfg(test)]
                 tests::pause(&self.pause_install).await;
                 let guard = self.authority.clone().lock_owned().await;
-                self.authorize_voter(from).await?;
+                self.authorize_role(from, PeerRole::Consensus).await?;
                 let position = image.1.meta.last_log_id.ok_or_else(invalid)?;
                 let vote = image.0;
                 let admissible = node
@@ -1258,6 +1133,30 @@ impl Replication {
             .ok_or_else(unavailable)
     }
 
+    pub(crate) async fn proposal_route(&self, command: &Command) -> io::Result<ProposalRoute> {
+        let requirement = admission::requirement(command, self.local);
+        let local = self.local;
+        self.node()?
+            .with_raft_state(move |state| {
+                let (committed, effective) = memberships(state);
+                let voter = voter_authority(local, state);
+                match requirement {
+                    Some(rule) if rule.needs_voter() && !voter => ProposalRoute::VoterRequired,
+                    _ if voter && state.server_state.is_leader() => ProposalRoute::Local,
+                    None => ProposalRoute::Refused,
+                    Some(_)
+                        if admission::member(local, committed)
+                            && admission::member(local, effective) =>
+                    {
+                        ProposalRoute::Forward
+                    }
+                    Some(_) => ProposalRoute::Refused,
+                }
+            })
+            .await
+            .map_err(|_| unavailable())
+    }
+
     pub(crate) async fn forward_write(
         self: &Arc<Self>,
         command: Command,
@@ -1277,47 +1176,21 @@ impl Replication {
     }
 
     pub(crate) async fn forward_read(self: &Arc<Self>) -> Result<(), StoreError> {
-        self.forward_read_boundary().await.map(|_| ())
-    }
-
-    pub(super) async fn forward_read_boundary(
-        self: &Arc<Self>,
-    ) -> Result<(PeerIdentity, LogPosition), StoreError> {
         deadline(self.clock(), RPC_TIMEOUT, async {
             let leader = self.known_leader().await?;
             let response = self.rpc(&leader, Request::Barrier, RPC_TIMEOUT).await?;
             let Response::Boundary(boundary) = response else {
                 return Err(invalid());
             };
-            let through = LogPosition::from_log_id(&boundary);
-            if through.leader != leader.identity.node_id {
-                return Err(invalid());
-            }
-            self.node()?
-                .wait(None)
+            let node = self.node()?;
+            node.wait(None)
                 .applied_index_at_least(Some(boundary.index), "forwarded read boundary")
                 .await
                 .map_err(|_| unavailable())?;
-            Ok((leader.identity, through))
+            self.require_voter().await
         })
         .await
         .map_err(|_| StoreError::Unavailable)
-    }
-
-    pub(super) fn routed_peer(&self, peer: &Peer) -> Peer {
-        let trust = self.database.applied_trust();
-        let trust = trust.borrow();
-        let mut peer = peer.clone();
-        if trust
-            .issuers
-            .get(&peer.identity.node_id)
-            .is_some_and(|(id, _)| *id == peer.identity)
-        {
-            if let Some(endpoints) = trust.endpoints.get(&peer.identity.node_id) {
-                peer.addresses.clone_from(&endpoints.replication);
-            }
-        }
-        peer
     }
 
     async fn rpc(
@@ -1327,12 +1200,10 @@ impl Replication {
         timeout: Duration,
     ) -> io::Result<Response> {
         deadline(self.clock(), timeout, async {
+            let (_, responder, _) = request_policy(&request);
             let session = self.sessions.connect(self, peer).await?;
             let response = session.call(self, request, timeout).await?;
-            self.authorize(peer.identity).await?;
-            if let Response::Append(_, applied) | Response::Progress(applied) = &response {
-                self.record_contact(peer.identity, *applied);
-            }
+            self.authorize_role(peer.identity, responder).await?;
             Ok(response)
         })
         .await
@@ -1431,7 +1302,7 @@ impl RaftNetworkV2<Types> for Client {
         let clock = lane.clock();
         let ttl = option.hard_ttl().min(RPC_TIMEOUT);
         let expires = clock.now() + ttl;
-        let admit_learner = deadline(clock, ttl, lane.admits_learner(peer.identity))
+        let admit_learner = deadline(clock, ttl, lane.admits_learner(peer.identity, request.vote))
             .await
             .map_err(|_| Unreachable::from_string("Raft peer unavailable"))?;
         let suffix = !request.entries.is_empty();
@@ -1457,7 +1328,7 @@ impl RaftNetworkV2<Types> for Client {
             .rpc(&peer, Request::Append(request, admit_learner), remaining)
             .await
             .map_err(|_| Unreachable::from_string("Raft peer unavailable"))?;
-        if suffix && matches!(response, Response::Append(..) | Response::Deferred) {
+        if suffix && matches!(response, Response::Append(_) | Response::Deferred) {
             lane.sessions
                 .suffix_result(
                     peer.identity.node_id,
@@ -1471,7 +1342,7 @@ impl RaftNetworkV2<Types> for Client {
             Response::MissingHistory => {
                 Err(Unreachable::from_string("replication peer lost durable history").into())
             }
-            Response::Append(result, _) => Ok(result.map_err(Into::into)),
+            Response::Append(result) => Ok(result.map_err(Into::into)),
             _ => Err(Unreachable::from_string("invalid append response").into()),
         }
     }
@@ -1580,12 +1451,67 @@ fn valid_peer(local: PeerIdentity, peer: &Peer) -> bool {
         && peer.addresses.len() <= 4
 }
 
-fn local_voter(local: PeerIdentity, state: &openraft::RaftState<Types>) -> bool {
-    let active = state.membership_state.effective();
-    active
-        .get_node(&local.node_id)
-        .is_some_and(|member| member.incarnation() == local.incarnation)
-        && active.voter_ids().any(|id| id == local.node_id)
+#[derive(Clone, Copy)]
+enum PeerRole {
+    Connection,
+    Consensus,
+    Member,
+    Control,
+}
+
+/// Sender authority, reply authority, and whether admission shares the Raft writer guard.
+fn request_policy(request: &Request) -> (PeerRole, PeerRole, bool) {
+    use PeerRole::{Connection, Consensus, Control, Member};
+    match request {
+        Request::Vote { .. } | Request::Append(..) => (Consensus, Connection, true),
+        Request::SnapshotBegin { .. } | Request::SnapshotChunk { .. } | Request::SnapshotFinish => {
+            (Consensus, Connection, false)
+        }
+        Request::Progress => (Control, Connection, false),
+        // Any member may ask; only a voter the asker trusts is believed.
+        Request::Voters => (Connection, Consensus, false),
+        Request::Barrier => (Control, Control, false),
+        Request::Propose(_) => (Member, Control, false),
+    }
+}
+
+pub(crate) enum ProposalRoute {
+    Local,
+    Forward,
+    VoterRequired,
+    Refused,
+}
+
+fn memberships(
+    state: &openraft::RaftState<Types>,
+) -> (&crate::raft::Membership, &crate::raft::Membership) {
+    (
+        state.membership_state.committed(),
+        state.membership_state.effective(),
+    )
+}
+
+// Raft elections and replication use the union while a change is joint.
+fn raft_voter(peer: PeerIdentity, membership: &crate::raft::Membership) -> bool {
+    admission::member(peer, membership) && membership.voter_ids().any(|id| id == peer.node_id)
+}
+
+/// Raft eligibility: a voter of the effective configuration, the latest one
+/// in the log, or of the committed one. Such a node campaigns, and this node
+/// admits votes, appends and snapshots from such a peer. A new voter whose
+/// locally committed configuration still lists it as a learner campaigns in
+/// the joint configuration it holds, and a voter removed by a final
+/// configuration that has not committed can still lead to commit it.
+/// Granting a vote needs only membership; client authority uses
+/// `voter_authority` instead.
+fn consensus_voter(peer: PeerIdentity, state: &openraft::RaftState<Types>) -> bool {
+    let (committed, effective) = memberships(state);
+    raft_voter(peer, effective) || raft_voter(peer, committed)
+}
+
+fn voter_authority(peer: PeerIdentity, state: &openraft::RaftState<Types>) -> bool {
+    let (committed, effective) = memberships(state);
+    admission::voter(peer, committed) && admission::voter(peer, effective)
 }
 
 fn valid_members<'a>(members: impl Iterator<Item = (&'a Uuid, &'a Member)>) -> bool {

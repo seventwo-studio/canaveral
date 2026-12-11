@@ -5,9 +5,6 @@
 mod api;
 mod asset_types;
 mod auth;
-pub mod control_features;
-pub mod control_membership;
-pub use control_membership::{ControlDomainEffect, ControlMembershipRequest, MembershipRefusal};
 pub mod control_proof;
 mod cursor;
 mod dashboard;
@@ -19,7 +16,7 @@ mod watch;
 
 pub use api::{router, ApiConfig, API_ROUTES};
 pub use dashboard::embedded_digest;
-pub use diagnostics::{ControlSetReport, Diagnostics, UnconfirmedMember};
+pub use diagnostics::Diagnostics;
 pub use host::{initialise, initialise_durable, inventory, Bootstrap, NodeIdentity};
 pub use limits::Limits;
 pub use transport::{serve, serve_with_diagnostics, BoundListener, ListenConfig};
@@ -56,29 +53,9 @@ impl From<StoreError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let detail = (self.0 == ErrorCode::ControlMembershipRequired).then(|| {
-            "Remove the learner from the control set first. For a voter, change its role through a control-set transition.".into()
-        });
-        self.problem_response(detail)
-    }
-}
-
-impl ApiError {
-    fn with_detail(self, detail: String) -> Response {
-        self.problem_response(Some(detail))
-    }
-
-    fn problem_response(self, detail: Option<String>) -> Response {
-        #[derive(serde::Serialize)]
-        struct Body {
-            #[serde(flatten)]
-            problem: Problem,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            detail: Option<String>,
-        }
         let problem = Problem::from(self.0);
         let status = StatusCode::from_u16(problem.status).expect("fixed error status");
-        let mut response = (status, Json(Body { problem, detail })).into_response();
+        let mut response = (status, Json(problem)).into_response();
         let headers = response.headers_mut();
         headers.insert(
             header::CONTENT_TYPE,

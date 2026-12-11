@@ -84,18 +84,23 @@ fn authenticate_join(
     let target = object_resource(reader, node_object(node_id))?;
 
     let decision = match (token_id, token, bound) {
-        (Some(_), Some(Record::Resource(Resource::JoinToken(token))), bound)
-            if at < token.expires_at =>
-        {
+        (Some(_), Some(Record::Resource(Resource::JoinToken(token))), bound) => {
+            let unexpired = at < token.expires_at;
             match (token.state, bound) {
                 (JoinTokenState::Available, None)
-                    if (target.is_none()
-                        || matches!(&target, Some(Resource::Node(value)) if value.cluster.state == NodeState::Removed)) =>
+                    if unexpired
+                        && (target.is_none()
+                            || matches!(&target, Some(Resource::Node(value)) if value.cluster.state == NodeState::Removed)) =>
                 {
                     Some((token, None))
                 }
+                // Expiry limits new claims only. A replay of a claim that was
+                // bound before expiry must recover a lost reply, so after
+                // expiry it needs the bound enrolment key, whose possession
+                // the transport proves over the TLS session.
                 (JoinTokenState::Used, Some(Record::JoinBinding(node)))
                     if node.id == node_id
+                        && (unexpired || enrolment_public_key.is_some())
                         && node.cluster.identity.mesh_public_key == mesh_public_key
                         && node.cluster.identity.enrolment_public_key.as_deref()
                             == enrolment_public_key =>
@@ -197,9 +202,6 @@ pub(in crate::apply) fn cluster_guard(
         }
         Mutation::ReplaceNodeEnrolmentKey { node, .. } => {
             guard_node(reader, identity, *node, true)?;
-        }
-        Mutation::ConfirmControlSet { node, .. } => {
-            guard_node(reader, identity, *node, false)?;
         }
         Mutation::RotateNodeIdentity { node, .. } if matches!(identity, Identity::Node(_)) => {
             guard_node(reader, identity, *node, false)?;
@@ -421,10 +423,21 @@ pub(super) fn prepare(
                 {
                     return Err(ErrorCode::NodeHasReservations.into());
                 }
+                // A4: containers run directly only on a node dedicated to
+                // their organisation. Sharing the node would let another
+                // organisation land beside them, so the operator drains first.
+                if *tenancy == NodeTenancy::Shared
+                    && ledger.reservations.values().any(|request| {
+                        crate::scheduler::runs_direct(request.role, request.workload_kind)
+                    })
+                {
+                    return Err(ErrorCode::NodeHasDirectReservations.into());
+                }
                 value.cluster.tenancy = *tenancy;
             }
             if let Some(budgets) = budgets {
                 budgets.validate(value.inventory.capacity())?;
+                ledger.check_reserve_cap(*budgets)?;
                 value.cluster.budgets = *budgets;
             }
             ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
@@ -596,7 +609,6 @@ pub(super) fn prepare(
                         revision,
                     },
                     control_ca: None,
-                    control_set_confirmation: None,
                     joined_at: at,
                     updated_at: at,
                     ledger_revision: ledger.revision,
@@ -652,43 +664,18 @@ pub(super) fn prepare(
                 .ok_or(StoreError::Corrupt)?;
             write_node(value, at)
         }
-        Mutation::PublishControlCa {
-            node,
-            ca,
-            enrolment_public_key,
-        } => {
+        Mutation::PublishControlCa { node, ca } => {
             let mut value = current_node(reader, *node)?;
-            let mut changed = match &value.cluster.control_ca {
-                Some(current) if current == ca => false,
+            match &value.cluster.control_ca {
+                Some(current) if current == ca => {
+                    return Ok(Plan::new(Applied::Resource(Resource::Node(value))))
+                }
                 Some(_) => return Err(ErrorCode::CertificateChangeForbidden.into()),
-                None => {
-                    unique_ca(reader, node.node_id, ca)?;
-                    value.cluster.control_ca = Some(ca.clone());
-                    true
-                }
-            };
-            if let Some(key) = enrolment_public_key {
-                match &value.cluster.identity.enrolment_public_key {
-                    Some(current) if current == key => {}
-                    Some(_) => return Err(ErrorCode::CertificateChangeForbidden.into()),
-                    None => {
-                        unique_enrolment_key(reader, node.node_id, key)?;
-                        value.cluster.identity.enrolment_public_key = Some(key.clone());
-                        value.cluster.identity.revision = value
-                            .cluster
-                            .identity
-                            .revision
-                            .checked_add(1)
-                            .ok_or(StoreError::Corrupt)?;
-                        changed = true;
-                    }
-                }
+                None => {}
             }
-            if changed {
-                write_node(value, at)
-            } else {
-                Ok(Plan::new(Applied::Resource(Resource::Node(value))))
-            }
+            unique_ca(reader, node.node_id, ca)?;
+            value.cluster.control_ca = Some(ca.clone());
+            write_node(value, at)
         }
         Mutation::RemoveNode { node, force } => {
             let mut value = current_node(reader, *node)?;
@@ -767,44 +754,19 @@ pub(super) fn prepare(
                 .ok_or(StoreError::Corrupt)?;
             write_node(value, at)
         }
-        Mutation::ConfirmControlSet { node, confirmation } => {
-            let mut value = current_node(reader, *node)?;
-            if value.cluster.state != NodeState::Active {
-                return Err(ErrorCode::NodeNotActive.into());
-            }
-            if confirmation.epoch == 0
-                || confirmation.leader.is_nil()
-                || !matches!(confirmation.voter_sets.as_slice(), [_] | [_, _])
-                || confirmation
-                    .voter_sets
-                    .iter()
-                    .any(|set| set.is_empty() || set.len() > 32 || set.iter().any(Uuid::is_nil))
-            {
-                return Err(ErrorCode::InvalidRequest.into());
-            }
-            if let Some(previous) = &value.cluster.control_set_confirmation {
-                let old = (previous.epoch, previous.index);
-                let new = (confirmation.epoch, confirmation.index);
-                if new < old || confirmation == previous {
-                    return Ok(Plan::new(Applied::Empty));
-                }
-                if new == old || (new.0 == old.0 && confirmation.term < previous.term) {
-                    return Err(ErrorCode::OperationConflict.into());
-                }
-            }
-            value.cluster.control_set_confirmation = Some(confirmation.clone());
-            write_node(value, at)
-        }
         Mutation::Assign {
             node,
             expected_revision,
             workload_id,
             request,
+            slot,
         } => {
             let value = current_node(reader, *node)?;
             let mut ledger = node_ledger(reader, node.node_id)?;
             expect_version(ledger.revision, Some(*expected_revision))?;
             request.validate()?;
+            permanent::bind_slot(reader, &value, *workload_id, request, slot.as_ref())?;
+            let hold = ephemeral::assignment_hold(reader, node.node_id, at, &command.mutation)?;
             let key = RecordKey::AssignmentNode(*workload_id);
             match reader.get(&key)? {
                 Some(Record::AssignmentNode(_)) => {
@@ -834,10 +796,19 @@ pub(super) fn prepare(
                     role: request.role,
                     resources: request.resources,
                     borrowed,
+                    failover: request.failover,
                 },
             )?;
+            let revision = ledger.revision;
             let mut plan = write_ledger(value, ledger, at)?;
+            plan.put(
+                RecordKey::AssignmentRevision(*workload_id),
+                Record::ExecutionRevision(revision),
+            );
             plan.put(key, Record::AssignmentNode(node.node_id));
+            if let Some(hold) = hold {
+                ephemeral::consume_hold(&mut plan, reader, node.node_id, hold)?;
+            }
             Ok(plan)
         }
         Mutation::SetPlacementHold {
@@ -861,10 +832,13 @@ pub(super) fn prepare(
             // A committed fenced hold is the control plane's confirmation that
             // the old node is excluded. Removal alone carries no such proof.
             let mut released = Vec::new();
+            // Admission and snapshot validation keep ordinary reservations
+            // within MAX_NODE_RESERVATIONS. Failover claims are exempt, so the
+            // ledger has no fixed size: this loop clears it in full whatever
+            // its length, because refusing a committed fence would stop Raft
+            // apply on every member while the rows themselves are consistent.
+            // Only a mismatched assignment index is corrupt.
             if hold.fenced {
-                if ledger.reservations.len() > MAX_NODE_RESERVATIONS {
-                    return Err(StoreError::Corrupt.into());
-                }
                 for &workload in ledger.reservations.keys() {
                     let key = RecordKey::AssignmentNode(workload);
                     if reader.get(&key)? != Some(Record::AssignmentNode(node.node_id)) {
@@ -875,9 +849,19 @@ pub(super) fn prepare(
                 ledger.reservations.clear();
             }
             let mut plan = write_ledger(value, ledger, at)?;
+            if hold.fenced {
+                permanent::fence(&mut plan, reader, *node)?;
+            }
+            let mut returned = ephemeral::HeldReturn::default();
             for key in released {
+                let RecordKey::AssignmentNode(workload) = key else {
+                    return Err(StoreError::Corrupt.into());
+                };
+                ephemeral::fence_lease(&mut plan, &mut returned, reader, workload, *node)?;
+                plan.put(RecordKey::AssignmentRevision(workload), Record::Pruned);
                 plan.put(key, Record::Pruned);
             }
+            returned.write(&mut plan);
             Ok(plan)
         }
         Mutation::Unassign {
@@ -885,19 +869,13 @@ pub(super) fn prepare(
             expected_revision,
             workload_id,
         } => {
-            let value = current_node(reader, *node)?;
-            let mut ledger = node_ledger(reader, node.node_id)?;
-            ledger.release(*workload_id, *expected_revision)?;
-            if ledger.revision == *expected_revision {
-                return Ok(Plan::new(Applied::Empty));
+            if reader
+                .get(&RecordKey::EphemeralAssignment(*workload_id))?
+                .is_some()
+            {
+                return Err(ErrorCode::EphemeralTransition.into());
             }
-            let key = RecordKey::AssignmentNode(*workload_id);
-            if reader.get(&key)? != Some(Record::AssignmentNode(node.node_id)) {
-                return Err(StoreError::Corrupt.into());
-            }
-            let mut plan = write_ledger(value, ledger, at)?;
-            plan.put(key, Record::Pruned);
-            Ok(plan)
+            unassign(reader, *node, *workload_id, *expected_revision, at)
         }
         _ => Err(StoreError::Corrupt.into()),
     }
@@ -913,5 +891,63 @@ fn write_ledger(mut value: Node, ledger: CapacityLedger, at: Timestamp) -> Decis
         RecordKey::CapacityLedger(id),
         Record::CapacityLedger(ledger),
     );
+    Ok(plan)
+}
+
+pub(in crate::apply) fn ephemeral_assign(
+    reader: &impl Reader,
+    identity: Identity,
+    command: &CommandV2,
+    expected: &EphemeralAdmission,
+    lease_id: Uuid,
+    request: PlacementRequest,
+) -> Decision<Plan> {
+    prepare(
+        reader,
+        identity,
+        command,
+        &Mutation::Assign {
+            node: expected.node,
+            expected_revision: expected.expected_revision,
+            workload_id: lease_id,
+            request,
+            slot: None,
+        },
+    )
+}
+
+pub(in crate::apply) fn ephemeral_unassign(
+    reader: &impl Reader,
+    node: NodeActor,
+    workload_id: Uuid,
+    at: Timestamp,
+) -> Decision<Plan> {
+    let ledger = node_ledger(reader, node.node_id)?;
+    if !ledger.reservations.contains_key(&workload_id) {
+        return Err(StoreError::Corrupt.into());
+    }
+    unassign(reader, node, workload_id, ledger.revision, at)
+}
+
+fn unassign(
+    reader: &impl Reader,
+    node: NodeActor,
+    workload_id: Uuid,
+    revision: Version,
+    at: Timestamp,
+) -> Decision<Plan> {
+    let value = current_node(reader, node)?;
+    let mut ledger = node_ledger(reader, node.node_id)?;
+    ledger.release(workload_id, revision)?;
+    if ledger.revision == revision {
+        return Ok(Plan::new(Applied::Empty));
+    }
+    let key = RecordKey::AssignmentNode(workload_id);
+    if reader.get(&key)? != Some(Record::AssignmentNode(node.node_id)) {
+        return Err(StoreError::Corrupt.into());
+    }
+    let mut plan = write_ledger(value, ledger, at)?;
+    plan.put(key, Record::Pruned);
+    plan.put(RecordKey::AssignmentRevision(workload_id), Record::Pruned);
     Ok(plan)
 }
