@@ -531,6 +531,7 @@ jobs:
             ~/.cargo/git
             target
           key: mcp-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: cargo build -p canaveral-agent --features unverified-workspace --bin canaveral-agent-unverified-test --locked
       - run: cargo test -p canaverald --locked --bin canaverald --test http mcp_
 
   capability-agent:

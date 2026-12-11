@@ -282,7 +282,8 @@
       "lease-model"
     ],
     "core/mcp": [
-      "foundation"
+      "foundation",
+      "capability"
     ],
     "core/capability-agent": [
       "capability"
