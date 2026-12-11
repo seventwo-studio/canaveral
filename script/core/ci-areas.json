@@ -48,6 +48,7 @@
     ],
     "supervisor": [],
     "capability": [],
+    "installer": [],
     "images": [
       "Dockerfile",
       ".dockerignore",
@@ -126,7 +127,8 @@
         "canaveral-supervisor",
         "canaveral-capability",
         "canaveral-agent-protocol",
-        "canaveral-agent"
+        "canaveral-agent",
+        "canaveral-install"
       ]
     },
     "images": {
@@ -186,6 +188,11 @@
         "canaveral-capability",
         "canaveral-agent-protocol",
         "canaveral-agent"
+      ]
+    },
+    "installer": {
+      "packages": [
+        "canaveral-install"
       ]
     },
     "foundation": {
@@ -287,6 +294,14 @@
     ],
     "core/capability-windows": [
       "capability"
+    ],
+    "core/installer": [
+      "installer",
+      "foundation"
+    ],
+    "core/installer-windows": [
+      "installer",
+      "foundation"
     ],
     "legacy-validation": [
       "typescript",
