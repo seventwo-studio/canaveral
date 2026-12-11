@@ -671,13 +671,17 @@ WebSocket upgrade. Access starts when the environment is ready. The claim
 binds the key to its organisation, project, request generation and lease ID,
 so a later generation that reuses the request or lease ID gets its own key. The host also checks the assigned node
 incarnation, fencing and tenant state. Release, expiry and the end of
-preemption notice revoke access. Withdrawing a preemption hold before its
-notice is finished restores the lease, and with it the same key. Wrong scopes, wrong credentials and
-ended leases return the same concealed `not_found` on new calls. If the
-guest cannot find a file or handle, its contract `not_found` becomes
-the HTTP problem `capability_not_found`. A call or socket that already
-entered the host receives `capability_lease_ended` if its lease ends during
-use. Project keys keep their existing management and inspection grants.
+preemption notice revoke access. Every check also requires the request owner
+to retain ephemeral-use permission in the project. Removing the owner's
+membership, downgrading their role below that permission, or deleting the
+owning project key causes new calls to return the same concealed `not_found`
+as wrong scopes, wrong credentials and ended leases. Open calls and sockets
+receive `capability_lease_ended` at their next revalidation when the lease
+ends or the owner loses access. Withdrawing a preemption hold before its
+notice finishes restores the lease and its key while the owner remains
+authorised. If the guest cannot find a file or handle, its contract
+`not_found` becomes the HTTP problem `capability_not_found`. Project keys
+keep their existing management and inspection grants.
 
 The prefix for these routes is
 `/api/v1/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}`.
@@ -841,7 +845,10 @@ provisioning an execution, before exposing it for use. It calls
 `LifecycleProvider::open` when reattaching to an existing execution.
 Keep the version-2 ledger in the supervisor's private per-lease directory.
 It holds up to 128 receipts in 128 KiB and can be removed after confirmed
-lease destruction. The supervisor persists an independent sequence in the
+lease destruction. Receipts stay for the life of the lease. Once all 128
+slots are used, every subsequent start, stop or restart with a new operation
+ID returns `limit_exceeded` for the rest of the lease. Existing receipts
+remain replayable. The supervisor persists an independent sequence in the
 execution record, reports it in `LifecycleStatus` and implements a durable
 compare-and-set in `LifecycleDriver::record_sequence`. The daemon reserves
 the next sequence there, writes the ledger, then confirms the sequence
@@ -913,11 +920,13 @@ Closing a listener invalidates its tickets immediately. The node waits for
 the agent to close the listener and its pending and accepted sockets before
 acknowledging a requested close.
 
-The host checks for release, expiry, preemption, organisation disablement
-and target incarnation change on committed notifications and polls once
-per second. An authorization check has a five-second deadline. If a
-check is already in flight and saw the prior state, that check can take
-five seconds too, for a bound of 11 seconds from a committed change to
+The host checks for release, expiry, preemption, organisation disablement,
+target incarnation change and loss of owner access (`UseEphemeral`
+permission revoked, project member removed or project key deleted) on
+committed notifications and polls once per second. An authorization check
+has a five-second deadline. If a check is already in flight and saw the
+prior state, that check can take five seconds too, for a bound of 11
+seconds from a committed change to
 channel closure. A live lease fails the clock check once the last
 observed progress is five seconds old. With no further clock advance,
 the same detection bound starts when that observation becomes stale.

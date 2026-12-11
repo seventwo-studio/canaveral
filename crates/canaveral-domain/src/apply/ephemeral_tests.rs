@@ -216,6 +216,20 @@ fn send(
     actor: Actor,
     op: u64,
     at: Timestamp,
+    mutation: Mutation,
+) -> Applied {
+    let mut bound = mutation.clone();
+    bind_live(tx, &mut bound);
+    let result = send_raw(tx, actor, op, at, mutation);
+    expand(tx, &bound, result)
+}
+
+/// Sends a command twice and returns its reply as applied.
+fn send_raw(
+    tx: &mut MemoryTransaction,
+    actor: Actor,
+    op: u64,
+    at: Timestamp,
     mut mutation: Mutation,
 ) -> Applied {
     bind_live(tx, &mut mutation);
@@ -226,6 +240,37 @@ fn send(
     let result = run(tx, command.clone());
     assert_eq!(run(tx, command), result, "receipt {op}");
     result
+}
+
+/// A destroy or failure replies with a fixed-size outcome. Expand it to the
+/// stored request, at exactly the recorded version, so a test can read the
+/// state it produced.
+fn expand(tx: &MemoryTransaction, mutation: &Mutation, result: Applied) -> Applied {
+    match (mutation, &result) {
+        (
+            Mutation::DestroyEphemeral {
+                project,
+                request_id,
+                ..
+            }
+            | Mutation::FailEphemeral {
+                project,
+                request_id,
+                ..
+            },
+            Applied::Recorded { version },
+        ) => {
+            let Ok(Resource::Ephemeral(value)) = required(
+                tx,
+                obj(Collection::Ephemeral { project: *project }, *request_id),
+            ) else {
+                panic!("destroyed request {request_id} is not readable");
+            };
+            assert_eq!(value.version, *version, "recorded version");
+            Applied::Resource(Resource::Ephemeral(value))
+        }
+        _ => result,
+    }
 }
 
 fn state(result: Applied, expected: EphemeralState) -> EphemeralRequest {
@@ -713,7 +758,7 @@ fn ephemeral_preemption_and_fencing_are_atomic() {
                     }
                 }
             ),
-            Applied::Resource(Resource::Node(_))
+            Applied::Recorded { .. }
         ));
         for i in [2, 4 - victim] {
             assert!(matches!(read_ephemeral(&tx, owner, PROJECT, id(i)),
@@ -2566,7 +2611,7 @@ fn record_step(
     mut mutation: Mutation,
 ) -> Applied {
     bind_live(tx, &mut mutation);
-    let outcome = send(tx, actor, op, at, mutation.clone());
+    let outcome = send_raw(tx, actor, op, at, mutation.clone());
     assert!(
         !matches!(outcome, Applied::Rejected(_)),
         "{op}: {outcome:?}"
@@ -2574,10 +2619,10 @@ fn record_step(
     steps.push(Step {
         actor,
         op,
-        mutation,
+        mutation: mutation.clone(),
         outcome: outcome.clone(),
     });
-    outcome
+    expand(tx, &mutation, outcome)
 }
 
 /// The same command aimed at another request, in the given generation.
@@ -2675,7 +2720,7 @@ fn evict_history(tx: &mut MemoryTransaction, project: ProjectScope, at: Timestam
 /// domain state: it was refused, or it was a recorded no-op.
 fn assert_inert(tx: &mut MemoryTransaction, step: &Step, op: u64, at: Timestamp, why: &str) {
     let before = tx.domain_rows();
-    let outcome = send(tx, step.actor, op, at, step.mutation.clone());
+    let outcome = send_raw(tx, step.actor, op, at, step.mutation.clone());
     assert!(
         matches!(outcome, Applied::Rejected(_) | Applied::EphemeralHold(_)),
         "{why}: step {} applied again as {outcome:?}",
@@ -2691,7 +2736,7 @@ fn assert_inert(tx: &mut MemoryTransaction, step: &Step, op: u64, at: Timestamp,
 fn assert_replays(tx: &mut MemoryTransaction, step: &Step, at: Timestamp, why: &str) {
     let before = tx.domain_rows();
     assert_eq!(
-        send(tx, step.actor, step.op, at, step.mutation.clone()),
+        send_raw(tx, step.actor, step.op, at, step.mutation.clone()),
         step.outcome,
         "{why}: step {} did not replay its receipt",
         step.op
@@ -3384,7 +3429,7 @@ fn ephemeral_fencing_writes_each_scope_once() {
         .filter(|(key, _)| matches!(key, RecordKey::EphemeralUsage(_)))
         .count();
     assert_eq!(usage_writes, 9);
-    assert!(matches!(run(&mut tx, fence), Applied::Resource(_)));
+    assert!(matches!(run(&mut tx, fence), Applied::Recorded { .. }));
     for scope in scopes.into_iter().flat_map(EphemeralScope::for_project) {
         assert_eq!(
             ephemeral::usage(&tx, scope).unwrap(),
@@ -3443,7 +3488,9 @@ fn ephemeral_admission_treats_the_reservation_limit_as_no_room() {
                 },
             ),
         ),
-        Applied::Resource(Resource::Node(fixture_node(&tx, HOST)))
+        Applied::Recorded {
+            version: fixture_node(&tx, HOST).version
+        }
     );
     let (admitted, _) = admit_one(&mut tx, 5, 20);
     assert_eq!((admitted.request_id, admitted.node), (id(2), HOST));
@@ -4539,6 +4586,7 @@ fn ephemeral_expired_unswept_hold_is_not_consumed_by_placement() {
             resources: cpu(350),
             ..placement_request()
         },
+        slot: None,
     };
     let assigned = |result: Applied| assert!(!matches!(result, Applied::Rejected(_)), "{result:?}");
 
@@ -4974,5 +5022,206 @@ fn lease_claim_ordering_and_stale_preconditions() {
             Ok(View::LeaseTarget(LeaseTarget { scope, node: HOST }))
         );
         assert_eq!(check_key(&tx, stale), Err(ErrorCode::NotFound));
+    }
+}
+
+#[test]
+fn capacity_returns_commit_whatever_every_node_budget_holds() {
+    let (mut tx, _, owner, _) = world();
+    for (i, cpu_count, preemptible) in [(1, 300, true), (2, 400, false), (3, 200, true)] {
+        let at = 10 + i;
+        let value = EphemeralSpec {
+            preemptible,
+            priority: i as u8,
+            ..spec(cpu_count)
+        };
+        state(
+            send(
+                &mut tx,
+                owner,
+                i,
+                at,
+                submit(PROJECT, id(u128::from(i)), value),
+            ),
+            EphemeralState::Waiting,
+        );
+        let expected = choose(&tx, at).unwrap();
+        state(
+            send(
+                &mut tx,
+                CONTROL_ACTOR,
+                i + 10,
+                at,
+                Mutation::AdmitEphemeral {
+                    expected,
+                    lease_id: id(10 + u128::from(i)),
+                },
+            ),
+            EphemeralState::Admitted,
+        );
+    }
+    // A failover hold notices lease 3, and a plain reservation stands.
+    let revision = mutation::node_ledger(&tx, HOST.node_id).unwrap().revision;
+    assert!(matches!(
+        send(
+            &mut tx,
+            CONTROL_ACTOR,
+            20,
+            16,
+            Mutation::Assign {
+                node: HOST,
+                expected_revision: revision,
+                workload_id: id(950),
+                request: PlacementRequest {
+                    resources: cpu(10),
+                    ..placement_request()
+                },
+                slot: None,
+            },
+        ),
+        Applied::Resource(Resource::Node(_))
+    ));
+    let trigger = EphemeralPreemption::Failover {
+        node: HOST,
+        workload_id: id(900),
+        expected_revision: mutation::node_ledger(&tx, HOST.node_id).unwrap().revision,
+        request: PlacementRequest {
+            failover: true,
+            resources: cpu(340),
+            ..placement_request()
+        },
+    };
+    assert_eq!(
+        notices(send(
+            &mut tx,
+            CONTROL_ACTOR,
+            21,
+            16,
+            Mutation::NoticeEphemeralPreemption {
+                trigger: trigger.clone()
+            },
+        ))
+        .len(),
+        1
+    );
+    state(
+        send(
+            &mut tx,
+            owner,
+            22,
+            17,
+            Mutation::ReleaseEphemeral {
+                project: PROJECT,
+                request_id: id(1),
+                generation: LIVE,
+            },
+        ),
+        EphemeralState::Released,
+    );
+    // Saturate every metered budget of the host and of control, as heavy
+    // permanent report and scheduling traffic on a dual-role node would.
+    let budgets = [HOST, CONTROL].into_iter().flat_map(|node| {
+        [
+            ReceiptBudget::Ordinary(ReceiptPrincipal::Node(node)),
+            ReceiptBudget::Scheduler(node),
+            ReceiptBudget::Observation(node),
+        ]
+    });
+    for budget in budgets.clone() {
+        fill_budget(&mut tx, budget, 17);
+    }
+    // New scheduling work is refused ...
+    assert_eq!(
+        send(
+            &mut tx,
+            CONTROL_ACTOR,
+            23,
+            18,
+            Mutation::NoticeEphemeralPreemption { trigger },
+        ),
+        Applied::Rejected(ErrorCode::ReceiptQuotaExceeded)
+    );
+    // ... but every command that only returns capacity commits: the host
+    // destroys a released lease and fails a running one, and control
+    // withdraws the hold and releases the plain reservation.
+    state(
+        send(
+            &mut tx,
+            HOST_ACTOR,
+            24,
+            18,
+            Mutation::DestroyEphemeral {
+                project: PROJECT,
+                request_id: id(1),
+                generation: LIVE,
+                lease_id: id(11),
+            },
+        ),
+        EphemeralState::Destroyed,
+    );
+    state(
+        send(
+            &mut tx,
+            HOST_ACTOR,
+            25,
+            18,
+            Mutation::FailEphemeral {
+                project: PROJECT,
+                request_id: id(2),
+                generation: LIVE,
+                lease_id: id(12),
+            },
+        ),
+        EphemeralState::Destroyed,
+    );
+    assert_eq!(
+        send(
+            &mut tx,
+            CONTROL_ACTOR,
+            26,
+            18,
+            Mutation::CancelEphemeralPreemption {
+                node: HOST,
+                workload_id: id(900),
+                hold_id: LIVE_HOLD,
+            },
+        ),
+        Applied::Empty
+    );
+    assert_eq!(recorded_hold_id(&tx, HOST.node_id), None);
+    let revision = mutation::node_ledger(&tx, HOST.node_id).unwrap().revision;
+    assert!(matches!(
+        send(
+            &mut tx,
+            CONTROL_ACTOR,
+            27,
+            18,
+            Mutation::Unassign {
+                node: HOST,
+                expected_revision: revision,
+                workload_id: id(950),
+            },
+        ),
+        Applied::Recorded { .. }
+    ));
+    // Only lease 3 still holds capacity and quota.
+    let ledger = mutation::node_ledger(&tx, HOST.node_id).unwrap();
+    assert_eq!(
+        ledger.reservations.keys().copied().collect::<Vec<_>>(),
+        [id(13)]
+    );
+    assert_eq!(
+        ephemeral::usage(&tx, EphemeralScope::Project { project: PROJECT })
+            .unwrap()
+            .held
+            .resources,
+        cpu(200)
+    );
+    // Cleanup spent nothing from the metered budgets.
+    for budget in budgets {
+        assert_eq!(
+            maintenance::count(&tx, budget).unwrap(),
+            u64::from(maintenance::quota(budget).unwrap())
+        );
     }
 }

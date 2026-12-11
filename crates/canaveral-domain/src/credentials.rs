@@ -115,6 +115,10 @@ impl fmt::Debug for Verifier {
 pub struct Fingerprint([u8; 32]);
 
 impl Fingerprint {
+    pub(crate) fn bytes(self) -> [u8; 32] {
+        self.0
+    }
+
     /// Hash canonical, validated intent. Never pass a password or raw token.
     pub fn of(canonical_intent: &[u8]) -> Self {
         Self(Sha256::digest(canonical_intent).into())

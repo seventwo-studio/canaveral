@@ -2415,6 +2415,18 @@ async fn ssh_revocation_interrupts_a_command_waiting_for_its_exec_reply() {
 }
 
 #[tokio::test]
+async fn ssh_passes_the_shared_file_checks() {
+    let (key, credential) = key(56);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    let routes = Routes::new(true, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    timeout(WAIT, conformance::files(&mut h)).await.unwrap();
+    assert!(!rig.root.join("contract-directory").exists());
+    assert_eq!(std::fs::read_dir(&rig.root).unwrap().count(), 0);
+    routes.server.stop().await;
+}
+
+#[tokio::test]
 async fn mcp_ssh_discovers_and_enforces_reduced_operations() {
     use super::rfb::mcp::Peer;
 
@@ -2538,17 +2550,5 @@ async fn mcp_ssh_discovers_and_enforces_reduced_operations() {
     assert_eq!(result["code"], 17);
     assert_eq!(result["stdout"]["data"], "literal ; $(still literal)\n");
     peer.finish(&[&f.key]).await;
-    routes.server.stop().await;
-}
-
-#[tokio::test]
-async fn ssh_passes_the_shared_file_checks() {
-    let (key, credential) = key(56);
-    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
-    let routes = Routes::new(true, &rig, credential, None).await;
-    let mut h = routes.client().await;
-    timeout(WAIT, conformance::files(&mut h)).await.unwrap();
-    assert!(!rig.root.join("contract-directory").exists());
-    assert_eq!(std::fs::read_dir(&rig.root).unwrap().count(), 0);
     routes.server.stop().await;
 }

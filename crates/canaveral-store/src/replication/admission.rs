@@ -137,11 +137,15 @@ fn node_bound(actor: NodeActor, command: &CommandV2) -> Option<Relay> {
         | Mutation::NoticeEphemeralPreemption { .. }
         | Mutation::CancelEphemeralPreemption { .. }
         | Mutation::FinishEphemeralPreemption { .. } => Some(Relay::Voter),
+        Mutation::PermitPermanentReport { .. }
+        | Mutation::FencePermanentExecution { .. }
+        | Mutation::ConfirmPermanentRemoval { .. } => Some(Relay::Voter),
         // The actor is the host of the lease; the domain binds the command
         // to the lease assigned to that node and incarnation.
         Mutation::ReadyEphemeral { .. }
         | Mutation::FailEphemeral { .. }
-        | Mutation::DestroyEphemeral { .. } => Some(Relay::OwnNode),
+        | Mutation::DestroyEphemeral { .. }
+        | Mutation::ReportPermanent { .. } => Some(Relay::OwnNode),
         _ => None,
     }
 }
@@ -196,7 +200,11 @@ fn credential_authorized(mutation: &Mutation) -> bool {
         | Mutation::CancelEphemeralPreemption { .. }
         | Mutation::FinishEphemeralPreemption { .. }
         | Mutation::FailEphemeral { .. }
-        | Mutation::DestroyEphemeral { .. } => false,
+        | Mutation::DestroyEphemeral { .. }
+        | Mutation::PermitPermanentReport { .. }
+        | Mutation::FencePermanentExecution { .. }
+        | Mutation::ConfirmPermanentRemoval { .. }
+        | Mutation::ReportPermanent { .. } => false,
         // `requirement` unwraps a relative lifetime before this match.
         Mutation::RelativeTime { .. } => false,
         Mutation::EnrolNode { .. }
@@ -230,7 +238,11 @@ fn credential_authorized(mutation: &Mutation) -> bool {
         | Mutation::CancelEphemeral { .. }
         | Mutation::RenewEphemeral { .. }
         | Mutation::ReleaseEphemeral { .. }
-        | Mutation::IssueLeaseKey { .. } => true,
+        | Mutation::IssueLeaseKey { .. }
+        | Mutation::CreatePermanent { .. }
+        | Mutation::EditPermanent { .. }
+        | Mutation::DeletePermanent { .. }
+        | Mutation::ManagePermanent { .. } => true,
     }
 }
 
@@ -246,7 +258,9 @@ mod tests {
         match kind {
             "refresh_operator_setup" => None,
             "initialise" | "report_inventory" | "rotate_node_identity" => Some(Relay::OwnNode),
-            "ready_ephemeral" | "fail_ephemeral" | "destroy_ephemeral" => Some(Relay::OwnNode),
+            "ready_ephemeral" | "fail_ephemeral" | "destroy_ephemeral" | "report_permanent" => {
+                Some(Relay::OwnNode)
+            }
             "advance_clock" => None,
             // The fixture wraps an internal sign-in.
             "relative_time" => Some(Relay::Voter),
@@ -260,6 +274,9 @@ mod tests {
             | "publish_control_ca"
             | "replace_node_enrolment_key"
             | "set_placement_hold"
+            | "permit_permanent_report"
+            | "fence_permanent_execution"
+            | "confirm_permanent_removal"
             | "sign_in"
             | "unassign" => Some(Relay::Voter),
             _ => Some(Relay::Credential),
@@ -381,7 +398,7 @@ mod tests {
         let learner = peer(3, 1);
         let commands = fixtures();
         let kinds: BTreeSet<_> = commands.iter().map(|(kind, _)| kind.as_str()).collect();
-        assert_eq!(kinds.len(), 52, "the fixture names every mutation kind");
+        assert_eq!(kinds.len(), 60, "the fixture names every mutation kind");
         for (kind, command) in &commands {
             let rule = table(kind);
             // The originator's own command follows the table.

@@ -343,6 +343,68 @@ jobs:
       - run: node --test script/lab/lab.test.mjs
       - run: node script/core/check-coverage.mjs --job core/lab-macos
 
+  installer:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['installer'] == true
+    name: Installer (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: core-installer-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: cargo fmt -p canaveral-install --check
+      - run: cargo clippy -p canaveral-install --all-targets --all-features --locked -- -D warnings
+      - run: cargo test -p canaveral-install --all-features --locked
+      - run: cargo test -p canaverald --bin canaverald --test install_commands --test installer --locked
+      - run: cargo clippy -p canaverald --all-targets --no-default-features --locked -- -D warnings
+      - run: cargo build -p canaveral-agent --features unverified-workspace --bin canaveral-agent-unverified-test --locked
+      - run: cargo test -p canaverald --no-default-features --locked
+      - run: node script/core/check-coverage.mjs --job core/installer
+
+  installer-windows:
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['installer-windows'] == true
+    name: Installer compatibility (Windows)
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: core-installer-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: cargo clippy -p canaveral-install --all-targets --all-features --locked -- -D warnings
+      - run: cargo test -p canaveral-install --all-features --locked
+      - run: cargo test -p canaverald --bin canaverald --test install_commands --locked
+      - run: cargo test -p canaverald --test install_commands --no-default-features --locked
+      - run: node script/core/check-coverage.mjs --job core/installer-windows
+
   # Add package-group jobs here. The reusable workflow's caller is required
   # by ci-required, so new mandatory jobs need no change to validate.yaml.
   lease-proofs:
@@ -361,10 +423,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - id: tlc
+        run: |
+          revision=$(models/lease/check.sh tlc-revision)
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: models/lease/.cache
-          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/lease/check.sh') }}
+          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ steps.tlc.outputs.revision }}-${{ hashFiles('models/lease/check.sh') }}
       - run: models/lease/check.sh proofs
 
   lease-projection:
@@ -383,10 +449,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - id: tlc
+        run: |
+          revision=$(models/lease/check.sh tlc-revision)
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: models/lease/.cache
-          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/lease/check.sh') }}
+          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ steps.tlc.outputs.revision }}-${{ hashFiles('models/lease/check.sh') }}
       - run: models/lease/check.sh projection
 
   lease-mutations:
@@ -405,10 +475,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - id: tlc
+        run: |
+          revision=$(models/lease/check.sh tlc-revision)
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: models/lease/.cache
-          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/lease/check.sh') }}
+          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ steps.tlc.outputs.revision }}-${{ hashFiles('models/lease/check.sh') }}
       - run: models/lease/check.sh mutations
 
   lease-witnesses:
@@ -427,10 +501,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - id: tlc
+        run: |
+          revision=$(models/lease/check.sh tlc-revision)
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: models/lease/.cache
-          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/lease/check.sh') }}
+          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ steps.tlc.outputs.revision }}-${{ hashFiles('models/lease/check.sh') }}
       - run: models/lease/check.sh witnesses
 
   mcp:

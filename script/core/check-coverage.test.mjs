@@ -5,9 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { parse } from 'yaml';
 import {
-  assertFixtureRequiresSetup, checkRegistry, checkSkippedTests, configLimits, leaseInventories, parseLeaseInventory,
-  replicationCapabilities, repositoryWorkflows, rustInventory, rustMembers, selectRustTests, swiftTestNames, triggerIssues,
+  assertFixtureRequiresSetup, checkRegistry, checkRunners, checkSkippedTests, configLimits, deriveCapabilities, leaseInventories,
+  parseLeaseInventory, registeredRunners, replicationCapabilities, repositoryWorkflows, rustInventory, rustMembers,
+  selectRustTests, swiftTestNames, triggerIssues,
 } from './check-coverage.mjs';
 import { concurrencyGroup, condition, coreJobsInput, coreResultsOutput, gateEnv, gateName } from './ci-plan.mjs';
 import { rustRuns as vmRuns } from './vm.coverage.mjs';
@@ -78,6 +80,27 @@ test('complete registry passes', () => {
   assert.doesNotThrow(() => checkRegistry(fixture()));
 });
 
+test('a registered platform job must keep every runner in its matrix', () => {
+  assert.deepEqual(registeredRunners['core/installer'], ['ubuntu-24.04', 'macos-15']);
+  const core = parse(readFileSync(new URL('../../.github/workflows/core.yaml', import.meta.url), 'utf8'));
+  assert.deepEqual(checkRunners(core, registeredRunners), []);
+  const matrix = core.jobs.installer.strategy.matrix;
+  const os = matrix.os;
+  matrix.os = os.filter(runner => !runner.startsWith('macos'));
+  assert.deepEqual(checkRunners(core, registeredRunners), [
+    'Hosted job core/installer must run on exactly ubuntu-24.04, macos-15',
+  ]);
+  matrix.os = os;
+  matrix.include = [{ os: 'macos-15', experimental: true }];
+  assert.equal(checkRunners(core, registeredRunners).length, 1);
+
+  const data = fixture();
+  const runners = { 'core/foundation': ['ubuntu-24.04'] };
+  assert.throws(() => checkRegistry({ ...data, runners }), /core\/foundation must run on exactly ubuntu-24.04/);
+  data.core.jobs.foundation['runs-on'] = 'ubuntu-24.04';
+  assert.doesNotThrow(() => checkRegistry({ ...data, runners }));
+});
+
 test('default pull request events omit required review and retarget runs', () => {
   const data = fixture();
   data.validate.on.pull_request = null;
@@ -97,6 +120,20 @@ test('snapshot receiver and compaction limits are derived from Rust', () => {
   assert.ok(limits.includes('compaction.entries'));
   assert.ok(limits.includes('compaction.bytes'));
   assert.ok(limits.includes('compaction.retained_entries'));
+});
+
+test('installer public surface is derived from Rust and CLI inventory', () => {
+  const sources = deriveCapabilities({
+    paths: { '/test': { get: { operationId: 'test' } } },
+    components: { schemas: { ErrorCode: { enum: ['test'] }, TestState: { enum: ['ready'] } } },
+  }, { commands: new Set(['install']), installerFlags: new Set(['install --allow-state-format-change']) });
+  assert.ok(sources.cli.includes('cli:install'));
+  assert.ok(sources['installer-cli'].includes('installer-cli:install --allow-state-format-change'));
+  assert.ok(sources.trait.includes('trait:Host.run_as'));
+  assert.ok(sources.trait.includes('trait:FixtureDaemon.state_format'));
+  assert.ok(sources['installer-phase'].includes('installer-phase:RestoreStart'));
+  assert.ok(sources['installer-error'].includes('installer-error:StateFormatChange'));
+  assert.ok(sources['installer-platform'].includes('installer-platform:MacOs'));
 });
 
 test('replication traits, limits, membership and gate changes are derived from Rust', () => {

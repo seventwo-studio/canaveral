@@ -22,6 +22,7 @@ pub enum Principal {
         in_project: bool,
         project_read: bool,
         ephemeral_use: bool,
+        permanent_write: bool,
     },
 }
 
@@ -32,6 +33,9 @@ pub enum Action {
     RedeemSetup,
     ReadMe,
     ReadEphemeral,
+    ReadPermanent,
+    WritePermanent,
+    ManagePermanent,
     UseEphemeral,
     InvokeCapability,
     ManageOrganisationEphemeral,
@@ -171,14 +175,14 @@ pub fn authorise(
             Session {
                 project: Some(_), ..
             },
-            ReadProject | WatchProject | ReadEphemeral,
+            ReadProject | WatchProject | ReadEphemeral | ReadPermanent,
         ) => true,
         (
             Session {
                 project: Some(ProjectRole::Owner | ProjectRole::Member),
                 ..
             },
-            UseProject | UseEphemeral,
+            UseProject | UseEphemeral | WritePermanent,
         ) => true,
         (
             Session {
@@ -189,7 +193,8 @@ pub fn authorise(
             | ManageProjectMembers
             | ReadProjectKeys
             | ManageProjectKeys
-            | ManageProjectEphemeral,
+            | ManageProjectEphemeral
+            | ManagePermanent,
         ) => true,
         (
             ProjectKey {
@@ -197,7 +202,7 @@ pub fn authorise(
                 project_read: true,
                 ..
             },
-            ReadProject | WatchProject,
+            ReadProject | WatchProject | ReadPermanent,
         ) => true,
         (
             ProjectKey {
@@ -206,6 +211,14 @@ pub fn authorise(
                 ..
             },
             ReadEphemeral | UseEphemeral,
+        ) => true,
+        (
+            ProjectKey {
+                in_project: true,
+                permanent_write: true,
+                ..
+            },
+            WritePermanent,
         ) => true,
         _ => false,
     };
@@ -225,11 +238,11 @@ impl KeyAction {
             (self, action),
             (
                 Self::ProjectRead,
-                Action::ReadProject | Action::WatchProject
+                Action::ReadProject | Action::WatchProject | Action::ReadPermanent
             ) | (
                 Self::EphemeralUse,
                 Action::ReadEphemeral | Action::UseEphemeral
-            )
+            ) | (Self::PermanentWrite, Action::WritePermanent)
         )
     }
 }
