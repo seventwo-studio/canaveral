@@ -1,5 +1,7 @@
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const shards = Object.freeze(['typescript-parallel-1', 'typescript-parallel-2', 'typescript-timed-1', 'typescript-timed-2']);
@@ -162,25 +164,32 @@ export function freshnessErrors(tested, current) {
   return errors;
 }
 
-export async function readFreshness({ api, token, repository, sha, pr, ref, request = fetch, delays = [500, 1500] }) {
-  if (!api || !token || !/^[\w.-]+\/[\w.-]+$/.test(repository ?? '') || !/^[\da-f]{40}$/i.test(sha ?? '')
-      || !/^[1-9]\d*$/.test(String(pr ?? ''))) return {};
+// Reads JSON, or the raw bytes of a download, from the repository's REST
+// API, retrying after each delay. The error names no URL: network errors may
+// include internal addresses.
+function repositoryReader({ api, token, repository, request, delays }) {
   const endpoint = new URL(`repos/${repository}/`, api.endsWith('/') ? api : api + '/');
-  async function get(path) {
+  return async function get(path, binary = false) {
     for (let attempt = 0; ; attempt++) {
       try {
         const response = await request(new URL(path, endpoint), {
           headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' },
           signal: AbortSignal.timeout(15_000),
         });
-        if (response.ok) return await response.json();
+        if (response.ok) return binary ? Buffer.from(await response.arrayBuffer()) : await response.json();
       } catch {
         // Network errors may include internal URLs. Do not copy them to logs.
       }
       if (attempt >= delays.length) throw Error('GitHub API unavailable');
       await new Promise(done => setTimeout(done, delays[attempt]));
     }
-  }
+  };
+}
+
+export async function readFreshness({ api, token, repository, sha, pr, ref, request = fetch, delays = [500, 1500] }) {
+  if (!api || !token || !/^[\w.-]+\/[\w.-]+$/.test(repository ?? '') || !/^[\da-f]{40}$/i.test(sha ?? '')
+      || !/^[1-9]\d*$/.test(String(pr ?? ''))) return {};
+  const get = repositoryReader({ api, token, repository, request, delays });
   try {
     const commit = await get(`commits/${sha}`);
     const pull = await get(`pulls/${pr}`);
@@ -211,12 +220,184 @@ export async function readFreshness({ api, token, repository, sha, pr, ref, requ
   }
 }
 
+// On a ready pull request, a label other than `ci:full` or a title or body
+// edit changes no validation input, but it still starts a run of this
+// workflow for the head commit. GitHub then reads `ci-required` from that
+// newest run's check suite and ignores the one in the full run's older suite,
+// so a run without its own `ci-required` leaves the pull request unmergeable.
+// That run skips every job, and its gate reports the `ci-required`
+// conclusion of the newest full run of the same pull request for the same
+// head commit and base branch, waiting while that run is still in progress.
+// carryTitle only labels the run for people; carryVerdict reads it in one
+// case only, where selecting on it can only fail closed.
+export const carryTitle = 'Carry forward ci-required (unchanged input)';
+
+// Every full ready pull request run's gate records whose run it is, success
+// or failure, in an artifact named for the run attempt. GitHub's own record of
+// a run's pull requests is computed live from open pull requests that share
+// its head, so it cannot tell a stacked pull request's run or a run against
+// an earlier base from this pull request's run; the proof is fixed when the
+// run's gate decides.
+export const proofName = 'ci-required-proof';
+export const proofFile = 'ci-required-proof.json';
+export function gateProof({ repository, pr, run, attempt, tested, ref, passed }) {
+  return { version: 1, repository, pr: Number(pr), run: Number(run), attempt: Number(attempt),
+    head: tested?.head ?? null, baseRef: ref ?? null, baseSha: tested?.base ?? null, passed: passed === true };
+}
+
+// Runs that may hold the full result for this head: pull request runs of this
+// workflow for the same head commit, head repository and head branch, other
+// than this one, newest first. Which pull request and base a run belongs to is
+// read from its proof (see proofVerdict), not from the run's live list.
+export function carryCandidates(runs, { self, head, repo, branch }) {
+  if (!Number.isSafeInteger(repo) || typeof branch !== 'string' || !branch) return [];
+  return (Array.isArray(runs) ? runs : [])
+    .filter(run => object(run) && Number.isSafeInteger(run.id) && run.id !== self && run.head_sha === head
+      && run.event === 'pull_request' && run.head_repository?.id === repo && run.head_branch === branch)
+    .sort((a, b) => b.id - a.id);
+}
+
+// What one candidate run's jobs say. Any run still in progress is waited for,
+// a full run and another carried run alike: a newer carried run cancels an
+// older one, which then finishes and is judged here. A finished run is judged
+// by its jobs, not by its author-controlled title: every full run, draft or
+// ready, runs `validate`, and a carried run or a run from before carried runs
+// existed (`ci-unchanged`) skips it. A finished run with no jobs was cancelled
+// before it started; it is passed over only if it is titled as a carried run
+// (a newer edit replaced it while it was pending), and fails closed otherwise.
+// A full run needs its proof; a draft run reports `ci-draft` and fails.
+export function carryVerdict(run, jobs) {
+  if (run?.status !== 'completed') return { state: 'wait', message: `Waiting for run ${run?.id} to finish.` };
+  if (!Array.isArray(jobs)) return { state: 'fail', message: `Could not read the jobs of run ${run.id}.` };
+  if (!jobs.length) {
+    return run.display_title === carryTitle ? { state: 'skip' }
+      : { state: 'fail', message: `Run ${run.id} for this head was cancelled before any job started. Push a commit or add the ci:full label.` };
+  }
+  const validate = jobs.filter(job => job?.name === 'validate');
+  if (jobs.some(job => job?.name === 'ci-unchanged') || validate.length === 1 && validate[0].conclusion === 'skipped') return { state: 'skip' };
+  if (validate.length !== 1) return { state: 'fail', message: `Run ${run.id} for this head did not run validate.` };
+  const gates = jobs.filter(job => job?.name === 'ci-required');
+  if (gates.length !== 1) return { state: 'fail', message: `Full run ${run.id} for this head reported no ci-required job.` };
+  return { state: 'proof', passed: gates[0].status === 'completed' && gates[0].conclusion === 'success',
+    conclusion: gates[0].conclusion ?? gates[0].status };
+}
+
+// What a full run's proof says about it. A proof for another pull request (a
+// stacked pull request from the same branch) or for an earlier base of this
+// one (before a retarget) passes the run over. A missing or inconsistent proof
+// fails closed. The run passes only if its gate job and its proof both passed.
+export function proofVerdict(run, gate, proof, { repository, pr, head, base }) {
+  if (!object(proof)) {
+    return { state: 'fail', message: `Full run ${run.id} for this head has no readable ${proofName} artifact. Push a commit or add the ci:full label.` };
+  }
+  if (proof.version !== 1 || proof.repository !== repository || proof.run !== run.id || proof.attempt !== run.run_attempt
+      || !Number.isSafeInteger(proof.pr) || typeof proof.baseRef !== 'string' || typeof proof.passed !== 'boolean') {
+    return { state: 'fail', message: `The ${proofName} artifact of run ${run.id} does not describe that run.` };
+  }
+  if (proof.pr !== pr || proof.baseRef !== base) return { state: 'skip' };
+  if (!proof.passed || !gate.passed || proof.head !== head) {
+    return { state: 'fail', message: `ci-required in full run ${run.id} for this head concluded ${gate.passed && !proof.passed ? 'failure' : gate.conclusion}. `
+      + 'After a re-run of that run passes, re-run this job.' };
+  }
+  return { state: 'pass', message: `Full run ${run.id} for this head and base passed ci-required.` };
+}
+
+function unzip(bytes, file) {
+  const directory = mkdtempSync(join(tmpdir(), 'canaveral-ci-proof-'));
+  try {
+    writeFileSync(join(directory, 'proof.zip'), bytes);
+    return JSON.parse(execFileSync('unzip', ['-p', join(directory, 'proof.zip'), file], { encoding: 'utf8', maxBuffer: 64_000, timeout: 5000 }));
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}
+
+// Reports the ci-required conclusion of the newest full run of this pull
+// request for this run's head commit and the current base. Returns the errors
+// that fail the gate; none means it passed. Fails closed on a moved head, an
+// unreadable API or proof, a full run that is still running after the given
+// number of polls, and no full run after `grace` polls (GitHub can list a
+// just-created run late).
+export async function carryForward({ api, token, repository, run, pr, request = fetch, delays = [1000, 5000, 15000],
+  interval = 60_000, polls = Infinity, grace = 3, wait = ms => new Promise(done => setTimeout(done, ms)), log = console.log }) {
+  if (!api || !token || !/^[\w.-]+\/[\w.-]+$/.test(repository ?? '') || !/^[1-9]\d*$/.test(String(run ?? ''))
+      || !/^[1-9]\d*$/.test(String(pr ?? ''))) return ['Missing the run context needed to carry ci-required forward.'];
+  const get = repositoryReader({ api, token, repository, request, delays });
+  const self = Number(run);
+  try {
+    const own = await get(`actions/runs/${self}`);
+    const head = own?.head_sha;
+    if (!/^[\da-f]{40}$/i.test(head ?? '') || !Number.isSafeInteger(own?.workflow_id)
+        || !Number.isSafeInteger(own?.head_repository?.id) || typeof own?.head_branch !== 'string' || !own.head_branch) {
+      return ['Could not read this run\'s head commit, branch and workflow.'];
+    }
+    async function jobs(id) {
+      const all = [];
+      for (let page = 1; page <= 10; page++) {
+        const list = await get(`actions/runs/${id}/jobs?filter=latest&per_page=100&page=${page}`);
+        if (!Array.isArray(list?.jobs)) return undefined;
+        all.push(...list.jobs);
+        if (list.jobs.length < 100 || all.length >= list.total_count) return all;
+      }
+      return undefined;
+    }
+    async function proof(candidate) {
+      if (!Number.isSafeInteger(candidate.run_attempt) || candidate.run_attempt < 1) return undefined;
+      const name = `${proofName}-${candidate.run_attempt}`;
+      const list = await get(`actions/runs/${candidate.id}/artifacts?${new URLSearchParams({ name, per_page: '10' })}`);
+      const found = (Array.isArray(list?.artifacts) ? list.artifacts : [])
+        .filter(item => item?.name === name && !item.expired && Number.isSafeInteger(item.id) && item.size_in_bytes <= 64_000);
+      if (found.length !== 1) return undefined;
+      try { return unzip(await get(`actions/artifacts/${found[0].id}/zip`, true), proofFile); } catch { return undefined; }
+    }
+    let reported;
+    let missing = 0;
+    for (let poll = 1; ; poll++) {
+      const pull = await get(`pulls/${pr}`);
+      if (pull?.head?.sha !== head) return [`The pull request head is now ${pull?.head?.sha}; this run is for ${head}.`];
+      const base = pull?.base?.ref;
+      if (typeof base !== 'string' || !base) return ['Could not read the pull request\'s base branch.'];
+      const query = new URLSearchParams({ head_sha: head, event: 'pull_request', per_page: '100' });
+      const list = await get(`actions/workflows/${own.workflow_id}/runs?${query}`);
+      if (!Array.isArray(list?.workflow_runs)) return ['Could not list the runs for this head.'];
+      let verdict = { state: 'skip' };
+      for (const candidate of carryCandidates(list.workflow_runs, { self, head, repo: own.head_repository.id, branch: own.head_branch })) {
+        // A run still in progress is not read job by job; its jobs can still change.
+        verdict = carryVerdict(candidate, candidate.status === 'completed' ? await jobs(candidate.id) : undefined);
+        if (verdict.state === 'proof') {
+          verdict = proofVerdict(candidate, verdict, await proof(candidate), { repository, pr: Number(pr), head, base });
+        }
+        if (verdict.state !== 'skip') break;
+      }
+      if (verdict.state === 'skip') {
+        if (++missing >= grace) {
+          return [`No full validation run of this pull request against ${base} exists for head ${head}. Push a commit or add the ci:full label.`];
+        }
+        verdict = { state: 'wait', message: 'No full run of this pull request is listed for this head yet.' };
+      } else {
+        missing = 0;
+      }
+      if (verdict.state === 'pass') { log(verdict.message); return []; }
+      if (verdict.state === 'fail') return [verdict.message];
+      if (poll >= polls) return [`Gave up waiting for the full run for head ${head}. Re-run this job after it finishes.`];
+      if (verdict.message !== reported) log(reported = verdict.message);
+      await wait(interval);
+    }
+  } catch {
+    return ['Could not read this pull request\'s runs from GitHub. Re-run this job.'];
+  }
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.env.UNCHANGED_INPUT === 'true') {
-    // Label and title or body events on a ready pull request: the full run for
-    // this head and base reports ci-required; this run proves nothing.
-    console.log('No validation input changed. The ci-required check from the full run for this head stands.');
-    process.exit(0);
+    // Label and title or body events on a ready pull request validate nothing
+    // themselves. This run's suite is now the newest for the head, so it must
+    // report the full run's ci-required conclusion. See carryTitle.
+    console.log('No validation input changed. Carrying forward ci-required from the newest full run for this head.');
+    const errors = await carryForward({
+      api: process.env.GITHUB_API_URL, token: process.env.GATE_TOKEN, repository: process.env.GITHUB_REPOSITORY,
+      run: process.env.GITHUB_RUN_ID, pr: process.env.PR_NUMBER,
+    });
+    for (const error of errors) console.error(error);
+    process.exit(errors.length ? 1 : 0);
   }
   const results = decode(process.env.RESULTS);
   const full = process.env.DRAFT_FEEDBACK !== 'true';
@@ -263,6 +444,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     if (current?.mergeQueue === true) {
       console.log('The merge queue revalidates against the current base.');
     }
+    // Record whose run this is for later carried runs; see proofName.
+    writeFileSync(proofFile, JSON.stringify(gateProof({
+      repository: process.env.GITHUB_REPOSITORY, pr: process.env.PR_NUMBER, run: process.env.GITHUB_RUN_ID,
+      attempt: process.env.GITHUB_RUN_ATTEMPT, tested, ref: process.env.GITHUB_BASE_REF, passed: !errors.length,
+    })));
   }
   for (const error of errors) console.error(error);
   if (errors.length) process.exitCode = 1;

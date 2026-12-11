@@ -4,12 +4,12 @@ import { createServer } from 'node:http';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { calledWorkflows, checkScopes } from './check-coverage.mjs';
 import { discoverInputs, repositoryInputs, undeclaredInputs } from './ci-discovery.mjs';
-import { gateErrors, proofJobs, readyOmissions, readyScoped, requiredCoreJobs, requiredJobs, shards } from './ci-gate.mjs';
+import { carryTitle, gateErrors, proofJobs, readyOmissions, readyScoped, requiredCoreJobs, requiredJobs, shards } from './ci-gate.mjs';
 import { carryJobs, chooseMode, fingerprintJobs } from './ci-history.mjs';
 import {
   activeEvent, classify, classifyCheckout, comparisonAncestry, condition, config, coreJobsInput, diffPaths, draftFeedback,
@@ -388,9 +388,13 @@ const fullResults = () => {
   results['remote-tls-acceptance'].result = 'skipped';
   return results;
 };
+// The gate writes its proof and checkpoint files to its working directory.
+const gateDirectory = realpathSync(mkdtempSync(join(tmpdir(), 'canaveral-ci-gate-')));
+after(() => rmSync(gateDirectory, { recursive: true, force: true }));
 function runGate(env) {
+  rmSync(join(gateDirectory, 'ci-required-proof.json'), { force: true });
   return new Promise((done, fail) => {
-    const child = spawn(process.execPath, ['script/core/ci-gate.mjs'], { cwd: root, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [join(root, 'script/core/ci-gate.mjs')], { cwd: gateDirectory, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
     child.stdout.on('data', data => { output += data; });
     child.stderr.on('data', data => { output += data; });
@@ -417,7 +421,10 @@ test('the actual gate re-reads the pull request base on ready pull requests', as
     RESULTS: JSON.stringify(fullResults()), DRAFT_FEEDBACK: 'false', BASE_CHECK: 'true', PR_NUMBER: '7', GATE_TOKEN: 'fixture',
     GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`, GITHUB_REPOSITORY: 'owner/repo', GITHUB_SHA: tested.merge, GITHUB_BASE_REF: 'main',
   };
-  assert.equal((await runGate(env)).status, 0);
+  assert.equal((await runGate({ ...env, GITHUB_RUN_ID: '41', GITHUB_RUN_ATTEMPT: '2' })).status, 0);
+  // The ready gate records whose run this is for later carried runs.
+  assert.deepEqual(JSON.parse(readFileSync(join(gateDirectory, 'ci-required-proof.json'), 'utf8')), {
+    version: 1, repository: 'owner/repo', pr: 7, run: 41, attempt: 2, head: tested.head, baseRef: 'main', baseSha: tested.base, passed: true });
   // A ready run may omit a ready-scoped job only with a plan for this merge
   // commit. Push and merge group runs (no BASE_CHECK) omit nothing.
   const omitting = tree => {
@@ -435,6 +442,7 @@ test('the actual gate re-reads the pull request base on ready pull requests', as
   live.base = '9'.repeat(40);
   const moved = await runGate(env);
   assert.equal(moved.status, 1);
+  assert.equal(JSON.parse(readFileSync(join(gateDirectory, 'ci-required-proof.json'), 'utf8')).passed, false);
   assert.match(moved.output, /Base branch main moved/);
   assert.doesNotMatch(moved.output, /fixture|127\.0\.0\.1/);
   live.rules = [{ type: 'merge_queue' }];
@@ -473,7 +481,7 @@ function evaluate(source, context) {
     if (token === '!') { const operand = primary(); return () => !truthy(operand()); }
     if (token === '(') { const inner = or(); expect(')'); return inner; }
     if (token.startsWith("'")) return () => token.slice(1, -1).replace(/''/g, "'");
-    if (['true', 'false', 'null'].includes(token)) return () => JSON.parse(token);
+    if (['true', 'false', 'null'].includes(token) || /^\d+$/.test(token)) return () => JSON.parse(token);
     if (tokens[index] === '(') {
       assert.ok(['format', 'fromJSON', 'toJSON'].includes(token));
       index++;
@@ -513,7 +521,7 @@ const render = (text, context) => {
   return whole ? evaluate(whole[1], context) : text.replace(/\$\{\{([\s\S]*?)\}\}/g, (_, inner) => String(evaluate(inner, context)));
 };
 
-test('unchanged-input events neither cancel nor satisfy the full run', async () => {
+test('unchanged-input events neither cancel the full run nor leave the head without ci-required', async t => {
   const { validate } = workflows;
   // A ready run's plan selects every job; ready omissions are checked below.
   const plan = JSON.stringify({ validate: Object.fromEntries(requiredJobs.map(id => [id, true])) });
@@ -525,9 +533,9 @@ test('unchanged-input events neither cancel nor satisfy the full run', async () 
     ['ready push', pr(false, 'synchronize'), true, 'ci-required'],
     ['ready for review', pr(false, 'ready_for_review'), true, 'ci-required'],
     ['ready base change', pr(false, 'edited', { changes: { base: { ref: { from: 'old' } } } }), true, 'ci-required'],
-    ['ready title edit', pr(false, 'edited', { changes: { title: { from: 'old' } } }), false, 'ci-unchanged'],
-    ['ready body edit', pr(false, 'edited', { changes: { body: { from: 'old' } } }), false, 'ci-unchanged'],
-    ['ready label', pr(false, 'labeled', { label: { name: 'documentation' } }), false, 'ci-unchanged'],
+    ['ready title edit', pr(false, 'edited', { changes: { title: { from: 'old' } } }), false, 'ci-required'],
+    ['ready body edit', pr(false, 'edited', { changes: { body: { from: 'old' } } }), false, 'ci-required'],
+    ['ready label', pr(false, 'labeled', { label: { name: 'documentation' } }), false, 'ci-required'],
     ['ready full label', pr(false, 'labeled', { label: { name: 'ci:full' } }), true, 'ci-required'],
     ['draft label', pr(true, 'labeled', { label: { name: 'documentation' } }), true, 'ci-draft'],
     ['draft full label', pr(true, 'labeled', { label: { name: 'ci:full' } }), true, 'ci-draft'],
@@ -536,6 +544,8 @@ test('unchanged-input events neither cancel nor satisfy the full run', async () 
     assert.equal(!!evaluate(activeEvent, context), active, label);
     assert.equal(render(validate.jobs['ci-required'].name, context), gate, label);
     assert.equal(render(validate.jobs['ci-required'].steps[1].env.UNCHANGED_INPUT, context), !active, label);
+    assert.equal(render(validate['run-name'], context), active ? '' : carryTitle, label);
+    assert.equal(render(String(validate.jobs['ci-required']['timeout-minutes']), context), active ? 5 : 120, label);
     const group = render(validate.concurrency.group, context);
     assert.equal(group, context.github.event_name === 'pull_request' ? `validate-7-${active ? 'run' : 'unchanged'}` : 'validate-99', label);
     if (context.github.event.pull_request?.draft) continue;
@@ -544,12 +554,71 @@ test('unchanged-input events neither cancel nor satisfy the full run', async () 
       assert.equal(!!evaluate(job.if, context), active, `${label}: ${id}`);
     }
   }
+  // The carried run's gate reports the newest full run's ci-required for the
+  // same head. The fixture repeats PR #217: a synchronize run (10) and a body
+  // edit's run (11) one second apart, the edit's run carrying forward.
+  const head = '2'.repeat(40);
+  const live = { head, runs: [], jobs: {}, proofs: {} };
+  const server = createServer((request, response) => {
+    const url = new URL(request.url, 'http://fixture');
+    const path = url.pathname.replace('/repos/owner/repo/', '');
+    const job = /^actions\/runs\/(\d+)\/jobs$/.exec(path);
+    const artifacts = /^actions\/runs\/(\d+)\/artifacts$/.exec(path);
+    const download = /^actions\/artifacts\/(\d+)\/zip$/.exec(path);
+    if (download && live.proofs[download[1]]) {
+      const directory = mkdtempSync(join(tmpdir(), 'canaveral-proof-fixture-'));
+      writeFileSync(join(directory, 'ci-required-proof.json'), JSON.stringify(live.proofs[download[1]]));
+      execFileSync('zip', ['-q', 'proof.zip', 'ci-required-proof.json'], { cwd: directory });
+      response.writeHead(200, { 'content-type': 'application/zip' });
+      response.end(readFileSync(join(directory, 'proof.zip')));
+      rmSync(directory, { recursive: true, force: true });
+      return;
+    }
+    const body = path === 'actions/runs/11' ? { id: 11, head_sha: head, workflow_id: 5, head_repository: { id: 100 }, head_branch: 'feat/x' }
+      : path === 'pulls/7' ? { head: { sha: live.head }, base: { ref: 'main' } }
+        : path === 'actions/workflows/5/runs' && url.searchParams.get('head_sha') === head
+          && url.searchParams.get('event') === 'pull_request' ? { workflow_runs: live.runs }
+          : job && live.jobs[job[1]] ? { total_count: live.jobs[job[1]].length, jobs: live.jobs[job[1]] }
+            : artifacts ? { artifacts: live.proofs[artifacts[1]] ? [{ id: Number(artifacts[1]), name: 'ci-required-proof-1', expired: false, size_in_bytes: 200 }] : [] }
+              : undefined;
+    response.writeHead(body ? 200 : 404, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(body ?? {}));
+  });
+  await new Promise(ready => server.listen(0, '127.0.0.1', ready));
+  t.after(() => server.close());
   const results = Object.fromEntries(['detect', ...requiredJobs].map(id => [id, { result: 'skipped' }]));
   results.detect = { result: 'success', outputs: {} };
-  const unchanged = await runGate({ RESULTS: JSON.stringify(results), DRAFT_FEEDBACK: 'false', UNCHANGED_INPUT: 'true', BASE_CHECK: 'true' });
-  assert.equal(unchanged.status, 0);
-  assert.match(unchanged.output, /No validation input changed/);
-  assert.equal((await runGate({ RESULTS: JSON.stringify(results), DRAFT_FEEDBACK: 'false', UNCHANGED_INPUT: 'false' })).status, 1);
+  const env = { RESULTS: JSON.stringify(results), DRAFT_FEEDBACK: 'false', UNCHANGED_INPUT: 'true', BASE_CHECK: 'true',
+    PR_NUMBER: '7', GATE_TOKEN: 'fixture', GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`,
+    GITHUB_REPOSITORY: 'owner/repo', GITHUB_RUN_ID: '11' };
+  // GitHub lists every open pull request with this head on each run, so a
+  // stacked pull request's run lists #7 as well; only the proof tells them apart.
+  const run = (id, title, conclusion) => ({ id, run_attempt: 1, head_sha: head, event: 'pull_request', display_title: title, status: 'completed', conclusion,
+    head_repository: { id: 100 }, head_branch: 'feat/x', pull_requests: [{ number: 7, base: { ref: 'main' } }, { number: 8, base: { ref: 'release' } }] });
+  const proof = (id, pr, baseRef, passed) => ({ version: 1, repository: 'owner/repo', pr, run: id, attempt: 1, head, baseRef, baseSha: '1'.repeat(40), passed });
+  live.runs = [run(11, carryTitle, null), run(10, 'feat: example', 'success')];
+  live.jobs[10] = ['detect', 'validate', 'ci-required'].map(name => ({ name, status: 'completed', conclusion: 'success' }));
+  live.proofs[10] = proof(10, 7, 'main', true);
+  const carried = await runGate(env);
+  assert.equal(carried.status, 0, carried.output);
+  assert.match(carried.output, /Full run 10 for this head and base passed ci-required/);
+  live.jobs[10][2].conclusion = 'failure';
+  live.proofs[10] = proof(10, 7, 'main', false);
+  assert.match((await runGate(env)).output, /concluded failure/);
+  assert.equal((await runGate(env)).status, 1);
+  // A stacked pull request's passing run for the same commit is not carried.
+  live.runs = [run(11, carryTitle, null), run(12, 'feat: example', 'success'), run(10, 'feat: example', 'failure')];
+  live.jobs[12] = ['detect', 'validate', 'ci-required'].map(name => ({ name, status: 'completed', conclusion: 'success' }));
+  live.proofs[12] = proof(12, 8, 'release', true);
+  const stacked = await runGate(env);
+  assert.match(stacked.output, /full run 10 for this head concluded failure/);
+  assert.doesNotMatch(stacked.output, /fixture|127\.0\.0\.1/);
+  // Polling while no full run is listed is covered in ci-gate.test.mjs.
+  live.runs = [run(11, carryTitle, null), run(10, 'feat: example', 'success')];
+  live.head = '3'.repeat(40);
+  assert.match((await runGate(env)).output, /head is now 3{40}/);
+  assert.equal((await runGate({ ...env, GATE_TOKEN: '' })).status, 1);
+  assert.equal((await runGate({ ...env, UNCHANGED_INPUT: 'false' })).status, 1);
 });
 
 test('the workflow check rejects step skips, allowed failures and unproven reusable jobs', () => {
@@ -583,6 +652,12 @@ test('the workflow check rejects step skips, allowed failures and unproven reusa
     ['gate step allowed to fail', v => { v.jobs['ci-required'].steps[1]['continue-on-error'] = true; }, /ci-required must run the shared gate/],
     ['gate base check removed', v => { delete v.jobs['ci-required'].steps[1].env.BASE_CHECK; }, /ci-required must run the shared gate/],
     ['gate cannot read the pull request', v => { delete v.jobs['ci-required'].permissions; }, /ci-required must run the shared gate/],
+    ['gate cannot read earlier runs', v => { delete v.jobs['ci-required'].permissions.actions; }, /ci-required must run the shared gate/],
+    ['carried runs untitled', v => { delete v['run-name']; }, /ci-required must run the shared gate/],
+    ['full runs record no proof', v => { v.jobs['ci-required'].steps = v.jobs['ci-required'].steps.filter(step => step.with?.path !== 'ci-required-proof.json'); }, /ci-required must run the shared gate/],
+    ['proof upload skipped on failure', v => { v.jobs['ci-required'].steps.find(step => step.with?.path === 'ci-required-proof.json').if = 'success()'; }, /ci-required must run the shared gate|Unsanctioned step condition/],
+    ['carried run cannot wait for the full run', v => { v.jobs['ci-required']['timeout-minutes'] = 5; }, /ci-required must run the shared gate/],
+    ['unchanged events report another check', v => { v.jobs['ci-required'].name = v.jobs['ci-required'].name.replace("|| 'ci-required'", "|| 'ci-unchanged'"); }, /ci-required must run the shared gate/],
     ['gate unchanged mode widened', v => { v.jobs['ci-required'].steps[1].env.UNCHANGED_INPUT = 'true'; }, /ci-required must run the shared gate/],
     ['edits cancel full runs', v => { v.concurrency.group = "validate-${{ github.event.pull_request.number || github.run_id }}"; }, /cancel only superseded runs/],
     ['always-on job skipped', v => { delete v.jobs.validate.if; }, /Unsanctioned condition for job validate/],
