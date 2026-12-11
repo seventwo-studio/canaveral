@@ -26,6 +26,10 @@ const REAP_INTERVAL: Duration = Duration::from_millis(20);
 /// build never accepts it as stop proof; see `legacy_stop_proof`.
 const LEGACY_STOP_PROOF: &str = "framework-stopped.json";
 
+fn macos_recovery_proof_path(directory: &Path, generation: Uuid) -> PathBuf {
+    directory.join(format!("macos-recovered-stop-{generation}.json"))
+}
+
 /// Each helper publishes stop proof under a name for its own launch
 /// generation, so a helper of one generation can never replace another
 /// generation's proof.
@@ -246,7 +250,7 @@ pub struct NativeBackend {
     helper: PathBuf,
     live: Arc<Mutex<HashMap<Uuid, Arc<ControlChannel>>>>,
     attached: Arc<Mutex<HashMap<Uuid, Arc<ControlChannel>>>>,
-    #[cfg(feature = "testing")]
+    #[cfg(any(test, feature = "testing"))]
     test_boot_session: Option<Uuid>,
     #[cfg(feature = "testing")]
     test_boot_session_unreadable: bool,
@@ -254,6 +258,8 @@ pub struct NativeBackend {
     test_signal_fails: bool,
     #[cfg(feature = "testing")]
     test_process_error: Option<i32>,
+    #[cfg(test)]
+    test_host_identity: Option<Uuid>,
 }
 
 impl NativeBackend {
@@ -265,7 +271,7 @@ impl NativeBackend {
             helper,
             live: Arc::default(),
             attached: Arc::default(),
-            #[cfg(feature = "testing")]
+            #[cfg(any(test, feature = "testing"))]
             test_boot_session: None,
             #[cfg(feature = "testing")]
             test_boot_session_unreadable: false,
@@ -273,6 +279,8 @@ impl NativeBackend {
             test_signal_fails: false,
             #[cfg(feature = "testing")]
             test_process_error: None,
+            #[cfg(test)]
+            test_host_identity: None,
         })
     }
 
@@ -353,7 +361,28 @@ impl NativeBackend {
         // for this instance has been spawned in this boot, whatever
         // `helper-process.json` holds. Unreadable boot evidence establishes
         // nothing and leaves the identity rules below.
-        if self.earlier_boot(directory, None) == Ok(true) {
+        let owner = load_owner(directory).map_err(|_| io::ErrorKind::InvalidData)?;
+        let earlier_boot = if let Some(owner) = owner.filter(|owner| owner.spec.boot.is_macos()) {
+            owner
+                .macos_session
+                .zip(owner.macos_generation)
+                .is_some_and(|(session, generation)| {
+                    self.host_identity().ok() == Some(session.host)
+                        && self
+                            .boot_session()
+                            .is_ok_and(|boot| !boot.is_nil() && boot != session.boot)
+                        && self.stop_evidence(
+                            &RunRef {
+                                instance: owner.instance.clone(),
+                                generation,
+                            },
+                            directory,
+                        ) == Ok(true)
+                })
+        } else {
+            self.earlier_boot(directory, None) == Ok(true)
+        };
+        if earlier_boot {
             return Ok(false);
         }
         let (_, helper) =
@@ -399,7 +428,17 @@ impl NativeBackend {
         run: &RunRef,
         directory: &Path,
     ) -> std::result::Result<bool, UnreadableEvidence> {
-        let earlier = self.earlier_boot(directory, Some(run.generation));
+        let unreadable = |file| evidence(file, EvidenceFault::Unreadable);
+        let owner = load_owner(directory).map_err(|_| unreadable(EvidenceFile::Owner))?;
+        let macos_owner = owner.filter(|owner| owner.spec.boot.is_macos());
+        let earlier = if let Some(owner) = &macos_owner {
+            if owner.instance != run.instance || owner.macos_generation != Some(run.generation) {
+                return Ok(false);
+            }
+            self.macos_stop_evidence(run, directory, owner)
+        } else {
+            self.earlier_boot(directory, Some(run.generation))
+        };
         if earlier == Ok(true) {
             return Ok(true);
         }
@@ -413,10 +452,65 @@ impl NativeBackend {
                     generation == run.generation && helper.pid == proof.helper_pid
                 })
             {
+                if macos_owner.is_some() {
+                    sync_directory(directory).map_err(|_| unreadable(EvidenceFile::StopProof))?;
+                }
                 return Ok(true);
             }
         }
         earlier
+    }
+
+    fn macos_stop_evidence(
+        &self,
+        run: &RunRef,
+        directory: &Path,
+        owner: &Record,
+    ) -> std::result::Result<bool, UnreadableEvidence> {
+        #[derive(Deserialize)]
+        struct Attestation {
+            run: RunRef,
+            session: MacOsBootSession,
+            reason: String,
+        }
+        let unreadable = || evidence(EvidenceFile::StopProof, EvidenceFault::Unreadable);
+        let recovered =
+            read_evidence::<RunRef>(&macos_recovery_proof_path(directory, run.generation))
+                .map_err(|fault| evidence(EvidenceFile::StopProof, fault))?;
+        let attestation = read_evidence::<Attestation>(&directory.join("macos-operator-stop.json"))
+            .map_err(|fault| evidence(EvidenceFile::StopProof, fault))?;
+        if recovered.as_ref() == Some(run)
+            || attestation.is_some_and(|receipt| {
+                receipt.run == *run
+                    && !receipt.reason.trim().is_empty()
+                    && receipt.reason.len() <= 4096
+                    && !receipt.session.boot.is_nil()
+                    && self.host_identity().ok() == Some(receipt.session.host)
+            })
+        {
+            sync_directory(directory).map_err(|_| unreadable())?;
+            return Ok(true);
+        }
+        let Some(session) = &owner.macos_session else {
+            return Ok(false);
+        };
+        let host = self.host_identity().map_err(|_| unreadable())?;
+        let boot = self
+            .boot_session()
+            .map_err(|_| evidence(EvidenceFile::BootSession, EvidenceFault::Unreadable))?;
+        Ok(!host.is_nil()
+            && !boot.is_nil()
+            && session.host == host
+            && !session.boot.is_nil()
+            && session.boot != boot
+            && self
+                .run_slot_tool(
+                    "--macos-verify-reboot",
+                    run,
+                    directory,
+                    Self::slot_tool_deadline(),
+                )
+                .is_ok())
     }
 
     fn boot_session(&self) -> Result<Uuid> {
@@ -424,15 +518,63 @@ impl NativeBackend {
         if self.test_boot_session_unreadable {
             return Err(DriverError::OutcomeUnknown(ErrorCode::CannotReadBootId));
         }
-        #[cfg(feature = "testing")]
+        #[cfg(any(test, feature = "testing"))]
         if let Some(boot) = self.test_boot_session {
             return Ok(boot);
         }
         boot_session()
     }
+
+    fn host_identity(&self) -> Result<Uuid> {
+        #[cfg(test)]
+        if let Some(host) = self.test_host_identity {
+            return Ok(host);
+        }
+        host_identity()
+    }
 }
 
 impl Backend for NativeBackend {
+    fn validate_macos_restore(&self, spec: &VmSpec) -> Result<()> {
+        if let Boot::MacOsRestore { restore } = &spec.boot {
+            self.verify_restore_policy(restore)?;
+        }
+        let refuse = |code| DriverError::Refused(code);
+        let mut child = Command::new(&self.helper)
+            .arg("--macos-preflight")
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| refuse(ErrorCode::MacOsRestoreUnsupported))?;
+        let validation = (|| {
+            serde_json::to_writer(child.stdin.take().ok_or_else(unknown)?, spec)
+                .map_err(|_| refuse(ErrorCode::MacOsRestoreUnsupported))?;
+            let deadline = Instant::now() + Duration::from_secs(300);
+            loop {
+                if let Some(status) = child.try_wait().map_err(|_| unknown())? {
+                    return match status.code() {
+                        Some(0) => Ok(()),
+                        Some(3) => Err(refuse(ErrorCode::WrongGuestOs)),
+                        Some(4) => Err(refuse(ErrorCode::MacOsRestoreUnverified)),
+                        Some(6) => Err(refuse(ErrorCode::MacOsRestoreCloneUnavailable)),
+                        Some(7) => Err(refuse(ErrorCode::MacOsRestoreTimedOut)),
+                        _ => Err(refuse(ErrorCode::MacOsRestoreUnsupported)),
+                    };
+                }
+                if Instant::now() >= deadline {
+                    return Err(refuse(ErrorCode::MacOsRestoreTimedOut));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        })();
+        if validation.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        validation
+    }
     fn probe(&self) -> Result<Probe> {
         let mut supported: libc::c_int = 0;
         let mut size = std::mem::size_of_val(&supported);
@@ -496,6 +638,10 @@ impl Backend for NativeBackend {
         // generation never ran.
         private_directory(directory)
             .map_err(|_| DriverError::Failed(ErrorCode::StateDirectoryMustBeOwnerOnly))?;
+        let boot = self
+            .boot_session()
+            .map_err(|_| DriverError::Failed(ErrorCode::CannotLaunchWatchdog))?;
+        let host = self.record_macos_session(run, directory, boot)?;
         let rendezvous = || -> Result<Arc<Gate>> {
             let mut fifos = Vec::new();
             for name in FIFO_NAMES {
@@ -514,7 +660,8 @@ impl Backend for NativeBackend {
                 &directory.join("attach.json"),
                 &Rendezvous {
                     generation: run.generation,
-                    boot: self.boot_session()?,
+                    boot,
+                    host,
                     ticket: Uuid::new_v4(),
                     fifos,
                 },
@@ -713,6 +860,29 @@ impl Backend for NativeBackend {
         self.stop_evidence(run, directory).map_err(driver_error)
     }
 
+    fn recover_unstarted_macos(
+        &self,
+        run: &RunRef,
+        directory: &Path,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.run_slot_tool(
+            "--macos-recover-unstarted",
+            run,
+            directory,
+            deadline.min(Self::slot_tool_deadline()),
+        )
+    }
+
+    fn reconcile_macos_slot(&self, run: &RunRef, directory: &Path) -> Result<()> {
+        self.run_slot_tool(
+            "--macos-reconcile-slot",
+            run,
+            directory,
+            Self::slot_tool_deadline(),
+        )
+    }
+
     /// Earlier helper builds wrote only the bare generation to the shared
     /// `framework-stopped.json`. A stale helper could have written it, so
     /// it is never stop proof; the upgrade preflight reports it.
@@ -730,6 +900,113 @@ impl Backend for NativeBackend {
 }
 
 impl NativeBackend {
+    fn record_macos_session(
+        &self,
+        run: &RunRef,
+        directory: &Path,
+        boot: Uuid,
+    ) -> Result<Option<Uuid>> {
+        let Some(mut owner) = load_owner(directory)?.filter(|owner| owner.spec.boot.is_macos())
+        else {
+            return Ok(None);
+        };
+        if owner.instance != run.instance
+            || owner.macos_generation != Some(run.generation)
+            || owner.macos_session.is_some()
+            || boot.is_nil()
+        {
+            return Err(unknown());
+        }
+        if let Boot::MacOsRestore { restore } = &owner.spec.boot {
+            self.verify_restore_policy(restore)?;
+        }
+        let session = MacOsBootSession {
+            host: self.host_identity()?,
+            boot,
+        };
+        owner.macos_session = Some(session);
+        save(&directory.join("owner.json"), &OwnerFile::new(&owner, true))?;
+        Ok(Some(session.host))
+    }
+
+    fn verify_restore_policy(&self, restore: &crate::MacOsRestoreImage) -> Result<()> {
+        if restore.staging_policy == crate::MacOsRestoreStaging::CloneOnly {
+            let mut child = Command::new(&self.helper)
+                .args(["--restore-staging-policy", "clone-only"])
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| DriverError::Refused(ErrorCode::MacOsRestoreCloneUnavailable))?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) if status.success() => return Ok(()),
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(DriverError::Refused(
+                            ErrorCode::MacOsRestoreCloneUnavailable,
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn slot_tool_deadline() -> Instant {
+        Instant::now() + Duration::from_millis(2500)
+    }
+
+    fn run_slot_tool(
+        &self,
+        mode: &str,
+        run: &RunRef,
+        directory: &Path,
+        deadline: Instant,
+    ) -> Result<()> {
+        if Instant::now() >= deadline {
+            return Err(unknown());
+        }
+        let mut helper = Command::new(&self.helper)
+            .arg(mode)
+            .current_dir(directory)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| unknown())?;
+        let result = (|| {
+            serde_json::to_writer(helper.stdin.take().ok_or_else(unknown)?, run)
+                .map_err(|_| unknown())?;
+            while Instant::now() < deadline {
+                if let Some(status) = helper.try_wait().map_err(|_| unknown())? {
+                    return if status.success() {
+                        Ok(())
+                    } else {
+                        Err(unknown())
+                    };
+                }
+                thread::sleep(
+                    Duration::from_millis(5)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            Err(unknown())
+        })();
+        if result.is_err() {
+            let _ = helper.kill();
+            let _ = helper.wait();
+        }
+        result
+    }
+
     fn legacy_evidence(
         &self,
         run: &RunRef,
@@ -910,6 +1187,8 @@ struct StopProof {
 struct Rendezvous {
     generation: Uuid,
     boot: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host: Option<Uuid>,
     ticket: Uuid,
     #[serde(default)]
     fifos: Vec<FifoIdentity>,
@@ -1098,6 +1377,21 @@ impl ProcessProbe {
     }
 }
 
+fn host_identity() -> Result<Uuid> {
+    let mut buffer = [0; 16];
+    let timeout = libc::timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    // SAFETY: Darwin writes exactly one 16-byte UUID into the buffer.
+    let status = unsafe { libc::gethostuuid(buffer.as_mut_ptr(), &timeout) };
+    let identity = Uuid::from_bytes(buffer);
+    if status != 0 || identity.is_nil() {
+        return Err(unknown());
+    }
+    Ok(identity)
+}
+
 fn boot_session() -> Result<Uuid> {
     let mut buffer = [0u8; 64];
     let mut size = buffer.len();
@@ -1117,6 +1411,7 @@ fn boot_session() -> Result<Uuid> {
     std::str::from_utf8(&buffer[..size])
         .ok()
         .and_then(|value| value.trim_end_matches('\0').parse().ok())
+        .filter(|value: &Uuid| !value.is_nil())
         .ok_or(DriverError::OutcomeUnknown(ErrorCode::CannotReadBootId))
 }
 
@@ -1401,6 +1696,84 @@ mod tests {
         fn reaped(&self) -> bool {
             self.reaped.load(Ordering::Acquire)
         }
+    }
+
+    #[test]
+    fn macos_requires_verification_of_the_slot_anchor_after_reboot() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        let host = Uuid::new_v4();
+        let mut backend = NativeBackend::new(std::env::current_exe().unwrap()).unwrap();
+        backend.test_host_identity = Some(host);
+        backend.test_boot_session = Some(Uuid::new_v4());
+        let run = RunRef {
+            instance: InstanceHandle::issue(Uuid::new_v4(), Uuid::new_v4()),
+            generation: Uuid::new_v4(),
+        };
+        let owner = Record {
+            supervisor_verifier: Some([1; 32]),
+            instance: run.instance.clone(),
+            spec: serde_json::from_str(include_str!("../../tests/macos-restore-spec.json"))
+                .unwrap(),
+            macos_generation: Some(run.generation),
+            macos_session: None,
+            macos_launch: None,
+        };
+        save(&path.join("owner.json"), &OwnerFile::new(&owner, true)).unwrap();
+        let mut rendezvous = Rendezvous {
+            generation: run.generation,
+            boot: Uuid::new_v4(),
+            host: None,
+            ticket: Uuid::new_v4(),
+            fifos: vec![],
+        };
+        save(&path.join("attach.json"), &rendezvous).unwrap();
+        assert!(!backend.stopped_proof(&run, path).unwrap());
+        rendezvous.host = Some(Uuid::new_v4());
+        save(&path.join("attach.json"), &rendezvous).unwrap();
+        assert!(!backend.stopped_proof(&run, path).unwrap());
+        rendezvous.host = Some(host);
+        save(&path.join("attach.json"), &rendezvous).unwrap();
+        assert!(
+            !backend.stopped_proof(&run, path).unwrap(),
+            "replaceable rendezvous is never proof"
+        );
+
+        let original_boot = backend.boot_session().unwrap();
+        assert_eq!(
+            backend
+                .record_macos_session(&run, path, original_boot)
+                .unwrap(),
+            Some(host)
+        );
+        assert!(!backend.stopped_proof(&run, path).unwrap());
+        backend.test_boot_session = Some(Uuid::new_v4());
+        assert!(
+            !backend.stopped_proof(&run, path).unwrap(),
+            "owner alone cannot prove reboot"
+        );
+        backend.test_host_identity = Some(Uuid::new_v4());
+        assert!(!backend.stopped_proof(&run, path).unwrap());
+        backend.test_host_identity = Some(host);
+        backend.test_boot_session = Some(Uuid::nil());
+        assert!(!backend.stopped_proof(&run, path).unwrap());
+        let stale = RunRef {
+            generation: Uuid::new_v4(),
+            ..run.clone()
+        };
+        backend.test_boot_session = Some(Uuid::new_v4());
+        assert!(!backend.stopped_proof(&stale, path).unwrap());
+        backend.test_boot_session = Some(original_boot);
+        save(&path.join("framework-stopped.json"), &Uuid::new_v4()).unwrap();
+        assert!(!backend.stopped_proof(&run, path).unwrap());
+        save(&path.join("framework-stopped.json"), &run.generation).unwrap();
+        assert!(
+            !backend.stopped_proof(&run, path).unwrap(),
+            "legacy proof is not accepted"
+        );
+        save(&macos_recovery_proof_path(path, run.generation), &run).unwrap();
+        assert!(backend.stopped_proof(&run, path).unwrap());
     }
 
     /// `admit_launch` can reap helper A while A's entry is still registered.

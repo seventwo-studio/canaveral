@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 35;
-pub(crate) const RAFT_FORMAT: u32 = 32;
+pub(crate) const SCHEMA_VERSION: u32 = 36;
+pub(crate) const RAFT_FORMAT: u32 = 33;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -843,8 +843,8 @@ fn migrate(
                 tx.execute("UPDATE identity SET raft_format = 6", [])
                     .map_err(open_sql)?;
             }
-            // Permanent resource records, report permits and their quota
-            // totals change the replicated values.
+            // The permanent resource model and lease-key records together
+            // require a new replicated format.
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;

@@ -50,6 +50,32 @@ fn samples() -> Golden {
         serde_json::from_value(serde_json::json!("fixture-phc-placeholder")).unwrap();
     let mutations = [
         (
+            Actor::ProjectKey(verifier),
+            Mutation::IssueLeaseKey {
+                scope: LeaseScope {
+                    project,
+                    request_id: id,
+                    lease_id: id,
+                },
+                generation: 1,
+                previous: None,
+                verifier,
+            },
+        ),
+        (
+            Actor::ProjectKey(verifier),
+            Mutation::IssueLeaseKey {
+                scope: LeaseScope {
+                    project,
+                    request_id: id,
+                    lease_id: id,
+                },
+                generation: 1,
+                previous: Some(Fingerprint::of(verifier.as_bytes())),
+                verifier,
+            },
+        ),
+        (
             Actor::Internal,
             Mutation::AdvanceClock {
                 expected_at: at,

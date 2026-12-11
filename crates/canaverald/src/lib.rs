@@ -6,6 +6,7 @@
 mod api;
 mod asset_types;
 mod auth;
+mod capability_host;
 mod cursor;
 mod dashboard;
 mod diagnostics;
@@ -14,7 +15,17 @@ mod limits;
 mod transport;
 mod watch;
 
-pub use api::{router, ApiConfig, API_ROUTES};
+pub use api::{router, router_with_connector, ApiConfig, API_ROUTES};
+pub use capability_host::{
+    AgentConnection, CapabilityCall, CapabilityCaller, CapabilityFuture, CapabilityHop,
+    CapabilityProvider, CapabilityResult, DisplayImage, DisplayStream, HostCapabilityProvider,
+    LifecycleAttempt, LifecycleAuthority, LifecycleDriver, LifecycleObservation,
+    LifecycleOperation, LifecyclePower, LifecycleProvider, LifecycleSequence, LifecycleStatus,
+    NetworkEvent, NetworkHandle, NetworkOperation, ProviderBindings, RfbEndpoint, RfbProvider,
+    RfbSocket, SshBinding, SshCredential, SshEndpoint, SshHostKey, SshKey, SshProjectSecret,
+    SshProvider, SshSecretResolver, SshSocket, SshTransports, SshUnresolved, TargetAdvertisement,
+    TargetConnector,
+};
 pub use dashboard::embedded_digest;
 pub use diagnostics::Diagnostics;
 pub use host::{initialise, initialise_durable, inventory, Bootstrap, NodeIdentity};
@@ -61,8 +72,14 @@ impl IntoResponse for ApiError {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json"),
         );
-        if self.0 == ErrorCode::RateLimited {
-            headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        match self.0 {
+            ErrorCode::RateLimited => {
+                headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+            }
+            ErrorCode::CapabilityBusy | ErrorCode::LeaseKeyClaimRaced => {
+                headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            }
+            _ => {}
         }
         response
     }

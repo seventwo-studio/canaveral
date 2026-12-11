@@ -26,8 +26,9 @@
 //!    records the cleanup as unresolved.
 //! 2. No cleanup call blocks without bound. Signalling never waits, and the
 //!    leader is collected with non-blocking waits on later ticks, up to
-//!    `COLLECT_WINDOW`. `Drop` signals and then polls for at most
-//!    `DROP_COLLECT`.
+//!    `COLLECT_WINDOW`. `Drop` and `shutdown` spread the signal rounds and
+//!    their polls over at most `DROP_COLLECT`, and run any round still due
+//!    at its end at once.
 //! 3. Cleanup that cannot be completed is never dropped silently. A process
 //!    is tracked from the moment it is spawned: a later setup failure
 //!    retires it like any other. A process that leaves the API (closed,
@@ -657,22 +658,39 @@ impl Drop for Running {
     }
 }
 
-/// Signal every process, then collect them together for at most
-/// `DROP_COLLECT` and hand over the rest.
+/// Stop every process and run their cleanup together for at most
+/// `DROP_COLLECT`, then hand over the rest.
+///
+/// A refused signal round is retried a fraction of the window later, as a
+/// tick would, never back to back: a group signal can be refused while a
+/// killed leader is still exiting (macOS refuses a terminal session's group),
+/// and only once the leader is waitable can a later round accept the refusal
+/// for a group that holds nothing else. The leader stays unreaped while
+/// rounds remain. Rounds still due when the window closes run at once.
 fn settle<'a>(processes: impl IntoIterator<Item = &'a mut Running>) {
     let mut processes: Vec<_> = processes
         .into_iter()
         .filter(|process| process.cleanup != Cleanup::Done)
         .collect();
     for process in &mut processes {
-        process.signal_now();
+        if process.state == ProcessState::Running {
+            let _ = process.finish(ProcessState::Cancelled);
+        } else if process.cleanup == Cleanup::Idle {
+            let _ = process.begin();
+        }
     }
     let start = std::time::Instant::now();
+    let spacing = DROP_COLLECT / u32::from(SIGNAL_ROUNDS);
+    let mut next_round = start + spacing;
     loop {
+        let round_due = std::time::Instant::now() >= next_round;
+        if round_due {
+            next_round += spacing;
+        }
         processes.retain_mut(|process| {
-            process.collect();
-            if process.reaped {
-                process.cleanup = Cleanup::Done;
+            // A due round also collects the leader when it succeeds.
+            if round_due || !matches!(process.cleanup, Cleanup::Signalling { .. }) {
+                let _ = process.advance(Instant::now());
             }
             process.cleanup != Cleanup::Done
         });
@@ -682,6 +700,7 @@ fn settle<'a>(processes: impl IntoIterator<Item = &'a mut Running>) {
         std::thread::sleep(Duration::from_millis(1));
     }
     for process in processes {
+        process.signal_now();
         process.hand_over();
     }
 }
@@ -1716,6 +1735,69 @@ mod tests {
         // Every leader was signalled; reap those the window missed.
         for pid in pids {
             let _ = process::waitpid(Some(pid), process::WaitOptions::empty());
+        }
+    }
+
+    /// Invariants 2 and 3: shutdown retries a refused round a fraction of
+    /// the window later instead of exhausting every round at once, stays
+    /// bounded, and still records a cleanup whose rounds all fail.
+    #[test]
+    fn shutdown_spreads_failed_rounds_over_its_window() {
+        let limits = Limits::default();
+        let mut processes = Processes::default();
+        processes
+            .run(fixture("/bin/sleep", &["30"]), directory(), &limits, 1)
+            .unwrap();
+        let pid = processes.commands[&1].process.leader().unwrap();
+        processes.commands.get_mut(&1).unwrap().process.step_errors = u8::MAX;
+        let started = std::time::Instant::now();
+        let unresolved = processes.shutdown();
+        let elapsed = started.elapsed();
+        let spacing = DROP_COLLECT / u32::from(SIGNAL_ROUNDS);
+        assert!(
+            elapsed >= spacing * u32::from(SIGNAL_ROUNDS - 1),
+            "rounds ran back to back: {elapsed:?}"
+        );
+        assert!(elapsed < DROP_COLLECT * 10, "shutdown took {elapsed:?}");
+        assert_eq!(
+            unresolved,
+            vec![UnresolvedCleanup {
+                resource: Resource::Command(1),
+                failure: Error::Io,
+            }]
+        );
+        // Every round still signalled the group; reap the leader if the
+        // window missed it.
+        let _ = process::waitpid(Some(pid), process::WaitOptions::empty());
+    }
+
+    /// Shutdown collects a live terminal and reports nothing unresolved.
+    /// On macOS the kernel refuses the group signal for a terminal's session
+    /// until its killed leader is waitable; shutdown gives the leader that
+    /// time and accepts the refusal only for a group that holds nothing
+    /// else. Rounds run back to back failed here on most attempts.
+    #[test]
+    fn shutdown_collects_a_live_terminal_without_unresolved_cleanup() {
+        let limits = Limits::default();
+        for attempt in 0..5 {
+            let mut processes = Processes::default();
+            let open = TerminalOpen {
+                process: fixture("/bin/sh", &["-c", "exec /bin/sleep 600"]),
+                rows: 24,
+                cols: 80,
+            };
+            let id = processes
+                .open_terminal(open, directory(), &limits, 2)
+                .unwrap()
+                .session;
+            std::thread::sleep(Duration::from_millis(20));
+            let pid = processes.terminals[&id].process.leader().unwrap();
+            assert_eq!(processes.shutdown(), Vec::new(), "attempt {attempt}");
+            assert_eq!(
+                process::test_kill_process(pid),
+                Err(rustix::io::Errno::SRCH),
+                "attempt {attempt}: the leader was collected"
+            );
         }
     }
 

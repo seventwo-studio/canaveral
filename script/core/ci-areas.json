@@ -235,7 +235,8 @@
       "rust"
     ],
     "core/foundation": [
-      "foundation"
+      "foundation",
+      "capability"
     ],
     "core/linux-capabilities": [
       "core",
@@ -297,7 +298,8 @@
     ],
     "core/installer": [
       "installer",
-      "foundation"
+      "foundation",
+      "capability"
     ],
     "core/installer-windows": [
       "installer",
@@ -413,6 +415,7 @@
     "crates/canaveral-vm/src/lib.rs",
     "crates/canaveral-vm/tests/apple-control-transitions.json",
     "crates/canaveral-vm/tests/apple-protocol-v1.json",
+    "crates/canaveral-vm/tests/macos-restore-spec.json",
     "crates/guest-agent/worker.test.ts",
     "crates/guest-protocol/fixtures/canonical.json",
     "crates/guest-protocol/fixtures/launch-v2.json",

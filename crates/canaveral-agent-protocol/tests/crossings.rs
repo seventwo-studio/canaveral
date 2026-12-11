@@ -137,6 +137,10 @@ fn aborted(id: u64) -> Message {
     Message::StreamAborted { id }
 }
 
+fn drained(id: u64) -> Message {
+    Message::StreamWriteDrained { id }
+}
+
 fn credit(id: u64, bytes: u32) -> Message {
     Message::StreamCredit { id, bytes }
 }
@@ -492,19 +496,24 @@ fn crossing_data_and_abort() {
 
 #[test]
 fn crossing_close_and_close() {
-    // End crosses End on a duplex stream.
+    // End crosses End on a duplex stream. The stream closes once the agent
+    // has also written the node's direction out.
     let mut wire = Wire::active();
     tunnel(&mut wire, 1);
     wire.send(NODE, Message::StreamEnd { id: 1 }).unwrap();
     wire.send(AGENT, Message::StreamEnd { id: 1 }).unwrap();
     wire.deliver_all(NODE);
     wire.deliver_all(AGENT);
+    wire.settled(&[1], true);
+    wire.exchange(AGENT, drained(1));
     wire.settled(&[1], false);
     for first in [NODE, AGENT] {
         let mut wire = Wire::active();
         tunnel(&mut wire, 1);
         wire.exchange(first, Message::StreamEnd { id: 1 });
         wire.exchange(peer(first), Message::StreamEnd { id: 1 });
+        wire.settled(&[1], true);
+        wire.exchange(AGENT, drained(1));
         wire.settled(&[1], false);
     }
 
@@ -529,37 +538,82 @@ fn crossing_close_and_close() {
         wire.settled(&[1], false);
     }
 
-    // Abort crosses the End that retires the stream at the aborter's peer.
-    for aborter in [NODE, AGENT] {
-        let ender = peer(aborter);
+    // The node aborts while the agent's frame that retires the duplex
+    // stream is in flight: its own End after it drained the node's
+    // direction, or its StreamWriteDrained after both Ends.
+    for (earlier, last) in [
+        (
+            [Message::StreamEnd { id: 1 }, drained(1)],
+            Message::StreamEnd { id: 1 },
+        ),
+        (
+            [Message::StreamEnd { id: 1 }, Message::StreamEnd { id: 1 }],
+            drained(1),
+        ),
+    ] {
         let prepared = || {
             let mut wire = Wire::active();
             tunnel(&mut wire, 1);
-            wire.exchange(aborter, Message::StreamEnd { id: 1 });
+            wire.exchange(NODE, earlier[0].clone());
+            wire.exchange(AGENT, earlier[1].clone());
             wire
         };
         let mut wire = prepared();
-        wire.send(ender, Message::StreamEnd { id: 1 }).unwrap();
-        wire.send(aborter, abort(1)).unwrap();
-        wire.deliver_all(ender);
-        wire.deliver_all(aborter);
-        acknowledge(&mut wire, aborter, 1);
+        wire.send(AGENT, last.clone()).unwrap();
+        wire.send(NODE, abort(1)).unwrap();
+        wire.deliver_all(AGENT);
+        wire.deliver_all(NODE);
+        acknowledge(&mut wire, NODE, 1);
         wire.settled(&[1], false);
 
         let mut wire = prepared();
-        wire.exchange(ender, Message::StreamEnd { id: 1 });
-        assert_eq!(wire.send(aborter, abort(1)), Err(Fault::Unexpected));
+        wire.exchange(AGENT, last.clone());
+        assert_eq!(wire.send(NODE, abort(1)), Err(Fault::Unexpected));
         wire.settled(&[1], false);
 
         let mut wire = prepared();
-        wire.exchange(aborter, abort(1));
-        assert_eq!(
-            wire.send(ender, Message::StreamEnd { id: 1 }),
-            Err(Fault::Flow)
-        );
-        acknowledge(&mut wire, aborter, 1);
+        wire.exchange(NODE, abort(1));
+        assert_eq!(wire.send(AGENT, last.clone()), Err(Fault::Flow));
+        acknowledge(&mut wire, NODE, 1);
         wire.settled(&[1], false);
     }
+
+    // The node's End does not retire a duplex stream: the agent can still
+    // abort it, crossed or not, until it has drained the node's direction.
+    let prepared = || {
+        let mut wire = Wire::active();
+        tunnel(&mut wire, 1);
+        wire.exchange(AGENT, Message::StreamEnd { id: 1 });
+        wire
+    };
+    let mut wire = prepared();
+    wire.send(NODE, Message::StreamEnd { id: 1 }).unwrap();
+    wire.send(AGENT, abort(1)).unwrap();
+    wire.deliver_all(NODE);
+    wire.deliver_all(AGENT);
+    acknowledge(&mut wire, AGENT, 1);
+    wire.settled(&[1], false);
+
+    let mut wire = prepared();
+    wire.exchange(NODE, Message::StreamEnd { id: 1 });
+    wire.exchange(AGENT, abort(1));
+    acknowledge(&mut wire, AGENT, 1);
+    wire.settled(&[1], false);
+
+    let mut wire = prepared();
+    wire.exchange(NODE, Message::StreamEnd { id: 1 });
+    wire.exchange(AGENT, drained(1));
+    assert_eq!(wire.send(AGENT, abort(1)), Err(Fault::Unexpected));
+    wire.settled(&[1], false);
+
+    let mut wire = prepared();
+    wire.exchange(AGENT, abort(1));
+    assert_eq!(
+        wire.send(NODE, Message::StreamEnd { id: 1 }),
+        Err(Fault::Flow)
+    );
+    acknowledge(&mut wire, AGENT, 1);
+    wire.settled(&[1], false);
 }
 
 #[test]
@@ -767,7 +821,7 @@ fn data_after_abort_releases_credit_on_both_ends() {
 #[test]
 fn closed_streams_with_unread_bytes_free_their_slots() {
     let full = MAX_STREAMS as u64;
-    for (producer, duplex) in [(NODE, false), (AGENT, false), (NODE, true)] {
+    for (producer, duplex) in [(NODE, false), (AGENT, false), (AGENT, true)] {
         let consumer = peer(producer);
         let mut wire = Wire::active();
         for id in 1..=full {
@@ -781,6 +835,7 @@ fn closed_streams_with_unread_bytes_free_their_slots() {
             wire.exchange(producer, Message::StreamEnd { id });
             if duplex {
                 wire.exchange(consumer, Message::StreamEnd { id });
+                wire.exchange(AGENT, drained(id));
             }
         }
         for side in [NODE, AGENT] {
@@ -823,4 +878,39 @@ fn closed_streams_with_unread_bytes_free_their_slots() {
         wire.to_agent.push_back(over);
         assert_eq!(wire.deliver(AGENT), Err(Fault::Limit));
     }
+}
+
+/// Unread node bytes on a duplex stream are bytes the agent has not written
+/// out, so the node's direction has not ended: the stream stays admitted,
+/// and either end may abort it, until the agent consumes them and sends
+/// `StreamWriteDrained`.
+#[test]
+fn duplex_node_bytes_hold_the_slot_until_the_agent_drains_them() {
+    let mut wire = Wire::active();
+    tunnel(&mut wire, 1);
+    wire.exchange(AGENT, credit(1, 4));
+    wire.exchange(NODE, data(1, 0));
+    wire.exchange(NODE, Message::StreamEnd { id: 1 });
+    wire.exchange(AGENT, Message::StreamEnd { id: 1 });
+    for side in [NODE, AGENT] {
+        assert_eq!(wire.end(side).open_streams(), 1, "{side:?}");
+    }
+    assert_eq!(wire.end(AGENT).closed_unread(), 0);
+    assert_eq!(wire.send(AGENT, drained(1)), Err(Fault::Flow));
+    wire.end(AGENT).consumed(1, NODE, 4).unwrap();
+    wire.exchange(AGENT, drained(1));
+    wire.settled(&[1], false);
+
+    let mut wire = Wire::active();
+    tunnel(&mut wire, 1);
+    wire.exchange(AGENT, credit(1, 4));
+    wire.exchange(NODE, data(1, 0));
+    wire.exchange(NODE, Message::StreamEnd { id: 1 });
+    wire.exchange(AGENT, Message::StreamEnd { id: 1 });
+    wire.exchange(NODE, abort(1));
+    acknowledge(&mut wire, NODE, 1);
+    // The agent discards the bytes it no longer writes out.
+    assert_eq!(wire.end(AGENT).closed_unread(), 1);
+    wire.end(AGENT).consumed(1, NODE, 4).unwrap();
+    wire.settled(&[1], false);
 }
