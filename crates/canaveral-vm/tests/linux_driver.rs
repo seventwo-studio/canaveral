@@ -896,6 +896,46 @@ mod linux {
         }
     }
 
+    fn start_confirms_continue_within_startup_window() {
+        for adopt in [false, true] {
+            let fixture = FixtureState::new();
+            let (handle, _) = fixture.prepare("slow-continue-readback");
+            let driver = fixture.driver();
+            let run = if adopt {
+                let hold = driver.hold_start_at(StartStep::AfterHandover);
+                let (launched, adopted) = thread::scope(|scope| {
+                    let starting = scope.spawn(|| driver.start(&handle));
+                    assert!(hold.reached());
+                    let adopted = fixture.driver().start(&handle);
+                    hold.release();
+                    (starting.join().unwrap(), adopted)
+                });
+                let run = adopted.unwrap();
+                assert_eq!(launched, Ok(run.clone()));
+                run
+            } else {
+                driver.start(&handle).unwrap()
+            };
+            assert_eq!(state(&driver, &handle), Ok(VmState::Running));
+            assert_eq!(driver.force_stop(&run), Ok(StopOutcome::Stopped));
+        }
+
+        let fixture = FixtureState::new();
+        let (handle, _) = fixture.prepare("lost-continue-readback");
+        let driver = fixture.driver();
+        assert_eq!(
+            driver.start(&handle),
+            Err(DriverError::OutcomeUnknown(
+                ErrorCode::QmpStateChangeUnconfirmed
+            ))
+        );
+        assert_eq!(state(&driver, &handle), Ok(VmState::Running));
+        assert_eq!(
+            driver.force_stop(&run_of(&driver, &handle)),
+            Ok(StopOutcome::Stopped)
+        );
+    }
+
     fn does_not_rehash_unchanged_base() {
         let fixture = FixtureState::new();
         let (handle, dir) = fixture.prepare("");
@@ -1175,6 +1215,7 @@ mod linux {
         )?;
         let mut line = String::new();
         let mut negotiated = false;
+        let mut continued = false;
         while io.read_line(&mut line)? != 0 {
             let message: Value = serde_json::from_str(&line)?;
             line.clear();
@@ -1208,9 +1249,21 @@ mod linux {
                     "suspended" => json!({"running": false, "status": "suspended"}),
                     _ => unreachable!(),
                 },
-                "query-status" => json!({"running": *state == "running", "status": *state}),
+                "query-status" => {
+                    if continued {
+                        match mode {
+                            // Exceeds the 125 ms discovery budget, but fits the startup window.
+                            "slow-continue-readback" => thread::sleep(Duration::from_millis(250)),
+                            "lost-continue-readback" => return Ok(false),
+                            _ => {}
+                        }
+                        continued = false;
+                    }
+                    json!({"running": *state == "running", "status": *state})
+                }
                 "cont" => {
                     *state = "running";
+                    continued = true;
                     json!({})
                 }
                 "stop" => {
@@ -1276,6 +1329,10 @@ mod linux {
         (
             "start requires a running launch",
             start_needs_running_launch,
+        ),
+        (
+            "start confirms continue within the startup window",
+            start_confirms_continue_within_startup_window,
         ),
         (
             "no exec authorization after the startup window",

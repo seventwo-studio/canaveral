@@ -723,11 +723,11 @@ impl QemuDriver {
                         if halt_recorded(&dir, &run)? {
                             return Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress));
                         }
-                        let qmp_deadline = BootInstant::after(QMP_TIMEOUT).min(deadline);
-                        if let Ok(mut qmp) = process.qmp(&dir, qmp_deadline) {
-                            let status = match qmp.status(qmp_deadline) {
+                        let probe_deadline = BootInstant::after(QMP_TIMEOUT).min(deadline);
+                        if let Ok(mut qmp) = process.qmp(&dir, probe_deadline) {
+                            let status = match qmp.status(probe_deadline) {
                                 Ok(Status::Prelaunch) if !paused => {
-                                    Some(status_change(&mut qmp, "cont", true, qmp_deadline))
+                                    Some(confirm_status_change(&mut qmp, "cont", true, deadline))
                                 }
                                 Ok(Status::Running) if paused => Some(Err(DriverError::Refused(
                                     ErrorCode::InstanceAlreadyRunning,
@@ -884,18 +884,19 @@ impl QemuDriver {
                     if halt_recorded(&dir, &run)? {
                         return Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress));
                     }
-                    let qmp_deadline = BootInstant::after(QMP_TIMEOUT).min(deadline);
-                    let observed =
-                        process.qmp(&dir, qmp_deadline).ok().and_then(|mut qmp| {
-                            match qmp.status(qmp_deadline) {
-                                Ok(Status::Prelaunch) if !paused => Some(
-                                    status_change(&mut qmp, "cont", true, qmp_deadline)
-                                        .map(|()| Status::Running),
-                                ),
-                                Ok(status) => Some(Ok(status)),
-                                Err(_) => None,
-                            }
-                        });
+                    let probe_deadline = BootInstant::after(QMP_TIMEOUT).min(deadline);
+                    let observed = process.qmp(&dir, probe_deadline).ok().and_then(|mut qmp| {
+                        match qmp.status(probe_deadline) {
+                            // Discovery can be retried. Once we send cont, use the
+                            // remaining startup window to confirm its effect.
+                            Ok(Status::Prelaunch) if !paused => Some(
+                                confirm_status_change(&mut qmp, "cont", true, deadline)
+                                    .map(|()| Status::Running),
+                            ),
+                            Ok(status) => Some(Ok(status)),
+                            Err(_) => None,
+                        }
+                    });
                     if let Some(observed) = observed {
                         self.start_step(StartStep::AfterStatus, &mut deadline);
                         if deadline.expired() {
@@ -1329,10 +1330,22 @@ fn absent_state(dir: &Path, id: Uuid, run: &Run, boot: Uuid) -> Result<VmState> 
 }
 
 fn status_change(qmp: &mut Qmp, command: &str, running: bool, deadline: BootInstant) -> Result<()> {
-    let after = || DriverError::OutcomeUnknown(ErrorCode::QmpStateChangeUnconfirmed);
-    if (qmp.status(deadline).map_err(|_| after())? == Status::Running) == running {
+    let status = qmp
+        .status(deadline)
+        .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::QmpStateChangeUnconfirmed))?;
+    if (status == Status::Running) == running {
         return Ok(());
     }
+    confirm_status_change(qmp, command, running, deadline)
+}
+
+fn confirm_status_change(
+    qmp: &mut Qmp,
+    command: &str,
+    running: bool,
+    deadline: BootInstant,
+) -> Result<()> {
+    let after = || DriverError::OutcomeUnknown(ErrorCode::QmpStateChangeUnconfirmed);
     qmp.command(command, deadline).map_err(|_| after())?;
     if (qmp.status(deadline).map_err(|_| after())? == Status::Running) == running {
         Ok(())

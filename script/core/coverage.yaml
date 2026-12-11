@@ -1325,6 +1325,7 @@ coverage:
           - linux_driver::startup window ends during the launch result
           - linux_driver::start after a replacement launch
           - linux_driver::start requires a running launch
+          - linux_driver::start confirms continue within the startup window
           - linux_driver::no exec authorization after the startup window
           - linux_driver::no workload exec after the startup window
           - linux_driver::late deadline stop keeps newer records

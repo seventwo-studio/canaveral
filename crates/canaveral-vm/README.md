@@ -74,8 +74,11 @@ yields `OutcomeUnknown(InstanceLockUnavailable)` without a retry. Only the
 generation this start recorded can succeed. A different current generation
 yields `Failed(LaunchWasCancelled)`. An ordinary start succeeds only after QMP
 reports that generation running, and a halted or suspended report yields
-`Failed(HypervisorDidNotChangeState)`. A start that adopts another call's run
-returns it without resuming a paused or suspended guest.
+`Failed(HypervisorDidNotChangeState)`. QMP discovery uses short, retryable
+attempts. Once discovery reports prelaunch, the driver holds the instance lock
+while it sends `cont` once and reads back the resulting status, bounded by the
+remaining startup window. A start that adopts another call's run returns it
+without resuming a paused or suspended guest.
 
 Force-stop has a two-second caller budget. A timeout yields uncertainty and a
 stop worker may still be finishing. A finite QMP attempt requests halt, queries
