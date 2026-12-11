@@ -3143,11 +3143,37 @@ async fn confirmed_exit_then_absence_restarts_with_a_new_permit() {
     };
     testing::tick_to(&f.store, at + 2).await;
     f.passes(&mut f.reconciler(), 28).await;
-    assert_ne!(f.view().await.unwrap().permit, Some(grant.permit));
-    assert_eq!(
-        f.view().await.unwrap().resource.observed[0].state,
-        ReplicaState::Ready
-    );
+    let running = f.view().await.unwrap();
+    let replacement = Execution {
+        permit: running.permit.unwrap(),
+        ..grant
+    };
+    assert_ne!(replacement.permit, grant.permit);
+    assert_eq!(running.resource.observed[0].state, ReplicaState::Ready);
+
+    f.fake.change(replacement, |engine| {
+        engine.exits = 1;
+        engine.state = DriverState::Exited {
+            container: None,
+            failed: true,
+        };
+    });
+    f.passes(&mut controller, 8).await;
+    let exit = f.view().await.unwrap().runs[0].exit.unwrap();
+    f.fake
+        .change(replacement, |engine| engine.state = DriverState::Absent);
+    f.passes(&mut controller, 20).await;
+    testing::tick_to(&f.store, exit.observed_at + 3).await;
+    f.passes(&mut f.reconciler(), 12).await;
+    let blocked = f.view().await.unwrap();
+    assert!(blocked.restart_blocked);
+    assert_eq!(blocked.permit, Some(replacement.permit));
+    assert!(blocked.reservation.is_none());
+    testing::tick_to(&f.store, exit.observed_at + 4).await;
+    f.passes(&mut f.reconciler(), 28).await;
+    let restarted = f.view().await.unwrap();
+    assert_ne!(restarted.permit.unwrap(), replacement.permit);
+    assert_eq!(restarted.resource.observed[0].state, ReplicaState::Ready);
 }
 
 #[tokio::test]

@@ -419,6 +419,9 @@ pub struct PermanentExit {
 #[serde(rename_all = "camelCase")]
 pub struct PermanentRestart {
     pub generation: Version,
+    /// Exit attempts accumulated across permits at this generation.
+    #[serde(default)]
+    pub attempts: u32,
     /// None means the policy suppresses another execution at this generation.
     pub retry_at: Option<Timestamp>,
 }

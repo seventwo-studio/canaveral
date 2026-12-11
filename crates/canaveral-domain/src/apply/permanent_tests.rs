@@ -1498,6 +1498,7 @@ fn node_removal_and_incarnation_changes_are_not_fence_evidence() {
         ),
     );
     let old = permit(&mut tx, route, HOST, 0, 1, 2);
+    let work = track_run(&mut tx, route, old, 9);
     assert_eq!(
         run(
             &mut tx,
@@ -1542,6 +1543,21 @@ fn node_removal_and_incarnation_changes_are_not_fence_evidence() {
     host.cluster.state = NodeState::Active;
     put_node(&mut tx, host);
     assert_eq!(
+        run(
+            &mut tx,
+            command(
+                Actor::Node(HOST),
+                10,
+                None,
+                Mutation::UpdatePermanentRun {
+                    work,
+                    update: PermanentRunUpdate::Cleaned,
+                },
+            ),
+        ),
+        Applied::Rejected(ErrorCode::StaleIncarnation)
+    );
+    assert_eq!(
         confirm(&mut tx, 6),
         Applied::Rejected(ErrorCode::PermanentBusy)
     );
@@ -1562,6 +1578,127 @@ fn node_removal_and_incarnation_changes_are_not_fence_evidence() {
         Applied::Empty
     );
     assert_eq!(confirm(&mut tx, 8), Applied::Empty);
+    assert_run_pruned(&tx, work);
+}
+
+fn track_run(
+    tx: &mut MemoryTransaction,
+    object: Object,
+    permit: ReportPermit,
+    seq: u64,
+) -> PermanentWork {
+    let work = PermanentWork {
+        object,
+        replica: 0,
+        permit,
+    };
+    assert_eq!(
+        run(
+            tx,
+            command(
+                Actor::Node(permit.node),
+                seq,
+                None,
+                Mutation::UpdatePermanentRun {
+                    work,
+                    update: PermanentRunUpdate::Track { retiring: false },
+                },
+            ),
+        ),
+        Applied::Empty
+    );
+    work
+}
+
+fn assert_run_pruned(tx: &MemoryTransaction, work: PermanentWork) {
+    assert_eq!(
+        tx.get(&RecordKey::PermanentRuns(work.object)).unwrap(),
+        None
+    );
+    let collection = Collection::PermanentRuns { node: work.node() };
+    assert_eq!(
+        tx.get(&RecordKey::Subject(Subject::Object(obj(
+            collection,
+            id(u128::from(work.permit.id)),
+        ))))
+        .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn removed_node_run_can_be_pruned_after_stop_proof() {
+    let (mut tx, operator, owner, project) = fixture_with_project();
+    route_hosts(&mut tx);
+    let route = object(project, PermanentKind::Route, 1002);
+    resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(
+                route,
+                spec(PermanentKind::Route, 0),
+                PermanentManager::Direct,
+            ),
+        ),
+    ));
+    let grant = permit(&mut tx, route, HOST, 0, 1, 2);
+    let work = track_run(&mut tx, route, grant, 3);
+    resource_reply(observe(
+        &mut tx,
+        route,
+        grant,
+        0,
+        1,
+        ReplicaState::Stopped,
+        4,
+    ));
+    let version = stored(&tx, route).version;
+    resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            5,
+            Some(version),
+            Mutation::DeletePermanent { object: route },
+        ),
+    ));
+    let confirm = |tx: &mut MemoryTransaction, seq| {
+        run(
+            tx,
+            command(
+                Actor::Node(CONTROL),
+                seq,
+                None,
+                Mutation::ConfirmPermanentRemoval { object: route },
+            ),
+        )
+    };
+    // Stop proof alone does not clear a run on a current, unfenced node.
+    assert_eq!(
+        confirm(&mut tx, 6),
+        Applied::Rejected(ErrorCode::PermanentBusy)
+    );
+    let version = fixture_node(&tx, HOST).version;
+    assert_eq!(
+        run(
+            &mut tx,
+            command(
+                operator,
+                7,
+                Some(version),
+                Mutation::RemoveNode {
+                    node: HOST,
+                    force: false
+                }
+            ),
+        ),
+        Applied::Empty
+    );
+    assert_eq!(confirm(&mut tx, 8), Applied::Empty);
+    assert_run_pruned(&tx, work);
 }
 
 #[test]
@@ -2782,6 +2919,7 @@ fn permanent_slot_can_claim_failover_reserve_after_fencing() {
     ));
     let workload_id = assign(&mut tx, vm, &intent, project, 2);
     let original = permit(&mut tx, vm, HOST, 0, 1, 3);
+    let work = track_run(&mut tx, vm, original, 7);
     assert!(matches!(fence_host(&mut tx, 4), Applied::Recorded { .. }));
 
     let mut replacement = fixture_node(&tx, SECOND);
@@ -2823,6 +2961,19 @@ fn permanent_slot_can_claim_failover_reserve_after_fencing() {
     assert_eq!(ledger.reservations[&workload_id].borrowed, reserve);
     let grant = permit(&mut tx, vm, SECOND, 0, 1, 6);
     assert_ne!(grant.id, original.id);
+    assert_run_pruned(&tx, work);
+    let View::PermanentExecution(view) = read_as(
+        &tx,
+        Actor::Node(SECOND),
+        QueryKind::PermanentExecution {
+            object: vm,
+            replica: 0,
+        },
+    )
+    .unwrap() else {
+        panic!("missing replacement execution");
+    };
+    assert!(view.runnable);
 }
 
 /// Receipts a node principal holds, and the encoded size in bytes of every

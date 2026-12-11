@@ -1768,6 +1768,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                     (RecordKey::PermanentRestart(object, 0), Record::PermanentRestart(restart))
                         if object.id == vm
                             && restart.generation == 1
+                            && restart.attempts == 1
                             && restart.retry_at.is_some() =>
                     {
                         present.insert("restart-gate");

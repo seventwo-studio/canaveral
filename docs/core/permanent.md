@@ -117,6 +117,13 @@ for a specific permit via `FencePermanentExecution`. The latter can record
 proof for an old incarnation after re-enrolment. Clearing a scheduling hold
 does not clear durable fence evidence.
 
+When control commits replacement, slot retirement or deletion, it discards
+tracked runs and their host index entries covered by a permit or node fence
+or belonging to a removed or superseded node incarnation. Stop or fence
+proof is still required to release the permit. A current, unfenced host
+must finish cleanup for its tracked run. Engine objects left by an earlier
+incarnation are outside this cleanup.
+
 A running reservation prevents quota release even with a stop report. An
 unpermitted slot with no reservation counts as stopped. Reconciliation must
 make the permit a prerequisite to execution, including ingress, and must
@@ -402,8 +409,10 @@ committed observation of the exit. Control then releases the reservation
 through normal cleanup. If the restart policy allows it, control
 places the replica with a new reservation and permit when that deadline
 passes. A policy that declines the restart suppresses replacement at the
-same desired generation. The old permit stays retired. Restart-deadline
-behavior across leadership changes awaits the multi-voter committed clock.
+same desired generation. Exit attempts accumulate across replacement permits
+at that generation, with the backoff capped at 64 seconds. The old permit
+stays retired. Restart-deadline behavior across leadership changes awaits
+the multi-voter committed clock.
 The engine never restarts work on its own. It seals an operation ID forever when reporting
 final non-application. The reconciler
 can issue a fresh attempt ID after that proof. It observes before deciding

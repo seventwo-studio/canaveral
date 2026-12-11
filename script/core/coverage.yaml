@@ -5263,6 +5263,7 @@ coverage:
           - canaveral_domain::apply::cluster_tests::permanent_tests::execution_evidence_does_not_transfer_between_permits
           - canaveral_domain::apply::cluster_tests::permanent_tests::retiring_permit_cannot_observe_a_new_generation
           - canaveral_domain::apply::cluster_tests::permanent_tests::node_removal_and_incarnation_changes_are_not_fence_evidence
+          - canaveral_domain::apply::cluster_tests::permanent_tests::removed_node_run_can_be_pruned_after_stop_proof
           - canaveral_domain::apply::cluster_tests::permanent_tests::routine_observations_leave_receipts_for_stop_and_release_needs_unassign
           - canaveral_domain::apply::cluster_tests::permanent_tests::permit_pins_its_compute_reservation_and_not_a_reused_one
           - canaveral_domain::apply::cluster_tests::permanent_tests::terminal_reports_record_each_fact_once_and_leave_budgets_free
@@ -5448,6 +5449,8 @@ coverage:
       - feature:local-reconcile-atomic-hold-resolution
       - feature:local-reconcile-observation-freshness
       - feature:local-reconcile-replacement-after-exit
+      - feature:local-reconcile-backoff-across-permits
+      - feature:local-reconcile-obsolete-run-pruning
       - feature:local-reconcile-driver-evidence
       - feature:local-reconcile-error-isolation
       - feature:local-reconcile-bounded-error-scan
@@ -5460,6 +5463,9 @@ coverage:
       - job: core/foundation
         tests:
           - http::reconcile_cases::stopped_permit_cannot_dispatch_after_drain_is_cleared
+          - canaveral_domain::apply::cluster_tests::permanent_tests::node_removal_and_incarnation_changes_are_not_fence_evidence
+          - canaveral_domain::apply::cluster_tests::permanent_tests::removed_node_run_can_be_pruned_after_stop_proof
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_slot_can_claim_failover_reserve_after_fencing
           - http::reconcile_cases::clearing_drain_before_first_observation_never_reopens_a_permit
           - http::reconcile_cases::clearing_drain_mid_teardown_cannot_reuse_completed_start
           - http::reconcile_cases::superseded_permit_remains_in_cleanup_scan
