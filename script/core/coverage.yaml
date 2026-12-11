@@ -6892,6 +6892,10 @@ coverage:
         tests:
           - canaveral_image_cache::tests::moved_root_fences_unresolved_fetch_until_recovery
           - canaveral_image_cache::tests::recovery_reclaims_abandoned_space_before_writing_and_can_spend_its_reserve
+          - canaveral_image_cache::tests::collection_spends_and_restores_the_reserve
+          - canaveral_image_cache::tests::degraded_open_refuses_fetch_until_collection_restores_the_reserve
+          - canaveral_image_cache::tests::collection_recovers_after_crashes_while_spending_or_restoring_the_reserve
+          - canaveral_image_cache::tests::collection_does_not_spend_its_reserve_on_flush_failure
           - canaveral_image_cache::tests::watermark_flush_failure_fences_before_checkpoint_rename
           - canaveral_image_cache::tests::initialization_resumes_owned_cuts_and_refuses_a_foreign_lock
           - canaveral_image_cache::tests::publication_claim_orders_cancellation_at_the_watermark

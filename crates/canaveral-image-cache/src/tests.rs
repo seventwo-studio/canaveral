@@ -827,6 +827,10 @@ async fn crash_child() {
                 .unwrap();
         }
         "unpin" => cache.unpin(id, EXECUTION, op(3)).unwrap(),
+        "collect-full" => with_disk_fault(
+            full_while_reserved(PathBuf::from(path), "checkpoint-write"),
+            || cache.collect(id, op(4), &floors(1, &[])).unwrap(),
+        ),
         "collect" => cache.collect(id, op(4), &floors(1, &[])).unwrap(),
         _ => unreachable!(),
     }
@@ -1626,7 +1630,7 @@ async fn recovery_reclaims_abandoned_space_before_writing_and_can_spend_its_rese
     kill_at(&path, "fetch", "fetch-flushed", 0);
     let root = path.clone();
     let mut first_attempt = true;
-    let (cache, recovery) = with_disk_fault(
+    let (_cache, recovery) = with_disk_fault(
         move |point| {
             if point != "checkpoint-before-stage" {
                 return Ok(());
@@ -1649,20 +1653,157 @@ async fn recovery_reclaims_abandoned_space_before_writing_and_can_spend_its_rese
         .iter()
         .any(|entry| entry.state == Classification::Staging));
     assert!(path.join(".images.reserve").exists());
+}
 
-    let (id, _) = asset(1, CONTENT);
+fn full_while_reserved(path: PathBuf, step: &'static str) -> impl FnMut(&str) -> Result<(), Error> {
+    move |point| {
+        if point == step && path.join(".images.reserve").exists() {
+            Err(Error::DiskFull)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[tokio::test]
+async fn collection_spends_and_restores_the_reserve() {
+    for (step, during_intent) in [
+        ("checkpoint-before-stage", true),
+        ("checkpoint-write", true),
+        ("checkpoint-write", false),
+    ] {
+        let (_temp, path) = fixture();
+        let cache = Cache::create(&path, Limits::default()).unwrap();
+        let (id, revision) = asset(1, CONTENT);
+        fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap();
+        // Install the floor first so the fault hits the deletion intent.
+        let floor = floors(1, &[]);
+        let (missing, _) = asset(2, CONTENT);
+        assert_eq!(cache.collect(missing, op(2), &floor), Err(Error::Missing));
+        let root = path.clone();
+        let mut fault = full_while_reserved(root.clone(), step);
+        with_disk_fault(
+            move |point| {
+                if root.join(id.name()).exists() == during_intent {
+                    fault(point)
+                } else {
+                    Ok(())
+                }
+            },
+            || cache.collect(id, op(4), &floor).unwrap(),
+        );
+        assert!(!path.join(id.name()).exists());
+        assert!(path.join(".images.reserve").exists());
+    }
+}
+
+#[tokio::test]
+async fn degraded_open_refuses_fetch_until_collection_restores_the_reserve() {
+    let (_temp, path) = fixture();
+    let cache = Cache::create(&path, Limits::default()).unwrap();
+    let (id, revision) = asset(1, CONTENT);
+    fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap();
+    drop(
+        cache
+            .pin(id, EXECUTION, Exposure::Descriptor, op(2))
+            .unwrap(),
+    );
+    let root = path.clone();
+    with_disk_fault(
+        move |point| {
+            if point == "reserve-allocate"
+                || (point == "checkpoint-write" && root.join(".images.reserve").exists())
+            {
+                return Err(Error::DiskFull);
+            }
+            Ok(())
+        },
+        || cache.unpin(id, EXECUTION, op(3)).unwrap(),
+    );
+    assert!(!path.join(".images.reserve").exists());
+    drop(cache);
+
+    let root = path.clone();
+    let (cache, _) = with_disk_fault(
+        move |point| {
+            if point == "reserve-allocate" && root.join(id.name()).exists() {
+                return Err(Error::DiskFull);
+            }
+            Ok(())
+        },
+        || Cache::open(&path, Limits::default()).unwrap(),
+    );
+    assert!(!path.join(".images.reserve").exists());
+    let (new_id, new_revision) = asset(2, CONTENT);
+    assert_eq!(
+        fetch_bytes(&cache, new_id, new_revision, 1, CONTENT).await,
+        Err(Error::DiskFull)
+    );
+    let root = path.clone();
+    with_disk_fault(
+        move |point| {
+            if point == "reserve-allocate" && root.join(id.name()).exists() {
+                return Err(Error::DiskFull);
+            }
+            Ok(())
+        },
+        || cache.collect(id, op(4), &floors(1, &[])).unwrap(),
+    );
+    assert!(path.join(".images.reserve").exists());
+    fetch_bytes(&cache, new_id, new_revision, 1, CONTENT)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn collection_recovers_after_crashes_while_spending_or_restoring_the_reserve() {
+    for (point, present) in [
+        ("owned-unlinked", true),
+        ("reserve-released", true),
+        ("reserve-staged", false),
+        ("reserve-renamed", false),
+    ] {
+        let (_temp, path) = fixture();
+        let cache = Cache::create(&path, Limits::default()).unwrap();
+        let (id, revision) = asset(1, CONTENT);
+        fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap();
+        let floor = floors(1, &[]);
+        let (missing, _) = asset(2, CONTENT);
+        assert_eq!(cache.collect(missing, op(2), &floor), Err(Error::Missing));
+        drop(cache);
+        kill_at(&path, "collect-full", point, 0);
+        let (cache, _) = Cache::open(&path, Limits::default()).unwrap();
+        assert_eq!(path.join(id.name()).exists(), present);
+        assert!(path.join(".images.reserve").exists());
+        cache.collect(id, op(4), &floor).unwrap();
+        assert!(!path.join(id.name()).exists());
+    }
+}
+
+#[tokio::test]
+async fn collection_does_not_spend_its_reserve_on_flush_failure() {
+    let (_temp, path) = fixture();
+    let cache = Cache::create(&path, Limits::default()).unwrap();
+    let (id, revision) = asset(1, CONTENT);
+    fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap();
+    let root = path.clone();
+    let mut attempted = false;
     assert_eq!(
         with_disk_fault(
-            |point| if point == "checkpoint-before-stage" {
-                Err(Error::DiskFull)
-            } else {
+            move |point| {
+                if point == "checkpoint-stage-flush" {
+                    assert!(!std::mem::replace(&mut attempted, true));
+                    assert!(root.join(".images.reserve").exists());
+                    return Err(Error::DiskFull);
+                }
                 Ok(())
             },
-            || cache.collect(id, op(8), &floors(1, &[]))
+            || cache.collect(id, op(4), &floors(1, &[])),
         ),
         Err(Error::DiskFull)
     );
-    assert!(cache.inspect().is_ok());
+    assert!(path.join(".images.reserve").exists());
+    assert!(path.join(id.name()).exists());
 }
 
 #[tokio::test]
@@ -1861,11 +2002,14 @@ fn checkpoint_limit_is_inclusive_and_staging_nonce_is_bound_to_its_name() {
     let (disk, mark) = Disk::acquire(&path, false).unwrap();
     let mut checkpoint = crate::journal::Journal::default().encode().unwrap();
     checkpoint.resize(CHECKPOINT_BYTES, b' ');
-    let mark = disk.publish(mark, &checkpoint, || true).unwrap();
-    assert_eq!(disk.checkpoint(mark).unwrap().len(), CHECKPOINT_BYTES);
+    let mark = disk.publish(mark, &checkpoint, false, || true).unwrap();
+    assert_eq!(
+        disk.checkpoint(mark, false).unwrap().len(),
+        CHECKPOINT_BYTES
+    );
     checkpoint.push(b' ');
     assert_eq!(
-        disk.publish(Some(mark), &checkpoint, || true),
+        disk.publish(Some(mark), &checkpoint, false, || true),
         Err(Error::Quota)
     );
     let original = project(22);
@@ -1929,7 +2073,7 @@ async fn checkpoint_and_watermark_reject_unknown_nested_fields() {
     let (disk, mark) = crate::disk::Disk::acquire(&path, false).unwrap();
     let mut prior = b"CNVIMG01".to_vec();
     prior.extend_from_slice(&crate::journal::Journal::default().encode().unwrap()[8..]);
-    disk.publish(mark, &prior, || true).unwrap();
+    disk.publish(mark, &prior, false, || true).unwrap();
     drop(disk);
     assert!(matches!(
         Cache::open(&path, Limits::default()),

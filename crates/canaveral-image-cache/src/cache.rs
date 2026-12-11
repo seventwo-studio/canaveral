@@ -178,10 +178,7 @@ impl Cache {
         }
         let (disk, mark) = Disk::acquire(path, false)?;
         let (mark, journal) = match mark {
-            Some(mark) => (
-                mark,
-                Journal::decode(&disk.with_recovery_space(|| disk.checkpoint(mark))?)?,
-            ),
+            Some(mark) => (mark, Journal::decode(&disk.checkpoint(mark, true)?)?),
             None => {
                 let journal = Journal::default();
                 (Self::initialize(&disk, &journal)?, journal)
@@ -252,8 +249,7 @@ impl Cache {
         if changed {
             let bytes = next.encode()?;
             let disk = &cache.0.disk;
-            let mark =
-                disk.with_recovery_space(|| disk.publish(Some(state.mark), &bytes, || true))?;
+            let mark = disk.publish(Some(state.mark), &bytes, true, || true)?;
             state.mark = mark;
             state.journal = next;
             for entry in state
@@ -265,7 +261,7 @@ impl Cache {
                 cache.finish_quarantine(entry)?;
             }
         }
-        cache.0.disk.ensure_reserve()?;
+        cache.0.disk.restore_reserve()?;
         let mut recovery = cache.inventory(&state)?;
         recovery.observations.extend(abandoned);
         drop(state);
@@ -274,7 +270,7 @@ impl Cache {
 
     fn initialize(disk: &Disk, journal: &Journal) -> Result<Mark, Error> {
         Self::reclaim_stages(disk)?;
-        disk.publish(None, &journal.encode()?, || true)
+        disk.publish(None, &journal.encode()?, false, || true)
     }
 
     fn reclaim_stages(disk: &Disk) -> Result<Vec<Observation>, Error> {
@@ -285,7 +281,7 @@ impl Cache {
             };
             match disk.staging(nonce) {
                 Ok(Some(file)) => {
-                    disk.remove(&stage_name(nonce), &file)?;
+                    disk.remove(&stage_name(nonce), file)?;
                     abandoned.push(Observation {
                         image: None,
                         name,
@@ -351,19 +347,20 @@ impl Cache {
     }
 
     fn commit(&self, state: &mut State, next: Journal) -> Result<(), Error> {
-        self.commit_claiming(state, next, || true)
+        self.commit_claiming(state, next, false, || true)
     }
 
     fn commit_claiming(
         &self,
         state: &mut State,
         next: Journal,
+        use_reserve: bool,
         claim: impl FnOnce() -> bool,
     ) -> Result<(), Error> {
         match self
             .0
             .disk
-            .publish(Some(state.mark), &next.encode()?, claim)
+            .publish(Some(state.mark), &next.encode()?, use_reserve, claim)
         {
             Ok(mark) => {
                 state.mark = mark;
@@ -622,6 +619,9 @@ impl Cache {
         if Self::receipt(&state, op, &request)? {
             return Ok(None);
         }
+        if !self.0.disk.has_reserve()? {
+            return Err(Error::DiskFull);
+        }
         if revision.size > self.0.limits.fetch_bytes {
             return Err(Error::Oversize);
         }
@@ -710,7 +710,7 @@ impl Cache {
         self.commit(&mut state, next)?;
         boundary("fetch-intent");
         if let Some((name, file)) = repair {
-            if self.0.disk.remove(&name, &file).is_err() {
+            if self.0.disk.remove(&name, file).is_err() {
                 state.recovery_required = true;
                 return Err(Error::RecoveryRequired);
             }
@@ -840,7 +840,7 @@ impl Cache {
             .operations
             .clone();
         next.downloads[index] = work.clone();
-        match self.commit_claiming(state, next.clone(), || {
+        match self.commit_claiming(state, next.clone(), false, || {
             self.boundary("fetch-claim");
             publication.claim()
         }) {
@@ -886,7 +886,7 @@ impl Cache {
         index: usize,
     ) -> Result<(), Error> {
         match self.0.disk.staging(stage) {
-            Ok(Some(file)) => self.0.disk.remove(&stage_name(stage), &file)?,
+            Ok(Some(file)) => self.0.disk.remove(&stage_name(stage), file)?,
             Ok(None) | Err(Error::Unowned) => {}
             Err(error) => return Err(error),
         }
@@ -1043,7 +1043,7 @@ impl Cache {
         let mut state = self.lock()?;
         let request = Request::Unpin(id, execution);
         if Self::receipt(&state, op, &request)? {
-            return Ok(());
+            return self.restore_after_relief(&mut state, Ok(()));
         }
         let mut next = state.journal.clone();
         let entry = next
@@ -1056,7 +1056,8 @@ impl Cache {
         }
         // A durable pin reserves exactly the receipt cell its release needs.
         next.remember(op, request);
-        self.commit(&mut state, next)
+        let result = self.commit_claiming(&mut state, next, true, || true);
+        self.restore_after_relief(&mut state, result)
     }
 
     /// Always re-read the digest and persist quarantine on a mismatch.
@@ -1071,8 +1072,35 @@ impl Cache {
     pub fn collect(&self, id: ImageId, op: OperationId, floors: &Floors) -> Result<(), Error> {
         check_id(id)?;
         let mut state = self.lock()?;
+        let result = self.collect_locked(&mut state, id, op, floors);
+        self.restore_after_relief(&mut state, result)
+    }
+
+    fn restore_after_relief(
+        &self,
+        state: &mut State,
+        result: Result<(), Error>,
+    ) -> Result<(), Error> {
+        if !state.recovery_required {
+            if let Err(error) = self.0.disk.restore_reserve() {
+                if error == Error::RecoveryRequired {
+                    state.recovery_required = true;
+                }
+                return Err(error);
+            }
+        }
+        result
+    }
+
+    fn collect_locked(
+        &self,
+        state: &mut State,
+        id: ImageId,
+        op: OperationId,
+        floors: &Floors,
+    ) -> Result<(), Error> {
         let request = Request::Collect(id);
-        if Self::receipt(&state, op, &request)? {
+        if Self::receipt(state, op, &request)? {
             return Ok(());
         }
         let mut hash = Sha256::new();
@@ -1088,7 +1116,7 @@ impl Cache {
         if state.journal.floors != Some(floor) {
             let mut next = state.journal.clone();
             next.floors = Some(floor);
-            self.commit(&mut state, next)?;
+            self.commit_claiming(state, next, true, || true)?;
             boundary("collect-floor");
         }
         if floors.referenced.contains(&id) {
@@ -1106,7 +1134,7 @@ impl Cache {
         if !entry.pins.is_empty() || state.verifying.contains(&id) {
             return Err(Error::Pinned);
         }
-        self.room_for_receipts(&state, id.project, 1)?;
+        self.room_for_receipts(state, id.project, 1)?;
         let name = entry.name();
         let file = self.0.disk.owned(&name, entry.binding)?;
         if let Some(file) = &file {
@@ -1115,17 +1143,17 @@ impl Cache {
         let deletion = Deletion { id, operation: op };
         let mut next = state.journal.clone();
         next.deleting = Some(deletion);
-        self.commit(&mut state, next.clone())?;
+        self.commit_claiming(state, next.clone(), true, || true)?;
         boundary("collect-intent");
         if let Some(file) = file {
-            if self.0.disk.remove(&name, &file).is_err() {
+            if self.0.disk.remove(&name, file).is_err() {
                 state.recovery_required = true;
                 return Err(Error::RecoveryRequired);
             }
         }
         boundary("collect-unlinked");
         next.finish_delete(deletion);
-        if self.commit(&mut state, next).is_err() {
+        if self.commit_claiming(state, next, true, || true).is_err() {
             state.recovery_required = true;
             return Err(Error::RecoveryRequired);
         }

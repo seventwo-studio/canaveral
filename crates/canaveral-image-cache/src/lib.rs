@@ -229,11 +229,9 @@ pub enum Error {
 
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
-        if matches!(error.raw_os_error(), Some(raw) if raw == rustix::io::Errno::NOSPC.raw_os_error())
-        {
-            return Self::DiskFull;
-        }
-        Self::Io
+        error.raw_os_error().map_or(Self::Io, |raw| {
+            rustix::io::Errno::from_raw_os_error(raw).into()
+        })
     }
 }
 

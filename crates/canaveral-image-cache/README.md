@@ -67,7 +67,7 @@ checkpoint is limited to 16 MiB and the root scan to 32,768 names. Capacity
 pressure returns a refusal. Collection always requires a caller-supplied floor.
 A host should enforce a physical storage budget because logical image bytes
 exclude journal, directory and foreign file overhead. The cache holds a
-preallocated 16 MiB metadata reserve for recovery.
+preallocated 16 MiB metadata reserve for recovery, collection and unpinning.
 
 ## Recovery
 
@@ -91,9 +91,13 @@ missing checkpoint without its pinned staging file produces `JournalBehind`.
 
 Recovery rechecks a bound Ready file before completing publication. It
 reclaims provably abandoned staging files before writing the recovery
-checkpoint. If necessary, it releases the metadata reserve, retries the
-checkpoint once and restores the reserve before serving. `DiskFull` reports
-known space exhaustion. `RecoveryRequired` fences an open root when an intent
+checkpoint. Recovery, collection and unpinning can release the metadata
+reserve and retry a failed allocation or write once. Flush failures are
+returned without retry. The cache restores the reserve when space permits.
+If the reserve cannot be reallocated, the cache opens in degraded mode.
+New fetches return `DiskFull`, while collection and unpinning can still
+proceed and attempt to restore the reserve. `DiskFull` reports known space
+exhaustion. `RecoveryRequired` fences an open root when an intent
 remains unresolved or a checkpoint outcome is uncertain. Drop the cache and
 call `open` to reconcile it before resuming work.
 

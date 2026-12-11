@@ -423,21 +423,46 @@ impl Disk {
     }
 
     pub(crate) fn make_stage(&self, nonce: Uuid) -> Result<(File, Binding), Error> {
-        let file = file_at(
-            &self.directory,
-            OsStr::new(&stage_name(nonce)),
-            OFlags::CREATE | OFlags::EXCL | OFlags::RDWR,
-        )?;
-        fs::fchmod(&file, PRIVATE)?;
-        let binding = Binding {
-            root: self.root,
-            nonce,
-            file: FileId::from(&file.metadata()?),
-        };
-        set_attr(&file, OWNER, binding, XattrFlags::CREATE)?;
+        let (file, binding) = self.create_stage(nonce)?;
         flush(&file)?;
         self.sync()?;
         Ok((file, binding))
+    }
+
+    fn create_stage(&self, nonce: Uuid) -> Result<(File, Binding), Error> {
+        let name = stage_name(nonce);
+        let file = file_at(
+            &self.directory,
+            OsStr::new(&name),
+            OFlags::CREATE | OFlags::EXCL | OFlags::RDWR,
+        )?;
+        let result = (|| {
+            fs::fchmod(&file, PRIVATE)?;
+            let binding = Binding {
+                root: self.root,
+                nonce,
+                file: FileId::from(&file.metadata()?),
+            };
+            set_attr(&file, OWNER, binding, XattrFlags::CREATE)?;
+            Ok(binding)
+        })();
+        match result {
+            Ok(binding) => Ok((file, binding)),
+            Err(error) => {
+                self.discard_stage(&name, &file)?;
+                Err(error)
+            }
+        }
+    }
+
+    fn discard_stage(&self, name: &str, file: &File) -> Result<(), Error> {
+        // The marker write itself can fail. Check the inode before removing
+        // a stage created by this call, even if it has no marker yet.
+        let current = self.regular(OsStr::new(name))?.ok_or(Error::Missing)?;
+        if FileId::from(&current.metadata()?) != FileId::from(&file.metadata()?) {
+            return Err(Error::Unowned);
+        }
+        fs::unlinkat(&self.directory, name, AtFlags::empty()).map_err(|_| Error::RecoveryRequired)
     }
 
     pub(crate) fn sync(&self) -> Result<(), Error> {
@@ -503,33 +528,63 @@ impl Disk {
             return Ok(());
         }
         let stage = self.root;
-        let (mut file, _) = self.make_stage(stage)?;
-        match fs::fallocate(
-            &file,
-            fs::FallocateFlags::empty(),
-            0,
-            CHECKPOINT_BYTES as u64,
-        ) {
-            Ok(()) => {}
-            Err(Errno::OPNOTSUPP | Errno::NOSYS) => {
-                std::io::copy(
-                    &mut std::io::repeat(0).take(CHECKPOINT_BYTES as u64),
-                    &mut file,
-                )?;
+        let name = stage_name(stage);
+        let (mut file, _) = self.create_stage(stage)?;
+        let allocation = (|| {
+            #[cfg(test)]
+            crate::tests::disk_fault("reserve-allocate")?;
+            match fs::fallocate(
+                &file,
+                fs::FallocateFlags::empty(),
+                0,
+                CHECKPOINT_BYTES as u64,
+            ) {
+                Ok(()) => {}
+                Err(Errno::OPNOTSUPP | Errno::NOSYS) => {
+                    std::io::copy(
+                        &mut std::io::repeat(0).take(CHECKPOINT_BYTES as u64),
+                        &mut file,
+                    )?;
+                }
+                Err(error) => return Err(error.into()),
             }
-            Err(error) => return Err(error.into()),
+            Ok(())
+        })();
+        if let Err(error) = allocation {
+            self.discard_stage(&name, &file)?;
+            return Err(error);
         }
-        flush(&file)?;
-        self.rename_noreplace(&stage_name(stage), RESERVE)?;
-        self.sync()
+        if flush(&file).is_err() {
+            self.discard_stage(&name, &file)?;
+            return Err(Error::RecoveryRequired);
+        }
+        boundary("reserve-staged");
+        if let Err(error) = self.rename_noreplace(&name, RESERVE) {
+            self.discard_stage(&name, &file)?;
+            return Err(error);
+        }
+        boundary("reserve-renamed");
+        self.sync().map_err(|_| Error::RecoveryRequired)
     }
 
-    pub(crate) fn with_recovery_space<T>(
+    pub(crate) fn restore_reserve(&self) -> Result<(), Error> {
+        match self.ensure_reserve() {
+            Err(Error::DiskFull) => Ok(()),
+            result => result,
+        }
+    }
+
+    pub(crate) fn has_reserve(&self) -> Result<bool, Error> {
+        self.exists(RESERVE)
+    }
+
+    fn retry_with_reserve<T>(
         &self,
-        mut recover: impl FnMut() -> Result<T, Error>,
+        use_reserve: bool,
+        mut write: impl FnMut() -> Result<T, Error>,
     ) -> Result<T, Error> {
-        match recover() {
-            Err(Error::DiskFull) if self.release_reserve()? => recover(),
+        match write() {
+            Err(Error::DiskFull) if use_reserve && self.release_reserve()? => write(),
             result => result,
         }
     }
@@ -541,12 +596,13 @@ impl Disk {
         if self.owner(&file)?.nonce != self.root {
             return Err(Error::Unowned);
         }
-        self.remove(RESERVE, &file)?;
+        self.remove(RESERVE, file)?;
+        boundary("reserve-released");
         Ok(true)
     }
 
-    pub(crate) fn remove(&self, name: &str, file: &File) -> Result<(), Error> {
-        let binding = self.owner(file)?;
+    pub(crate) fn remove(&self, name: &str, file: File) -> Result<(), Error> {
+        let binding = self.owner(&file)?;
         if self.owned(name, binding)?.is_none() {
             return Err(Error::Missing);
         }
@@ -555,6 +611,8 @@ impl Disk {
         if file.metadata()?.nlink() != 0 {
             return Err(Error::Unowned);
         }
+        // Closing the unlinked inode returns its space before directory writeback.
+        drop(file);
         self.sync()
     }
 
@@ -587,7 +645,7 @@ impl Disk {
         (nonce.to_string() == text).then_some(nonce)
     }
 
-    pub(crate) fn checkpoint(&self, mark: Mark) -> Result<Vec<u8>, Error> {
+    pub(crate) fn checkpoint(&self, mark: Mark, use_reserve: bool) -> Result<Vec<u8>, Error> {
         if let Some(file) = self.regular(OsStr::new(JOURNAL)).map_err(|error| {
             if error == Error::Unowned {
                 Error::JournalBehind
@@ -614,14 +672,17 @@ impl Disk {
         if Digest::of(&bytes) != mark.digest {
             return Err(Error::JournalBehind);
         }
-        #[cfg(test)]
-        crate::tests::disk_fault("restore-checkpoint")?;
-        fs::renameat(
-            &self.directory,
-            stage_name(mark.stage),
-            &self.directory,
-            JOURNAL,
-        )?;
+        self.retry_with_reserve(use_reserve, || {
+            #[cfg(test)]
+            crate::tests::disk_fault("restore-checkpoint")?;
+            fs::renameat(
+                &self.directory,
+                stage_name(mark.stage),
+                &self.directory,
+                JOURNAL,
+            )?;
+            Ok(())
+        })?;
         self.sync()?;
         Ok(bytes)
     }
@@ -647,31 +708,47 @@ impl Disk {
         &self,
         old: Option<Mark>,
         bytes: &[u8],
+        use_reserve: bool,
         claim: impl FnOnce() -> bool,
     ) -> Result<Mark, Error> {
         self.check(old)?;
         if let Some(old) = old {
             // Validate the name before a checkpoint can replace it.
-            self.checkpoint(old)?;
+            self.checkpoint(old, use_reserve)?;
         }
         if bytes.len() > CHECKPOINT_BYTES {
             return Err(Error::Quota);
         }
-        #[cfg(test)]
-        crate::tests::disk_fault("checkpoint-before-stage")?;
-        let stage = Uuid::new_v4();
-        let (mut file, _) = self.make_stage(stage)?;
-        if let Err(error) = (|| {
-            file.write_all(bytes)?;
+        let (stage, file) = self.retry_with_reserve(use_reserve, || {
+            #[cfg(test)]
+            crate::tests::disk_fault("checkpoint-before-stage")?;
+            let stage = Uuid::new_v4();
+            let (mut file, _) = self.create_stage(stage)?;
+            let mut write = || {
+                #[cfg(test)]
+                crate::tests::disk_fault("checkpoint-write")?;
+                file.write_all(bytes)?;
+                Ok(())
+            };
+            if let Err(error) = write() {
+                self.discard_stage(&stage_name(stage), &file)?;
+                return Err(error);
+            }
+            Ok((stage, file))
+        })?;
+        let sync = || {
+            #[cfg(test)]
+            crate::tests::disk_fault("checkpoint-stage-flush")?;
             flush(&file)?;
             self.sync()
-        })() {
-            self.remove(&stage_name(stage), &file)?;
+        };
+        if let Err(error) = sync() {
+            self.discard_stage(&stage_name(stage), &file)?;
             return Err(error);
         }
         boundary("journal-staged");
         if !claim() {
-            self.remove(&stage_name(stage), &file)?;
+            self.remove(&stage_name(stage), file)?;
             return Err(Error::Cancelled);
         }
         let mark = Mark {
@@ -681,14 +758,19 @@ impl Disk {
             digest: Digest::of(bytes),
             stage,
         };
-        set_attr(&self.directory, WATERMARK, mark, XattrFlags::empty())
-            .map_err(|_| Error::RecoveryRequired)?;
+        self.retry_with_reserve(use_reserve, || {
+            set_attr(&self.directory, WATERMARK, mark, XattrFlags::empty())
+        })
+        .map_err(|_| Error::RecoveryRequired)?;
         boundary("journal-watermark-set");
         self.flush_watermark()
             .map_err(|_| Error::RecoveryRequired)?;
         boundary("journal-pinned");
-        fs::renameat(&self.directory, stage_name(stage), &self.directory, JOURNAL)
-            .map_err(|_| Error::RecoveryRequired)?;
+        self.retry_with_reserve(use_reserve, || {
+            fs::renameat(&self.directory, stage_name(stage), &self.directory, JOURNAL)?;
+            Ok(())
+        })
+        .map_err(|_| Error::RecoveryRequired)?;
         boundary("journal-renamed");
         self.sync().map_err(|_| Error::RecoveryRequired)?;
         boundary("journal-durable");
