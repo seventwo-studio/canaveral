@@ -46,6 +46,12 @@ const rustRuns = [
 ];
 const nodeRuns = [
   {
+    job: 'legacy-validation',
+    command: 'npm run test:tools',
+    files: ['script/check_no_python.test.mjs'],
+    target: 'interpreter-scanner',
+  },
+  {
     job: 'validate',
     command: 'node --test script/core/check-coverage.test.mjs script/core/workflow-startup.test.mjs',
     files: ['script/core/check-coverage.test.mjs', 'script/core/workflow-startup.test.mjs'],

@@ -24,10 +24,11 @@ use uuid::Uuid;
 
 /// Format 3 stores failover provenance on each reservation and validates the
 /// node reservation limit by it. Format 2 images, written before that rule,
-/// are refused rather than installed under it. Format 5 adds permanent
-/// resource records, report permits and their quota totals; format 4 images
-/// lack them and are refused.
-pub(crate) const FORMAT: &str = "CNVSNP27";
+/// are refused rather than installed under it. Draft format 5 stored
+/// lease-key records. Format 27 added permanent resource records, report
+/// permits and quota totals. Format 28 adds lease-key records to format 27
+/// and refuses older markers.
+pub(crate) const FORMAT: &str = "CNVSNP28";
 const MAGIC: &[u8; 8] = match FORMAT.as_bytes().first_chunk() {
     Some(magic) if FORMAT.len() == 8 => magic,
     _ => panic!("snapshot format is eight bytes"),
@@ -838,6 +839,7 @@ fn format_version_is_checked_independently_of_checksum() {
         b"CNVSNP03",
         b"CNVSNP04",
         b"CNVSNP05",
+        b"CNVSNP27",
     ] {
         let mut legacy = tempfile::tempfile().unwrap();
         legacy.write_all(earlier).unwrap();
@@ -1072,13 +1074,15 @@ async fn install_refuses_an_image_in_the_earlier_format() {
     )
     .await
     .unwrap();
-    let earlier = reframe(&mut built.snapshot, b"CNVSNP05");
-    let error = install(&receiver.database, built.meta.clone(), earlier)
-        .await
-        .unwrap_err();
-    assert_eq!(error.to_string(), "unsupported snapshot format");
-    assert_eq!(receiver.health().await.unwrap().last_applied, None);
-    assert!(current(&receiver.database).await.unwrap().is_none());
+    for magic in [b"CNVSNP04", b"CNVSNP05", b"CNVSNP27"] {
+        let earlier = reframe(&mut built.snapshot, magic);
+        let error = install(&receiver.database, built.meta.clone(), earlier)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "unsupported snapshot format");
+        assert_eq!(receiver.health().await.unwrap().last_applied, None);
+        assert!(current(&receiver.database).await.unwrap().is_none());
+    }
     // Only the identifier made the difference.
     let same = reframe(&mut built.snapshot, MAGIC);
     install(&receiver.database, built.meta, same).await.unwrap();
@@ -1094,8 +1098,9 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
         seed_ephemeral_queue,
     };
     use canaveral_domain::{
-        Actor, Applied, Collection, EphemeralPolicy, EphemeralPreemption, EphemeralScope,
-        EphemeralState, Mutation, Outcome, Query, QueryKind, Store, View,
+        Actor, Applied, Collection, CredentialKind, EphemeralPolicy, EphemeralPreemption,
+        EphemeralScope, EphemeralState, LeaseScope, LeaseTarget, Mutation, Outcome, Query,
+        QueryKind, Store, View,
     };
 
     let directory = tempfile::tempdir().unwrap();
@@ -1118,6 +1123,13 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
     else {
         panic!("missing candidate")
     };
+    let scope = LeaseScope {
+        project,
+        request_id: expected.request_id,
+        lease_id,
+    };
+    let token = CredentialKind::LeaseKey.generate().unwrap();
+    let verifier = CredentialKind::LeaseKey.verifier(&token).unwrap();
     for (index, (actor, mutation)) in [
         (
             operator(),
@@ -1139,6 +1151,25 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
         (
             Actor::Node(node),
             Mutation::AdmitEphemeral { expected, lease_id },
+        ),
+        (
+            operator(),
+            Mutation::IssueLeaseKey {
+                scope,
+                // The seeded request is the project's first.
+                generation: 1,
+                previous: None,
+                verifier,
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::ReadyEphemeral {
+                project,
+                request_id: scope.request_id,
+                generation: 1,
+                lease_id,
+            },
         ),
         (
             operator(),
@@ -1206,6 +1237,11 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
         |row| {
             if let Row::Record { ref key, ref value } = row {
                 let item = match (key, value) {
+                    (RecordKey::LeaseCredential(object), Record::LeaseCredential(_))
+                        if object.id == scope.request_id =>
+                    {
+                        Some("lease-key")
+                    }
                     (RecordKey::EphemeralQueue, _) => Some("queue"),
                     (RecordKey::EphemeralUsage(_), _) => Some("usage"),
                     (RecordKey::EphemeralShapeCount(_), Record::EphemeralShapeCount(1)) => {
@@ -1268,7 +1304,11 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
                 };
                 present.extend(item);
             }
-            entries.push(encode(&row).unwrap());
+            let encoded = encode(&row).unwrap();
+            assert!(!encoded
+                .windows(token.len())
+                .any(|window| window == token.as_bytes()));
+            entries.push(encoded);
             Ok(())
         },
     )
@@ -1298,6 +1338,7 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
             "terminal-index",
             "hold-index",
             "lease",
+            "lease-key",
             "waiting",
             "refused",
         ]
@@ -1324,6 +1365,26 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
     .unwrap();
     let mut restored = build(&receiver.database).await.unwrap();
     assert_same_snapshot(&mut image.snapshot, &mut restored.snapshot);
+    let restored_target = receiver
+        .database
+        .snapshot(move |rows| {
+            canaveral_domain::read_view(
+                rows,
+                Query {
+                    actor: Actor::Internal,
+                    at: 0,
+                    kind: QueryKind::LeaseTarget { scope, verifier },
+                },
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!(
+        restored_target,
+        View::LeaseTarget(LeaseTarget { scope, node })
+    );
 
     receiver
         .database
@@ -1676,7 +1737,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
     let mut magic = [0; 8];
     image.snapshot.rewind().unwrap();
     image.snapshot.read_exact(&mut magic).unwrap();
-    assert_eq!(&magic, b"CNVSNP27");
+    assert_eq!(&magic, b"CNVSNP28");
     let limits = crate::SnapshotLimits::default();
     let (header, bytes) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
     let mut present = std::collections::BTreeSet::new();

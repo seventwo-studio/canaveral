@@ -264,9 +264,25 @@ fn installer_commands_use_the_real_daemon_in_a_fake_root() {
         assert!(String::from_utf8_lossy(&help.stdout).contains(flag));
     }
 
+    // Test-profile debug sections can exceed the installer image limit on Linux.
+    // Strip a copy so both fake roots still install and execute the real daemon.
+    let scratch = tempfile::tempdir().unwrap();
+    let fixture = scratch.path().join("canaverald");
+    let output = Command::new("strip")
+        .args(["-S", "-o"])
+        .arg(&fixture)
+        .arg(BIN)
+        .output()
+        .expect("run the platform strip tool");
+    assert!(
+        output.status.success(),
+        "strip failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let image = fs::read(&fixture).unwrap();
+
     for platform in [Platform::Linux, Platform::MacOs] {
         let layout = platform.layout();
-        let image = fs::read(BIN).unwrap();
         let host = Fake::new(platform).with_daemon(image.clone(), Service::new(layout));
         let report = dispatch(&host, &["install"]).unwrap().unwrap();
         assert_eq!(report["change"], "installed");

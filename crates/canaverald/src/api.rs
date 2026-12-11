@@ -25,6 +25,9 @@ use std::{
 use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
+mod capabilities;
+mod capability_display;
+mod capability_network;
 pub(crate) mod input;
 
 #[derive(Clone)]
@@ -39,6 +42,10 @@ pub struct ApiConfig {
 pub(crate) struct State<S> {
     pub store: Arc<S>,
     pub diagnostics: Option<Diagnostics<S>>,
+    pub capabilities: Arc<dyn crate::CapabilityHop>,
+    pub capability_sockets: Arc<capabilities::SocketAdmission>,
+    pub capability_clock: Arc<crate::capability_host::ClockProgress>,
+    pub capability_node: Option<NodeActor>,
     pub config: ApiConfig,
     pub sealer: Sealer,
     pub dummy: PasswordHash,
@@ -134,6 +141,10 @@ enum Endpoint {
     RenewEphemeral,
     ReleaseEphemeral,
     ExplainEphemeral,
+    LeaseKey,
+    CapabilityAdvertisement,
+    CapabilityInvoke,
+    CapabilityStream,
     OrganisationEphemeralPolicy,
     OrganisationEphemeralCeiling,
     ProjectEphemeralPolicy,
@@ -225,6 +236,10 @@ routes! {
     GET "/organisations/{organisationId}/ephemeral-ceiling" => OrganisationEphemeralCeiling,
     PUT "/organisations/{organisationId}/ephemeral-ceiling" => OrganisationEphemeralCeiling,
     GET "/ephemeral-queue" => EphemeralQueue,
+    PUT "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/key" => LeaseKey,
+    GET "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities" => CapabilityAdvertisement,
+    PUT "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities/{capabilityOperation}" => CapabilityInvoke,
+    GET "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capability-stream" => CapabilityStream,
     GET "/nodes/{nodeId}" => Node,
     PATCH "/nodes/{nodeId}" => Node,
     DELETE "/nodes/{nodeId}" => RemoveNode,
@@ -284,9 +299,30 @@ pub(crate) async fn router_with_shutdown<S: Store + 'static>(
     shutdown: Option<tokio::sync::watch::Receiver<()>>,
     diagnostics: Option<Diagnostics<S>>,
 ) -> Result<Router, ErrorCode> {
+    make_router(store, config, shutdown, diagnostics, None).await
+}
+
+/// Build an API with the local host's connector supplied by its supervisor.
+pub async fn router_with_connector<S: Store + 'static>(
+    store: Arc<S>,
+    config: ApiConfig,
+    node: NodeActor,
+    connector: Arc<dyn crate::TargetConnector>,
+    shutdown: tokio::sync::watch::Receiver<()>,
+) -> Result<Router, ErrorCode> {
+    make_router(store, config, Some(shutdown), None, Some((node, connector))).await
+}
+
+async fn make_router<S: Store + 'static>(
+    store: Arc<S>,
+    config: ApiConfig,
+    shutdown: Option<tokio::sync::watch::Receiver<()>>,
+    diagnostics: Option<Diagnostics<S>>,
+    connector: Option<(NodeActor, Arc<dyn crate::TargetConnector>)>,
+) -> Result<Router, ErrorCode> {
     let limits = config.limits;
     let dashboard = Dashboard::new(config.dashboard.clone(), &config.origin, config.secure);
-    let state = build_state(store, config, shutdown, diagnostics).await?;
+    let state = build_state_with_connector(store, config, shutdown, diagnostics, connector).await?;
     let missing = || async { crate::ApiError(ErrorCode::NotFound) };
     let api = register()
         .fallback(missing)
@@ -303,11 +339,22 @@ pub(crate) async fn router_with_shutdown<S: Store + 'static>(
         .fallback(move |request| async move { dashboard.serve(request).await }))
 }
 
-pub(crate) async fn build_state<S: Store>(
+#[cfg(test)]
+pub(crate) async fn build_state<S: Store + 'static>(
     store: Arc<S>,
     config: ApiConfig,
     shutdown: Option<tokio::sync::watch::Receiver<()>>,
     diagnostics: Option<Diagnostics<S>>,
+) -> Result<Arc<State<S>>, ErrorCode> {
+    build_state_with_connector(store, config, shutdown, diagnostics, None).await
+}
+
+async fn build_state_with_connector<S: Store + 'static>(
+    store: Arc<S>,
+    config: ApiConfig,
+    shutdown: Option<tokio::sync::watch::Receiver<()>>,
+    diagnostics: Option<Diagnostics<S>>,
+    connector: Option<(NodeActor, Arc<dyn crate::TargetConnector>)>,
 ) -> Result<Arc<State<S>>, ErrorCode> {
     if !config.limits.valid() {
         return Err(ErrorCode::InvalidRequest);
@@ -319,8 +366,32 @@ pub(crate) async fn build_state<S: Store>(
     .await
     .map_err(|_| ErrorCode::Internal)?
     .map_err(|_| ErrorCode::Internal)?;
+    let (node, connector) = match connector {
+        Some((node, connector)) => (Some(node), connector),
+        None => (
+            diagnostics.as_ref().map(|context| NodeActor {
+                node_id: context.node_id,
+                incarnation: context.incarnation,
+            }),
+            Arc::new(crate::capability_host::RefusingConnector) as Arc<dyn crate::TargetConnector>,
+        ),
+    };
+    let capability_clock =
+        crate::capability_host::ClockProgress::start(&store, shutdown.clone()).await;
+    let capabilities = Arc::new(crate::capability_host::LocalCapabilityHop::new(
+        store.clone(),
+        node,
+        capability_clock.clone(),
+        connector,
+        config.change_signal.clone(),
+        shutdown.clone(),
+    ));
     Ok(Arc::new(State {
         store,
+        capabilities,
+        capability_sockets: Arc::default(),
+        capability_clock,
+        capability_node: node,
         diagnostics,
         config,
         dummy,
@@ -371,6 +442,8 @@ struct Ids {
     project_member_id: Option<Uuid>,
     key_id: Option<Uuid>,
     session_id: Option<Uuid>,
+    lease_id: Option<Uuid>,
+    capability_operation: Option<String>,
 }
 
 fn required(id: Option<Uuid>) -> ApiResult<Uuid> {
@@ -469,6 +542,15 @@ async fn dispatch<S: Store + 'static>(
     let (mut parts, body) = req.into_parts();
     if matches!(endpoint, Endpoint::Watch) {
         return watch::upgrade(state, parts).await;
+    }
+    if matches!(
+        endpoint,
+        Endpoint::LeaseKey
+            | Endpoint::CapabilityAdvertisement
+            | Endpoint::CapabilityInvoke
+            | Endpoint::CapabilityStream
+    ) {
+        return capabilities::dispatch(state, endpoint, parts, body).await;
     }
     let protected = expected != Method::GET;
     if protected {
@@ -709,6 +791,10 @@ fn source(request: &Request) -> IpAddr {
 }
 
 pub(crate) async fn body<T: DeserializeOwned>(request: Request) -> ApiResult<T> {
+    bounded_body(request, 16 * 1024).await
+}
+
+async fn bounded_body<T: DeserializeOwned>(request: Request, limit: usize) -> ApiResult<T> {
     let kind = auth::single_header(
         request.headers(),
         header::CONTENT_TYPE.as_str(),
@@ -720,14 +806,13 @@ pub(crate) async fn body<T: DeserializeOwned>(request: Request) -> ApiResult<T> 
     {
         return Err(ErrorCode::UnsupportedMediaType.into());
     }
-    // A valid request contains at most one 1 KiB password, even before JSON escaping.
     let wait = request
         .extensions()
         .get::<Limits>()
         .copied()
         .unwrap_or_default()
         .body_timeout;
-    let bytes = tokio::time::timeout(wait, to_bytes(request.into_body(), 16 * 1024))
+    let bytes = tokio::time::timeout(wait, to_bytes(request.into_body(), limit))
         .await
         .map_err(|_| ErrorCode::RequestTimeout)?
         .map_err(|_| ErrorCode::PayloadTooLarge)?;

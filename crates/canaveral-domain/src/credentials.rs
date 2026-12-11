@@ -25,6 +25,7 @@ pub enum CredentialKind {
     Join,
     Session,
     ProjectKey,
+    LeaseKey,
 }
 
 impl CredentialKind {
@@ -34,6 +35,7 @@ impl CredentialKind {
             Self::Join => "cnv_join_",
             Self::Session => "cnv_session_",
             Self::ProjectKey => "cnv_key_",
+            Self::LeaseKey => "cnv_lease_",
         }
     }
 
