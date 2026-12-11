@@ -1480,6 +1480,56 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                 manager: PermanentManager::Direct,
             },
         ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let Outcome::V1(outcome) = source
+            .propose(command(actor, 1_000 + index as u64, version, mutation))
+            .await
+            .unwrap();
+        assert!(!matches!(outcome, Applied::Rejected(_)), "{outcome:?}");
+    }
+    let Outcome::V1(Applied::PermanentPermit(permit)) = source
+        .propose(command(
+            Actor::Node(node),
+            1_080,
+            None,
+            Mutation::PermitPermanentReport {
+                object: tombstone,
+                node,
+                replica: 0,
+                generation: 1,
+            },
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("cleanup fixture permit refused")
+    };
+    let cleanup = PermanentWork {
+        object: tombstone,
+        replica: 0,
+        permit,
+    };
+    for (offset, (actor, version, mutation)) in [
+        (
+            Actor::Node(node),
+            None,
+            Mutation::UpdatePermanentRun {
+                work: cleanup,
+                update: PermanentRunUpdate::Track { retiring: false },
+            },
+        ),
+        (
+            Actor::Node(node),
+            None,
+            Mutation::FencePermanentExecution {
+                object: tombstone,
+                replica: 0,
+                permit_id: permit.id,
+            },
+        ),
         (
             operator(),
             Some(1),
@@ -1495,7 +1545,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
     .enumerate()
     {
         let Outcome::V1(outcome) = source
-            .propose(command(actor, 1_000 + index as u64, version, mutation))
+            .propose(command(actor, 1_081 + offset as u64, version, mutation))
             .await
             .unwrap();
         assert!(!matches!(outcome, Applied::Rejected(_)), "{outcome:?}");
@@ -1740,7 +1790,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                     (RecordKey::PermanentExecutionFence(1), Record::ExecutionRevision(1)) => {
                         present.insert("fence");
                     }
-                    (RecordKey::PermanentPermitSequence, Record::ExecutionRevision(3)) => {
+                    (RecordKey::PermanentPermitSequence, Record::ExecutionRevision(4)) => {
                         present.insert("permit-sequence");
                     }
                     (RecordKey::AssignmentRevision(_), Record::ExecutionRevision(revision))
@@ -1764,6 +1814,22 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                             && work.object.id == service =>
                     {
                         present.insert("run-index");
+                    }
+                    (
+                        RecordKey::Subject(Subject::Object(index)),
+                        Record::PermanentCleanupRun {
+                            run,
+                            revision,
+                            reported,
+                        },
+                    ) if index.collection == (Collection::PermanentRuns { node })
+                        && index.id == Uuid::from_u128(permit.id.into())
+                        && run.work == cleanup
+                        && run.retiring
+                        && revision == 3
+                        && !reported =>
+                    {
+                        present.insert("cleanup-run-index");
                     }
                     (RecordKey::PermanentRestart(object, 0), Record::PermanentRestart(restart))
                         if object.id == vm
@@ -1867,6 +1933,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
             "declarative-reservation",
             "reconcile-index",
             "run-index",
+            "cleanup-run-index",
             "held-cleanup",
             "restart-gate",
             "accepted-sample-and-exit"

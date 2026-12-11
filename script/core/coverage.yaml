@@ -5264,6 +5264,8 @@ coverage:
           - canaveral_domain::apply::cluster_tests::permanent_tests::retiring_permit_cannot_observe_a_new_generation
           - canaveral_domain::apply::cluster_tests::permanent_tests::node_removal_and_incarnation_changes_are_not_fence_evidence
           - canaveral_domain::apply::cluster_tests::permanent_tests::removed_node_run_can_be_pruned_after_stop_proof
+          - canaveral_domain::apply::cluster_tests::permanent_tests::node_removal_clears_only_its_detached_cleanup_runs
+          - canaveral_domain::apply::cluster_tests::permanent_tests::node_reenrolment_clears_previous_incarnation_cleanup_runs
           - canaveral_domain::apply::cluster_tests::permanent_tests::routine_observations_leave_receipts_for_stop_and_release_needs_unassign
           - canaveral_domain::apply::cluster_tests::permanent_tests::permit_pins_its_compute_reservation_and_not_a_reused_one
           - canaveral_domain::apply::cluster_tests::permanent_tests::terminal_reports_record_each_fact_once_and_leave_budgets_free
@@ -5472,6 +5474,7 @@ coverage:
           - http::reconcile_cases::clearing_drain_mid_teardown_cannot_reuse_completed_start
           - http::reconcile_cases::superseded_permit_remains_in_cleanup_scan
           - http::reconcile_cases::fenced_run_is_destroyed_after_resource_removal
+          - http::reconcile_cases::fenced_run_hold_can_be_cleared_after_replacement
           - http::reconcile_cases::transient_observation_failure_recovers_without_operator
           - http::reconcile_cases::timeouts_indeterminate_and_forgotten_execution_never_prove_stop
           - http::reconcile_cases::absent_after_exit_does_not_create_again_and_backoff_caps_at_64_seconds

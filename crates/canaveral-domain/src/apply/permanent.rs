@@ -410,6 +410,24 @@ fn run_key(work: PermanentWork) -> RecordKey {
     )))
 }
 
+pub(super) fn prune_node_cleanup(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    node: NodeActor,
+) -> StorageResult<()> {
+    // Tracked runs still belong to their resource and may owe stop proof.
+    for (index, record) in reader.objects(Collection::PermanentRuns { node }, None, usize::MAX)? {
+        match record {
+            Record::PermanentCleanupRun { .. } => {
+                plan.put(RecordKey::Subject(Subject::Object(index)), Record::Pruned);
+            }
+            Record::PermanentWork(_) => {}
+            _ => return Err(StoreError::Corrupt),
+        }
+    }
+    Ok(())
+}
+
 fn obsolete_node(reader: &impl Reader, work: PermanentWork) -> Decision<bool> {
     match mutation::current_node(reader, work.node()) {
         Ok(node) => Ok(node.cluster.state == NodeState::Removed),
@@ -1263,14 +1281,23 @@ pub(super) fn prepare(
             reported,
         }) = cleanup_run(reader, work)?
         {
+            if command.if_match.ok_or(ErrorCode::PreconditionRequired)? != revision {
+                return Ok(Plan::new(Applied::PermanentVersionConflict {
+                    version: revision,
+                }));
+            }
             let (after, _) = apply_run_update(&mut plan, reader, None, run, update, reported)?;
             if after != Some(run) {
                 let record = match after {
-                    Some(run) => Record::PermanentCleanupRun {
-                        run,
-                        revision: revision.checked_add(1).ok_or(StoreError::Corrupt)?,
-                        reported,
-                    },
+                    Some(run) => {
+                        let revision = revision.checked_add(1).ok_or(StoreError::Corrupt)?;
+                        plan.outcome = Applied::PermanentReceipt { version: revision };
+                        Record::PermanentCleanupRun {
+                            run,
+                            revision,
+                            reported,
+                        }
+                    }
                     None => Record::Pruned,
                 };
                 plan.put(run_key(work), record);
@@ -1609,6 +1636,9 @@ pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(
     let mut fences = Vec::new();
     let mut assignments = BTreeMap::new();
     let mut revisions = BTreeMap::new();
+    let mut tracked_runs = BTreeMap::new();
+    let mut indexed_runs = BTreeMap::new();
+    let mut cleanup_runs = BTreeSet::new();
     for (key, row) in rows {
         match (key, row) {
             (RecordKey::Subject(Subject::Object(object)), row) => match object.collection {
@@ -1635,6 +1665,22 @@ pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(
                     );
                     live.insert(canonical, (**value).clone());
                 }
+                Collection::PermanentRuns { .. } => match row {
+                    Record::PermanentWork(work) => {
+                        indexed_runs.insert(key.clone(), *work);
+                    }
+                    Record::PermanentCleanupRun { run, revision, .. } => {
+                        if *key != run_key(run.work)
+                            || !run.retiring
+                            || *revision == 0
+                            || !matches!(obsolete_node(tx, run.work), Ok(false))
+                        {
+                            return fail(format!("invalid permanent cleanup row {key:?}: {row:?}"));
+                        }
+                        cleanup_runs.insert(key.clone());
+                    }
+                    _ => return fail(format!("permanent run index {key:?} holds {row:?}")),
+                },
                 _ => {}
             },
             (RecordKey::PermanentUsage(scope), Record::PermanentUsage(value)) => {
@@ -1657,16 +1703,37 @@ pub(super) fn check_invariants(tx: &crate::store::MemoryTransaction) -> Result<(
             (RecordKey::AssignmentRevision(workload), Record::ExecutionRevision(revision)) => {
                 revisions.insert(*workload, *revision);
             }
+            (RecordKey::PermanentRuns(object), Record::PermanentRuns(runs)) => {
+                for run in runs {
+                    if run.work.object != *object
+                        || !matches!(
+                            rows.get(&RecordKey::Subject(Subject::Object(*object))),
+                            Some(Record::Resource(Resource::Permanent(_)))
+                        )
+                        || tracked_runs.insert(run_key(run.work), run.work).is_some()
+                    {
+                        return fail(format!("invalid tracked run for {object:?}: {run:?}"));
+                    }
+                }
+            }
             (
                 RecordKey::PermanentUsage(_)
                 | RecordKey::PermanentPermit(..)
                 | RecordKey::PermanentExecutionFence(_)
                 | RecordKey::PermanentFence(_)
-                | RecordKey::AssignmentRevision(_),
+                | RecordKey::AssignmentRevision(_)
+                | RecordKey::PermanentRuns(_),
                 row,
             ) => return fail(format!("{key:?} holds {row:?}")),
             _ => {}
         }
+    }
+    if indexed_runs != tracked_runs
+        || cleanup_runs
+            .iter()
+            .any(|key| tracked_runs.contains_key(key))
+    {
+        return fail("the permanent run index differs from the tracked runs".into());
     }
     if live != resources {
         return fail("the live list differs from the permanent resources".into());

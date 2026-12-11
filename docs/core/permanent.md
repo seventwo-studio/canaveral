@@ -122,8 +122,11 @@ fenced runs from the resource's tracked runs so they cannot block the slot.
 If the run's node is still current at the same incarnation, its host index
 keeps the retiring run until the host stops and destroys the engine objects
 and reports `Cleaned`. The host can finish this cleanup after the resource
-has been removed. Control discards both records for runs on removed, missing
-or superseded node incarnations. Releasing a permit still requires stop or
+has been removed. Cleanup updates require the run's current revision.
+Node removal and re-enrolment discard detached cleanup rows for the outgoing
+incarnation in the same commit. Resource retirement also discards tracked
+runs and their index rows on removed, missing or superseded incarnations.
+Releasing a permit still requires stop or
 fence proof, and a current, unfenced host must finish cleanup for its tracked
 run. Engine objects left by an earlier incarnation are outside this cleanup.
 
@@ -155,11 +158,12 @@ and a verified readiness and lease feed before enabling traffic.
 The store requires schema and state format 37 and Raft format 34 at open
 before replay, and `CNVSNP29` at snapshot install. Earlier layouts,
 including schema 35, Raft format 32 and `CNVSNP27`, are refused.
-Snapshots include intent, observations, report permits, execution runs,
+Snapshots include intent, observations, report permits, tracked and detached execution runs,
 restart deadlines, quota totals, live-list indexes and final tombstones.
 Tests check the permanent state after every applied command, with the
 ephemeral queue's check: the live-list copy and quota totals match the
-intent, permits, observations and execution fences name live slots and
+intent, the per-node run index matches tracked and detached cleanup runs,
+permits, observations and execution fences name live slots and
 issued permit IDs, retired and removed slots hold no assignment, and every
 assignment records the ledger revision it was placed at, no shared node
 holds a direct reservation, and every receipt sits in exactly one budget

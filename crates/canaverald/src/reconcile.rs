@@ -665,7 +665,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
         let command = Command::V2(CommandV2 {
             actor: Actor::Node(self.node),
             at: 0,
-            if_match: None,
+            if_match: matches!(mutation, Mutation::UpdatePermanentRun { .. }).then_some(revision),
             operation,
             mutation,
         });
@@ -676,6 +676,9 @@ impl<D: WorkloadDriver> Reconciler<D> {
         let Outcome::V1(applied) = result;
         match applied {
             Applied::Rejected(code) => Err(ReconcileError::Rejected(code)),
+            Applied::PermanentVersionConflict { .. } => {
+                Err(ReconcileError::Rejected(ErrorCode::VersionConflict))
+            }
             other => Ok(other),
         }
     }
@@ -1107,6 +1110,10 @@ impl<D: WorkloadDriver> Reconciler<D> {
         let projected = match &result {
             Applied::Resource(Resource::Permanent(resource)) => Some(resource.as_ref()),
             _ => None,
+        };
+        let version = match result {
+            Applied::PermanentReceipt { version } => version,
+            _ => version,
         };
         let stopped = state == PermanentObservationState::Absent
             && projected.is_some_and(|resource| {

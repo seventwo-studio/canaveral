@@ -1626,6 +1626,144 @@ fn assert_run_pruned(tx: &MemoryTransaction, work: PermanentWork) {
     );
 }
 
+fn detached_cleanup_run(
+    tx: &mut MemoryTransaction,
+    owner: Actor,
+    route: Object,
+    node: NodeActor,
+    seq: u64,
+) -> PermanentWork {
+    resource_reply(run(
+        tx,
+        command(
+            owner,
+            seq,
+            None,
+            create(
+                route,
+                spec(PermanentKind::Route, 0),
+                PermanentManager::Direct,
+            ),
+        ),
+    ));
+    let grant = permit(tx, route, node, 0, 1, seq + 1);
+    let work = track_run(tx, route, grant, seq + 2);
+    assert_eq!(
+        run(
+            tx,
+            command(
+                Actor::Node(CONTROL),
+                seq + 3,
+                None,
+                Mutation::FencePermanentExecution {
+                    object: route,
+                    replica: 0,
+                    permit_id: grant.id,
+                },
+            ),
+        ),
+        Applied::Empty
+    );
+    resource_reply(run(
+        tx,
+        command(
+            owner,
+            seq + 4,
+            Some(1),
+            Mutation::DeletePermanent { object: route },
+        ),
+    ));
+    assert_eq!(
+        run(
+            tx,
+            command(
+                Actor::Node(CONTROL),
+                seq + 5,
+                None,
+                Mutation::ConfirmPermanentRemoval { object: route },
+            ),
+        ),
+        Applied::Empty
+    );
+    assert!(matches!(
+        read_as(
+            tx,
+            Actor::Node(node),
+            QueryKind::PermanentCleanupRun { work }
+        ),
+        Ok(View::PermanentCleanupRun { .. })
+    ));
+    work
+}
+
+#[test]
+fn node_removal_clears_only_its_detached_cleanup_runs() {
+    let (mut tx, operator, owner, project) = fixture_with_project();
+    route_hosts(&mut tx);
+    let work = detached_cleanup_run(
+        &mut tx,
+        owner,
+        object(project, PermanentKind::Route, 1002),
+        HOST,
+        1,
+    );
+    let other = detached_cleanup_run(
+        &mut tx,
+        owner,
+        object(project, PermanentKind::Route, 1003),
+        SECOND,
+        10,
+    );
+    let version = fixture_node(&tx, HOST).version;
+    assert_eq!(
+        run(
+            &mut tx,
+            command(
+                operator,
+                20,
+                Some(version),
+                Mutation::RemoveNode {
+                    node: HOST,
+                    force: false
+                }
+            ),
+        ),
+        Applied::Empty
+    );
+    assert_run_pruned(&tx, work);
+    assert!(matches!(
+        read_as(
+            &tx,
+            Actor::Node(SECOND),
+            QueryKind::PermanentCleanupRun { work: other }
+        ),
+        Ok(View::PermanentCleanupRun { .. })
+    ));
+}
+
+#[test]
+fn node_reenrolment_clears_previous_incarnation_cleanup_runs() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    route_hosts(&mut tx);
+    let work = detached_cleanup_run(
+        &mut tx,
+        owner,
+        object(project, PermanentKind::Route, 1002),
+        HOST,
+        1,
+    );
+    // Reproduce a removal recorded before removal pruned this index.
+    let mut node = fixture_node(&tx, HOST);
+    node.cluster.state = NodeState::Removed;
+    put_node(&mut tx, node);
+    let actor = token(&mut tx, 40, JoinTokenState::Available, 1000);
+    assert!(matches!(
+        run(&mut tx, command(actor, 10, None, join_claim(HOST.node_id, "new-host-key"))),
+        Applied::Resource(Resource::Node(node)) if node.cluster.incarnation == HOST.incarnation + 1
+    ));
+    assert_run_pruned(&tx, work);
+}
+
 #[test]
 fn removed_node_run_can_be_pruned_after_stop_proof() {
     let (mut tx, operator, owner, project) = fixture_with_project();
@@ -2999,30 +3137,41 @@ fn permanent_slot_can_claim_failover_reserve_after_fencing() {
         View::PermanentRunScan { work: Some(found), .. } if found == work
     ));
     let query = QueryKind::PermanentCleanupRun { work };
-    assert!(matches!(
-        read_as(&tx, Actor::Node(HOST), query.clone()).unwrap(),
-        View::PermanentCleanupRun { run, .. } if run.work == work && run.retiring
-    ));
+    let View::PermanentCleanupRun {
+        run: cleanup,
+        revision,
+        ..
+    } = read_as(&tx, Actor::Node(HOST), query.clone()).unwrap()
+    else {
+        panic!("missing cleanup run");
+    };
+    assert_eq!(cleanup.work, work);
+    assert!(cleanup.retiring);
     assert_eq!(
         read_as(&tx, Actor::Node(SECOND), query),
         Err(ErrorCode::PermanentReportAuthority)
     );
 
-    let update = |tx: &mut MemoryTransaction, seq, update| {
+    let update = |tx: &mut MemoryTransaction, seq, version, update| {
         run(
             tx,
             command(
                 Actor::Node(HOST),
                 seq,
-                None,
+                version,
                 Mutation::UpdatePermanentRun { work, update },
             ),
         )
     };
     assert_eq!(
+        update(&mut tx, 9, None, PermanentRunUpdate::Cleaned),
+        Applied::Rejected(ErrorCode::PreconditionRequired)
+    );
+    assert_eq!(
         update(
             &mut tx,
-            9,
+            10,
+            Some(revision),
             PermanentRunUpdate::Observe(PermanentObservation {
                 sequence: 1,
                 exits: 0,
@@ -3031,16 +3180,25 @@ fn permanent_slot_can_claim_failover_reserve_after_fencing() {
                 uncertain_if_live: false,
             })
         ),
-        Applied::Empty
+        Applied::PermanentReceipt {
+            version: revision + 1
+        }
     );
     assert_eq!(
-        update(&mut tx, 10, PermanentRunUpdate::Cleaned),
+        update(&mut tx, 11, Some(revision), PermanentRunUpdate::Cleaned),
+        Applied::PermanentVersionConflict {
+            version: revision + 1
+        }
+    );
+    assert_eq!(
+        update(&mut tx, 12, Some(revision + 1), PermanentRunUpdate::Cleaned),
         Applied::Rejected(ErrorCode::PermanentBusy)
     );
     assert_eq!(
         update(
             &mut tx,
-            11,
+            13,
+            Some(revision + 1),
             PermanentRunUpdate::Observe(PermanentObservation {
                 sequence: 2,
                 exits: 0,
@@ -3049,10 +3207,12 @@ fn permanent_slot_can_claim_failover_reserve_after_fencing() {
                 uncertain_if_live: true,
             })
         ),
-        Applied::Empty
+        Applied::PermanentReceipt {
+            version: revision + 2
+        }
     );
     assert_eq!(
-        update(&mut tx, 12, PermanentRunUpdate::Cleaned),
+        update(&mut tx, 14, Some(revision + 2), PermanentRunUpdate::Cleaned),
         Applied::Empty
     );
     assert_run_pruned(&tx, work);

@@ -556,7 +556,7 @@ pub(super) fn prepare(
             }
             defaults.budgets.validate(inventory.capacity())?;
             let mut ledger = node_ledger(reader, *node_id)?;
-            let (incarnation, revision, created_at, version) = if let Some(old) = prior {
+            let (incarnation, revision, created_at, version) = if let Some(old) = &prior {
                 if previous_incarnation
                     .is_some_and(|incarnation| incarnation != old.cluster.incarnation)
                 {
@@ -622,6 +622,16 @@ pub(super) fn prepare(
                 Subject::Object(node_object(*node_id)),
                 Resource::Node(value.clone()),
             );
+            if let Some(old) = prior {
+                permanent::prune_node_cleanup(
+                    &mut plan,
+                    reader,
+                    NodeActor {
+                        node_id: *node_id,
+                        incarnation: old.cluster.incarnation,
+                    },
+                )?;
+            }
             token.state = JoinTokenState::Used;
             token.used_by = Some(*node_id);
             plan.put(RecordKey::JoinBinding(token.id), Record::JoinBinding(value));
@@ -693,6 +703,7 @@ pub(super) fn prepare(
             let mut ledger = node_ledger(reader, node.node_id)?;
             ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
             let mut plan = write_ledger(value, ledger, at)?;
+            permanent::prune_node_cleanup(&mut plan, reader, *node)?;
             plan.outcome = Applied::Empty;
             Ok(plan)
         }

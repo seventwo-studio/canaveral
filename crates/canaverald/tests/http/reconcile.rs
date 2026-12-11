@@ -2271,6 +2271,87 @@ async fn fenced_run_is_destroyed_after_resource_removal() {
 }
 
 #[tokio::test]
+async fn fenced_run_hold_can_be_cleared_after_replacement() {
+    let f = ReconcileFixture::build(true, 100).await;
+    f.create(permanent_spec(PermanentKind::Vm)).await;
+    let mut controller = f.reconciler();
+    let old = f.grant(&mut controller).await;
+    f.passes(&mut controller, 10).await;
+    let actor = Actor::Node(f.node);
+    for mutation in [
+        Mutation::UpdatePermanentRun {
+            work: old,
+            update: PermanentRunUpdate::Hold(PermanentHold::Observe),
+        },
+        Mutation::FencePermanentExecution {
+            object: f.object,
+            replica: 0,
+            permit_id: old.permit.id,
+        },
+        Mutation::Unassign {
+            node: f.node,
+            expected_revision: ledger_revision(&f).await,
+            workload_id: permanent_assignment(f.object, 0),
+        },
+    ] {
+        commit(&f.store, actor, mutation, None).await;
+    }
+    commit(
+        &f.store,
+        actor,
+        Mutation::AssignPermanent {
+            object: f.object,
+            replica: 0,
+            generation: old.generation(),
+            node: f.node,
+            expected_revision: ledger_revision(&f).await,
+        },
+        None,
+    )
+    .await;
+    commit(
+        &f.store,
+        actor,
+        Mutation::PermitPermanentReport {
+            object: f.object,
+            replica: 0,
+            generation: old.generation(),
+            node: f.node,
+        },
+        None,
+    )
+    .await;
+
+    let view = f.view().await.unwrap();
+    let replacement = view.permit.unwrap();
+    assert_ne!(replacement, old.permit);
+    assert!(view.runnable);
+    assert!(view.runs.is_empty());
+    let cleanup = QueryKind::PermanentCleanupRun { work: old };
+    assert!(matches!(
+        f.read(cleanup.clone()).await.unwrap(),
+        View::PermanentCleanupRun { run, .. } if run.hold == Some(PermanentHold::Observe)
+    ));
+    controller = f.reconciler();
+    assert!(controller.clear_observation(&f.store, old).await.unwrap());
+    assert!(matches!(
+        f.read(cleanup.clone()).await.unwrap(),
+        View::PermanentCleanupRun { run, .. }
+            if run.hold.is_none() && run.resolution == Some(PermanentResolution::Operator)
+    ));
+
+    f.passes(&mut controller, 24).await;
+    f.fake.change(old, |engine| {
+        assert_eq!(engine.state, DriverState::Absent);
+        assert!(engine.calls.iter().any(|op| op.step == DriverStep::Destroy));
+    });
+    assert_eq!(f.read(cleanup).await.unwrap_err(), ErrorCode::NotFound);
+    let view = f.view().await.unwrap();
+    assert_eq!(view.permit, Some(replacement));
+    assert_eq!(view.resource.observed[0].state, ReplicaState::Ready);
+}
+
+#[tokio::test]
 async fn transient_observation_failure_recovers_without_operator() {
     let f = ReconcileFixture::build(true, 100).await;
     f.create(permanent_spec(PermanentKind::Vm)).await;
