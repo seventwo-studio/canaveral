@@ -2203,6 +2203,74 @@ async fn superseded_permit_remains_in_cleanup_scan() {
 }
 
 #[tokio::test]
+async fn fenced_run_is_destroyed_after_resource_removal() {
+    let f = ReconcileFixture::build(true, 100).await;
+    f.create(permanent_spec(PermanentKind::Vm)).await;
+    let mut controller = f.reconciler();
+    let work = f.grant(&mut controller).await;
+    f.passes(&mut controller, 10).await;
+    f.fake.change(work, |engine| {
+        assert_eq!(engine.state, DriverState::Running { ready: true });
+    });
+
+    let actor = Actor::Node(f.node);
+    commit(
+        &f.store,
+        actor,
+        Mutation::FencePermanentExecution {
+            object: f.object,
+            replica: 0,
+            permit_id: work.permit.id,
+        },
+        None,
+    )
+    .await;
+    f.delete().await;
+    commit(
+        &f.store,
+        actor,
+        Mutation::Unassign {
+            node: f.node,
+            expected_revision: ledger_revision(&f).await,
+            workload_id: permanent_assignment(f.object, 0),
+        },
+        None,
+    )
+    .await;
+    commit(
+        &f.store,
+        actor,
+        Mutation::ConfirmPermanentRemoval { object: f.object },
+        None,
+    )
+    .await;
+    assert!(f.view().await.is_none());
+    let scan = QueryKind::PermanentRunScan { after: None };
+    assert!(matches!(
+        f.read(scan.clone()).await.unwrap(),
+        View::PermanentRunScan { work: Some(found), .. } if found == work
+    ));
+
+    f.passes(&mut f.reconciler(), 16).await;
+    f.fake.change(work, |engine| {
+        assert_eq!(engine.state, DriverState::Absent);
+        assert_eq!(
+            engine.calls.iter().map(|op| op.step).collect::<Vec<_>>(),
+            [
+                DriverStep::Create,
+                DriverStep::Start,
+                DriverStep::Stop,
+                DriverStep::Destroy,
+            ]
+        );
+    });
+    assert!(matches!(
+        f.read(scan).await.unwrap(),
+        View::PermanentRunScan { work: None, .. }
+    ));
+}
+
+#[tokio::test]
 async fn transient_observation_failure_recovers_without_operator() {
     let f = ReconcileFixture::build(true, 100).await;
     f.create(permanent_spec(PermanentKind::Vm)).await;

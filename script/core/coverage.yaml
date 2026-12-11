@@ -5420,6 +5420,7 @@ coverage:
   - capabilities:
       - command:UpdatePermanentRun
       - query:PermanentRunScan
+      - query:PermanentCleanupRun
       - state:PermanentRunUpdate.Track
       - state:PermanentRunUpdate.MarkDispatched
       - state:PermanentRunUpdate.Hold
@@ -5451,6 +5452,7 @@ coverage:
       - feature:local-reconcile-replacement-after-exit
       - feature:local-reconcile-backoff-across-permits
       - feature:local-reconcile-obsolete-run-pruning
+      - feature:local-reconcile-fenced-run-cleanup
       - feature:local-reconcile-driver-evidence
       - feature:local-reconcile-error-isolation
       - feature:local-reconcile-bounded-error-scan
@@ -5469,6 +5471,7 @@ coverage:
           - http::reconcile_cases::clearing_drain_before_first_observation_never_reopens_a_permit
           - http::reconcile_cases::clearing_drain_mid_teardown_cannot_reuse_completed_start
           - http::reconcile_cases::superseded_permit_remains_in_cleanup_scan
+          - http::reconcile_cases::fenced_run_is_destroyed_after_resource_removal
           - http::reconcile_cases::transient_observation_failure_recovers_without_operator
           - http::reconcile_cases::timeouts_indeterminate_and_forgotten_execution_never_prove_stop
           - http::reconcile_cases::absent_after_exit_does_not_create_again_and_backoff_caps_at_64_seconds

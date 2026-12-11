@@ -191,6 +191,12 @@ pub enum Record {
     PermanentRuns(Vec<PermanentRun>),
     PermanentRestart(PermanentRestart),
     PermanentWork(PermanentWork),
+    PermanentCleanupRun {
+        run: PermanentRun,
+        revision: Version,
+        #[serde(default)]
+        reported: bool,
+    },
     PermanentProtection(PermanentProtection),
     ExecutionRevision(Version),
     EphemeralUsage(EphemeralUsage),
@@ -1320,16 +1326,25 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
                 .objects(Collection::PermanentRuns { node }, after, 1)?
                 .pop();
             match entry {
-                Some((index, Record::PermanentWork(work))) => View::PermanentRunScan {
-                    work: Some(work),
-                    next_after: Some(index.id),
-                },
+                Some((index, record)) => {
+                    let work = match record {
+                        Record::PermanentWork(work) => work,
+                        Record::PermanentCleanupRun { run, .. } => run.work,
+                        _ => return Err(StoreError::Corrupt.into()),
+                    };
+                    View::PermanentRunScan {
+                        work: Some(work),
+                        next_after: Some(index.id),
+                    }
+                }
                 None => View::PermanentRunScan {
                     work: None,
                     next_after: None,
                 },
-                _ => return Err(StoreError::Corrupt.into()),
             }
+        }
+        QueryKind::PermanentCleanupRun { work } => {
+            permanent::cleanup_run_view(reader, identity, work)?
         }
         QueryKind::PermanentScanAfter { after, runs } => {
             let collection = if runs {

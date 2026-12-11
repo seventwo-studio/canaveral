@@ -2961,7 +2961,6 @@ fn permanent_slot_can_claim_failover_reserve_after_fencing() {
     assert_eq!(ledger.reservations[&workload_id].borrowed, reserve);
     let grant = permit(&mut tx, vm, SECOND, 0, 1, 6);
     assert_ne!(grant.id, original.id);
-    assert_run_pruned(&tx, work);
     let View::PermanentExecution(view) = read_as(
         &tx,
         Actor::Node(SECOND),
@@ -2974,6 +2973,93 @@ fn permanent_slot_can_claim_failover_reserve_after_fencing() {
         panic!("missing replacement execution");
     };
     assert!(view.runnable);
+    assert!(view.runs.is_empty());
+    assert_eq!(tx.get(&RecordKey::PermanentRuns(vm)).unwrap(), None);
+
+    let revision = mutation::node_ledger(&tx, HOST.node_id).unwrap().revision;
+    assert!(matches!(
+        run(
+            &mut tx,
+            command(
+                Actor::Node(CONTROL),
+                8,
+                None,
+                Mutation::SetPlacementHold {
+                    node: HOST,
+                    expected_revision: revision,
+                    hold: PlacementHold::default(),
+                },
+            ),
+        ),
+        Applied::Resource(Resource::Node(_))
+    ));
+    let scan = QueryKind::PermanentRunScan { after: None };
+    assert!(matches!(
+        read_as(&tx, Actor::Node(HOST), scan.clone()).unwrap(),
+        View::PermanentRunScan { work: Some(found), .. } if found == work
+    ));
+    let query = QueryKind::PermanentCleanupRun { work };
+    assert!(matches!(
+        read_as(&tx, Actor::Node(HOST), query.clone()).unwrap(),
+        View::PermanentCleanupRun { run, .. } if run.work == work && run.retiring
+    ));
+    assert_eq!(
+        read_as(&tx, Actor::Node(SECOND), query),
+        Err(ErrorCode::PermanentReportAuthority)
+    );
+
+    let update = |tx: &mut MemoryTransaction, seq, update| {
+        run(
+            tx,
+            command(
+                Actor::Node(HOST),
+                seq,
+                None,
+                Mutation::UpdatePermanentRun { work, update },
+            ),
+        )
+    };
+    assert_eq!(
+        update(
+            &mut tx,
+            9,
+            PermanentRunUpdate::Observe(PermanentObservation {
+                sequence: 1,
+                exits: 0,
+                restarts: 0,
+                state: PermanentObservationState::Running { ready: true },
+                uncertain_if_live: false,
+            })
+        ),
+        Applied::Empty
+    );
+    assert_eq!(
+        update(&mut tx, 10, PermanentRunUpdate::Cleaned),
+        Applied::Rejected(ErrorCode::PermanentBusy)
+    );
+    assert_eq!(
+        update(
+            &mut tx,
+            11,
+            PermanentRunUpdate::Observe(PermanentObservation {
+                sequence: 2,
+                exits: 0,
+                restarts: 0,
+                state: PermanentObservationState::Absent,
+                uncertain_if_live: true,
+            })
+        ),
+        Applied::Empty
+    );
+    assert_eq!(
+        update(&mut tx, 12, PermanentRunUpdate::Cleaned),
+        Applied::Empty
+    );
+    assert_run_pruned(&tx, work);
+    assert!(matches!(
+        read_as(&tx, Actor::Node(HOST), scan).unwrap(),
+        View::PermanentRunScan { work: None, .. }
+    ));
 }
 
 /// Receipts a node principal holds, and the encoded size in bytes of every

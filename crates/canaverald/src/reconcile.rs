@@ -3,8 +3,9 @@ use canaveral_domain::{
     permanent_assignment, Actor, Applied, Command, CommandV2, ErrorCode, Fingerprint, Mutation,
     NodeActor, Object, Operation, Outcome, PermanentConfig, PermanentExecution, PermanentHold,
     PermanentObservation, PermanentObservationState, PermanentProtection, PermanentResolution,
-    PermanentResource, PermanentRunUpdate, PermanentState, PlacementDecision, Query, QueryKind,
-    ReplicaReport, ReplicaState, Resource, StopEvidence, Store, StoreError, Version, View,
+    PermanentResource, PermanentRun, PermanentRunUpdate, PermanentState, PlacementDecision, Query,
+    QueryKind, ReplicaReport, ReplicaState, Resource, StopEvidence, Store, StoreError, Version,
+    View,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -54,6 +55,33 @@ impl From<io::Error> for ReconcileError {
 }
 
 type Result<T> = std::result::Result<T, ReconcileError>;
+
+struct RunView {
+    resource: Option<PermanentResource>,
+    tracked: Option<PermanentRun>,
+    version: Version,
+    current: bool,
+    runnable: bool,
+    reported: bool,
+}
+
+impl RunView {
+    fn for_slot(view: PermanentExecution, work: Execution) -> Self {
+        let current = view.permit == Some(work.permit);
+        Self {
+            current,
+            runnable: current && can_start(&view, work),
+            tracked: view.runs.into_iter().find(|run| run.work == work),
+            version: view.resource.version,
+            reported: view
+                .resource
+                .observed
+                .iter()
+                .any(|report| report.permit_id == work.permit.id),
+            resource: Some(view.resource),
+        }
+    }
+}
 
 #[derive(Default, Deserialize, Serialize)]
 struct Journal {
@@ -360,8 +388,12 @@ impl<D: WorkloadDriver> Reconciler<D> {
         if self.defer_issue_retry(slot) {
             return Ok(ReconcileStep::Idle);
         }
-        let view = self.execution(store, work.object, work.replica).await?;
-        if view.permit == Some(work.permit) {
+        let view = match self.run_view(store, work).await {
+            Ok(view) => view,
+            Err(ReconcileError::Rejected(ErrorCode::NotFound)) => return Ok(ReconcileStep::Idle),
+            Err(error) => return Err(error),
+        };
+        if view.current || view.tracked.is_none() {
             return Ok(ReconcileStep::Idle);
         }
         self.drive(store, work, view).await
@@ -443,7 +475,8 @@ impl<D: WorkloadDriver> Reconciler<D> {
         if view.permit != Some(execution.permit) || !can_start(&view, execution) {
             return Err(ReconcileError::Rejected(ErrorCode::PermanentReportStale));
         }
-        self.drive(store, execution, view).await
+        self.drive(store, execution, RunView::for_slot(view, execution))
+            .await
     }
 
     /// Drain this local node through the committed placement hold. Only
@@ -505,22 +538,17 @@ impl<D: WorkloadDriver> Reconciler<D> {
         work: Execution,
         pending: Option<DriverOperation>,
     ) -> Result<bool> {
-        let view = self.execution(store, work.object, work.replica).await?;
+        let view = self.run_view(store, work).await?;
         let path = self.path(work);
         let mut journal = read_journal(&path)?;
-        if journal.pending != pending
-            || !view
-                .runs
-                .iter()
-                .any(|run| run.work == work && run.hold.is_some())
-        {
+        if journal.pending != pending || !view.tracked.is_some_and(|run| run.hold.is_some()) {
             return Ok(false);
         }
         self.update_run(
             store,
             work,
             PermanentRunUpdate::Resolve(PermanentResolution::Operator),
-            view.resource.version,
+            view.version,
         )
         .await?;
         journal.held = false;
@@ -534,11 +562,8 @@ impl<D: WorkloadDriver> Reconciler<D> {
         store: &impl Store,
         work: Execution,
     ) -> Result<Option<DriverOperation>> {
-        let view = self.execution(store, work.object, work.replica).await?;
-        let held = view
-            .runs
-            .iter()
-            .any(|run| run.work == work && run.hold.is_some());
+        let view = self.run_view(store, work).await?;
+        let held = view.tracked.is_some_and(|run| run.hold.is_some());
         Ok(read_journal(&self.path(work))?.pending.filter(|_| held))
     }
 
@@ -582,6 +607,45 @@ impl<D: WorkloadDriver> Reconciler<D> {
         {
             View::PermanentExecution(view) => Ok(*view),
             _ => Err(StoreError::Corrupt.into()),
+        }
+    }
+
+    async fn run_view(&self, store: &impl Store, work: Execution) -> Result<RunView> {
+        let slot = self.execution(store, work.object, work.replica).await;
+        match slot {
+            Ok(view)
+                if view.permit == Some(work.permit)
+                    || view.runs.iter().any(|run| run.work == work) =>
+            {
+                return Ok(RunView::for_slot(view, work))
+            }
+            Ok(_)
+            | Err(ReconcileError::Rejected(
+                ErrorCode::NotFound | ErrorCode::PermanentReportAuthority,
+            )) => {}
+            Err(error) => return Err(error),
+        }
+        match self
+            .read(store, QueryKind::PermanentCleanupRun { work })
+            .await
+        {
+            Ok(View::PermanentCleanupRun {
+                run,
+                revision,
+                reported,
+            }) => Ok(RunView {
+                resource: None,
+                tracked: Some(run),
+                version: revision,
+                current: false,
+                runnable: false,
+                reported,
+            }),
+            Ok(_) => Err(StoreError::Corrupt.into()),
+            Err(ReconcileError::Rejected(ErrorCode::NotFound)) => {
+                slot.map(|view| RunView::for_slot(view, work))
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -659,7 +723,9 @@ impl<D: WorkloadDriver> Reconciler<D> {
                     && report.state == ReplicaState::Stopped
             });
             if tracked || !stopped {
-                return self.drive(store, execution, view).await;
+                return self
+                    .drive(store, execution, RunView::for_slot(view, execution))
+                    .await;
             }
             self.remove_journal(execution)?;
         }
@@ -841,12 +907,11 @@ impl<D: WorkloadDriver> Reconciler<D> {
         &mut self,
         store: &impl Store,
         execution: Execution,
-        view: PermanentExecution,
+        view: RunView,
     ) -> Result<ReconcileStep> {
-        let version = view.resource.version;
-        let current = view.permit == Some(execution.permit);
-        let runnable = current && can_start(&view, execution);
-        let tracked = view.runs.iter().find(|run| run.work == execution);
+        let version = view.version;
+        let runnable = view.runnable;
+        let tracked = view.tracked;
         if tracked.is_none_or(|run| !runnable && !run.retiring) {
             self.update_run(
                 store,
@@ -878,12 +943,12 @@ impl<D: WorkloadDriver> Reconciler<D> {
         .await;
         let Ok(Ok(observed)) = observed else {
             self.defer_observation(execution);
-            if current
-                && runnable
-                && tracked.is_some_and(|run| run.first_dispatch.is_some() || run.sample.is_some())
-            {
-                self.report_uncertain(store, execution, &view.resource)
-                    .await?;
+            if let Some(resource) = view.resource.as_ref().filter(|_| {
+                runnable
+                    && tracked
+                        .is_some_and(|run| run.first_dispatch.is_some() || run.sample.is_some())
+            }) {
+                self.report_uncertain(store, execution, resource).await?;
             }
             return Ok(held_step(&journal));
         };
@@ -900,11 +965,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
                 && !journal.started
                 && held.is_none()
                 && tracked.is_none_or(|run| run.first_dispatch.is_none() && run.sample.is_none())
-                && !view
-                    .resource
-                    .observed
-                    .iter()
-                    .any(|report| report.permit_id == execution.permit.id);
+                && !view.reported;
             if fresh_intent
                 && journal
                     .pending
@@ -985,8 +1046,12 @@ impl<D: WorkloadDriver> Reconciler<D> {
                 ));
         self.observe_skips.remove(&execution.permit.id);
 
-        let container_index = |name: &str| match &view.resource.spec.workload {
-            PermanentConfig::Service(service) => service
+        let container_index = |name: &str| match view
+            .resource
+            .as_ref()
+            .map(|resource| &resource.spec.workload)
+        {
+            Some(PermanentConfig::Service(service)) => service
                 .containers
                 .iter()
                 .position(|item| item.name == name)
@@ -1077,7 +1142,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
             return Ok(ReconcileStep::Progress);
         }
         let effect = if runnable {
-            self.next_running_effect(store, &view, state, observed.exits, uncertain_if_live)
+            self.next_running_effect(store, tracked, state, observed.exits, uncertain_if_live)
                 .await?
         } else {
             match state {
@@ -1142,7 +1207,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
     async fn next_running_effect(
         &self,
         store: &impl Store,
-        view: &PermanentExecution,
+        run: Option<PermanentRun>,
         state: PermanentObservationState,
         exits: u32,
         uncertain: bool,
@@ -1151,10 +1216,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
             PermanentObservationState::Absent if !uncertain => Some((DriverStep::Create, None)),
             PermanentObservationState::Stopped if !uncertain => Some((DriverStep::Start, None)),
             PermanentObservationState::Exited { container, .. } => {
-                let Some(exit) = view
-                    .runs
-                    .iter()
-                    .find(|run| Some(run.work.permit) == view.permit)
+                let Some(exit) = run
                     .and_then(|run| run.exit)
                     .filter(|exit| exit.count == exits && exit.restart)
                 else {
@@ -1176,16 +1238,9 @@ impl<D: WorkloadDriver> Reconciler<D> {
         operation: DriverOperation,
         retry_first_create: bool,
     ) -> Result<ReconcileStep> {
-        let view = self
-            .execution(
-                store,
-                operation.execution.object,
-                operation.execution.replica,
-            )
-            .await?;
+        let view = self.run_view(store, operation.execution).await?;
         let starting = matches!(operation.step, DriverStep::Create | DriverStep::Start);
-        let current = view.permit == Some(operation.execution.permit);
-        let run = view.runs.iter().find(|run| run.work == operation.execution);
+        let run = view.tracked;
         let tracked_retiring = run.is_some_and(|run| run.retiring);
         let held = run.and_then(|run| run.hold);
         let replay_allowed = operation.step == DriverStep::Create
@@ -1197,7 +1252,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
         if (retry_first_create && !replay_allowed)
             || (held.is_some() && !retry_first_create)
             || run.is_none_or(|run| run.first_dispatch.is_none())
-            || (starting && (!current || !can_start(&view, operation.execution)))
+            || (starting && !view.runnable)
             || (!starting && !tracked_retiring)
         {
             return Err(ReconcileError::Rejected(ErrorCode::PermanentReportStale));
@@ -1206,7 +1261,10 @@ impl<D: WorkloadDriver> Reconciler<D> {
         // a fresh authoritative observation may resolve it or allow replay.
         let _reply = tokio::time::timeout(self.driver_timeout, async {
             match operation.step {
-                DriverStep::Create => self.driver.create(operation, &view.resource.spec).await,
+                DriverStep::Create => {
+                    let resource = view.resource.as_ref().ok_or(DriverFault)?;
+                    self.driver.create(operation, &resource.spec).await
+                }
                 DriverStep::Start => self.driver.start(operation).await,
                 DriverStep::Stop => self.driver.stop(operation).await,
                 DriverStep::Destroy => self.driver.destroy(operation).await,
@@ -1220,7 +1278,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
         &self,
         store: &impl Store,
         execution: Execution,
-        view: &PermanentExecution,
+        view: &RunView,
         journal: &mut Journal,
         held: Option<PermanentHold>,
         sequence: Version,
@@ -1237,7 +1295,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
                     state: PermanentObservationState::Indeterminate { reason },
                     uncertain_if_live: false,
                 }),
-                view.resource.version,
+                view.version,
             )
             .await?;
         }
@@ -1246,7 +1304,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
                 store,
                 execution,
                 PermanentRunUpdate::Hold(reason),
-                view.resource.version,
+                view.version,
             )
             .await?;
         }
@@ -1254,13 +1312,10 @@ impl<D: WorkloadDriver> Reconciler<D> {
             journal.held = true;
             save_journal(&self.path(execution), journal)?;
         }
-        if view.permit == Some(execution.permit)
-            && can_start(view, execution)
-            && self
-                .report_uncertain(store, execution, &view.resource)
-                .await?
-        {
-            return Ok(ReconcileStep::Progress);
+        if let Some(resource) = view.resource.as_ref().filter(|_| view.runnable) {
+            if self.report_uncertain(store, execution, resource).await? {
+                return Ok(ReconcileStep::Progress);
+            }
         }
         Ok(held_step(journal))
     }

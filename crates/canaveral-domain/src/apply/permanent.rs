@@ -410,40 +410,92 @@ fn run_key(work: PermanentWork) -> RecordKey {
     )))
 }
 
-// Loss of host authority makes a run record obsolete, but is not stop proof.
-// The permit and assignment still require positive evidence before release.
-fn obsolete_run(reader: &impl Reader, run: PermanentRun) -> Decision<bool> {
-    if execution_fenced(reader, run.work.permit)? {
-        return Ok(true);
-    }
-    match mutation::current_node(reader, run.work.node()) {
+fn obsolete_node(reader: &impl Reader, work: PermanentWork) -> Decision<bool> {
+    match mutation::current_node(reader, work.node()) {
         Ok(node) => Ok(node.cluster.state == NodeState::Removed),
         Err(Failure::Rejected(ErrorCode::NotFound | ErrorCode::StaleIncarnation)) => Ok(true),
         Err(error) => Err(error),
     }
 }
 
+// Loss of host authority is enough to discard tracking, but is not stop proof.
+fn obsolete_run(reader: &impl Reader, run: PermanentRun) -> Decision<bool> {
+    Ok(execution_fenced(reader, run.work.permit)? || obsolete_node(reader, run.work)?)
+}
+
 fn prune_runs(
     plan: &mut Plan,
     reader: &impl Reader,
     object: Object,
+    resource: &PermanentResource,
     runs: &mut BTreeMap<Version, PermanentRun>,
     selected: impl Fn(PermanentRun) -> bool,
 ) -> Decision<bool> {
     let mut obsolete = Vec::new();
     for (&id, &run) in runs.iter() {
-        if selected(run) && obsolete_run(reader, run)? {
-            obsolete.push(id);
+        if !selected(run) {
+            continue;
         }
+        let record = if obsolete_node(reader, run.work)? {
+            Record::Pruned
+        } else if execution_fenced(reader, run.work.permit)? {
+            // Fencing releases the slot. The same incarnation can still clean
+            // up its engine objects even after the desired resource is gone.
+            let mut run = run;
+            if !run.retiring {
+                run.retiring = true;
+                run.resolution = None;
+            }
+            Record::PermanentCleanupRun {
+                run,
+                revision: resource.version.checked_add(1).ok_or(StoreError::Corrupt)?,
+                reported: has_run_report(resource, run.work),
+            }
+        } else {
+            continue;
+        };
+        obsolete.push(id);
+        plan.put(run_key(run.work), record);
     }
     for id in &obsolete {
-        let run = runs.remove(id).ok_or(StoreError::Corrupt)?;
-        plan.put(run_key(run.work), Record::Pruned);
+        runs.remove(id);
     }
     if !obsolete.is_empty() {
         write_runs(plan, object, runs);
     }
     Ok(!obsolete.is_empty())
+}
+
+fn cleanup_run(reader: &impl Reader, work: PermanentWork) -> Decision<Option<View>> {
+    match reader.get(&run_key(work))? {
+        Some(Record::PermanentCleanupRun {
+            run,
+            revision,
+            reported,
+        }) => {
+            if run.work != work || obsolete_node(reader, work)? {
+                return Err(ErrorCode::PermanentReportAuthority.into());
+            }
+            Ok(Some(View::PermanentCleanupRun {
+                run,
+                revision,
+                reported,
+            }))
+        }
+        Some(Record::PermanentWork(_)) | None => Ok(None),
+        _ => Err(StoreError::Corrupt.into()),
+    }
+}
+
+pub(super) fn cleanup_run_view(
+    reader: &impl Reader,
+    identity: Identity,
+    work: PermanentWork,
+) -> Decision<View> {
+    if !matches!(identity, Identity::Node(node) if node == work.node()) {
+        return Err(ErrorCode::PermanentReportAuthority.into());
+    }
+    cleanup_run(reader, work)?.ok_or(ErrorCode::NotFound.into())
 }
 
 fn validate_report(
@@ -558,17 +610,20 @@ fn restart_state(
 fn accept_observation(
     plan: &mut Plan,
     reader: &impl Reader,
-    value: &mut PermanentResource,
+    value: Option<&mut PermanentResource>,
     run: &mut PermanentRun,
     sample: PermanentObservation,
 ) -> Decision<bool> {
     use PermanentObservationState::*;
     let work = run.work;
-    let current = report_permit(reader, work.object, work.replica)? == Some(work.permit);
-    let previous = value
-        .observed
-        .iter()
-        .find(|report| report.permit_id == work.permit.id);
+    let current =
+        value.is_some() && report_permit(reader, work.object, work.replica)? == Some(work.permit);
+    let previous = value.as_ref().and_then(|value| {
+        value
+            .observed
+            .iter()
+            .find(|report| report.permit_id == work.permit.id)
+    });
     if !(1..=MAX_API_INTEGER).contains(&sample.sequence)
         || run
             .sample
@@ -608,6 +663,7 @@ fn accept_observation(
             container, failed, ..
         } = sample.state
         {
+            let value = value.as_ref().ok_or(StoreError::Corrupt)?;
             let policy = match (&value.spec.workload, container) {
                 (PermanentConfig::Vm(_), None) => RestartPolicy::Always,
                 (PermanentConfig::Service(service), Some(index)) => {
@@ -689,6 +745,7 @@ fn accept_observation(
             stop_evidence: (state == ReplicaState::Stopped)
                 .then_some(StopEvidence::AbsenceConfirmed),
         };
+        let value = value.ok_or(StoreError::Corrupt)?;
         validate_report(
             reader,
             work.object,
@@ -733,13 +790,11 @@ fn accept_observation(
     Ok(changed)
 }
 
-fn unobserved(run: &PermanentRun, resource: &PermanentResource) -> bool {
-    run.first_dispatch.is_none()
-        && run.sample.is_none()
-        && !resource
-            .observed
-            .iter()
-            .any(|report| report.permit_id == run.work.permit.id)
+fn has_run_report(resource: &PermanentResource, work: PermanentWork) -> bool {
+    resource
+        .observed
+        .iter()
+        .any(|report| report.permit_id == work.permit.id)
 }
 
 fn update_run(
@@ -760,8 +815,7 @@ fn update_run(
     {
         return Err(ErrorCode::PermanentReportAuthority.into());
     }
-    let mut report_changed = false;
-    let mut run = before.unwrap_or(PermanentRun {
+    let run = before.unwrap_or(PermanentRun {
         work,
         retiring: false,
         first_dispatch: None,
@@ -770,14 +824,46 @@ fn update_run(
         sample: None,
         exit: None,
     });
+    if before.is_none() {
+        if runs.len() >= MAX_TRACKED_RUNS {
+            return Err(ErrorCode::PermanentBusy.into());
+        }
+        plan.put(run_key(work), Record::PermanentWork(work));
+    }
+    let reported = has_run_report(value, work);
+    let (after, report_changed) =
+        apply_run_update(plan, reader, Some(value), run, update, reported)?;
+    if after == before {
+        return Ok(false);
+    }
+    if let Some(run) = after {
+        runs.insert(work.permit.id, run);
+    } else {
+        plan.put(run_key(work), Record::Pruned);
+        runs.remove(&work.permit.id);
+    }
+    let condition_changed = before.and_then(|run| run.hold) != after.and_then(|run| run.hold)
+        || before.is_some_and(missing_exit_evidence) != after.is_some_and(missing_exit_evidence);
+    if condition_changed {
+        project_run_conditions(value, &runs);
+    }
+    write_runs(plan, work.object, &runs);
+    Ok(condition_changed || report_changed)
+}
+
+fn apply_run_update(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    value: Option<&mut PermanentResource>,
+    mut run: PermanentRun,
+    update: PermanentRunUpdate,
+    reported: bool,
+) -> Decision<(Option<PermanentRun>, bool)> {
+    let work = run.work;
+    let unobserved = run.first_dispatch.is_none() && run.sample.is_none() && !reported;
+    let mut report_changed = false;
     let after = match update {
         PermanentRunUpdate::Track { retiring } => {
-            if before.is_none() {
-                if runs.len() >= MAX_TRACKED_RUNS {
-                    return Err(ErrorCode::PermanentBusy.into());
-                }
-                plan.put(run_key(work), Record::PermanentWork(work));
-            }
             if retiring && !run.retiring {
                 run.retiring = true;
                 run.resolution = None;
@@ -792,7 +878,8 @@ fn update_run(
                 return Err(ErrorCode::PermanentReportStale.into());
             }
             if unstarted
-                && (!unobserved(&run, value)
+                && (value.is_none()
+                    || !unobserved
                     || !execution(
                         reader,
                         Identity::Node(work.node()),
@@ -824,14 +911,17 @@ fn update_run(
             Some(run)
         }
         PermanentRunUpdate::Cleaned => {
-            let unstarted = unobserved(&run, value);
             if !run.retiring
                 || run.hold.is_some()
-                || (!unstarted && run.resolution != Some(PermanentResolution::Absent))
+                || (!unobserved && run.resolution != Some(PermanentResolution::Absent))
             {
                 return Err(ErrorCode::PermanentBusy.into());
             }
-            if unstarted && report_permit(reader, work.object, work.replica)? == Some(work.permit) {
+            if value.is_some()
+                && unobserved
+                && report_permit(reader, work.object, work.replica)? == Some(work.permit)
+            {
+                let value = value.ok_or(StoreError::Corrupt)?;
                 let report = ReplicaReport {
                     permit_id: work.permit.id,
                     replica: work.replica,
@@ -854,25 +944,10 @@ fn update_run(
                 project_report(value, report);
                 report_changed = true;
             }
-            plan.put(run_key(work), Record::Pruned);
             None
         }
     };
-    if after == before {
-        return Ok(false);
-    }
-    if let Some(run) = after {
-        runs.insert(work.permit.id, run);
-    } else {
-        runs.remove(&work.permit.id);
-    }
-    let condition_changed = before.and_then(|run| run.hold) != after.and_then(|run| run.hold)
-        || before.is_some_and(missing_exit_evidence) != after.is_some_and(missing_exit_evidence);
-    if condition_changed {
-        project_run_conditions(value, &runs);
-    }
-    write_runs(plan, work.object, &runs);
-    Ok(condition_changed || report_changed)
+    Ok((after, report_changed))
 }
 
 fn project_run_conditions(value: &mut PermanentResource, runs: &BTreeMap<Version, PermanentRun>) {
@@ -1181,6 +1256,28 @@ pub(super) fn prepare(
         )?;
     }
     let mut plan = Plan::new(Applied::Empty);
+    if let UpdatePermanentRun { work, update } = command.mutation {
+        if let Some(View::PermanentCleanupRun {
+            run,
+            revision,
+            reported,
+        }) = cleanup_run(reader, work)?
+        {
+            let (after, _) = apply_run_update(&mut plan, reader, None, run, update, reported)?;
+            if after != Some(run) {
+                let record = match after {
+                    Some(run) => Record::PermanentCleanupRun {
+                        run,
+                        revision: revision.checked_add(1).ok_or(StoreError::Corrupt)?,
+                        reported,
+                    },
+                    None => Record::Pruned,
+                };
+                plan.put(run_key(work), record);
+            }
+            return Ok(plan);
+        }
+    }
     if let CreatePermanent { spec, manager, .. } = &command.mutation {
         required(reader, project_object(project))?;
         validate_spec(kind, spec, *manager)?;
@@ -1283,7 +1380,7 @@ pub(super) fn prepare(
                 };
                 ensure_unbound(&mut plan, reader, object, &value, first)?;
                 let mut runs = runs(reader, object)?;
-                if prune_runs(&mut plan, reader, object, &mut runs, |run| {
+                if prune_runs(&mut plan, reader, object, &value, &mut runs, |run| {
                     run.work.replica >= first
                 })? {
                     project_run_conditions(&mut value, &runs);
@@ -1379,7 +1476,7 @@ pub(super) fn prepare(
                 );
             }
             let mut runs = runs(reader, object)?;
-            let pruned = prune_runs(&mut plan, reader, object, &mut runs, |run| {
+            let pruned = prune_runs(&mut plan, reader, object, &value, &mut runs, |run| {
                 run.work.replica == *replica
             })?;
             if pruned {
@@ -1430,7 +1527,7 @@ pub(super) fn prepare(
                 return Err(ErrorCode::PermanentBusy.into());
             }
             let mut runs = runs(reader, object)?;
-            prune_runs(&mut plan, reader, object, &mut runs, |_| true)?;
+            prune_runs(&mut plan, reader, object, &value, &mut runs, |_| true)?;
             if !runs.is_empty() {
                 return Err(ErrorCode::PermanentBusy.into());
             }

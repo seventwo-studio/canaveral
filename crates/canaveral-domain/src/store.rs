@@ -1,7 +1,7 @@
 use crate::{
     apply, read_view, scan_changes, Actor, Applied, Collection, Command, ErrorCode, Object,
     Organisation, Outcome, PasswordHash, ProjectScope, Reader, Record, RecordKey, Resource,
-    Session, Timestamp,
+    Session, Timestamp, Version,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -132,6 +132,9 @@ pub enum QueryKind {
         object: Object,
         replica: u16,
     },
+    PermanentCleanupRun {
+        work: crate::PermanentWork,
+    },
     Clock,
     EphemeralPolicy(crate::EphemeralScope),
     EphemeralCeiling {
@@ -200,6 +203,11 @@ pub enum View {
         next_after: Option<Uuid>,
     },
     PermanentExecution(Box<crate::PermanentExecution>),
+    PermanentCleanupRun {
+        run: crate::PermanentRun,
+        revision: Version,
+        reported: bool,
+    },
     PermanentScanAfter(Option<Uuid>),
     PermanentRunScan {
         work: Option<crate::PermanentWork>,

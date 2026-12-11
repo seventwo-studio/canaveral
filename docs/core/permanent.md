@@ -117,12 +117,15 @@ for a specific permit via `FencePermanentExecution`. The latter can record
 proof for an old incarnation after re-enrolment. Clearing a scheduling hold
 does not clear durable fence evidence.
 
-When control commits replacement, slot retirement or deletion, it discards
-tracked runs and their host index entries covered by a permit or node fence
-or belonging to a removed or superseded node incarnation. Stop or fence
-proof is still required to release the permit. A current, unfenced host
-must finish cleanup for its tracked run. Engine objects left by an earlier
-incarnation are outside this cleanup.
+When control commits replacement, slot retirement or deletion, it removes
+fenced runs from the resource's tracked runs so they cannot block the slot.
+If the run's node is still current at the same incarnation, its host index
+keeps the retiring run until the host stops and destroys the engine objects
+and reports `Cleaned`. The host can finish this cleanup after the resource
+has been removed. Control discards both records for runs on removed, missing
+or superseded node incarnations. Releasing a permit still requires stop or
+fence proof, and a current, unfenced host must finish cleanup for its tracked
+run. Engine objects left by an earlier incarnation are outside this cleanup.
 
 A running reservation prevents quota release even with a stop report. An
 unpermitted slot with no reservation counts as stopped. Reconciliation must
