@@ -98,6 +98,22 @@ pub struct Query {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QueryKind {
+    PlanVolume {
+        object: Object,
+    },
+    VolumeRecovery {
+        object: Object,
+    },
+    VolumeCopy {
+        object: Object,
+    },
+    VolumeEngineFloor {
+        volume_id: Uuid,
+    },
+    VolumeEngineFloors {
+        after: Option<Uuid>,
+        limit: u16,
+    },
     Get(Subject),
     List {
         collection: Collection,
@@ -217,6 +233,14 @@ pub struct GrantCandidatePage {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum View {
+    VolumeAllocation(Option<crate::VolumeAllocation>),
+    VolumeRecovery(crate::VolumeRecovery),
+    VolumeEngineFloor(Option<crate::VolumeEngineFloor>),
+    VolumeEngineFloors(crate::VolumeEngineFloorPage),
+    VolumeCopy {
+        volume: Box<crate::Volume>,
+        copy: Option<Box<crate::VolumeCopy>>,
+    },
     Resource(Resource),
     Me(Me),
     SetupUsable,
@@ -432,6 +456,26 @@ impl crate::Transaction for MemoryTransaction {
 
 #[cfg(any(test, feature = "testing"))]
 impl MemoryStore {
+    /// Change the grants of a fixture key without changing its identity.
+    pub fn set_fixture_project_key_actions(
+        &self,
+        project: ProjectScope,
+        id: Uuid,
+        actions: Vec<crate::KeyAction>,
+    ) {
+        let subject = crate::Subject::Object(Object {
+            collection: Collection::ProjectKeys { project },
+            id,
+        });
+        let mut state = self.state.lock().expect("fixture store");
+        let Some(Record::Resource(Resource::ProjectKey(key))) =
+            state.rows.get_mut(&RecordKey::Subject(subject))
+        else {
+            panic!("missing fixture project key");
+        };
+        key.actions = actions;
+    }
+
     pub(crate) fn advance_fixture_clock(&self, at: Timestamp) -> StorageResult<()> {
         let mut state = self
             .state

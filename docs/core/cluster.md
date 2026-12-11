@@ -289,11 +289,12 @@ hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
 The scheduler writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format 39, Raft format 36 and snapshot
-format `CNVSNP31` add durable control membership intents, effects, receipts
-and trust evidence to the one-voter control replication formats 38, 35 and
-`CNVSNP30`. The store exposes applied trust evidence for the last 16 membership
-positions.
+version 1. SQLite schema and state format 38, Raft format 35 and snapshot
+`CNVSNP30` carry the scheduler, ephemeral and permanent records forward for
+control replication. Volume records extend those formats to schema and state
+39, Raft 36 and `CNVSNP31`. Schema and state 40, Raft 37 and `CNVSNP32`
+add control membership intents, effects, receipts and trust evidence. The
+store exposes applied trust evidence for the last 16 membership positions.
 `CNVSNP29` added permanent reconcile records to `CNVSNP28`. Open checks the
 exact SQLite schema and Raft markers before
 replay, and snapshot install checks the exact image marker.

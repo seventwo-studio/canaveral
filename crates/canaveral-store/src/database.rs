@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 39;
-pub(crate) const RAFT_FORMAT: u32 = 36;
+pub(crate) const SCHEMA_VERSION: u32 = 40;
+pub(crate) const RAFT_FORMAT: u32 = 37;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -813,9 +813,9 @@ fn migrate(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Exclusive)
         .map_err(open_sql)?;
-    // Schema IDs between 9 and the current format belong to other drafts.
+    // Schema IDs 10 through 37 belong to other drafts.
     // Existing stores must pass the format check before this initializer runs.
-    for next in (version + 1..=9).chain([38, SCHEMA_VERSION]) {
+    for next in (version + 1..=9).chain([38, 39, SCHEMA_VERSION]) {
         match next {
             1 => {
                 tx.execute_batch(include_str!("schema_v1.sql"))
@@ -862,14 +862,21 @@ fn migrate(
                 tx.execute("UPDATE identity SET raft_format = 6", [])
                     .map_err(open_sql)?;
             }
-            // Format 38 builds on format 37's lease-key and permanent reconcile
-            // records and adds the standalone or replicated store mode to identity.
+            // Format 38 / Raft 35 records the standalone or replicated store mode.
             38 => {
                 tx.execute_batch("ALTER TABLE identity ADD COLUMN replicated INTEGER NOT NULL DEFAULT 0 CHECK (replicated IN (0,1));")
                     .map_err(open_sql)?;
                 tx.execute("UPDATE identity SET replicated = ?1", [replicated])
                     .map_err(open_sql)?;
+                tx.execute("UPDATE identity SET raft_format = 35", [])
+                    .map_err(open_sql)?;
             }
+            // Format 39 adds durable volume records in the existing records table.
+            39 => {
+                tx.execute("UPDATE identity SET raft_format = 36", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 40 adds control membership intents, effects, receipts and evidence.
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;

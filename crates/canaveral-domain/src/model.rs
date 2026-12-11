@@ -31,6 +31,19 @@ pub enum Collection {
         project: ProjectScope,
         resource_kind: PermanentKind,
     },
+    Volumes {
+        project: ProjectScope,
+    },
+    LiveVolumes {
+        project: ProjectScope,
+    },
+    VolumeReferences {
+        project: ProjectScope,
+        volume_id: Uuid,
+    },
+    VolumeEngineFloors {
+        node_id: Uuid,
+    },
     PermanentReconcile,
     PermanentRuns {
         node: NodeActor,
@@ -334,6 +347,7 @@ pub enum Resource {
     JoinToken(JoinToken),
     Ephemeral(Box<EphemeralRequest>),
     Permanent(Box<PermanentResource>),
+    Volume(Box<crate::Volume>),
     Organisation(Organisation),
     OrganisationMember(OrganisationMember),
     Project(Project),
@@ -351,6 +365,7 @@ impl Resource {
             Self::NodeDefaults(value) => value.version,
             Self::JoinToken(value) => value.version,
             Self::Permanent(value) => value.version,
+            Self::Volume(value) => value.version,
             Self::Ephemeral(value) => value.version,
             Self::Organisation(value) => value.version,
             Self::OrganisationMember(value) => value.version,
@@ -369,6 +384,7 @@ impl Resource {
             Self::NodeDefaults(value) => value.version = version,
             Self::JoinToken(value) => value.version = version,
             Self::Permanent(value) => value.version = version,
+            Self::Volume(value) => value.version = version,
             Self::Ephemeral(value) => value.version = version,
             Self::Organisation(value) => value.version = version,
             Self::OrganisationMember(value) => value.version = version,
@@ -464,6 +480,52 @@ pub struct SetupGrant {
     rename_all_fields = "camelCase"
 )]
 pub enum Mutation {
+    CreateVolume {
+        object: Object,
+        spec: crate::VolumeSpec,
+    },
+    GrowVolume {
+        object: Object,
+        size_bytes: u64,
+    },
+    DeleteVolume {
+        object: Object,
+    },
+    AllocateVolume {
+        object: Object,
+        copy_id: Uuid,
+        node: NodeActor,
+        expected_ledger: Version,
+    },
+    GrantVolumeAttachments {
+        work: crate::PermanentWork,
+    },
+    RefreshPermanentVolumes {
+        object: Object,
+        replica: u16,
+    },
+    BeginVolumeOperation {
+        object: Object,
+        copy_id: Uuid,
+        generation: Version,
+        epoch: Version,
+        operation: crate::VolumeOperation,
+    },
+    ReportVolume {
+        object: Object,
+        report: crate::VolumeReport,
+    },
+    DiscardVolumeCopy {
+        object: Object,
+        copy_id: Uuid,
+        epoch: Version,
+    },
+    ClearVolumeHold {
+        object: Object,
+        copy_id: Uuid,
+        epoch: Version,
+    },
+
     CreatePermanent {
         object: Object,
         spec: Box<PermanentSpec>,
@@ -822,6 +884,7 @@ pub enum Applied {
     /// when the trigger fits without one or no node can be freed for it.
     EphemeralHold(Option<crate::EphemeralHoldGrant>),
     PermanentPermit(crate::ReportPermit),
+    VolumeDispatch(crate::VolumeDispatch),
     PermanentReceipt {
         version: Version,
     },
@@ -867,6 +930,17 @@ macro_rules! errors {
 }
 
 errors! {
+    VolumeSizeInvalid => ("volume_size_invalid", 400, "Invalid logical volume size"),
+    VolumeShrink => ("volume_shrink", 409, "A volume cannot shrink"),
+    VolumeTopologyUnsupported => ("volume_topology_unsupported", 409, "Volume placement class is unsupported"),
+    VolumeQuota => ("volume_quota", 409, "Volume logical quota exceeded"),
+    VolumeContribution => ("volume_contribution", 409, "Node volume contribution exceeded"),
+    VolumeReferenced => ("volume_referenced", 409, "Volume is referenced by a workload"),
+    VolumeNotReady => ("volume_not_ready", 409, "A required volume is unready"),
+    VolumeWriterBusy => ("volume_writer_busy", 409, "The volume already has a writer"),
+    VolumeDetachHeld => ("volume_detach_held", 409, "Volume detach is unconfirmed"),
+    VolumeReportStale => ("volume_report_stale", 409, "Stale volume report"),
+    VolumeReportAuthority => ("volume_report_authority", 403, "Volume report authority refused"),
     InvalidRequest => ("invalid_request", 400, "Invalid request"),
     Unauthenticated => ("unauthenticated", 401, "Authentication required"),
     InvalidCredentials => ("invalid_credentials", 401, "Invalid credentials"),

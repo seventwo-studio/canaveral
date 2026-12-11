@@ -145,6 +145,12 @@ pub struct NodeBudgets {
     pub ephemeral: Resources,
     pub headroom: Resources,
     pub failover_reserve: Option<Resources>,
+    #[serde(default, skip_serializing_if = "volume_contribution_disabled")]
+    pub volume_bytes: u64,
+}
+
+fn volume_contribution_disabled(bytes: &u64) -> bool {
+    *bytes == 0
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -215,6 +221,9 @@ impl JoinMaterial {
 
 impl NodeBudgets {
     pub fn validate(self, capacity: Resources) -> Result<(), ErrorCode> {
+        if self.volume_bytes > capacity.disk_bytes.min(MAX_API_INTEGER) {
+            return Err(ErrorCode::BudgetDiskExceeded);
+        }
         if self
             .failover_reserve
             .unwrap_or_default()
@@ -490,6 +499,7 @@ impl ReservationRequest {
 pub struct CapacityLedger {
     pub revision: Version,
     pub reservations: BTreeMap<Uuid, ReservationRequest>,
+    pub volume_copies: BTreeMap<Uuid, u64>,
 }
 
 impl Default for CapacityLedger {
@@ -497,11 +507,23 @@ impl Default for CapacityLedger {
         Self {
             revision: 1,
             reservations: BTreeMap::new(),
+            volume_copies: BTreeMap::new(),
         }
     }
 }
 
 impl CapacityLedger {
+    pub(crate) fn volume_bytes(&self) -> u64 {
+        self.volume_copies
+            .values()
+            .fold(0u64, |total, bytes| total.saturating_add(*bytes))
+    }
+
+    pub(crate) fn compute_capacity(&self, mut capacity: Resources) -> Resources {
+        capacity.disk_bytes = capacity.disk_bytes.saturating_sub(self.volume_bytes());
+        capacity
+    }
+
     pub fn usage_summary(&self, budgets: NodeBudgets) -> NodeUsage {
         let (permanent, ephemeral, _) = self.usage();
         NodeUsage {
@@ -587,6 +609,10 @@ impl CapacityLedger {
         ephemeral: Resources,
         borrowed: Resources,
     ) -> Result<(), ErrorCode> {
+        if self.volume_bytes() > budgets.volume_bytes.min(capacity.disk_bytes) {
+            return Err(ErrorCode::VolumeContribution);
+        }
+        let capacity = self.compute_capacity(capacity);
         if borrowed
             .shortage(budgets.failover_reserve.unwrap_or_default())
             .is_some()

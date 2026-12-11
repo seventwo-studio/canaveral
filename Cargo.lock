@@ -576,6 +576,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "canaveral-image-cache"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "canaveral-libvirt-native"
 version = "0.1.0"
 dependencies = [

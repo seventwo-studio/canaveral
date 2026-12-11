@@ -25,14 +25,13 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 The SQLite application ID identifies Canaveral. Open requires SQLite schema
-and state format 39 and Raft format 36 before replay. These markers add
-control membership intents, effects, receipts and trust evidence to schema
-and state format 38, Raft format 35 and snapshot format `CNVSNP30`. Formats
-37 and 34 added permanent reconcile records to the lease-key records of
-formats 36 and 33. Schema 38 records whether the database was provisioned
-for standalone or replicated operation. An opener for the other mode is
-refused before Raft starts. Earlier markers are refused. Recreate
-incompatible stores in a fresh state directory. New stores initialize
+and state format 40 and Raft format 37 before replay. These markers add control
+membership intents, effects, receipts and trust evidence to format 39 and
+Raft 36, which added volume resources, copy charges, attachment epochs and
+engine floors. Schema 38 and Raft 35 introduced the standalone or replicated
+store mode. An opener for the other mode is refused before Raft starts.
+Open requires both exact markers and refuses earlier formats and mixed pairs.
+Recreate incompatible stores in a fresh state directory. New stores initialize
 the epoch, snapshot storage, bootstrap flag and snapshot size fields added
 in schemas 3 and 4.
 
@@ -61,6 +60,8 @@ requests, leases, quotas, policies, the fair queue indexes and the
 replicated logical clock. Raft format 33 combines the permanent model with
 lease-key records bound to the request generation and one-time claim
 receipts. Raft format 34 adds permanent reconcile records to that format.
+Raft format 35 carries those records forward for control replication.
+Raft format 36 adds durable volume accounting and operation records.
 Voter data carries the node ID and an optional address list.
 
 Exact record lookups and pruning use the complete encoded key. Collection
@@ -73,10 +74,11 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-Snapshot install requires the exact marker `CNVSNP31` for control replication. Its
-header includes Raft format 36 and the committed control state. Install
-refuses older markers and a mixed snapshot and Raft format. It retains the permanent
-reconcile records, including execution runs and restart deadlines, added in `CNVSNP29`. That format builds on the lease-key
+Snapshot install requires the exact marker `CNVSNP32` and Raft format 37.
+The header includes committed control membership state. `CNVSNP31` added
+volume records to `CNVSNP30`, which carried permanent reconcile records
+forward for control replication. `CNVSNP29` added those reconcile records,
+including execution runs and restart deadlines. That format builds on the lease-key
 records of `CNVSNP28` and the permanent resource records, report permits and
 quota totals of `CNVSNP27`. Each JSON frame has an eight-byte
 big-endian length. The header holds the installation ID, epoch, last applied
@@ -268,6 +270,9 @@ encoding; forwarded entries wrap it with the member's identity.
 | `Initialise` | A member, internal, for its own installation and node | The installation and node are the member's own | Initialise only an empty store as itself |
 | `SignIn` | A voter, internal | The member is a voter; the domain checks the account version the voter verified the password against | Nothing: refused |
 | `RefreshOperatorSetup`, `AdvanceClock` | Nobody | — | Nothing: refused |
+| `CreateVolume`, `GrowVolume`, `DeleteVolume`, `ClearVolumeHold`, `DiscardVolumeCopy` | Voter | Client credential checked by the domain | None |
+| `AllocateVolume` | Voter | The domain checks the actor's active control role | None |
+| `BeginVolumeOperation`, `ReportVolume`, `GrantVolumeAttachments`, `RefreshPermanentVolumes` | Current member | Authenticated node and incarnation, with copy or execution authority checked by the domain | Own node only |
 | `RelativeTime` | Whoever may forward the wrapped mutation | The rule of the wrapped mutation; a nested wrapper is refused | What the wrapped mutation allows |
 
 Every other combination is refused, including a command acting as another

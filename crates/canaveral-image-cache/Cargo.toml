@@ -1,0 +1,21 @@
+[package]
+name = "canaveral-image-cache"
+version = "0.1.0"
+edition.workspace = true
+license = "MIT"
+
+[features]
+testing = []
+testing-http = ["testing", "tokio/net"]
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1.1", features = ["fs", "process"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
+uuid = { workspace = true, features = ["v4"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }

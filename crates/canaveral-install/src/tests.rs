@@ -251,7 +251,7 @@ impl Fake {
 fn format(schema: u32) -> StateFormat {
     StateFormat {
         schema,
-        raft: 5,
+        raft: canaveral_store::RAFT_FORMAT_VERSION,
         snapshot: canaveral_store::SNAPSHOT_FORMAT.into(),
     }
 }

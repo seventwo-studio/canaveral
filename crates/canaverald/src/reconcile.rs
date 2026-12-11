@@ -1,11 +1,11 @@
 use crate::workload_host::*;
 use canaveral_domain::{
     permanent_assignment, Actor, Applied, Command, CommandV2, ErrorCode, Fingerprint, Mutation,
-    NodeActor, Object, Operation, Outcome, PermanentConfig, PermanentExecution, PermanentHold,
-    PermanentObservation, PermanentObservationState, PermanentProtection, PermanentResolution,
-    PermanentResource, PermanentRun, PermanentRunUpdate, PermanentState, PlacementDecision, Query,
-    QueryKind, ReplicaReport, ReplicaState, Resource, StopEvidence, Store, StoreError, Version,
-    View,
+    NodeActor, Object, Operation, Outcome, PermanentConditionType, PermanentConfig,
+    PermanentExecution, PermanentHold, PermanentObservation, PermanentObservationState,
+    PermanentProtection, PermanentResolution, PermanentResource, PermanentRun, PermanentRunUpdate,
+    PermanentState, PlacementDecision, Query, QueryKind, ReplicaReport, ReplicaState, Resource,
+    StopEvidence, Store, StoreError, Version, View, VolumeAccess,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -63,6 +63,7 @@ struct RunView {
     current: bool,
     runnable: bool,
     reported: bool,
+    volume_access: VolumeAccess,
 }
 
 impl RunView {
@@ -70,6 +71,7 @@ impl RunView {
         let current = view.permit == Some(work.permit);
         Self {
             current,
+            volume_access: view.volumes.access,
             runnable: current && can_start(&view, work),
             tracked: view.runs.into_iter().find(|run| run.work == work),
             version: view.resource.version,
@@ -472,6 +474,13 @@ impl<D: WorkloadDriver> Reconciler<D> {
         {
             return Err(ReconcileError::ProtectionUnavailable);
         }
+        match view.volumes.access {
+            VolumeAccess::Ready => {}
+            VolumeAccess::Blocked(reason) => return Ok(ReconcileStep::PlacementBlocked(reason)),
+            VolumeAccess::RequiresAttachment => {
+                return Ok(ReconcileStep::PlacementBlocked(ErrorCode::VolumeNotReady));
+            }
+        }
         if view.permit != Some(execution.permit) || !can_start(&view, execution) {
             return Err(ReconcileError::Rejected(ErrorCode::PermanentReportStale));
         }
@@ -639,6 +648,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
                 version: revision,
                 current: false,
                 runnable: false,
+                volume_access: VolumeAccess::Ready,
                 reported,
             }),
             Ok(_) => Err(StoreError::Corrupt.into()),
@@ -706,6 +716,38 @@ impl<D: WorkloadDriver> Reconciler<D> {
         }
         let deleting = resource.state == PermanentState::Deleting;
         let protected = view.protection != PermanentProtection::Local;
+        if !deleting && !protected {
+            let desired = match view.volumes.access {
+                VolumeAccess::Blocked(ErrorCode::VolumeWriterBusy) => {
+                    Some(PermanentConditionType::VolumeWriterBusy)
+                }
+                VolumeAccess::Blocked(ErrorCode::VolumeDetachHeld) => {
+                    Some(PermanentConditionType::VolumeDetachHeld)
+                }
+                VolumeAccess::Blocked(_) | VolumeAccess::RequiresAttachment => {
+                    Some(PermanentConditionType::VolumeNotReady)
+                }
+                VolumeAccess::Ready => None,
+            };
+            let replica_label = format!("Replica {replica}");
+            let current = resource.conditions.iter().find(|condition| {
+                matches!(
+                    condition.kind,
+                    PermanentConditionType::VolumeWriterBusy
+                        | PermanentConditionType::VolumeDetachHeld
+                        | PermanentConditionType::VolumeNotReady
+                ) && condition.message.as_deref() == Some(replica_label.as_str())
+            });
+            if desired != current.map(|condition| condition.kind) {
+                self.propose(
+                    store,
+                    Mutation::RefreshPermanentVolumes { object, replica },
+                    revision,
+                )
+                .await?;
+                return Ok(ReconcileStep::Progress);
+            }
+        }
         if view
             .runs
             .iter()
@@ -726,6 +768,23 @@ impl<D: WorkloadDriver> Reconciler<D> {
                     && report.state == ReplicaState::Stopped
             });
             if tracked || !stopped {
+                if !tracked && can_start(&view, execution) {
+                    match view.volumes.access {
+                        VolumeAccess::Blocked(reason) => {
+                            return Ok(ReconcileStep::PlacementBlocked(reason))
+                        }
+                        VolumeAccess::RequiresAttachment => {
+                            self.propose(
+                                store,
+                                Mutation::GrantVolumeAttachments { work: execution },
+                                revision,
+                            )
+                            .await?;
+                            return Ok(ReconcileStep::Idle);
+                        }
+                        VolumeAccess::Ready => {}
+                    }
+                }
                 return self
                     .drive(store, execution, RunView::for_slot(view, execution))
                     .await;
@@ -791,6 +850,12 @@ impl<D: WorkloadDriver> Reconciler<D> {
         let Some(mut request) = resource.spec.placement_for(resource.project, &node) else {
             return Ok(ReconcileStep::Idle); // ingress owns routes
         };
+        if let VolumeAccess::Blocked(reason) = view.volumes.access {
+            return Ok(ReconcileStep::PlacementBlocked(reason));
+        }
+        if view.volumes.node.is_some_and(|node| node != self.node) {
+            return Ok(ReconcileStep::PlacementBlocked(ErrorCode::VolumeNotReady));
+        }
         request.required_node = Some(self.node.node_id);
         if assignment.is_none() {
             let View::PlacementDecision(decision) = self
@@ -975,6 +1040,9 @@ impl<D: WorkloadDriver> Reconciler<D> {
                     .is_none_or(|pending| pending == initial_create)
             {
                 if runnable {
+                    if view.volume_access != VolumeAccess::Ready {
+                        return Ok(ReconcileStep::PlacementBlocked(ErrorCode::VolumeNotReady));
+                    }
                     return self
                         .dispatch_effect(store, initial_create, &mut journal, version, Some(true))
                         .await;
@@ -999,7 +1067,9 @@ impl<D: WorkloadDriver> Reconciler<D> {
                     .indeterminate(store, execution, &view, &mut journal, held, 0)
                     .await?;
                 if runnable {
-                    self.effect(store, initial_create, true).await?;
+                    if view.volume_access == VolumeAccess::Ready {
+                        self.effect(store, initial_create, true).await?;
+                    }
                 } else {
                     // Recording retirement does not prove that create never arrived.
                     // Seal the ID at the engine and wait for its absence sample.
@@ -1149,8 +1219,12 @@ impl<D: WorkloadDriver> Reconciler<D> {
             return Ok(ReconcileStep::Progress);
         }
         let effect = if runnable {
-            self.next_running_effect(store, tracked, state, observed.exits, uncertain_if_live)
-                .await?
+            if view.volume_access == VolumeAccess::Ready {
+                self.next_running_effect(store, tracked, state, observed.exits, uncertain_if_live)
+                    .await?
+            } else {
+                None
+            }
         } else {
             match state {
                 PermanentObservationState::Running { .. }
@@ -1259,7 +1333,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
         if (retry_first_create && !replay_allowed)
             || (held.is_some() && !retry_first_create)
             || run.is_none_or(|run| run.first_dispatch.is_none())
-            || (starting && !view.runnable)
+            || (starting && (!view.runnable || view.volume_access != VolumeAccess::Ready))
             || (!starting && !tracked_retiring)
         {
             return Err(ReconcileError::Rejected(ErrorCode::PermanentReportStale));

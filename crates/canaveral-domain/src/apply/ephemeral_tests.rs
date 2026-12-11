@@ -44,6 +44,7 @@ fn world() -> (MemoryTransaction, Actor, Actor, Uuid) {
     }
     let mut node = fixture_node(&tx, HOST);
     node.cluster.budgets = NodeBudgets {
+        volume_bytes: 0,
         permanent: cpu(200),
         ephemeral: cpu(1_000),
         headroom: cpu(100),

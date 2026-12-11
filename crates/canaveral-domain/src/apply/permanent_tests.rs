@@ -9,7 +9,7 @@ fn spec(kind: PermanentKind, cpu: u64) -> PermanentSpec {
             architecture: "aarch64".into(),
             resources,
             boot: VmBoot::Linux { image },
-            volumes: vec![VolumeRef { id: id(991) }],
+            volumes: vec![],
             secrets: vec![SecretRef { id: id(992) }],
         }),
         PermanentKind::Service => PermanentConfig::Service(ServiceSpec {
@@ -3063,6 +3063,7 @@ fn permanent_slot_can_claim_failover_reserve_after_fencing() {
     let mut replacement = fixture_node(&tx, SECOND);
     let reserve = amounts([10, 0, 0, 0]);
     replacement.cluster.budgets = NodeBudgets {
+        volume_bytes: 0,
         permanent: Resources::default(),
         ephemeral: reserve,
         headroom: Resources::default(),

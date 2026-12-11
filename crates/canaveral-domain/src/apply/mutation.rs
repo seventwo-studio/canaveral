@@ -3,6 +3,7 @@ use super::*;
 mod cluster;
 pub(super) use cluster::{
     cluster_guard, current_node, ephemeral_assign, ephemeral_unassign, node_defaults, node_ledger,
+    write_ledger,
 };
 
 pub(super) struct Access {
@@ -58,6 +59,22 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
     use crate::routes::*;
     use Mutation::*;
     let (route, target, ids): (HttpRoute, Target, &[Uuid]) = match *mutation {
+        CreateVolume { object, .. } => return storage::access(object, CREATE_VOLUME, true),
+        GrowVolume { object, .. } => return storage::access(object, GROW_VOLUME, false),
+        DeleteVolume { object } => return storage::access(object, DELETE_VOLUME, false),
+        AllocateVolume { object, .. } => return storage::internal_access(object, "allocate"),
+        ReportVolume { object, .. } => return storage::internal_access(object, "report"),
+        BeginVolumeOperation { object, .. } => return storage::internal_access(object, "dispatch"),
+        ClearVolumeHold { object, .. } => return storage::access(object, CLEAR_VOLUME_HOLD, false),
+        DiscardVolumeCopy { object, .. } => {
+            return storage::access(object, DISCARD_VOLUME_COPY, false)
+        }
+        GrantVolumeAttachments { work } => {
+            return permanent::internal_path(work.object, "grant-volumes")
+        }
+        RefreshPermanentVolumes { object, .. } => {
+            return permanent::internal_path(object, "volume-status")
+        }
         CreatePermanent { object, .. } => {
             return permanent::path(object, "PUT", Action::WritePermanent)
         }
@@ -362,6 +379,16 @@ pub(super) fn prepare(
     let at = command.at;
     let version = command.if_match;
     match &command.mutation {
+        Mutation::CreateVolume { .. }
+        | Mutation::GrowVolume { .. }
+        | Mutation::DeleteVolume { .. }
+        | Mutation::AllocateVolume { .. }
+        | Mutation::BeginVolumeOperation { .. }
+        | Mutation::ReportVolume { .. }
+        | Mutation::ClearVolumeHold { .. }
+        | Mutation::DiscardVolumeCopy { .. }
+        | Mutation::GrantVolumeAttachments { .. }
+        | Mutation::RefreshPermanentVolumes { .. } => storage::prepare(reader, identity, command),
         Mutation::CreatePermanent { .. }
         | Mutation::EditPermanent { .. }
         | Mutation::DeletePermanent { .. }
@@ -1443,6 +1470,7 @@ fn delete(reader: &impl Reader, object: Object, version: Option<Version>) -> Dec
             let usage = ephemeral::usage(reader, EphemeralScope::Project { project: scope })?;
             if usage.waiting.count != 0
                 || usage.held.count != 0
+                || storage::usage(reader, EphemeralScope::Project { project: scope })? != 0
                 || permanent::usage(reader, EphemeralScope::Project { project: scope })?.count != 0
             {
                 return Err(ErrorCode::ParentNotEmpty.into());

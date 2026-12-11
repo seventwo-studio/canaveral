@@ -18,6 +18,10 @@ test('workload driver methods, reconciliation states and limits are derived from
   assert.deepEqual(trait, ['observe', 'create', 'seal_create', 'start', 'stop', 'destroy'].map(method => `WorkloadDriver.${method}`));
   assert.ok(state.includes('OperationStatus.Indeterminate'));
   assert.ok(state.includes('ReconcileStep.Held'));
+  assert.ok(state.includes('VolumeOperation.ResolveDetach'));
+  assert.ok(state.includes('VolumeExposure.Path'));
+  assert.ok(state.includes('VolumeEvent.DetachUnknown'));
+  assert.ok(state.includes('VolumeEngineState.OwnershipMismatch'));
   assert.ok(state.includes('PermanentRunUpdate.MarkDispatched'));
   assert.deepEqual(limit, ['MAX_RECONCILE_STEPS_PER_WAKE']);
 });
@@ -48,6 +52,13 @@ test('privileged inventory selects only its explicitly launched ignored cases', 
   });
   assert.throws(() => selectRustTests(all, ignored, ['missing']), /Missing explicit ignored test/);
   assert.throws(() => selectRustTests(all, ignored, ['portable']), /Missing explicit ignored test/);
+});
+
+import { mcpTools } from './mcp.coverage.mjs';
+
+test('MCP tool inventory derives both plain and scoped tool definitions', () => {
+  const sources = ['        tool("environment_status",', '        target_tool(', '            "files_read",'].join('\n');
+  assert.deepEqual(mcpTools(() => sources), ['environment_status', 'files_read']);
 });
 
 function fixture() {
@@ -503,4 +514,23 @@ test('Firecracker setup records its commit and dirty state', {
   } finally {
     rmSync(root, { recursive: true });
   }
+});
+
+test('image cache derives its public surface and inventories the platform job', async () => {
+  const { derive, rustRuns } = await import('./image-cache.coverage.mjs');
+  const capabilities = new Map();
+  derive((kind, names) => capabilities.set(kind, names), rustMembers);
+  assert.deepEqual(capabilities.get('image-operation'), [
+    'create', 'open', 'retire', 'forget_project', 'inspect', 'fetch', 'pin', 'unpin', 'scrub', 'collect',
+  ]);
+  assert.ok(capabilities.get('image-state').includes('Quarantined'));
+  assert.ok(capabilities.get('image-error').includes('JournalBehind'));
+  assert.ok(capabilities.get('image-limit').includes('fetch_time'));
+  assert.deepEqual(capabilities.get('trait'), ['Origin.open']);
+  assert.deepEqual(rustRuns, [{
+    job: 'core/storage-image',
+    command: 'cargo test -p canaveral-image-cache --all-features --locked',
+    targets: ['canaveral_image_cache'],
+    platformJob: true,
+  }]);
 });

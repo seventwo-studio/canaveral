@@ -1,5 +1,11 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
+  - capabilities:
+      - feature:mcp-ssh-reduced-operations
+    checks:
+      - job: core/mcp
+        tests:
+          - http::capability_routes::ssh::mcp_ssh_discovers_and_enforces_reduced_operations
   # Lab harness tests drive script/lab/lab against a stubbed limactl. They
   # prove the harness checks and the commands it dispatches, not Lima or a guest.
   - capabilities:
@@ -131,6 +137,89 @@ coverage:
       - job: core/lab-linux
         tests:
           - "lab::macOS restore rehearsal is refused off macOS before host operations"
+  - capabilities:
+      - mcp-tool:environment_request
+      - mcp-tool:environment_status
+      - mcp-tool:environment_wait
+      - mcp-tool:environment_renew
+      - mcp-tool:environment_release
+      - mcp-tool:environment_cancel
+      - mcp-tool:environment_list
+      - mcp-tool:capabilities_list
+      - mcp-tool:files_list
+      - mcp-tool:files_stat
+      - mcp-tool:files_read
+      - mcp-tool:files_write
+      - mcp-tool:files_delete
+      - mcp-tool:commands_run
+      - mcp-tool:commands_inspect
+      - mcp-tool:commands_cancel
+      - mcp-tool:display_screenshot
+      - mcp-tool:input_pointer
+      - mcp-tool:input_keys
+      - mcp-tool:input_text
+      - mcp-tool:lifecycle_start
+      - mcp-tool:lifecycle_stop
+      - mcp-tool:lifecycle_restart
+    checks:
+      - job: core/mcp
+        tests:
+          - http::capability_routes::rfb::mcp::mcp_tool_success_and_target_output
+  - capabilities:
+      - cli:mcp
+      - feature:mcp-stdio-framing
+      - feature:mcp-version-negotiation
+      - feature:mcp-tool-schema
+    checks:
+      - job: core/mcp
+        tests:
+          - http::capability_routes::rfb::mcp::mcp_protocol_negotiation_and_framing
+  - capabilities:
+      - feature:mcp-target-output-bounds
+      - feature:mcp-target-output-labels
+      - feature:mcp-lease-key-memory
+      - feature:mcp-explicit-renew-and-release
+    checks:
+      - job: core/mcp
+        tests:
+          - http::capability_routes::rfb::mcp::mcp_tool_success_and_target_output
+  - capabilities:
+      - feature:mcp-project-credential-scope
+      - feature:mcp-write-denials
+    checks:
+      - job: core/mcp
+        tests:
+          - http::capability_routes::rfb::mcp::mcp_project_scope_and_read_only_denials
+  - capabilities:
+      - feature:mcp-operation-replay
+      - feature:mcp-cancelled-waits
+      - feature:mcp-lease-claim-replay
+    checks:
+      - job: core/mcp
+        tests:
+          - http::capability_routes::rfb::mcp::mcp_cancellation_and_retry_keep_lease_authority
+  - capabilities:
+      - feature:mcp-stale-lease-claim-eviction
+    checks:
+      - job: core/mcp
+        tests:
+          - http::capability_routes::rfb::mcp::mcp_cancellation_and_retry_keep_lease_authority
+          - http::capability_routes::rfb::mcp::mcp_claim_sweeps_expired_leases_at_capacity
+          - http::capability_routes::rfb::mcp::mcp_lifecycle_preemption_notice_keeps_cached_key
+          - canaverald-bin::cli::mcp::client::tests::mcp_capability_lease_ended_evicts_except_during_lifecycle_notice
+  - capabilities:
+      - feature:mcp-safe-api-errors
+    checks:
+      - job: core/mcp
+        tests:
+          - canaverald-bin::cli::mcp::client::tests::mcp_preserves_stable_api_errors
+  - capabilities:
+      - feature:mcp-credential-redaction
+    checks:
+      - job: core/mcp
+        tests:
+          - canaverald-bin::cli::mcp::client::tests::mcp_redacts_credential_shaped_output
+          - canaverald-bin::cli::mcp::client::tests::mcp_redacts_dense_markers_in_one_pass
   - capabilities:
       - api:getInstallation
       - api:editInstallation
@@ -1370,6 +1459,13 @@ coverage:
           - linux_driver::startup window ends during the launch result
           - linux_driver::start after a replacement launch
           - linux_driver::start requires a running launch
+          - linux_driver::start confirms continue within the startup window
+          - linux_driver::start does not resubmit ambiguous continue
+          - linux_driver::hung start readback expires at the startup deadline
+          - linux_driver::force-stop during start readback
+          - linux_driver::start rejects readback after concurrent stop
+          - linux_driver::adoption cannot continue after the startup deadline
+          - linux_driver::adopts an established run with busy QMP
           - linux_driver::no exec authorization after the startup window
           - linux_driver::no workload exec after the startup window
           - linux_driver::late deadline stop keeps newer records
@@ -4492,6 +4588,7 @@ coverage:
           - canaveral_store::snapshot::populated_ephemeral_snapshot_round_trips_and_refuses_older_format
   - capabilities:
       - feature:ephemeral-earlier-format-refusal
+      - feature:ephemeral-format-seven-layout-refusal
       - feature:ephemeral-clock-replication-refusal
     checks:
       - job: core/foundation
@@ -4797,6 +4894,7 @@ coverage:
     checks:
       - job: core/foundation
         tests:
+          - canaverald::capability_host::ssh::tests::dropping_the_execution_guard_releases_an_inherited_lock
           - http::capability_routes::ssh::ssh_unresolved_records_are_read_before_removal_and_removal_waits_for_providers
   - capabilities:
       - trait:TargetConnector.lifecycle
@@ -6194,6 +6292,12 @@ coverage:
         tests:
           - linux_driver::Windows deadline after launcher loss
   - capabilities:
+      - feature:vm-windows-launch-fence-startup-recovery
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::Windows completion recovers after a crash
+  - capabilities:
       - feature:vm-windows-tpm-state-identity
       - error:VmErrorCode.WindowsTpmStateUnverified
     checks:
@@ -6732,6 +6836,117 @@ coverage:
           - canaveral_domain::apply::cluster_tests::permanent_tests::granting_refuses_wrong_reservation_generation_or_incarnation
 
   - capabilities:
+      - api:listVolumes
+      - api:getVolume
+      - api:createVolume
+      - api:growVolume
+      - api:deleteVolume
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - contract_lint::contract_lint
+          - http::volume_http_replay_watch_and_missing_foreign_match
+  - capabilities:
+      - cli:volume
+      - cli:volume list
+      - cli:volume show
+      - cli:volume create
+      - cli:volume grow
+      - cli:volume delete
+      - cli:volume watch
+    checks:
+      - job: core/foundation
+        tests:
+          - http::volume_cli_uses_project_versions_and_watch
+  - capabilities:
+      - command:CreateVolume
+      - command:GrowVolume
+      - command:DeleteVolume
+      - state:VolumeState.desired
+      - state:VolumeState.deleting
+      - error:volume_size_invalid
+      - error:volume_shrink
+      - error:volume_topology_unsupported
+      - error:volume_quota
+      - state:VolumeCondition.AllocationPending
+      - state:VolumeCondition.ProvisionPending
+      - state:VolumeCondition.GrowthPending
+      - state:VolumeCondition.DeletionPending
+      - state:VolumeOperation.Provision
+      - state:VolumeOperation.Grow
+      - state:VolumeOperation.Delete
+      - state:VolumeEvent.Provisioned
+      - state:VolumeEvent.Grown
+      - state:VolumeEvent.Deleted
+      - feature:volume-tenant-accounting
+      - feature:volume-snapshot-and-restart
+    checks:
+      - job: core/foundation
+        tests:
+          - http::volume_http_replay_watch_and_missing_foreign_match
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_logical_quota_is_exact_and_delete_retains_tombstone
+          - canaveral_store::snapshot::volume_dispatch_and_ledger_survive_restart_and_snapshot
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - command:AllocateVolume
+      - query:PlanVolume
+      - error:volume_contribution
+      - feature:volume-copy-occupancy
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_plans_reserve_against_revisions_and_keep_fenced_copy_bytes
+  - capabilities:
+      - command:GrantVolumeAttachments
+      - command:BeginVolumeOperation
+      - command:ReportVolume
+      - command:ClearVolumeHold
+      - query:VolumeCopy
+      - error:volume_referenced
+      - error:volume_writer_busy
+      - error:volume_detach_held
+      - error:volume_report_stale
+      - error:volume_report_authority
+      - state:VolumeCondition.AttachmentPending
+      - state:VolumeCondition.DetachUnconfirmed
+      - state:VolumeCondition.Unavailable
+      - state:VolumeOperation.Attach
+      - state:VolumeOperation.Detach
+      - state:VolumeOperation.ResolveDetach
+      - state:VolumeOperation.Observe
+      - state:VolumeEvent.Attached
+      - state:VolumeEvent.Detached
+      - state:VolumeEvent.DetachUnknown
+      - state:VolumeEvent.Observed
+      - state:VolumeEngineState.Ready
+      - state:VolumeEngineState.AttachedLive
+      - state:VolumeEngineState.AttachedUncertain
+      - state:VolumeEngineState.Missing
+      - state:VolumeEngineState.OwnershipMismatch
+      - state:VolumeEngineState.Unowned
+      - state:VolumeEngineState.Deleted
+      - feature:volume-exclusive-writer
+      - feature:volume-detach-proof
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_observations_retain_ownership_and_the_confirmed_detach_releases_it
+          - canaveral_domain::apply::cluster_tests::storage_tests::ready_observation_preserves_an_undispatched_attachment_grant
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_attachment_requires_exact_committed_dispatch_and_detach_proof
+          - canaveral_store::snapshot::volume_dispatch_and_ledger_survive_restart_and_snapshot
+  - capabilities:
+      - command:RefreshPermanentVolumes
+      - error:volume_not_ready
+      - feature:volume-project-parent-and-reference-isolation
+      - feature:volume-replica-start-gate
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_parent_and_references_are_project_scoped
+          - http::reconcile_cases::volume_first_create_waits_for_the_whole_replica_attachment
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_attachment_requires_exact_committed_dispatch_and_detach_proof
+  - capabilities:
       - feature:local-reconcile-first-create-replay
       - trait:WorkloadDriver.seal_create
       - feature:local-reconcile-missing-exit-evidence
@@ -6751,6 +6966,72 @@ coverage:
         tests:
           - http::reconcile_cases::bad_scan_page_backs_off_and_later_intent_still_runs
           - canaveral_store::records::tests::scan_cursor_reads_keys_without_decoding_a_failed_record
+
+  - capabilities:
+      - state:VolumeExposure.Descriptor
+      - state:VolumeExposure.Path
+      - feature:volume-attach-exposure-replay
+      - feature:volume-path-detach-proof
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::path_attachment_replay_and_detach_use_the_exact_committed_identity
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_observations_retain_ownership_and_the_confirmed_detach_releases_it
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - query:VolumeEngineFloor
+      - query:VolumeEngineFloors
+      - feature:volume-engine-floors
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::engine_floors_are_scoped_paginated_and_keep_deleted_ids
+          - canaveral_store::snapshot::volume_dispatch_and_ledger_survive_restart_and_snapshot
+
+  - capabilities:
+      - api:getVolumeRecovery
+      - api:clearVolumeHold
+      - api:discardVolumeCopy
+      - query:VolumeRecovery
+      - command:DiscardVolumeCopy
+      - cli:volume recovery
+      - cli:volume clear-hold
+      - cli:volume discard-copy
+      - state:VolumeCondition.StaleCopy
+      - state:VolumeRecoveryAction.ClearHold
+      - state:VolumeRecoveryAction.Discard
+      - feature:volume-operator-recovery
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - http::volume_operator_cli_recovers_and_discards_an_exact_copy
+          - canaveral_domain::apply::cluster_tests::storage_tests::removed_copies_hold_their_bytes_until_audited_discard
+          - canaveral_store::snapshot::volume_dispatch_and_ledger_survive_restart_and_snapshot
+  - capabilities:
+      - state:VolumeCondition.EngineRefused
+      - state:VolumeEvent.Refused
+      - state:VolumeRefusal.Missing
+      - state:VolumeRefusal.Unowned
+      - state:VolumeRefusal.OwnershipMismatch
+      - state:VolumeRefusal.Rejected
+      - state:VolumeRefusal.NeverAttached
+      - feature:volume-final-engine-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::final_engine_refusals_end_dispatch_without_releasing_ownership
+          - canaveral_domain::apply::cluster_tests::storage_tests::final_attachment_refusals_require_proof_before_releasing_the_writer
+          - canaveral_domain::apply::cluster_tests::storage_tests::undelivered_attach_recovers_with_stop_and_owned_detached_evidence
+  - capabilities:
+      - feature:volume-grow-and-copy-limits
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_reservations_enforce_copy_count_growth_and_compute_limits
+          - canaveral_domain::apply::cluster_tests::storage_tests::growing_a_volume_checks_project_quota_before_reserving
+          - canaveral_domain::testing::tests::memory_store_conforms
+          - canaveral_store::tests::domain_conformance
   - capabilities:
       - volume-operation:provision
       - volume-operation:observe
@@ -7372,6 +7653,227 @@ coverage:
           - CanaveralVMHelperTests::SupervisorTests.testConcurrentStopWaitsForFrameworkProof
       - job: core/vm-driver
         tests: [apple_driver::stop_and_observe_recheck_generation_proof_when_helper_disconnects]
+  - capabilities:
+      - image-operation:create
+      - image-operation:open
+      - image-error:PrivateRoot
+      - image-error:Busy
+      - feature:image-cache-private-root
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::private_root_and_live_lock_are_fail_closed
+          - canaveral_image_cache::tests::substituted_files_links_and_parent_are_refused
+          - canaveral_image_cache::disk::tests::dropping_root_releases_locks_with_inherited_descriptions
+  - capabilities:
+      - image-error:Invalid
+      - image-error:UnsupportedFilesystem
+      - image-error:Io
+      - image-error:Journal
+      - image-error:DirectoryLimit
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::unsupported_filesystem_and_bounded_inventory_are_refused
+  - capabilities:
+      - image-operation:fetch
+      - trait:Origin.open
+      - image-state:Verified
+      - image-error:Oversize
+      - image-error:Truncated
+      - image-error:BadDigest
+      - image-limit:fetch_bytes
+      - feature:image-verified-streaming
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::refuses_bad_digest_oversize_and_truncation
+          - canaveral_image_cache::tests::budget_refuses_without_evicting_and_ids_remain_scoped
+  - capabilities:
+      - image-limit:concurrent_fetches
+      - image-limit:total_bytes
+      - image-limit:fetch_time
+      - image-error:TimedOut
+      - image-error:Cancelled
+      - feature:image-single-flight
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::in_flight_reservations_bound_bytes_and_concurrency
+          - canaveral_image_cache::tests::stalled_open_times_out_and_stalled_body_can_be_cancelled
+          - canaveral_image_cache::tests::concurrent_fetches_share_success_failure_and_cancellation
+  - capabilities:
+      - image-limit:entries
+      - image-limit:pins
+      - image-limit:receipts
+      - image-error:Quota
+      - image-error:Retired
+      - image-error:OperationConflict
+      - image-operation:retire
+      - feature:image-operation-replay
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::budget_refuses_without_evicting_and_ids_remain_scoped
+          - canaveral_image_cache::tests::concurrent_fetches_share_success_failure_and_cancellation
+  - capabilities:
+      - image-operation:pin
+      - image-operation:unpin
+      - image-exposure:Descriptor
+      - image-error:Pinned
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::pin_and_collect_have_a_deterministic_winner
+          - canaveral_image_cache::tests::budget_refuses_without_evicting_and_ids_remain_scoped
+          - canaveral_image_cache::tests::duplicated_pin_descriptor_protects_image_until_closed
+  - capabilities:
+      - image-exposure:Path
+      - image-pin:file
+      - image-pin:descriptor
+      - image-pin:path
+      - feature:image-raw-import
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::fixture_directory_origin_serves_raw_sparse_bytes_and_path_exposure
+  - capabilities:
+      - image-operation:collect
+      - image-error:Referenced
+      - image-error:StaleFloor
+      - feature:image-floor-collection
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::collection_floors_are_authoritative_and_monotonic
+          - canaveral_image_cache::tests::pin_and_collect_have_a_deterministic_winner
+  - capabilities:
+      - image-error:Origin
+      - feature:image-project-scope
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::project_lookup_and_files_have_no_cross_project_digest_alias
+  - capabilities:
+      - image-operation:scrub
+      - image-state:Quarantined
+      - image-error:Corrupt
+      - feature:image-content-reverification
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::corrupt_bytes_are_quarantined_on_scrub_and_first_pin_after_restart
+  - capabilities:
+      - image-error:Missing
+      - image-state:Missing
+      - image-error:JournalBehind
+      - feature:image-journal-rollback-refused
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::journal_rollback_is_refused_and_missing_and_unowned_are_classified
+          - canaveral_image_cache::tests::project_lookup_and_files_have_no_cross_project_digest_alias
+  - capabilities:
+      - image-operation:inspect
+      - image-state:Unowned
+      - image-error:Unowned
+      - feature:image-inode-owned-publication
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::publishing_never_overwrites_a_foreign_destination
+          - canaveral_image_cache::tests::substituted_files_links_and_parent_are_refused
+          - canaveral_image_cache::tests::unowned_stage_names_are_reported_and_left_alone
+  - capabilities:
+      - image-state:Unverified
+      - image-state:Staging
+      - feature:image-crash-recovery
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::recovery_reconciles_every_checkpoint_and_effect_boundary
+  - capabilities:
+      - feature:image-loopback-origin-fixture
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::loopback_fixture_serves_exact_project_revision
+
+  - capabilities:
+      - image-limit:retirement_floors
+      - image-operation:forget_project
+      - feature:image-unpin-capacity-reserved
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::retired_projects_do_not_consume_release_capacity
+          - canaveral_image_cache::tests::release_reservation_survives_reopen_and_floor_forgetting_requires_drain
+  - capabilities:
+      - image-limit:per_project
+      - image-project-limit:total_bytes
+      - image-project-limit:entries
+      - image-project-limit:concurrent_fetches
+      - image-project-limit:pins
+      - image-project-limit:receipts
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::each_project_has_its_own_byte_entry_pin_and_receipt_budget
+          - canaveral_image_cache::tests::pending_ids_consume_project_receipts_and_conflict_before_commit
+  - capabilities:
+      - feature:image-quarantine-path-withdrawal
+      - feature:image-quarantine-repair
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::quarantined_referenced_image_can_be_repaired
+          - canaveral_image_cache::tests::quarantine_withdraws_path_even_with_a_live_descriptor
+          - canaveral_image_cache::tests::quarantine_and_repair_recover_each_intent_and_effect_cut
+          - canaveral_image_cache::tests::quarantine_collision_never_replaces_a_foreign_file
+  - capabilities:
+      - feature:image-concurrent-reverification
+      - feature:image-staged-content-readback
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::verification_allows_another_project_to_finish_and_keeps_its_own_file_locked
+          - canaveral_image_cache::tests::stage_is_read_back_after_flush
+          - canaveral_image_cache::tests::recovery_hashes_a_ready_stage_again_before_publishing_it
+  - capabilities:
+      - feature:image-ancestor-control-at-open
+      - feature:image-origin-eof
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::unsafe_ancestor_refuses_create_and_open
+          - canaveral_image_cache::tests::origin_must_return_eof_after_the_last_byte
+  - capabilities:
+      - image-error:RecoveryRequired
+      - image-error:DiskFull
+      - feature:image-recovery-space-reserve
+      - feature:image-watermark-flush-order
+      - feature:image-resumable-initialization
+      - feature:image-publication-cancellation-claim
+      - feature:image-strict-checkpoint-format
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::moved_root_fences_unresolved_fetch_until_recovery
+          - canaveral_image_cache::tests::recovery_reclaims_abandoned_space_before_writing_and_can_spend_its_reserve
+          - canaveral_image_cache::tests::collection_spends_and_restores_the_reserve
+          - canaveral_image_cache::tests::degraded_open_refuses_fetch_until_collection_restores_the_reserve
+          - canaveral_image_cache::tests::degraded_fetch_restores_the_reserve_when_space_returns
+          - canaveral_image_cache::tests::reopen_reports_disk_full_when_recovery_publish_cannot_allocate
+          - canaveral_image_cache::tests::unmarked_reserve_stage_is_reclaimed_on_open_collect_and_unpin
+          - canaveral_image_cache::tests::collection_recovers_after_crashes_while_spending_or_restoring_the_reserve
+          - canaveral_image_cache::tests::collection_does_not_spend_its_reserve_on_flush_failure
+          - canaveral_image_cache::tests::watermark_flush_failure_fences_before_checkpoint_rename
+          - canaveral_image_cache::tests::initialization_resumes_owned_cuts_and_refuses_a_foreign_lock
+          - canaveral_image_cache::tests::publication_claim_orders_cancellation_at_the_watermark
+          - canaveral_image_cache::tests::dropping_a_fetch_during_waiter_handoff_cancels_publication
+          - canaveral_image_cache::tests::checkpoint_and_watermark_reject_unknown_nested_fields
+          - canaveral_image_cache::tests::checkpoint_limit_is_inclusive_and_staging_nonce_is_bound_to_its_name
+
 unhosted:
   - capability: local-volume-native-writer-handoff
     reason: Requires production VM disk wiring and approved Linux and Apple guest I/O trials
