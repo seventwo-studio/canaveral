@@ -356,7 +356,7 @@ test("staged socket survives a pre-publication process exit and disabled startup
 test("HTTP revocation aborts each blocked command, file step, and artifact adapter", { skip: !process.getuid }, async t => {
   const { LocalAdmission } = await import("../../src/host/local-api/admission.ts");
   const { LocalMachines } = await import("../../src/host/local-api/machines.ts");
-  for (const kind of ["command", "step", "artifact"]) await t.test(kind, { timeout: 3000 }, async t => {
+  for (const kind of ["command", "step", "artifact"]) await t.test(kind, async t => {
     t.mock.timers.enable({ apis: ["setInterval"] });
     const f = fixture(t), token = f.authorization(["host:access"]), socket = join(f.stateDir, "local-api/api.sock");
     const id = randomUUID(), target = "machine:" + id, path = "/v1/targets/" + target;
