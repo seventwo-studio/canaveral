@@ -344,10 +344,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - id: tlc
+        run: |
+          revision=$(models/lease/check.sh tlc-revision)
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: models/lease/.cache
-          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/lease/check.sh') }}
+          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ steps.tlc.outputs.revision }}-${{ hashFiles('models/lease/check.sh') }}
       - run: models/lease/check.sh proofs
 
   lease-projection:
@@ -366,10 +370,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - id: tlc
+        run: |
+          revision=$(models/lease/check.sh tlc-revision)
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: models/lease/.cache
-          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/lease/check.sh') }}
+          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ steps.tlc.outputs.revision }}-${{ hashFiles('models/lease/check.sh') }}
       - run: models/lease/check.sh projection
 
   lease-mutations:
@@ -388,10 +396,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - id: tlc
+        run: |
+          revision=$(models/lease/check.sh tlc-revision)
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: models/lease/.cache
-          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/lease/check.sh') }}
+          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ steps.tlc.outputs.revision }}-${{ hashFiles('models/lease/check.sh') }}
       - run: models/lease/check.sh mutations
 
   lease-witnesses:
@@ -410,10 +422,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - id: tlc
+        run: |
+          revision=$(models/lease/check.sh tlc-revision)
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: models/lease/.cache
-          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('models/lease/check.sh') }}
+          key: lease-tlc-${{ runner.os }}-${{ runner.arch }}-${{ steps.tlc.outputs.revision }}-${{ hashFiles('models/lease/check.sh') }}
       - run: models/lease/check.sh witnesses
 
   capability-agent:
