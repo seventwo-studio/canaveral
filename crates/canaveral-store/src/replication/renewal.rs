@@ -610,6 +610,8 @@ pub(crate) fn replay(
     Ok(exact(tx, key, request.authority.term, &request.command)?.map(|grant| grant.outcome))
 }
 
+/// False means the keyed receipt would exceed its quota. The caller must
+/// roll back the corresponding domain changes before rejecting the command.
 pub(crate) fn applied(
     tx: &Connection,
     db: &Database,
@@ -618,7 +620,7 @@ pub(crate) fn applied(
     request: &LeaderCommand,
     outcome: &Outcome,
     key: Option<Uuid>,
-) -> StorageResult<()> {
+) -> StorageResult<bool> {
     let mut state = read(tx)?;
     state.floor = Some(confirmation);
     set_cutoff(&mut state, clock(db));
@@ -631,7 +633,7 @@ pub(crate) fn applied(
     };
     let removed = if let Some(key) = key {
         if !grant.bounded() {
-            return Err(StoreError::Corrupt);
+            return Ok(false);
         }
         let prior = active_grant(tx, key)?;
         save_active(tx, key, &grant)?;
@@ -649,7 +651,8 @@ pub(crate) fn applied(
     if let Some(position) = removed {
         state.evidence.remove(&position.index);
     }
-    save_raft_state(tx, STATE, &state)
+    save_raft_state(tx, STATE, &state)?;
+    Ok(true)
 }
 
 pub(super) fn agrees(state: &RaftState<Types>, roster: &Membership) -> bool {

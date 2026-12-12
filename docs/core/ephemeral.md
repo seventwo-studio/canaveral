@@ -405,9 +405,11 @@ format `CNVSNP30` carry these records forward for control replication. Volume
 records extend the formats to schema and state 39, Raft 36 and `CNVSNP31`.
 Schema and state 40, Raft 37 and `CNVSNP32` add control membership intents,
 effects, receipts and trust evidence.
-Schema and state 41, Raft 38 and `CNVSNP33` add leaf pins, endpoint updates,
+Schema and state 41, Raft 38 and `CNVSNP33` add service replica health,
+retiring replica spans and restart streaks.
+Schema and state 42, Raft 39 and `CNVSNP34` add leaf pins, endpoint updates,
 departing-voter dispositions, domain-effect versions and trust archives.
-Schema and state 42, Raft 39 and `CNVSNP34` add leader-proven internal
+Schema and state 43, Raft 40 and `CNVSNP35` add leader-proven internal
 commands, renewal confirmations and the loss prefix hold.
 Earlier markers are refused. The command envelope stays
 at 2 and the outcome envelope at 1.

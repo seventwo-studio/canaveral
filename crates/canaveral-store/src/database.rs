@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 42;
-pub(crate) const RAFT_FORMAT: u32 = 39;
+pub(crate) const SCHEMA_VERSION: u32 = 43;
+pub(crate) const RAFT_FORMAT: u32 = 40;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -950,7 +950,7 @@ fn migrate(
         .map_err(open_sql)?;
     // Schema IDs 10 through 37 belong to other drafts.
     // Existing stores must pass the format check before this initializer runs.
-    for next in (version + 1..=9).chain([38, 39, 40, 41, SCHEMA_VERSION]) {
+    for next in (version + 1..=9).chain([38, 39, 40, 41, 42, SCHEMA_VERSION]) {
         match next {
             1 => {
                 tx.execute_batch(include_str!("schema_v1.sql"))
@@ -1016,13 +1016,19 @@ fn migrate(
                 tx.execute("UPDATE identity SET raft_format = 37", [])
                     .map_err(open_sql)?;
             }
-            // Format 41 adds leaf pins, endpoint updates, departing-voter
-            // dispositions, domain-effect versions and trust checkpoint archives.
+            // Format 41 adds service replica health, retiring spans and restart
+            // streaks, and the service probe, readiness and scale-down commands.
             41 => {
                 tx.execute("UPDATE identity SET raft_format = 38", [])
                     .map_err(open_sql)?;
             }
-            // Format 42 adds leader-proven internal commands: retained
+            // Format 42 adds leaf pins, endpoint updates, departing-voter
+            // dispositions, domain-effect versions and trust checkpoint archives.
+            42 => {
+                tx.execute("UPDATE identity SET raft_format = 39", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 43 adds leader-proven internal commands: retained
             // loss positions and pins, and durable renewal confirmations.
             SCHEMA_VERSION => {
                 tx.execute_batch(include_str!("schema_leader_command.sql"))

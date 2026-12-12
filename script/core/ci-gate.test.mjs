@@ -174,7 +174,7 @@ test('a full run requires requested remote TLS and the fixed core jobs', () => {
 });
 
 test('the full gate requires every core job in the area map, including main\'s newer jobs', () => {
-  for (const id of ['foundation', 'linux-capabilities', 'vm-driver', 'vm-linux', 'mesh-control', 'linux-mesh-wire', 'apple-helper', 'lease-proofs', 'lease-projection', 'lease-mutations', 'lease-witnesses']) {
+  for (const id of ['foundation', 'linux-capabilities', 'vm-driver', 'vm-linux', 'mesh-control', 'linux-mesh-wire', 'apple-helper', 'foundation-web', 'foundation-web-portable', 'foundation-browser', 'lease-proofs', 'lease-projection', 'lease-mutations', 'lease-witnesses']) {
     assert.ok(requiredCoreJobs.includes(id), id);
   }
   for (const result of ['failure', 'cancelled', 'skipped']) {

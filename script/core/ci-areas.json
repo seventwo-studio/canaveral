@@ -117,7 +117,16 @@
       "crates/host-installer/src/pins.json"
     ],
     "image-cache": [],
-    "project-network": []
+    "project-network": [],
+    "foundation-web": [
+      "sdk/typescript/",
+      "dashboard/foundation/",
+      "api/",
+      "script/core/foundation-web.coverage.mjs",
+      "script/core/web-evidence.mjs",
+      "script/core/web-evidence.d.mts",
+      "script/core/vitest-evidence-reporter.mjs"
+    ]
   },
   "cargo": {
     "rust": {
@@ -256,6 +265,10 @@
       "foundation",
       "capability"
     ],
+    "core/foundation-embedded": [
+      "foundation",
+      "capability"
+    ],
     "core/linux-capabilities": [
       "core",
       "linux-capabilities",
@@ -387,10 +400,22 @@
     ],
     "core/project-network-native": [
       "project-network"
+    ],
+    "core/foundation-web": [
+      "foundation-web"
+    ],
+    "core/foundation-web-portable": [
+      "foundation-web"
+    ],
+    "core/foundation-browser": [
+      "foundation-web",
+      "foundation"
     ]
   },
   "optionalJobs": {},
   "sharedInputs": [
+    ".githooks/commit-msg",
+    ".githooks/pre-commit",
     ".github/workflows/browser-image.yaml",
     ".github/workflows/coordination-shard.yaml",
     ".github/workflows/core.yaml",
@@ -477,6 +502,7 @@
     "docs/architecture.md",
     "docs/cluster-hosts.md",
     "docs/cold-storage.md",
+    "docs/core/permanent.md",
     "docs/dashboard.md",
     "docs/doctor.md",
     "docs/error-codes.md",
@@ -535,6 +561,8 @@
     "script/core/linux-mesh-fixture.test.mjs",
     "script/core/repeat-tests.sh",
     "script/core/run-firecracker-fixture.sh",
+    "script/core/vitest-evidence-reporter.mjs",
+    "script/core/web-evidence.mjs",
     "script/core/workflow-startup.test.mjs",
     "script/lab/lab.test.mjs",
     "script/package_checks.mjs",

@@ -727,6 +727,22 @@ test('every job in the checked-in workflows has inputs in the area map', () => {
   }
 });
 
+test('both Foundation jobs build their own agent before running daemon tests', () => {
+  const embedded = 'foundation-embedded';
+  assert.deepEqual(config.jobs['core/' + embedded], config.jobs['core/foundation']);
+  for (const id of ['foundation', embedded]) {
+    const job = workflows.core.jobs[id];
+    assert.equal(job.needs, undefined);
+    const build = job.steps.findIndex(step => !step.if && step.run?.includes('--bin canaveral-agent-unverified-test'));
+    const tests = job.steps.findIndex(step => !step.if && step.run?.includes(
+      id === embedded ? 'cargo test -p canaverald --features embedded-dashboard --locked' : 'cargo test -p canaverald --locked'));
+    assert.ok(build >= 0 && build < tests, id);
+    if (id === embedded) {
+      assert.match(job.steps[tests].env?.CANAVERAL_DASHBOARD_DIST ?? job.env?.CANAVERAL_DASHBOARD_DIST ?? '', /crates\/canaverald\/tests\/fixtures\/dashboard$/);
+    }
+  }
+});
+
 test('core jobs from main run only when their own inputs change', () => {
   const { validate, core } = workflows;
   const cargo = new Map([
@@ -742,7 +758,7 @@ test('core jobs from main run only when their own inputs change', () => {
   };
   assert.deepEqual(selectedCore(['crates/canaveral-vm/src/lib.rs']), ['apple-helper', 'linux-capabilities', 'vm-driver', 'vm-firecracker', 'vm-linux']);
   assert.deepEqual(selectedCore(['script/core/build-firecracker-fixture.sh']), ['apple-helper', 'linux-capabilities', 'vm-driver', 'vm-firecracker', 'vm-linux']);
-  assert.deepEqual(selectedCore(['crates/canaveral-capability/src/lib.rs']), ['capability-agent', 'capability-windows', 'foundation', 'installer', 'linux-capabilities', 'mcp']);
+  assert.deepEqual(selectedCore(['crates/canaveral-capability/src/lib.rs']), ['capability-agent', 'capability-windows', 'foundation', 'foundation-embedded', 'installer', 'linux-capabilities', 'mcp']);
   assert.deepEqual(selectedCore(['crates/canaveral-mesh/src/relay.rs']), ['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']);
   assert.deepEqual(selectedCore(['script/test_mesh_linux.sh']), ['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']);
   assert.deepEqual(selectedCore(['script/core/linux-mesh-fixture.test.mjs']), ['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']);
@@ -750,6 +766,9 @@ test('core jobs from main run only when their own inputs change', () => {
   assert.deepEqual(selectedCore(['VirtualMachines/Sources/CanaveralVMHelper/Wire.swift']), ['apple-helper']);
   assert.deepEqual(selectedCore(['models/lease/RaftLease.tla']), ['lease-mutations', 'lease-projection', 'lease-proofs', 'lease-witnesses']);
   assert.deepEqual(selectedCore(['dashboard/src/app.tsx']), []);
+  const webJobs = ['foundation-browser', 'foundation-web', 'foundation-web-portable'];
+  assert.deepEqual(selectedCore(['sdk/typescript/src/client.ts']), webJobs);
+  assert.deepEqual(selectedCore(['dashboard/foundation/src/App.tsx']), webJobs);
   // Quarantine entries are read by every inventory, including the platform jobs.
   const quarantine = selectedCore(['script/core/quarantine.yaml']);
   for (const id of ['foundation', 'vm-driver', 'vm-linux', 'mesh-control', 'linux-mesh-wire', 'apple-helper']) assert.ok(quarantine.includes(id), id);
@@ -909,6 +928,8 @@ test('the ready gate accepts only planned ready-scoped omissions for the tested 
   // A job outside the ready-scoped list, or one a draft proof claims, still has to run.
   core({ 'lease-proofs': 'skipped', foundation: 'skipped' });
   assert.deepEqual(gateErrors(results, false, { full: true, ready: { sha } }), ['core/foundation did not succeed (skipped).']);
+  core({ 'lease-proofs': 'skipped', 'foundation-embedded': 'skipped' });
+  assert.deepEqual(gateErrors(results, false, { full: true, ready: { sha } }), ['core/foundation-embedded did not succeed (skipped).']);
   core({ 'lease-proofs': 'skipped' });
   results.rust = { result: 'skipped', outputs: {} };
   results.detect.outputs.plan = JSON.stringify({ ...plan, reused: { rust: 'a'.repeat(64) }, unaffected: ['rust'], fingerprints: { rust: 'a'.repeat(64) } });

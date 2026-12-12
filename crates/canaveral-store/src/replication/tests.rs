@@ -6372,6 +6372,25 @@ async fn committed_endpoint_update_supplies_the_leader_api_address() {
         evidence.configuration.endpoints[&group.id(0)],
         targets.enrolment
     );
+    assert_eq!(
+        evidence
+            .configuration
+            .api_endpoints
+            .get(&group.id(0))
+            .copied(),
+        targets.api
+    );
+    let encoded = serde_json::to_vec(&evidence.configuration).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Configuration>(&encoded).unwrap(),
+        evidence.configuration
+    );
+    let mut changed = evidence.clone();
+    changed.configuration.api_endpoints.clear();
+    assert_ne!(
+        evidence.checkpoint_bytes(None).unwrap(),
+        changed.checkpoint_bytes(None).unwrap()
+    );
     let view = leader.view().await.unwrap();
     assert_eq!(view.committed, evidence.configuration);
     assert_eq!(view.effective, evidence.configuration);
@@ -8912,6 +8931,56 @@ async fn leader_command_awaits_both_phases_past_one_rpc_deadline() {
     pause.resume.notify_one();
     let receipt = caller.await.unwrap();
     assert!(receipt.intent.index < receipt.applied.index);
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn oversized_keyed_renewal_is_rejected_without_stalling_apply() {
+    let group = Group::start_group(review_seed(308), 1, GateMode::Test, false).await;
+    let store = group.node(0);
+    let authority = store.leader_command_authority().await.unwrap();
+    loss_clock(&group.gates[0], 308, 10);
+    store
+        .pin_renewal_roster(authority.membership)
+        .await
+        .unwrap();
+    let host = format!("execution {}", Uuid::from_u128(60_000));
+    let valid = heartbeat_fixture(store, 9_500, &host);
+    let Command::V2(mut body) = valid.clone();
+    let canaveral_domain::Mutation::Initialise {
+        installation_name, ..
+    } = &mut body.mutation
+    else {
+        unreachable!();
+    };
+    *installation_name = "x".repeat(16 * 1024);
+    let oversized = Command::V2(body);
+    let rejected = store
+        .propose_leader_command(authority, oversized.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        rejected.outcome,
+        canaveral_domain::Applied::Rejected(canaveral_domain::ErrorCode::ReceiptQuotaExceeded)
+            .into()
+    );
+    assert!(store
+        .lookup_renewal_confirmation(authority.term, &oversized)
+        .await
+        .is_err());
+    let receipt = store
+        .propose_leader_command(authority, valid.clone())
+        .await
+        .unwrap();
+    assert!(receipt.applied.index > rejected.applied.index);
+    assert_eq!(
+        store
+            .lookup_renewal_confirmation(authority.term, &valid)
+            .await
+            .unwrap()
+            .applied,
+        receipt.applied
+    );
     group.close().await;
 }
 

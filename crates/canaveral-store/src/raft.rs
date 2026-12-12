@@ -1088,21 +1088,35 @@ impl RaftStateMachine<Types> for Backend {
                                 } else if let Some(code) = crate::replication::renewal::retention_refusal(&tx, renewal_key)? {
                                     Applied::Rejected(code).into()
                                 } else {
-                                    let outcome = apply_domain_command(&database, &tx, rows, request.command.clone(), None)?;
+                                    // The exact receipt size includes the domain outcome.
+                                    if renewal_key.is_some() {
+                                        tx.execute_batch("SAVEPOINT keyed_renewal").map_err(sql_error)?;
+                                    }
+                                    let mut quota_refused = false;
+                                    let mut outcome = apply_domain_command(&database, &tx, rows, request.command.clone(), None)?;
                                     if renewal && !matches!(outcome, Outcome::V1(Applied::Rejected(_))) {
-                                        crate::replication::renewal::applied(
+                                        retained = crate::replication::renewal::applied(
                                             &tx, &database, intent,
                                             position, &request, &outcome, renewal_key,
                                         )?;
-                                        retained = true;
+                                        if !retained {
+                                            tx.execute_batch("ROLLBACK TO keyed_renewal").map_err(sql_error)?;
+                                            quota_refused = true;
+                                            outcome = Applied::Rejected(canaveral_domain::ErrorCode::ReceiptQuotaExceeded).into();
+                                        }
                                     }
-                                    gate.apply_leader_command(
-                                        request.authority,
-                                        crate::replication::LogPosition::from_log_id(&entry.log_id),
-                                        &request.command,
-                                        &outcome,
-                                        &mut crate::replication::GateState::new(&tx),
-                                    ).map_err(|_| StoreError::Unavailable)?;
+                                    if renewal_key.is_some() {
+                                        tx.execute_batch("RELEASE keyed_renewal").map_err(sql_error)?;
+                                    }
+                                    if !quota_refused {
+                                        gate.apply_leader_command(
+                                            request.authority,
+                                            crate::replication::LogPosition::from_log_id(&entry.log_id),
+                                            &request.command,
+                                            &outcome,
+                                            &mut crate::replication::GateState::new(&tx),
+                                        ).map_err(|_| StoreError::Unavailable)?;
+                                    }
                                     outcome
                                 };
                                 if renewal && !retained {

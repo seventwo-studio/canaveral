@@ -1,9 +1,9 @@
 use super::*;
 use canaveral_domain::{
-    testing::store_conformance_at_with_clock, Actor, CredentialKind, Fingerprint, HostPlatform,
-    Installation, KeyAction, NodeInventory, Operation, PasswordHash, ProjectScope, QueryKind,
-    Reader, ReceiptKey, ReceiptPrincipal, Record, RecordKey, Resource, SetupGrant, Subject,
-    Verifier, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
+    testing::store_conformance_at_with_clock, Actor, Collection, CredentialKind, Fingerprint,
+    HostPlatform, Installation, KeyAction, NodeInventory, Object, Operation, PasswordHash,
+    PermanentKind, ProjectScope, QueryKind, Reader, ReceiptKey, ReceiptPrincipal, Record,
+    RecordKey, Resource, SetupGrant, Subject, Verifier, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
 use futures_util::{stream, StreamExt};
 use records::Rows;
@@ -476,14 +476,19 @@ async fn foreign_or_newer_store_refused() {
         (38, 36),
         (39, 35),
         (39, 36),
+        (39, 37),
+        (40, 36),
+        (40, 37),
+        (40, database::RAFT_FORMAT),
+        (database::SCHEMA_VERSION, 37),
         (39, database::RAFT_FORMAT),
         (database::SCHEMA_VERSION, 36),
         (38, database::RAFT_FORMAT),
         (database::SCHEMA_VERSION, 35),
-        (40, 37),
-        (40, 36),
-        (40, database::RAFT_FORMAT),
-        (database::SCHEMA_VERSION, 37),
+        (42, 39),
+        (42, 38),
+        (42, database::RAFT_FORMAT),
+        (database::SCHEMA_VERSION, 39),
         (41, 38),
         (41, 37),
         (41, database::RAFT_FORMAT),
@@ -525,7 +530,7 @@ async fn foreign_or_newer_store_refused() {
             }
         );
         assert_eq!(error.to_string(), format!(
-            "store has schema {schema} and Raft format {found}, expected schema 42 and Raft format 39. Recreate the store in a fresh state directory."
+            "store has schema {schema} and Raft format {found}, expected schema 43 and Raft format 40. Recreate the store in a fresh state directory."
         ));
         assert!(before == fs::read(&path).unwrap());
     }
@@ -2098,7 +2103,7 @@ async fn current_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 42 is newer than supported schema 2"
+        "store schema 43 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();
@@ -3215,7 +3220,7 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!((version, database::SCHEMA_VERSION), (42, 42));
+    assert_eq!((version, database::SCHEMA_VERSION), (43, 43));
     // Schema 3 adds the epoch and schema 4 the bootstrap flag.
     let (epoch, bootstrap_pending, raft_format): (i64, bool, u32) = db
         .query_row(
@@ -3226,7 +3231,7 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
         .unwrap();
     assert_eq!(
         (epoch, bootstrap_pending, raft_format),
-        (database::sql_index(marker.epoch).unwrap(), false, 39)
+        (database::sql_index(marker.epoch).unwrap(), false, 40)
     );
     for table in [
         "identity",
@@ -3288,6 +3293,17 @@ async fn current_format_refuses_earlier_stores_before_replay() {
         (39, 34),
         (38, 36),
         (39, 35),
+        (39, 37),
+        (40, 36),
+        (40, 37),
+        (40, 38),
+        (41, 37),
+        (41, 38),
+        (41, 39),
+        (42, 38),
+        (42, 39),
+        (42, 40),
+        (43, 39),
     ] {
         let directory = tempdir().unwrap();
         let path = directory.path().join("store.db");
@@ -3380,6 +3396,29 @@ async fn clock_proposals_are_local_to_standalone_until_term_provenance_exists() 
     .await
     .unwrap();
     assert!(!member.ephemeral_clock_available().await.unwrap());
+    let endpoints = member
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::ServiceEndpoints {
+                object: Object {
+                    id: Uuid::nil(),
+                    collection: Collection::Permanent {
+                        project: ProjectScope {
+                            organisation_id: Uuid::nil(),
+                            project_id: Uuid::nil(),
+                        },
+                        resource_kind: PermanentKind::Service,
+                    },
+                },
+                consumer: None,
+                after: None,
+                limit: 1,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(endpoints.unwrap_err(), ErrorCode::ServiceClockUnavailable);
     let before = member.health().await.unwrap().last_applied;
     assert_eq!(
         member.propose(tick).await.unwrap(),

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Installed by `npm run hooks`; the logic is in script/githooks.mjs.
+script="$(git rev-parse --show-toplevel)/script/githooks.mjs"
+[ -f "$script" ] || exit 0
+exec node "$script" pre-commit "$@"
