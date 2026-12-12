@@ -5,8 +5,8 @@ use super::{context, netlink, program, wire};
 use crate::file_lock::FileLock;
 use crate::{
     Adapter, AdapterCapabilities, AppliedRevision, ContinuousClock, Enforcement, Gate,
-    InterfaceConfig, NodeId, Pair, Path, PeerIdentity, PeerStats, PublicKey, RelayDatagram, Scope,
-    Tick, MAX_REGISTRATIONS,
+    InterfaceConfig, Mesh, NodeId, Pair, Path, PeerIdentity, PeerStats, PublicKey, RelayDatagram,
+    RevisionStore, Scope, Tick, MAX_REGISTRATIONS,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -117,6 +117,30 @@ pub struct LinuxAdapter {
     /// publishes the stamp, so the fixture can probe the wire meanwhile.
     #[cfg(all(test, feature = "linux-wire-tests"))]
     before_stamp: Option<Box<dyn FnMut()>>,
+}
+
+impl<S: RevisionStore> Mesh<LinuxAdapter, LinuxClock, S> {
+    /// Read back the live kernel grant for the installed plan.
+    pub fn kernel_grant_open(&self) -> bool {
+        let Some(grant) = self.gate else {
+            return false;
+        };
+        let gate = &self.adapter.gate;
+        gate.verify().is_ok()
+            && gate.state().is_ok_and(|state| {
+                crate::live_gate_readback(
+                    self.clock.now(),
+                    self.enforced(),
+                    grant,
+                    state.stamp,
+                    Gate {
+                        deadline: Tick::from_nanos(state.deadline),
+                        epoch: state.epoch,
+                        required_revision: state.required,
+                    },
+                )
+            })
+    }
 }
 
 impl LinuxAdapter {

@@ -83,6 +83,51 @@ pub fn admits(now: Tick, enforced: Option<AppliedRevision>, gate: Option<Gate>) 
     })
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn live_gate_readback(
+    now: Tick,
+    expected_stamp: Option<AppliedRevision>,
+    expected: Gate,
+    stamp: Option<AppliedRevision>,
+    observed: Gate,
+) -> bool {
+    stamp == expected_stamp && observed == expected && admits(now, stamp, Some(observed))
+}
+
+#[test]
+fn live_gate_readback_refuses_closed_expired_or_changed_kernel_state() {
+    let stamp = Some(AppliedRevision {
+        epoch: 2,
+        revision: 3,
+    });
+    let gate = Gate {
+        deadline: Tick::from_secs(20),
+        epoch: 2,
+        required_revision: 3,
+    };
+    let now = Tick::from_secs(10);
+    assert!(live_gate_readback(now, stamp, gate, stamp, gate));
+    assert!(!live_gate_readback(gate.deadline, stamp, gate, stamp, gate));
+    assert!(!live_gate_readback(now, stamp, gate, None, gate));
+    for changed in [
+        Gate {
+            deadline: Tick::ZERO,
+            ..gate
+        },
+        Gate {
+            deadline: Tick::from_secs(21),
+            ..gate
+        },
+        Gate { epoch: 1, ..gate },
+        Gate {
+            required_revision: 2,
+            ..gate
+        },
+    ] {
+        assert!(!live_gate_readback(now, stamp, gate, stamp, changed));
+    }
+}
+
 pub(crate) fn continuous_grant(
     now: Tick,
     stamp: Option<AppliedRevision>,

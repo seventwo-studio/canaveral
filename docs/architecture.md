@@ -10,7 +10,7 @@ It was written from an interview with the project owner after a survey of the
 repository. Four kinds of statement appear and are kept apart:
 
 - **Decided**: an answer the owner gave. Listed in the [decision log](#decision-log)
-  as D1 to D42 and cited where it is used.
+  with a D-number and cited where it is used.
 - **Derived**: a consequence that follows from the decisions. Stated as plain
   design text. A derived point can be challenged without reopening a decision.
 - **Default**: a recommendation of this document, adopted as the working
@@ -133,6 +133,12 @@ A single machine runs both roles and is a full installation. A larger
 installation may add host-only nodes and control-only nodes. A control-only
 node is cheap, which makes it the natural tiebreaker for a two-machine
 installation (see [clustering](#clustering-and-failover)).
+
+A control node dedicated to one organisation may run tenant containers
+(D43). The containers share the host kernel with the cluster CA key and the
+control database. A kernel or container runtime escape can expose the key
+and every organisation's state in that database. Operators who host more
+than one organisation should keep control nodes free of tenant containers.
 
 ### Control role
 
@@ -1108,3 +1114,4 @@ it differed from the offered options.
 | D40 | Full replica answers (9 December 2026) | Provide bounded DNS over TCP fallback for answers with up to 32 ready replicas. Bound connections per network and per querier, request time and message size. |
 | D41 | Cross-host networking formats (9 December 2026) | On integration use SQLite schema and state 48, Raft format 45, snapshot magic `CNVSNP40`, frame magic `CNVT`, TLS ALPN `canaveral-store/28` and the network checkpoint to `CNVNET04`. Refuse incompatible formats in both directions. Add an authenticated versioned mesh prefix projection and extend the placement protocol with a separate request and reply. |
 | D42 | Project endpoint read authority and budget (9 December 2026) | Read from a dedicated single-voter committed snapshot with no leader barrier. Keep the generic read contract. Admit eight active projects per node and one read per project per 700 ms, for at most 64 admitted reads per node per five seconds. Report a placement refusal at the project limit and log endpoint rate limiting at warn level. |
+| D43 | Tenant containers on a dedicated control node (2026-12-09) | A control node dedicated to one organisation may run tenant containers regardless of how many organisations the installation hosts. Document the shared-kernel risk. A kernel or runtime escape there can expose the cluster CA key and every organisation's state in the control database. Operators who host more than one organisation should keep control nodes free of tenant containers. |

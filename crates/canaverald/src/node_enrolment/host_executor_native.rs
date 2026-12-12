@@ -3,7 +3,6 @@ use crate::{
     node_enrolment::{executor, member::contact_placement, placement::Executor},
     registry_fixture::{reply, request, Registry},
 };
-use clap::Parser;
 use std::{collections::BTreeMap, path::PathBuf};
 
 const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -456,31 +455,47 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     let fixture = RenewalFixture::start().await;
     let endpoint = fixture.listener.local_addr().unwrap();
     let controller = fixture.subject.actor();
-    let trusted = [fixture.authority.certificate.clone()];
-    let mut listener = Listener {
-        socket: Some(fixture.listener),
-        ..Listener::new(None)
-    };
-    listener.set_replicated();
-    listener
-        .enable_ordinary_renewal(&fixture.store)
-        .await
-        .unwrap();
-    let (stop, receiver) = tokio::sync::watch::channel(());
-    let control_store = fixture.store.clone();
-    let control_state = fixture.directory.path().to_owned();
-    let server = tokio::spawn(async move {
-        listen(
-            listener,
-            control_store,
-            &control_state,
-            true,
-            600,
-            None,
-            receiver,
-        )
-        .await;
+    // The host fixture exercises real cgroups and containerd. The dedicated
+    // mesh wire fixture qualifies the worker that supplies this evidence.
+    let (probe, mut probes) = mesh::probe_channel();
+    let _admission = tokio::spawn(async move {
+        while let Some((node, reply)) = probes.recv().await {
+            assert_eq!(node, controller.node_id);
+            let _ = reply.send(Some(15_000));
+        }
     });
+    let serve = |socket| {
+        let control_store = fixture.store.clone();
+        let control_state = fixture.directory.path().to_owned();
+        let local_probe = probe.clone();
+        async move {
+            let mut listener = Listener {
+                socket: Some(socket),
+                ..Listener::new(None)
+            };
+            listener.set_replicated();
+            listener
+                .enable_ordinary_renewal(&control_store)
+                .await
+                .unwrap();
+            listener.set_local_placement_probe(local_probe);
+            let (stop, receiver) = tokio::sync::watch::channel(());
+            let server = tokio::spawn(async move {
+                listen(
+                    listener,
+                    control_store,
+                    &control_state,
+                    true,
+                    600,
+                    None,
+                    receiver,
+                )
+                .await;
+            });
+            (stop, server)
+        }
+    };
+    let (stop, server) = serve(fixture.listener).await;
     let executor_root = root.join("host-executor");
     private_file::private_state_dir(&executor_root).unwrap();
     let local = tempfile::Builder::new()
@@ -492,55 +507,38 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     private_file::private_state_dir(local.path()).unwrap();
     let queue_path = local.path().join("queue");
     let daemon = local.path().join("daemon");
-    let offer_file = local.path().join("offer");
-    let token = CredentialKind::Join.generate().unwrap();
+    private_file::private_state_dir(&daemon).unwrap();
+    let mesh_key = mesh::LocalKey::generate().unwrap();
+    let mesh_public_key = STANDARD
+        .decode(mesh_key.public_string())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    mesh::IdentityFile::open_or_create(&daemon, fixture.subject, Some(mesh_key)).unwrap();
+    let state = MemberState::bootstrap(
+        &daemon,
+        fixture.subject,
+        &STANDARD.encode(fixture.key.serialize_der()),
+        fixture.checkpoint.clone(),
+    )
+    .await
+    .unwrap();
+    let (subject, key) = state.local_identity().unwrap();
+    assert_eq!(subject, fixture.subject);
+    assert_eq!(state.verified_checkpoint().unwrap(), &fixture.checkpoint);
     propose(
         fixture.store.as_ref(),
         None,
-        fixture.operator,
-        Mutation::CreateJoinToken {
-            id: Uuid::new_v4(),
-            verifier: CredentialKind::Join.verifier(&token).unwrap(),
-            ttl_seconds: None,
-            name: None,
-            roles: Some(NodeRoles {
-                control: false,
-                host: [HostRole::Container].into(),
-            }),
+        Actor::Node(controller),
+        Mutation::ReportInventory {
+            node_id: subject.node_id,
+            incarnation: subject.incarnation,
+            inventory: canaverald::inventory(&daemon, true).await.unwrap(),
         },
-        Some(Operation {
-            id: Uuid::new_v4(),
-            fingerprint: Fingerprint::of(b"native host join"),
-        }),
+        None,
     )
     .await
     .unwrap();
-    let offer = Offer {
-        installation_id: fixture.subject.installation_id,
-        endpoints: vec![endpoint],
-        authorities: trusted.to_vec(),
-        token,
-    };
-    private_file::write_durable(&offer_file, offer.encode().unwrap().as_bytes(), false).unwrap();
-    crate::cli::run(
-        crate::cli::Args::try_parse_from([
-            "canaverald",
-            "join",
-            "--state-dir",
-            daemon.to_str().unwrap(),
-            "--offer-file",
-            offer_file.to_str().unwrap(),
-        ])
-        .unwrap(),
-    )
-    .await
-    .unwrap();
-    let state = MemberState::read(&daemon).unwrap().unwrap();
-    let (subject, key) = state.local_identity().unwrap();
-    assert_eq!(
-        state.verified_checkpoint().unwrap(),
-        &control_proof::current(&fixture.store).await.unwrap()
-    );
     let project = ProjectScope {
         organisation_id: Uuid::from_u128(1),
         project_id: Uuid::new_v4(),
@@ -590,7 +588,10 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
             Mutation::ConfigureNode {
                 node: subject.actor(),
                 name: None,
-                roles: None,
+                roles: Some(NodeRoles {
+                    control: true,
+                    host: [HostRole::Container].into(),
+                }),
                 budgets: Some(NodeBudgets {
                     permanent: Resources {
                         cpu_millicores: resources.cpu_millicores * 4,
@@ -671,26 +672,12 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
             "{result:?}"
         );
     }
-    let current = cluster_for(&fixture.store, true).await.unwrap();
-    let enrolled = current
-        .nodes
-        .iter()
-        .find(|node| node.id == subject.node_id)
-        .unwrap();
-    let public_key = STANDARD
-        .decode(&enrolled.cluster.identity.mesh_public_key)
-        .unwrap()
-        .try_into()
-        .unwrap();
-    publish_mesh(
-        &fixture.store,
-        true,
-        None,
-        current,
-        subject,
-        &mesh::Request {
+    member::contact_mesh(
+        &state,
+        &key,
+        mesh::Request {
             nonce: Uuid::new_v4(),
-            public_key,
+            public_key: mesh_public_key,
             endpoint: "192.0.2.33:51820".parse().unwrap(),
             publish_new_key: true,
             previous_public: None,
@@ -723,12 +710,6 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     let mut imports =
         crate::remote_placement::ImportCatalogue::open(&catalogue, local.path()).unwrap();
     imports.fixture_ca = Some(ca.clone());
-    let (probe, mut probes) = mesh::probe_channel();
-    let _admission = tokio::spawn(async move {
-        while let Some((_, reply)) = probes.recv().await {
-            let _ = reply.send(Some(15_000));
-        }
-    });
     let poll = || placement::Request::Poll {
         nonce: Uuid::new_v4(),
         after: None,
@@ -1277,6 +1258,43 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     );
     println!("server remained attached beyond its first certified horizon");
 
+    let cgroup = server_cgroup(&root);
+    let populated = || {
+        std::fs::read_to_string(cgroup.join("cgroup.events"))
+            .unwrap()
+            .lines()
+            .any(|line| line == "populated 1")
+    };
+    let renewals = || control.extended_leases.lock().unwrap()[&server_permit];
+    let before_restart = renewals();
+    drop(stop);
+    server.await.unwrap();
+    assert!(
+        populated(),
+        "stopping the control listener killed the workload"
+    );
+    let (stop, server) = serve(TcpListener::bind(endpoint).await.unwrap()).await;
+    let reopened = MemberState::read(&daemon)
+        .unwrap()
+        .unwrap()
+        .local_identity()
+        .unwrap();
+    assert_eq!(reopened.0, subject);
+    assert_eq!(public_key(&reopened.1), public_key(&key));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while renewals() == before_restart {
+            assert!(
+                populated(),
+                "the original cgroup emptied during control restart"
+            );
+            let _ = host_member.pass(&probe, Some(&queue), &mut exchange).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .expect("running container did not renew after the control listener restarted");
+    assert!(populated());
+
     // Qualify live deletion separately so the first server can still prove
     // watchdog containment after control is disconnected.
     let deleting_object = Object {
@@ -1387,7 +1405,6 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         "deletion stopped the unrelated server"
     );
 
-    let cgroup = server_cgroup(&root);
     control.park.store(true, Ordering::Release);
     tokio::time::timeout(Duration::from_secs(8), async {
         while !control.parked.load(Ordering::Acquire) {
@@ -1396,12 +1413,24 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     })
     .await
     .expect("server worker did not park");
+    assert!(populated(), "workload was absent before control loss");
+    let cut: serde_json::Value = load(&queue_path.join(format!("{server_permit}-execution.json")))
+        .unwrap()
+        .unwrap();
+    let due = cut["armed_deadline"]["due"].as_u64().unwrap();
+    let (boot, observed) = queue.sample().unwrap();
+    assert_eq!(cut["armed_deadline"]["boot"], serde_json::json!(boot));
+    assert!(observed.0 < due, "the running workload had no live lease");
     drop(stop);
     server.await.unwrap();
     clock_worker.abort();
     tokio::time::timeout(Duration::from_secs(100), async {
         loop {
             let events = std::fs::read_to_string(cgroup.join("cgroup.events")).unwrap();
+            assert!(
+                queue.sample().unwrap().1 .0 <= due + 3_000_000_000,
+                "watchdog did not complete containment by the lease deadline plus observation margin"
+            );
             if events.lines().any(|line| line == "frozen 1")
                 && events.lines().any(|line| line == "populated 0")
             {

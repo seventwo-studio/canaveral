@@ -119,6 +119,10 @@ impl Daemon {
     }
 
     fn base_command(work: &WorkingDirectory, port: u16) -> Command {
+        Self::base_command_with_host(work, port, "false")
+    }
+
+    fn base_command_with_host(work: &WorkingDirectory, port: u16, host: &str) -> Command {
         let mut command = Command::new(BIN);
         command
             .args([
@@ -132,7 +136,7 @@ impl Daemon {
             .arg(&work.config)
             .arg("--state-dir")
             .arg(work.path().join("state"))
-            .args(["--control", "true", "--host", "false"])
+            .args(["--control", "true", "--host", host])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -234,30 +238,45 @@ impl Daemon {
     }
 
     async fn cli(&self, work: &WorkingDirectory, args: &[&str]) -> Value {
-        let output = timeout(
-            TIMEOUT,
-            Command::new(BIN)
-                .args([
-                    "--output",
-                    "json",
-                    "--api",
-                    &self.origin(),
-                    "--session-file",
-                ])
-                .arg(&work.session)
-                .args(args)
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .output(),
-        )
+        let output = timeout(TIMEOUT, async {
+            loop {
+                let output = Command::new(BIN)
+                    .args([
+                        "--output",
+                        "json",
+                        "--api",
+                        &self.origin(),
+                        "--session-file",
+                    ])
+                    .arg(&work.session)
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .kill_on_drop(true)
+                    .output()
+                    .await
+                    .unwrap();
+                // A concurrent apply between the two control snapshots
+                // returns 503. Poll only that read, never a membership write.
+                if args == ["node", "control-set"]
+                    && output.status.code() == Some(7)
+                    && serde_json::from_slice::<Value>(&output.stderr).is_ok_and(|problem| {
+                        problem["status"] == 503 && problem["code"] == "unavailable"
+                    })
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    continue;
+                }
+                break output;
+            }
+        })
         .await
-        .unwrap()
-        .unwrap();
+        .unwrap_or_else(|_| panic!("CLI command {} did not settle", args[0]));
         assert!(
             output.status.success(),
-            "CLI command {} failed with {}",
+            "CLI command {} failed with {}\nstderr: {}",
             args[0],
-            output.status
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
         );
         serde_json::from_slice(&output.stdout).unwrap()
     }
@@ -827,6 +846,117 @@ async fn serve_explicitly_enables_ordinary_renewal_on_the_committed_sole_voter()
     let restarted = Daemon::from_child(process).await;
     assert!(restarted.enrolment.is_some());
     restarted.stop("-TERM").await;
+}
+
+#[tokio::test]
+async fn first_voter_enrols_as_host_and_reopens_with_ordinary_renewal() {
+    let work = WorkingDirectory::new();
+    let state = work.path().join("state");
+    let enrolment = state.join("node-enrolment.json");
+    let bind = replication_address().to_string();
+    let start = |port| {
+        let mut command = Daemon::base_command_with_host(&work, port, "true");
+        command.args(["--replication-bind", &bind]);
+        command
+            .arg("--runtime-dir")
+            .arg(work.path().join("run"))
+            .env("CANAVERAL_HOST_EXECUTOR_QUEUE", work.path().join("queue"))
+            .args([
+                "--ordinary-renewal",
+                "true",
+                "--enrolment-bind",
+                "127.0.0.1:0",
+            ]);
+        command
+    };
+    let mut daemon = Daemon::from_child(start(0).spawn().unwrap()).await;
+    // Both restarts reopen the same API origin used by the operator session.
+    let api_port = daemon.address.port();
+    let first = timeout(TIMEOUT, async {
+        loop {
+            match std::fs::read(&enrolment) {
+                Ok(bytes) => break serde_json::from_slice::<Value>(&bytes).unwrap(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("could not read bootstrap member identity: {error}"),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("first voter did not persist its member identity");
+    let marker: Value =
+        serde_json::from_slice(&std::fs::read(state.join("identity.json")).unwrap()).unwrap();
+    assert_eq!(first["node_id"], marker["nodeId"]);
+    assert_eq!(first["installation_id"], marker["installationId"]);
+    assert_eq!(first["phase"]["certificate"]["subject"]["incarnation"], 1);
+    assert_eq!(
+        first["checkpoint"]["voterSets"],
+        json!([[marker["nodeId"]]])
+    );
+    assert_eq!(
+        std::fs::metadata(&enrolment).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    daemon.login(&work).await;
+
+    let joined = WorkingDirectory::new();
+    join_replication_fixture(&daemon, &work, &joined).await;
+    let rejected = timeout(
+        TIMEOUT,
+        Daemon::command(&joined, 0)
+            .args([
+                "--ordinary-renewal",
+                "true",
+                "--replication-bind",
+                "127.0.0.1:0",
+            ])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rejected.stderr)
+        .contains("ordinary_renewal_requires_single_voter"));
+    daemon.kill().await;
+
+    let restarted = Daemon::from_child(
+        start(api_port)
+            .args(["--node-renew-before-seconds", "86400"])
+            .spawn()
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(restarted.enrolment, daemon.enrolment);
+    let renewed = timeout(TIMEOUT, async {
+        loop {
+            let state: Value = serde_json::from_slice(&std::fs::read(&enrolment).unwrap()).unwrap();
+            if state["phase"]["certificate"]["certificate"]
+                != first["phase"]["certificate"]["certificate"]
+            {
+                break state;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("restarted control daemon did not renew its member certificate");
+    assert_eq!(
+        renewed["phase"]["certificate"]["subject"],
+        first["phase"]["certificate"]["subject"]
+    );
+    assert_eq!(renewed["checkpoint"], first["checkpoint"]);
+    assert!(renewed["private_key"].is_string() && renewed["private_key"] == first["private_key"]);
+    restarted.stop("-TERM").await;
+
+    std::fs::write(&enrolment, b"{").unwrap();
+    let control_only = Daemon::from_child(start(api_port).spawn().unwrap()).await;
+    let node = marker["nodeId"].as_str().unwrap();
+    let shown = control_only.cli(&work, &["node", "show", node]).await;
+    assert_eq!(shown["id"], node);
+    assert_eq!(shown["cluster"]["roles"]["control"], true);
+    assert_eq!(std::fs::read(&enrolment).unwrap(), b"{");
+    control_only.stop("-TERM").await;
 }
 
 #[tokio::test]

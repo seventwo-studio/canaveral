@@ -317,6 +317,48 @@ impl BootstrapReplica {
         present(&directory.join(BOOTSTRAP_FILE))
     }
 
+    pub(crate) fn is_first_voter(directory: &Path) -> Result<bool, Failure> {
+        Ok(load::<Provision>(&directory.join(BOOTSTRAP_FILE))?
+            .is_some_and(|provision| provision.admission.is_none()))
+    }
+
+    pub(crate) fn is_bootstrap(&self) -> bool {
+        self.provision.admission.is_none()
+    }
+
+    pub(crate) async fn host_member(
+        &self,
+        directory: &Path,
+        store: &SqliteStore,
+    ) -> Result<MemberState, HostEnrolmentFailure> {
+        let subject = SubjectId {
+            installation_id: self.authority.installation,
+            node_id: self.authority.node.node_id,
+            incarnation: self.authority.node.incarnation,
+        };
+        let checkpoint = control_proof::current(store)
+            .await
+            .map_err(|_| HostEnrolmentFailure::Retry(Failure::Api(ErrorCode::Unavailable)))?;
+        let key = key_from_base64(&self.provision.node_key)?;
+        self.check_host_checkpoint(&checkpoint, &key)?;
+        MemberState::bootstrap(directory, subject, &self.provision.node_key, checkpoint).await
+    }
+
+    fn check_host_checkpoint(&self, checkpoint: &Checkpoint, key: &KeyPair) -> Result<(), Failure> {
+        let node = self.authority.node.node_id;
+        if self.is_bootstrap()
+            && matches!(checkpoint.voter_sets.as_slice(), [sole] if sole.len() == 1 && sole.contains(&node))
+            && checkpoint.authorities.get(&node) == Some(&self.authority.certificate)
+            && checkpoint.leaf_pins.get(&node) == Some(&key.subject_public_key_info())
+        {
+            Ok(())
+        } else {
+            Err(local(
+                "first voter host identity does not match the checkpoint",
+            ))
+        }
+    }
+
     pub(crate) fn learner_request(
         directory: &Path,
         bind: SocketAddr,
@@ -844,6 +886,49 @@ mod tests {
         socket.local_addr().unwrap()
     }
 
+    #[test]
+    fn first_voter_host_requires_its_own_stable_single_voter_checkpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let replica = BootstrapReplica::prepare(
+            path,
+            &path.join("store/state.sqlite3"),
+            Some(test_replication_address()),
+        )
+        .unwrap()
+        .unwrap();
+        let node = replica.authority.node.node_id;
+        let other = Uuid::new_v4();
+        let key = key_from_base64(&replica.provision.node_key).unwrap();
+        let mut checkpoint = Checkpoint {
+            installation_id: replica.authority.installation,
+            epoch: EPOCH,
+            position: Position {
+                term: 1,
+                index: 1,
+                leader: node,
+            },
+            predecessor: None,
+            voter_sets: vec![[node].into()],
+            authorities: [(node, replica.authority.certificate.clone())].into(),
+            api_endpoints: BTreeMap::new(),
+            endpoints: BTreeMap::new(),
+            peers: BTreeMap::new(),
+            leaf_pins: [(node, key.subject_public_key_info())].into(),
+            final_disposition: None,
+            alternate_leaf_pins: BTreeMap::new(),
+        };
+        assert!(replica.check_host_checkpoint(&checkpoint, &key).is_ok());
+        for sets in [
+            vec![[other].into()],
+            vec![[node, other].into()],
+            vec![[node].into(), [node].into()],
+        ] {
+            checkpoint.voter_sets = sets;
+            assert!(replica.check_host_checkpoint(&checkpoint, &key).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn ca_cleanup_waits_for_applied_trust_to_release_the_local_issuer() {
         let directory = tempfile::tempdir().unwrap();
@@ -1011,6 +1096,7 @@ mod tests {
         };
         save(&path.join(BOOTSTRAP_FILE), &replica.provision, false).unwrap();
         save(&path.join(CA_FILE), &replica.authority, false).unwrap();
+        assert!(!BootstrapReplica::is_first_voter(path).unwrap());
         for _ in 0..2 {
             let (store, transport) = replica
                 .open(

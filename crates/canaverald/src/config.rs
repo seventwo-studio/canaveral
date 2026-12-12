@@ -2,7 +2,8 @@ use crate::{
     cli::{Failure, Output},
     local,
     local_status::{self, Monitor},
-    node_enrolment, private_file,
+    node_enrolment::{self, HostEnrolmentFailure},
+    private_file,
 };
 use canaveral_domain::{
     Actor, Command, CommandV2, ErrorCode, Mutation, Query, QueryKind, Store, View,
@@ -30,6 +31,54 @@ fn ordinary_renewal(setting: Option<bool>, control: bool) -> Result<OrdinaryRene
         (true, true) => Ok(OrdinaryRenewal::FixedEpoch),
         (true, false) => Err(local("ordinary_renewal_requires_control")),
     }
+}
+
+async fn enrol_bootstrap_host<T>(
+    mut enrol: impl AsyncFnMut() -> Result<T, HostEnrolmentFailure>,
+) -> Result<T, Failure> {
+    use std::time::Duration;
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match enrol().await {
+            Ok(member) => return Ok(member),
+            Err(HostEnrolmentFailure::Stop(error)) => return Err(error),
+            Err(HostEnrolmentFailure::Retry(error)) => {
+                tracing::warn!(
+                    condition = "bootstrap_host_enrolment_retry", %error,
+                    retry_seconds = delay.as_secs(),
+                    "first voter host enrolment will retry",
+                );
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(15));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn bootstrap_host_enrolment_backs_off_until_success_or_terminal_failure() {
+    let started = tokio::time::Instant::now();
+    let mut schedule = [0, 1, 3, 7, 15, 30, 45].into_iter();
+    let recovered = enrol_bootstrap_host(async || {
+        assert_eq!(started.elapsed().as_secs(), schedule.next().unwrap());
+        if started.elapsed().as_secs() == 45 {
+            Ok(42)
+        } else {
+            Err(HostEnrolmentFailure::Retry(Failure::Network))
+        }
+    })
+    .await;
+    assert_eq!(recovered.unwrap(), 42);
+    let stopped = enrol_bootstrap_host(async || {
+        Err::<(), _>(HostEnrolmentFailure::Stop(local("invalid host fixture")))
+    })
+    .await;
+    assert!(matches!(
+        stopped,
+        Err(Failure::Local("invalid host fixture"))
+    ));
+    assert_eq!(started.elapsed().as_secs(), 45);
 }
 
 #[derive(Args, Default, Deserialize)]
@@ -263,7 +312,11 @@ impl Serve {
         if !(15..=86_400).contains(&renewal) {
             return Err(local("invalid node certificate renewal interval"));
         }
-        let member = node_enrolment::MemberState::read(&state)?;
+        let member = if node_enrolment::BootstrapReplica::is_first_voter(&state)? {
+            None
+        } else {
+            node_enrolment::MemberState::read(&state)?
+        };
         let learner = if let Some(member) = member {
             if ordinary_renewal.enabled() {
                 return Err(local("ordinary_renewal_requires_single_voter"));
@@ -273,7 +326,7 @@ impl Serve {
             {
                 let monitor = Monitor::start(&state, &runtime)?;
                 return tokio::select! {
-                    result = node_enrolment::run_member(member, &state, &runtime, renewal, mesh, None, signals.wait()) => result,
+                    result = node_enrolment::run_member(member, &state, &runtime, renewal, mesh.member(), None, signals.wait()) => result,
                     _ = monitor.run_member() => Err(local("local status monitor stopped")),
                 };
             }
@@ -455,6 +508,17 @@ impl Serve {
             if ordinary_renewal.enabled() {
                 enrolment.enable_ordinary_renewal(&store).await?;
             }
+            let first_host = replica.as_ref().filter(|replica| {
+                replica.is_bootstrap()
+                    && host
+                    && ordinary_renewal.enabled()
+                    && env::var_os("CANAVERAL_HOST_EXECUTOR_QUEUE").is_some()
+            });
+            let member_mesh = first_host.map(|_| {
+                let member_mesh = mesh.clone().member();
+                enrolment.set_local_placement_probe(member_mesh.probe.clone());
+                member_mesh
+            });
             let (stop_enrolment, stop_receiver) = tokio::sync::watch::channel(());
             let transport = node_enrolment::listen(enrolment, Arc::clone(&store), &state, control,
                 certificate_seconds, change_signal.clone(), stop_receiver);
@@ -468,11 +532,11 @@ impl Serve {
             }
 
             let inventory = async {
-                if host {
+                if host && first_host.is_none() {
                     bootstrap.node.report(&*store, &state, change_signal.clone()).await;
-                } else {
-                    std::future::pending::<()>().await;
+                    return Err(local("host role stopped"));
                 }
+                std::future::pending::<Result<(), Failure>>().await
             };
             let control_plane = async {
                 if let Some(listener) = listener {
@@ -507,6 +571,51 @@ impl Serve {
                 Ok(())
             };
             let run = async {
+                let mesh_and_host = async {
+                    let control_mesh = || node_enrolment::run_local_mesh(
+                        &store, &state, &runtime, mesh.clone(), replication.is_some(), change_signal.as_ref(),
+                    );
+                    if let Some((replica, member_mesh)) = first_host.zip(member_mesh) {
+                        let enrolling = enrol_bootstrap_host(async || replica.host_member(&state, &store).await);
+                        tokio::pin!(enrolling);
+                        let member = tokio::select! {
+                            result = &mut enrolling => result,
+                            () = control_mesh() => {
+                                tracing::error!(condition = "local_mesh_stopped", "local mesh supervision stopped");
+                                enrolling.await
+                            }
+                        };
+                        match member {
+                            Ok(member) => {
+                                let result = node_enrolment::run_member(
+                                    member, &state, &runtime, renewal, member_mesh, None,
+                                    std::future::pending(),
+                                ).await;
+                                tracing::error!(
+                                    condition = "bootstrap_host_role_stopped",
+                                    error = ?result.err(),
+                                    "first voter host role stopped",
+                                );
+                            }
+                            Err(error) => {
+                                tracing::error!(
+                                    condition = "bootstrap_host_enrolment_stopped", %error,
+                                    "first voter host enrolment stopped",
+                                );
+                                drop(member_mesh);
+                            }
+                        }
+                        if let Err(error) = node_enrolment::mesh::clear_status(&runtime) {
+                            tracing::warn!(%error, "could not clear the stopped mesh status");
+                        }
+                    }
+                    control_mesh().await;
+                    if first_host.is_none() {
+                        return Err(local("local mesh supervision stopped"));
+                    }
+                    tracing::error!(condition = "local_mesh_stopped", "local mesh supervision stopped");
+                    std::future::pending::<Result<(), Failure>>().await
+                };
                 let replica_transport = async {
                     if let (Some(transport), Some(replica)) = (&replication, &replica) {
                         transport.refresh(&store, replica, change_signal.as_ref()).await;
@@ -516,10 +625,10 @@ impl Serve {
                 let result = tokio::select! {
                     _ = monitor.run(&store, Some(path.as_path())) => Err(local("local status monitor stopped")),
                     result = control_plane => result,
+                    result = inventory => result,
                     _ = replica_transport => Err(local("replication trust refresh stopped")),
-                    _ = inventory => Err(local("host role stopped")),
                     _ = crate::remote_placement::run(&store, bootstrap.node.actor(), replication.is_some(), imports, change_signal.as_ref()), if control => Err(local("remote placement controller stopped")),
-                    _ = node_enrolment::run_local_mesh(&store, &state, &runtime, mesh, replication.is_some(), change_signal.as_ref()) => Err(local("local mesh supervision stopped")),
+                    result = mesh_and_host => result,
                     () = drive_clock(&store, replication.is_some(), change_signal.as_ref()), if control => Err(local("clock driver stopped")),
                 };
                 let _ = stop_enrolment.send(());
