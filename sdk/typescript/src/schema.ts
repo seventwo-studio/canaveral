@@ -1750,6 +1750,29 @@ export interface components {
             conditions: components["schemas"]["PermanentCondition"][];
             /** @description Present on a single service read while the service is desired. Absent from pages, watch events and write responses. */
             replicaSteps?: components["schemas"]["ServiceReplicaSteps"][];
+            /** @description Present on a single service read with the output query parameter. Each desired replica slot has a host-local output state. A slot without a placement or with a confirmed missing tail reports tail_gone. */
+            replicaOutput?: components["schemas"]["ServiceReplicaOutput"][];
+        };
+        ServiceReplicaOutput: {
+            replica: number;
+            /** @enum {unknown} */
+            state: "running" | "exited";
+            members: components["schemas"]["ServiceMemberOutput"][];
+        } | {
+            replica: number;
+            /** @enum {unknown} */
+            state: "tail_gone" | "host_unreachable" | "output_busy";
+        };
+        ServiceMemberOutput: {
+            member: string;
+            stdout: components["schemas"]["ServiceStreamTail"];
+            stderr: components["schemas"]["ServiceStreamTail"];
+        };
+        ServiceStreamTail: {
+            /** @description Up to 4 KiB of UTF-8 after terminal control escaping. */
+            text: string;
+            /** @description Older bytes or an incomplete UTF-8 fragment were dropped. */
+            truncated: boolean;
         };
         ServicePage: {
             items: components["schemas"]["ServiceResource"][];
@@ -3712,7 +3735,10 @@ export interface operations {
     };
     getService: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Request bounded host-local output and select which tail to prefer for each replica. Omit this parameter to skip the host read. */
+                output?: "last_exit" | "running";
+            };
             header?: never;
             path: {
                 organisationId: components["parameters"]["organisationId"];

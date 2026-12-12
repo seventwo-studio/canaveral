@@ -25,6 +25,7 @@ pub(crate) mod executor;
 mod first_placement;
 mod member;
 pub(crate) mod mesh;
+mod output;
 pub(crate) mod placement;
 mod renewal;
 pub(crate) use control::replica::BootstrapReplica;
@@ -228,6 +229,9 @@ enum Request {
     PlacementV1 {
         request: placement::Request,
     },
+    OutputPollV1 {
+        retained: Vec<canaverald::container_output::Slot>,
+    },
 }
 
 impl Request {
@@ -238,7 +242,8 @@ impl Request {
             | Self::Checkpoint { .. }
             | Self::Heartbeat { .. }
             | Self::MeshV1 { .. }
-            | Self::PlacementV1 { .. } => Err(crypto_error()),
+            | Self::PlacementV1 { .. }
+            | Self::OutputPollV1 { .. } => Err(crypto_error()),
         }
     }
 
@@ -297,6 +302,10 @@ enum Reply {
     },
     PlacementV1 {
         reply: placement::Reply,
+    },
+    OutputOfferV1 {
+        reads: Vec<canaverald::container_output::Read>,
+        expired: Vec<canaverald::container_output::Slot>,
     },
 }
 

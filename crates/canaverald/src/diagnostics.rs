@@ -39,6 +39,7 @@ pub struct Diagnostics<S> {
     pub enrolment_address: Option<SocketAddr>,
     pub control_set: Option<Probe<S, ControlSetReport>>,
     pub membership: Option<Membership<S>>,
+    pub output: Option<Arc<crate::container_output::Relay>>,
 }
 
 impl Diagnostics<SqliteStore> {
@@ -58,6 +59,7 @@ impl Diagnostics<SqliteStore> {
             enrolment_address: None,
             control_set: None,
             membership: None,
+            output: None,
         }
     }
 

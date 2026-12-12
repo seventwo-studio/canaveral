@@ -900,6 +900,11 @@ paths:
         - action: read_permanent
           actors: [project_owner, member, viewer, project_key]
           scope: project
+      parameters:
+        - in: query
+          name: output
+          description: Request bounded host-local output and select which tail to prefer for each replica. Omit this parameter to skip the host read.
+          schema: {type: string, enum: [last_exit, running]}
       security:
         - sessionCookie: []
         - sessionBearer: []
@@ -5014,6 +5019,45 @@ components:
           items: { $ref: "#/components/schemas/ServiceReplicaSteps" }
           minItems: 1
           maxItems: 32
+        replicaOutput:
+          description: Present on a single service read with the output query parameter. Each desired replica slot has a host-local output state. A slot without a placement or with a confirmed missing tail reports tail_gone.
+          type: array
+          items: {$ref: "#/components/schemas/ServiceReplicaOutput"}
+          maxItems: 32
+    ServiceReplicaOutput:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [replica, state, members]
+          properties:
+            replica: {type: integer, minimum: 0, maximum: 31}
+            state: {enum: [running, exited]}
+            members:
+              type: array
+              minItems: 1
+              maxItems: 8
+              items: {$ref: "#/components/schemas/ServiceMemberOutput"}
+        - type: object
+          additionalProperties: false
+          required: [replica, state]
+          properties:
+            replica: {type: integer, minimum: 0, maximum: 31}
+            state: {enum: [tail_gone, host_unreachable, output_busy]}
+    ServiceMemberOutput:
+      type: object
+      additionalProperties: false
+      required: [member, stdout, stderr]
+      properties:
+        member: {type: string, minLength: 1, maxLength: 63}
+        stdout: {$ref: "#/components/schemas/ServiceStreamTail"}
+        stderr: {$ref: "#/components/schemas/ServiceStreamTail"}
+    ServiceStreamTail:
+      type: object
+      additionalProperties: false
+      required: [text, truncated]
+      properties:
+        text: {type: string, maxLength: 4096, description: Up to 4 KiB of UTF-8 after terminal control escaping.}
+        truncated: {type: boolean, description: Older bytes or an incomplete UTF-8 fragment were dropped.}
     ServicePage:
       type: object
       required: [ items, nextCursor, watchCursor ]

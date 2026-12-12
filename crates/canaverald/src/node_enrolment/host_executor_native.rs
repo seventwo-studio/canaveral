@@ -24,9 +24,9 @@ const DNS_WATCH_MAX_GAP: Duration = DNS_WATCH_PERIOD.saturating_mul(2);
 
 /// A resolver of one name, run from a member's network namespace with
 /// nsenter, that prints every lookup with its time, outcome and response
-/// code, to the log or to `output`. Task output is not collected, so this is
-/// how a run shows when and how project DNS stopped answering. It is killed
-/// on drop, before the namespace has to go.
+/// code, to the log or to `output`. The time series records when and how
+/// project DNS stopped answering. The watcher is killed on drop, before
+/// the namespace has to go.
 struct DnsWatch(std::process::Child);
 
 impl DnsWatch {
@@ -464,12 +464,15 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
             let _ = reply.send(Some(15_000));
         }
     });
+    let output_relay = Arc::new(canaverald::container_output::Relay::default());
     let serve = |socket| {
+        let output = Arc::clone(&output_relay);
         let control_store = fixture.store.clone();
         let control_state = fixture.directory.path().to_owned();
         let local_probe = probe.clone();
         async move {
             let mut listener = Listener {
+                output,
                 socket: Some(socket),
                 ..Listener::new(None)
             };
@@ -734,6 +737,47 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     })
     .await
     .expect("committed container dispatch did not arrive");
+    let running_slot = canaverald::container_output::Slot {
+        object,
+        generation: dispatch.work.generation(),
+        reservation_revision: dispatch.work.permit.reservation_revision.unwrap(),
+        replica: 0,
+    };
+    // Two queued reads differ only in the intended certificate incarnation.
+    // The real TLS connection may only claim the matching job.
+    {
+        use canaverald::container_output::{Read, Tail};
+        let stale = NodeActor {
+            incarnation: subject.incarnation + 1,
+            ..subject.actor()
+        };
+        let request = Read {
+            slot: running_slot,
+            prefer_exit: false,
+        };
+        let mut other = Box::pin(output_relay.read(stale, vec![request]));
+        assert!(futures_util::poll!(other.as_mut()).is_pending());
+        let old_reservation = canaverald::container_output::Slot {
+            reservation_revision: running_slot.reservation_revision + 1,
+            ..running_slot
+        };
+        let (current, fetched) = tokio::join!(
+            output_relay.read(subject.actor(), vec![request]),
+            member::poll_output(
+                &daemon,
+                subject,
+                vec![running_slot, old_reservation],
+                |read| {
+                    assert_eq!(read.slot, running_slot);
+                    Tail::TailGone
+                },
+                |expired| assert_eq!(expired, vec![old_reservation]),
+            ),
+        );
+        assert!(fetched.is_ok());
+        assert!(matches!(current.unwrap().as_slice(), [Tail::TailGone]));
+        assert!(futures_util::poll!(other.as_mut()).is_pending());
+    }
     let roster = roster_from_verified_checkpoint(state.verified_checkpoint().unwrap()).unwrap();
     let premature = crate::node_enrolment::first_placement::Claim {
         nonce: Uuid::new_v4(),
@@ -897,6 +941,33 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     })
     .await;
     ready.expect("the server never reported its actual probe into committed readiness");
+    // Readiness and the shim's stdout drain progress independently.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let capture = output_relay
+                .read(
+                    subject.actor(),
+                    vec![canaverald::container_output::Read {
+                        slot: running_slot,
+                        prefer_exit: false,
+                    }],
+                )
+                .await
+                .unwrap();
+            if let [canaverald::container_output::Tail::Running { members }] = capture.as_slice() {
+                if members
+                    .first()
+                    .is_some_and(|member| member.stdout.text == "fixture: running output\n")
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(750)).await;
+        }
+    })
+    .await
+    .expect("running output did not arrive through the authenticated host");
+
     let intent = queue.intent(&dispatch).unwrap().unwrap();
     let namespace_pin = local
         .path()
@@ -1405,6 +1476,151 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         "deletion stopped the unrelated server"
     );
 
+    // Qualify a natural nonzero exit and the separate node-local output read.
+    {
+        use crate::node_enrolment::output::confirmed_natural_exit_slot;
+        use canaverald::container_output::{Read, Tail};
+        let failed_object = Object {
+            id: Uuid::new_v4(),
+            ..object
+        };
+        let mut spec = dispatch.spec.clone();
+        spec.name = "stderr-exit".into();
+        let PermanentConfig::Service(service) = &mut spec.workload else {
+            panic!("expected server spec");
+        };
+        service.containers[0].command = Some(vec!["/hello".into()]);
+        service.containers[0].args = Some(vec!["fail-with-output".into()]);
+        service.containers[0].health_check = None;
+        // Last-exit output belongs to the reserved slot. Never releases it
+        // during cleanup, while OnFailure keeps it through restart backoff.
+        service.containers[0].restart_policy = RestartPolicy::OnFailure;
+        let created = mutate(
+            Mutation::CreatePermanent {
+                object: failed_object,
+                manager: PermanentManager::Direct,
+                spec: Box::new(spec),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(created, Outcome::V1(Applied::Resource(_))));
+        let committed = std::cell::Cell::new(None);
+        let mut exit_exchange = |request, probe| {
+            let (state, key, committed) = (&state, &key, &committed);
+            async move {
+                let reply = contact_placement(state, key, request, probe).await?;
+                if let placement::Reply::Reported { progress, .. } = &reply {
+                    if progress.work.object == failed_object
+                        && matches!(
+                            progress.result,
+                            RemoteResult::Exited { .. }
+                                | RemoteResult::Absent
+                                | RemoteResult::Refused { .. }
+                        )
+                    {
+                        committed.set(Some(*progress));
+                    }
+                }
+                Ok(reply)
+            }
+        };
+        let slot = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                planner
+                    .step(&fixture.store, true, Some(&imports), None)
+                    .await
+                    .unwrap();
+                let passed = host_member
+                    .pass(&probe, Some(&queue), &mut exit_exchange)
+                    .await
+                    .is_ok();
+                if let Some(progress) = committed.get() {
+                    let work = progress.work;
+                    assert_eq!(work.node(), subject.actor());
+                    assert_eq!(work.replica, 0);
+                    assert_eq!(
+                        progress.result,
+                        RemoteResult::Exited {
+                            container: 0,
+                            exit_status: 42
+                        }
+                    );
+                    let view = fixture
+                        .store
+                        .read(Query {
+                            actor: Actor::Node(controller),
+                            at: 0,
+                            kind: QueryKind::PermanentExecution {
+                                object: failed_object,
+                                replica: work.replica,
+                            },
+                        })
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let View::PermanentExecution(execution) = view.value else {
+                        panic!("expected failure execution");
+                    };
+                    // The exit code is in the accepted reply. Reconciliation
+                    // projects the corresponding cleaned execution as absent.
+                    if let Some(slot) =
+                        confirmed_natural_exit_slot(work, &execution.resource.observed)
+                            .filter(|_| execution.permit.is_none())
+                    {
+                        assert!(
+                            execution.restart_blocked && execution.restart_reserved,
+                            "restart backoff must retain the failed replica's slot"
+                        );
+                        assert_eq!(
+                            execution.reservation,
+                            Some(PermanentReservation {
+                                object: work.object,
+                                replica: work.replica,
+                                generation: work.generation(),
+                                node: work.node(),
+                            })
+                        );
+                        assert_eq!(
+                            execution.reservation_revision,
+                            work.permit.reservation_revision
+                        );
+                        assert!(!serde_json::to_string(&execution.resource)
+                            .unwrap()
+                            .contains("fixture: known container stderr"));
+                        break slot;
+                    }
+                }
+                tokio::time::sleep(host_member.next_pause(passed)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "fixture did not reconcile the confirmed failure exit; last terminal reply: {:?}",
+                committed.get()
+            )
+        });
+        let mut tails = output_relay
+            .read(
+                subject.actor(),
+                vec![Read {
+                    slot,
+                    prefer_exit: true,
+                }],
+            )
+            .await
+            .expect("host did not answer the output read");
+        let Some(Tail::Exited { members }) = tails.pop() else {
+            panic!("expected a retained exit tail");
+        };
+        assert_eq!(members.len(), 1);
+        assert!(members[0].stdout.text.is_empty());
+        assert_eq!(members[0].stderr.text, "fixture: known container stderr\n");
+    }
+
+    let cgroup = server_cgroup(&root);
     control.park.store(true, Ordering::Release);
     tokio::time::timeout(Duration::from_secs(8), async {
         while !control.parked.load(Ordering::Acquire) {

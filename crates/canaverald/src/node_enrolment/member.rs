@@ -1245,14 +1245,15 @@ pub(super) async fn exchange(
             | Reply::RenewalReady { .. }
             | Reply::RenewalRefused { .. }
             | Reply::MeshV1 { .. }
-            | Reply::PlacementV1 { .. } => Err(crypto_error()),
+            | Reply::PlacementV1 { .. }
+            | Reply::OutputOfferV1 { .. } => Err(crypto_error()),
         }
     })
     .await
     .map_err(|_| Failure::Network)?
 }
 
-fn placement_server(
+pub(super) fn placement_server(
     stream: &Connection,
     installation: Uuid,
     authorities: &[PublicControlCa],
@@ -1323,6 +1324,74 @@ fn placement_server(
     )
     .map_err(|_| crypto_error())?;
     Ok(subject.actor())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn poll_output(
+    state_dir: &Path,
+    expected: SubjectId,
+    retained: Vec<canaverald::container_output::Slot>,
+    read: impl Fn(canaverald::container_output::Read) -> canaverald::container_output::Tail,
+    expire: impl Fn(Vec<canaverald::container_output::Slot>),
+) -> Result<(), Failure> {
+    use canaverald::container_output::{Tail, FRAME_BYTES};
+    let state = MemberState::read(state_dir)?.ok_or_else(crypto_error)?;
+    let (subject, key) = state.local_identity()?;
+    if subject != expected {
+        return Err(crypto_error());
+    }
+    let Phase::Active { certificate } = &state.phase else {
+        return Err(crypto_error());
+    };
+    let mut stream = connect(
+        &state.endpoints,
+        &state.authorities,
+        Some((&key, certificate)),
+    )
+    .await?;
+    placement_server(
+        &stream,
+        state.installation_id,
+        &state.authorities,
+        state.checkpoint.as_ref(),
+    )?;
+    write_frame(
+        &mut stream,
+        &Request::OutputPollV1 {
+            retained: retained.clone(),
+        },
+        REQUEST_LIMIT,
+    )
+    .await?;
+    let Reply::OutputOfferV1 { reads, expired } =
+        read_frame(&mut stream, super::output::OFFER_BYTES).await?
+    else {
+        return Err(crypto_error());
+    };
+    if reads.len() > usize::from(MAX_SERVICE_REPLICAS)
+        || reads.iter().any(|read| !read.slot.valid())
+        || expired.len() > retained.len()
+        || expired.iter().any(|slot| !retained.contains(slot))
+    {
+        return Err(crypto_error());
+    }
+    expire(expired);
+    for request in reads {
+        let mut tail = read(request);
+        if !tail.valid_host_reply() {
+            tail = Tail::TailGone;
+        }
+        write_frame(
+            &mut stream,
+            &super::output::Answer {
+                slot: request.slot,
+                tail,
+            },
+            FRAME_BYTES,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn contact_placement(

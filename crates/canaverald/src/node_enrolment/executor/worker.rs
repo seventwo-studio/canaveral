@@ -113,33 +113,33 @@ impl Settings {
         }
     }
 
-    fn container_runtime(&self) -> Result<containers::Runtime, Failure> {
+    fn container_config(&self) -> Result<containers::ContainerdConfig, Failure> {
         let organisation =
             containers::Id::try_from(self.organisation).map_err(engine_unavailable)?;
+        Ok(containers::ContainerdConfig {
+            organisation,
+            supervisor_key: None,
+            cgroups: self.cgroups(),
+            image_disk: containers::ImageDiskBudget {
+                root: self.image_root.clone(),
+                max_cache_bytes: self.image_cache_bytes,
+                max_image_bytes: self.image_bytes,
+            },
+            socket: self.containerd_socket.clone(),
+            version: self.containerd_version.clone(),
+            ctr: self.ctr.container()?,
+            shim: self.shim.container()?,
+            runc: self.runc.container()?,
+        })
+    }
+
+    fn container_runtime(&self) -> Result<containers::Runtime, Failure> {
         containers::Runtime::open(
             &self.runtime_root,
-            containers::ContainerdConfig {
-                organisation,
-                supervisor_key: None,
-                cgroups: self.cgroups(),
-                image_disk: containers::ImageDiskBudget {
-                    root: self.image_root.clone(),
-                    max_cache_bytes: self.image_cache_bytes,
-                    max_image_bytes: self.image_bytes,
-                },
-                socket: self.containerd_socket.clone(),
-                version: self.containerd_version.clone(),
-                ctr: self.ctr.container()?,
-                shim: self.shim.container()?,
-                runc: self.runc.container()?,
-            },
+            self.container_config()?,
             &container_floors(),
         )
-        .map_err(|_error| {
-            #[cfg(all(test, feature = "native-host-fixture"))]
-            eprintln!("fixture runtime open failed: {_error:?}");
-            local("host_executor_containerd_unavailable")
-        })
+        .map_err(|_| local("host_executor_containerd_unavailable"))
     }
 }
 
@@ -237,6 +237,7 @@ struct Host {
     state_dir: PathBuf,
     queue: Queue,
     runtime: Arc<Mutex<containers::Runtime>>,
+    output: Arc<super::output::HostOutput>,
     restart_cutoffs: Arc<containers::ExitCutoffs>,
     restart_contained_at: Option<(Uuid, Instant)>,
     network: Arc<Mutex<Networks>>,
@@ -575,7 +576,23 @@ impl Worker {
         ] {
             private_file::private_state_dir(dir).map_err(engine_unavailable)?;
         }
-        let runtime = settings.container_runtime()?;
+        let (runtime, output_reader) = containers::Runtime::open_with_output(
+            &settings.runtime_root,
+            settings.container_config()?,
+            &container_floors(),
+            |execution| {
+                tracing::warn!(
+                    condition = "host_executor_output_capture_unavailable",
+                    permit = %Uuid::from(execution.permit),
+                    "container output capture unavailable"
+                );
+            },
+        )
+        .map_err(|_error| {
+            #[cfg(all(test, feature = "native-host-fixture"))]
+            eprintln!("fixture runtime open failed: {_error:?}");
+            local("host_executor_containerd_unavailable")
+        })?;
         if !disjoint_workload_range(settings.range.base, settings.range.prefix) {
             return Err(local("host_executor_project_network_range_conflict"));
         }
@@ -626,6 +643,7 @@ impl Worker {
             settings: Arc::new(settings),
             io: Arc::new(threads::io_runtime().map_err(engine_unavailable)?),
             runtime: Arc::new(Mutex::new(runtime)),
+            output: Arc::new(super::output::HostOutput::new(output_reader)),
             restart_cutoffs: Arc::new(restart_cutoffs),
             restart_contained_at,
             dns: network.dns_server(),
@@ -656,6 +674,14 @@ struct Reaper {
     namespace: NamespaceRetirement,
 }
 
+struct OutputPoll(tokio::task::JoinHandle<()>);
+
+impl Drop for OutputPoll {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl Host {
     fn run_loop(&self, finished: impl Fn() -> bool) -> Result<(), Failure> {
         // Stopped when the loop returns, on every path.
@@ -667,6 +693,33 @@ impl Host {
             self.queue.subject.actor(),
         )?;
         let mut prefixes = routed::prefix_refresh(self)?;
+        let output = Arc::clone(&self.output);
+        let state_dir = self.state_dir.clone();
+        let subject = self.queue.subject;
+        let _poll = OutputPoll(self.io.spawn(async move {
+            let mut sweep = super::output::Sweep::default();
+            loop {
+                let retained =
+                    sweep.retained(tokio::time::Instant::now(), || output.retained_slots());
+                let result = tokio::time::timeout(
+                    DEADLINE,
+                    member::poll_output(
+                        &state_dir,
+                        subject,
+                        retained,
+                        |read| output.read(read),
+                        |expired| output.expire(expired),
+                    ),
+                )
+                .await;
+                let delay = if matches!(result, Ok(Ok(()))) {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_secs(2)
+                };
+                tokio::time::sleep(delay).await;
+            }
+        }));
         let mut jobs = BTreeMap::new();
         let mut next_scan = std::time::Instant::now();
         let mut reaper = Reaper::default();
@@ -1358,6 +1411,13 @@ impl Host {
             }
             launch.reached("authorized");
 
+            if !self.output.register(work, execution) {
+                tracing::warn!(
+                    condition = "host_executor_output_replica_limit",
+                    permit = work.permit.id,
+                    "container output unavailable"
+                );
+            }
             let started = self.prepare_and_run(
                 &intent,
                 scope,
@@ -2127,7 +2187,10 @@ impl Host {
             assignment,
             private,
             cut_file,
+            retain_output: cut.natural_exit.is_some(),
         })?;
+        self.output
+            .cleanup(intent.dispatch.work, execution, cut.natural_exit.is_some());
         if let Some((result, reported_as_exit)) = cut.end_class() {
             tracing::info!(
                 condition = EXIT_CLASSIFIED,
@@ -2194,6 +2257,7 @@ struct Cleanup<'a> {
     assignment: network::AssignmentId,
     private: &'a Path,
     cut_file: &'a Path,
+    retain_output: bool,
 }
 
 impl Cleanup<'_> {
@@ -2259,6 +2323,11 @@ impl recovery::Cleanup<network::AttachmentHandle> for Cleanup<'_> {
             .map_err(engine_unavailable)?;
         match stopped {
             containers::Outcome::Applied(containers::Effect::Stop) => {
+                self.host.output.stop(
+                    self.intent.dispatch.work,
+                    self.execution,
+                    self.retain_output,
+                );
                 let removed = runtime
                     .destroy(request(4), &container_floors())
                     .map_err(engine_unavailable)?;

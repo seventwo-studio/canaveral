@@ -41,6 +41,10 @@ pub(super) enum Command {
     Show {
         id: Uuid,
     },
+    /// Read the current container tails for a service.
+    Logs {
+        id: Uuid,
+    },
     Edit {
         id: Uuid,
         #[arg(long)]
@@ -104,7 +108,24 @@ impl Command {
                     .await
             }
             Self::List(page) => page.get(api, &base).await,
+            Self::Show { id } if matches!(kind, Kind::Service) => {
+                api.get(&format!("{base}/{id}?output=last_exit")).await
+            }
             Self::Show { id } => api.get(&format!("{base}/{id}")).await,
+            Self::Logs { id } => {
+                if !matches!(kind, Kind::Service) {
+                    return Err(crate::local("logs are available for services"));
+                }
+                let response = api.get(&format!("{base}/{id}?output=running")).await?;
+                validate_output(&response)?;
+                validate_resource(&response, "service")?;
+                let logs = response
+                    .get("replicaOutput")
+                    .filter(|output| output.is_array())
+                    .ok_or(Failure::Network)?;
+                return Ok(logs.clone());
+            }
+
             Self::Edit { id, version, spec } => {
                 api.patch(
                     &format!("{base}/{id}"),
@@ -132,6 +153,9 @@ impl Command {
             }
         }?;
         validate_response(&response, kind, list)?;
+        if matches!(kind, Kind::Service) {
+            validate_output(&response)?;
+        }
         Ok(response)
     }
 }
@@ -250,6 +274,27 @@ fn validate_resource(value: &Value, kind: &str) -> Result<(), Failure> {
     Ok(())
 }
 
+fn validate_output(value: &Value) -> Result<(), Failure> {
+    if let Some(output) = value.get("replicaOutput") {
+        let entries: Vec<canaverald::container_output::ReplicaOutput> =
+            serde_json::from_value(output.clone()).map_err(|_| Failure::Network)?;
+        for entry in entries {
+            if let canaverald::container_output::Tail::Running { members }
+            | canaverald::container_output::Tail::Exited { members } = entry.tail
+            {
+                if members.iter().any(|member| {
+                    !member.within_limit()
+                        || !member.stdout.is_escaped()
+                        || !member.stderr.is_escaped()
+                }) {
+                    return Err(Failure::Network);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_response(value: &Value, kind: Kind, list: bool) -> Result<(), Failure> {
     if list {
         let items = value.get("items").ok_or(Failure::Network)?;
@@ -274,6 +319,39 @@ fn validate_response(value: &Value, kind: Kind, list: bool) -> Result<(), Failur
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn logs_command_escapes_untrusted_service_output() {
+        let parsed = crate::cli::Args::try_parse_from([
+            "canaverald",
+            "permanent",
+            "--organisation",
+            "00000000-0000-0000-0000-000000000001",
+            "--project",
+            "00000000-0000-0000-0000-000000000002",
+            "service",
+            "logs",
+            "00000000-0000-0000-0000-000000000003",
+        ]);
+        assert!(parsed.is_ok());
+        let mut response = json!({"replicaOutput":[{"replica":0, "state":"exited", "members":[
+            {"member":"web", "stdout":{"text":"", "truncated":false},
+                "stderr":{"text":"\x1b[2J\u{009b}0merror", "truncated":true}}
+        ]}, {"replica":1, "state":"output_busy"}]});
+        assert!(validate_output(&response).is_err());
+        response["replicaOutput"][0]["members"][0]["stderr"]["text"] =
+            json!("\\u{1b}[2J\\u{9b}0merror");
+        validate_output(&response).unwrap();
+        assert_eq!(
+            response["replicaOutput"][0]["members"][0]["stderr"]["text"],
+            "\\u{1b}[2J\\u{9b}0merror"
+        );
+        assert_eq!(
+            response["replicaOutput"][0]["members"][0]["stderr"]["truncated"],
+            true
+        );
+        assert_eq!(response["replicaOutput"][1]["state"], "output_busy");
+    }
 
     #[test]
     fn cli_requires_resource_id_and_validates_known_response_types() {
