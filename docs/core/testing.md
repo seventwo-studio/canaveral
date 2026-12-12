@@ -18,7 +18,9 @@ The foundation daemon and store currently target Linux and macOS.
 | Tenant and authorization matrix | Drive the OpenAPI actor scopes through domain policy and the running router. Exercise the operator, organisation and project owners, members, viewers, keys, unrelated tenants, anonymous callers and expired or revoked credentials. Compare missing and hidden responses byte for byte. | Core foundation |
 | Deterministic simulation | Run the same prepared commands against memory and SQLite with the same logical clock. Assert receipts, changes, retention, role transitions and restart invariants. Extend this layer for mesh and cluster partitions, delayed and reordered messages, and loss of a leader. | Core foundation and future package jobs |
 | Multi-process integration | Start the real `canaverald` executable on loopback with an ephemeral port and isolated state. Drive it with the real CLI and prove that acknowledged writes survive kill and restart. Wait for structured readiness and verify the restarted state independently. | Core foundation |
-| Browser end to end | Drive the built dashboard and generated SDK against the real daemon. Test sign-in, tenant selection, a mutation, watch recovery and same-origin assets in a browser. | Add with the core dashboard and SDK |
+| SDK contract generation | Check the generated OpenAPI bindings for drift and build the API reference. | Core foundation web, Linux |
+| SDK and dashboard unit tests | Check SDK request and response schemas, dashboard states and interaction failures. | Core foundation web, Linux, macOS and Windows |
+| SDK and browser end to end | Exercise SDK HTTP methods against the real daemon and the built dashboard on desktop and mobile in both themes. Verify watch recovery, text contrast and embedded same-origin assets. | Core foundation browser, Linux and macOS |
 | Installer | Use a fake root and service manager to verify install, repair, upgrade and rollback, permissions, bootstrap credential delivery and removal. Run the daemon separately to check the contract at the service boundary. | Core installer on Linux and macOS. Windows runs CLI feature gating and unsupported-platform checks. |
 | Model checking | Run bounded TLA+ configurations for node and lease protocols. Check invariants for fencing and forced recovery, and keep counterexamples as replayable regressions. | Core lease protocol model, Linux. Four jobs run the proof, projection, mutation and witness suites. |
 | Privileged Linux | Create a disposable network namespace and verify loopback inside it. Add mesh dataplane tests in isolated namespaces and KVM smoke tests on runners where the device is usable. | Core Linux capability job |
@@ -87,7 +89,7 @@ The `-embedded` suffix selects the dashboard feature build. The job
 | `command:RefreshOperatorSetup` | `core/foundation` | `canaveral_store::tests::operator_setup_rotation_is_durable_and_single_use` |
 | `config-limit:watch_ping_seconds` | `core/foundation` | `durable::daemon_configuration_applies_transport_limits` |
 
-The checker derives operations and error codes from OpenAPI and lifecycle
+The checker derives API operations, SDK methods and error codes from OpenAPI and lifecycle
 states from its state schemas. It reads command and query variants, adapter
 trait methods and limit fields from Rust declarations. CLI paths come from
 the compiled Clap command tree. Register each new driver's or adapter's
@@ -102,7 +104,39 @@ When the server lands, replace the entry with checks that drive the route.
 
 The checker builds the Rust test targets using the job's package and feature
 arguments and reads their libtest inventories. It runs the registered
-JavaScript tests and collects their names from Node's test events. Rust tests skipped by their registered command and
+JavaScript tests and collects their names from Node's test events.
+
+Vitest and Playwright suites earn credit only from the required test step
+itself, on that runner, in that job run. The job's evidence step,
+`node script/core/web-evidence.mjs` with an `id`, creates a fresh directory
+under `$RUNNER_TEMP` and a random nonce. Each registered test step and the
+per-job check step receive both as `CANAVERAL_EVIDENCE_DIR` and
+`CANAVERAL_EVIDENCE_NONCE` from that step's outputs. The Vitest evidence
+reporter and the Playwright safe reporter write their results there with the
+nonce. Each suite runs once per nonce: before any test runs, the reporter
+records an attempt under a random invocation identity and creates the suite's
+start record exclusively, and it writes the result exclusively with the same
+identity. No record is ever replaced or removed, so a second invocation, such
+as `vitest run || vitest run` inside a package script, fails to start. The
+check rejects a suite with more than one attempt or whose result and start
+record name different invocations. The check reads those files and never runs
+the tests again. It rejects a file without the matching nonce, a directory
+inside the checkout and, on a hosted runner, one outside `$RUNNER_TEMP`. The
+registry check requires the evidence step before the test steps, the check
+step after them and the evidence wiring on each of them. A Playwright test
+target is named `browser-<project>`.
+
+Only an ordinary first-attempt pass earns credit. Vitest tests marked `fails`,
+skipped, todo, retried or repeated, and Playwright tests expected to fail or
+skip (`test.fail`, `test.fixme`) or with more than one attempt, are reported
+as skipped, which fails the check unless quarantined. The reporters record
+every attempt, and configured retries above zero for a suite or an acceptance
+project fail the check. A checker test also scans the web test sources for
+expected-failure markers and retry settings. Commands such as
+generated-client drift and embedded smoke checks can also provide evidence
+through a check's `commands` when they run unconditionally in a mandatory job.
+
+Rust tests skipped by their registered command and
 skipped or TODO JavaScript tests cannot supply coverage. A
 missing capability, missing test, missing or conditional job, or missing
 required dependency fails validation. An entry establishes that the named
@@ -119,6 +153,21 @@ npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
 node --test script/core/check-coverage.test.mjs script/core/workflow-startup.test.mjs
 node script/core/check-coverage.mjs
 ```
+
+To check a web job's inventory, create the evidence directory and nonce, run
+that job's install, build and test commands in the same shell, then run the
+check, for example:
+
+```sh
+eval "$(node script/core/web-evidence.mjs)"
+npm --prefix sdk/typescript test
+npm --prefix sdk/typescript run build
+npm --prefix dashboard/foundation test
+node script/core/check-coverage.mjs --job core/foundation-web
+```
+
+For the browser job, run `CI=true npm --prefix dashboard/foundation run test:browser`
+in that shell so the safe reporter records the results.
 
 ## Time, seeds and flakes
 
@@ -177,6 +226,7 @@ listed in the schedule and provide additional evidence.
 | SQLite failed apply recovery | Bounded polling waits for OpenRaft to report the core stopped. | Await an OpenRaft metrics change or shutdown completion once the test observes that signal. |
 | SQLite crash window sampling | Seed-derived delay follows the child's `GO` marker. Fixed crash points already park on explicit events. | Keep seeded sampling for scheduler interleavings. Convert any reproducible failure to a parked boundary test. |
 | Listener accept backoff | The unit test verifies a monotonic minimum delay inside a two-second outer timeout. | Drive the retry timer with paused Tokio time and assert the retry sequence. |
+| Browser dialog dismissal | Radix restores focus after the portal and focus guards disappear. | Wait for the opening control to regain focus before checking the page's Tab order. |
 
 ### Package-specific inventories
 
@@ -186,6 +236,18 @@ Register package-specific sources and suites in a file ending in
 after its tests. The central check verifies that the required job has both
 commands. The job inventories its own tests on each runner in its matrix.
 Register a command's checkout-relative `cwd` if it runs below the root.
+Register Vitest and Playwright suites as `webRuns` with a `format`, the
+`results` file their reporter writes, the `jobs` that run the command and
+`platformJob: true`, and list each job's exact runners in the file's
+`runners` export. Each listed job then inventories its own results on every
+runner in its matrix, so a test skipped on one platform is never credited
+there from another. The per-job check is the only source of credit for these
+suites. The central check verifies the job and its commands but credits
+nothing, and reports these capabilities separately, so a skipped or cancelled
+job earns no coverage. `foundation-web.coverage.mjs` also derives an
+`sdk-method` capability for every OpenAPI operation. Until the SDK wraps an
+operation, record it under `uncovered` with `package: sdk/typescript` and a
+reason.
 Custom Rust harnesses list their executed cases with `--list --format terse`
 and a `: test` suffix on each name.
 On macOS, the Apple helper job inventories the built XCTest package with

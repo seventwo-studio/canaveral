@@ -766,6 +766,9 @@ test('core jobs from main run only when their own inputs change', () => {
   assert.deepEqual(selectedCore(['VirtualMachines/Sources/CanaveralVMHelper/Wire.swift']), ['apple-helper']);
   assert.deepEqual(selectedCore(['models/lease/RaftLease.tla']), ['lease-mutations', 'lease-projection', 'lease-proofs', 'lease-witnesses']);
   assert.deepEqual(selectedCore(['dashboard/src/app.tsx']), []);
+  const webJobs = ['foundation-browser', 'foundation-web', 'foundation-web-portable'];
+  assert.deepEqual(selectedCore(['sdk/typescript/src/client.ts']), webJobs);
+  assert.deepEqual(selectedCore(['dashboard/foundation/src/App.tsx']), webJobs);
   // Quarantine entries are read by every inventory, including the platform jobs.
   const quarantine = selectedCore(['script/core/quarantine.yaml']);
   for (const id of ['foundation', 'vm-driver', 'vm-linux', 'mesh-control', 'linux-mesh-wire', 'apple-helper']) assert.ok(quarantine.includes(id), id);
