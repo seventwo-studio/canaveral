@@ -424,3 +424,24 @@ fn unit(response: Response) -> io::Result<()> {
         _ => Err(invalid()),
     }
 }
+
+#[test]
+fn frame_parser_refuses_predecessor_magic_with_valid_header() {
+    let local = PeerIdentity {
+        installation_id: Uuid::from_u128(1),
+        node_id: Uuid::from_u128(2),
+        incarnation: 1,
+        epoch: 1,
+    };
+    let peer = PeerIdentity {
+        node_id: Uuid::from_u128(3),
+        ..local
+    };
+    let current = Envelope::keepalive(local, peer);
+    assert!(Envelope::parse(&current).unwrap().is_keepalive());
+    for magic in [b"CNV1", b"CNV2"] {
+        let mut obsolete = current.clone();
+        obsolete[..4].copy_from_slice(magic);
+        assert!(Envelope::parse(&obsolete).is_err());
+    }
+}

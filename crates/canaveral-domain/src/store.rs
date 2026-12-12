@@ -314,12 +314,14 @@ pub struct Versioned<T> {
     pub value: T,
 }
 
-/// Transport/transaction failure. The daemon should treat a failed proposal as
-/// having unknown commit status and retry with the original operation ID.
+/// Transport, transaction or pre-append admission failure. When status is
+/// uncertain, retry the same operation ID.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StoreError {
     Unavailable,
     Corrupt,
+    /// Rejected before append because a loss prefix is holding log space.
+    LossRetentionFull,
 }
 
 pub type StorageResult<T> = Result<T, StoreError>;

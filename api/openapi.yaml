@@ -4023,7 +4023,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [volume_shrink, volume_topology_unsupported, volume_quota, volume_contribution, volume_referenced, volume_not_ready, volume_writer_busy, volume_detach_held, volume_report_stale, permanent_quota, permanent_busy, permanent_management_conflict, permanent_report_authority, permanent_report_stale, permanent_placement_stale, ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_has_direct_reservations, node_identity_in_use, role_has_reservations, node_not_active, failover_reserve_occupied, lease_key_already_issued, conflict, cancelled]
+                    enum: [volume_shrink, volume_topology_unsupported, volume_quota, volume_contribution, volume_referenced, volume_not_ready, volume_writer_busy, volume_detach_held, volume_report_stale, permanent_quota, permanent_busy, permanent_management_conflict, permanent_report_authority, permanent_report_stale, permanent_placement_stale, ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, control_membership_required, node_has_reservations, node_has_direct_reservations, node_identity_in_use, role_has_reservations, node_not_active, failover_reserve_occupied, lease_key_already_issued, conflict, cancelled]
     Problem410:
       description: Cursor expired
       content:
@@ -5476,6 +5476,7 @@ components:
         - reservation_limit_exceeded
         - stale_incarnation
         - last_control_node
+        - control_membership_required
         - node_has_reservations
         - node_has_direct_reservations
         - node_not_active

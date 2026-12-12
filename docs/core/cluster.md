@@ -299,7 +299,11 @@ replica spans, restart streaks and the service probe, readiness and
 scale-down commands.
 Schema and state 42, Raft 39 and `CNVSNP34` add leaf pins, endpoint and pin
 updates, departing-voter dispositions, versioned membership domain effects
-and archived checkpoint signatures. The store exposes applied trust evidence
+and archived checkpoint signatures.
+Schema and state 43, Raft 40 and `CNVSNP35` add leader-proven internal
+commands, exact committed renewal confirmations across snapshot and restart,
+and a loss log prefix that holds until all pinned voters apply the resolving
+slot. The store exposes applied trust evidence
 for the last 16 membership positions.
 `CNVSNP29` added permanent reconcile records to `CNVSNP28`. Open checks the
 exact SQLite schema and Raft markers before
@@ -333,6 +337,12 @@ a removed control authority into domain rows in the same apply transaction.
 The final step of a joint change waits until every retained checkpoint edge
 through the joint step holds archived quorum signatures, so a member can
 verify the control set after the voters that signed an anchor have left.
-`leader_barrier` returns the producing leader and its committed API address
+`leader_barrier` returns the producing leader and, once committed, its API address
 for request forwarding. The daemon does not yet drive these interfaces, and
 the TLS transport does not yet bind each peer to its own issuer and pin.
+
+Replicated clock commands can use the store's leader-proven command path. A
+confirmation in the intent's originating term establishes that the leader
+observed that intent committed and applied. Queue integration must register
+clock commands and reset the clock baseline when leadership changes. Until
+then, a bare clock tick in a replicated log moves nothing.

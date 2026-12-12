@@ -127,6 +127,11 @@ export function replicationCapabilities() {
         rustMembers(`${replication}/control.rs`, `pub trait ${name}`, methods)
           .map(method => `${name}.${method}`)),
     ],
+    'leader-command-op': rustMembers(`${replication}/leader_command.rs`, 'impl SqliteStore', /^    pub async fn (\w+)\b/gm),
+    'renewal-op': rustMembers(`${replication}/renewal.rs`, 'impl SqliteStore', /^    pub async fn (\w+)\b/gm),
+    'loss-history-op': ['loss_history', 'loss_retention'].flatMap(file =>
+      rustMembers(`${replication}/${file}.rs`, 'impl SqliteStore', /^    pub async fn (\w+)\b/gm)),
+    'renewal-error': rustMembers(`${replication}/renewal.rs`, 'pub enum RenewalError', variants),
     'membership-op': ['membership', 'archive'].flatMap(file =>
       rustMembers(`${replication}/${file}.rs`, 'impl SqliteStore', /^    pub async fn (\w+)\b/gm)),
     'membership-error': rustMembers(`${replication}/membership.rs`, 'pub enum MembershipError', variants),

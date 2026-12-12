@@ -41,6 +41,8 @@ struct Links {
     observed: FaultCounts,
     #[cfg(test)]
     active_leaf_pins: HashMap<Uuid, Vec<u8>>,
+    #[cfg(test)]
+    replay_append_prefix: HashMap<Direction, Vec<crate::raft::Entry>>,
 }
 
 #[cfg(test)]
@@ -106,6 +108,32 @@ impl MemoryNetwork {
 
     pub fn set_seeded_faults(&self, enabled: bool) {
         self.0.network.lock().unwrap().noisy = enabled;
+    }
+
+    #[cfg(test)]
+    pub(super) fn replay_append_prefix(
+        &self,
+        from: Uuid,
+        to: Uuid,
+        prefix: Vec<crate::raft::Entry>,
+    ) {
+        self.0
+            .network
+            .lock()
+            .unwrap()
+            .replay_append_prefix
+            .insert((from, to), prefix);
+    }
+
+    #[cfg(test)]
+    pub(super) fn prefix_was_replayed(&self, from: Uuid, to: Uuid) -> bool {
+        !self
+            .0
+            .network
+            .lock()
+            .unwrap()
+            .replay_append_prefix
+            .contains_key(&(from, to))
     }
 
     #[cfg(test)]
@@ -277,6 +305,42 @@ impl SendMemory {
         action
     }
 
+    #[cfg(test)]
+    fn with_replayed_prefix(&self, frame: Vec<u8>) -> Vec<u8> {
+        let mut links = self.network.0.network.lock().unwrap();
+        let Some(prefix) = links.replay_append_prefix.get(&self.direction) else {
+            return frame;
+        };
+        let Ok(envelope) = wire::Envelope::parse(&frame) else {
+            return frame;
+        };
+        let Ok(wire::Request::Append(mut append, learner)) = envelope.request(frame.clone()) else {
+            return frame;
+        };
+        if append.entries.is_empty() {
+            return frame;
+        }
+        let Some(previous) = prefix
+            .iter()
+            .position(|entry| Some(entry.log_id) == append.prev_log_id)
+        else {
+            return frame;
+        };
+        append
+            .entries
+            .splice(..0, prefix[..=previous].iter().cloned());
+        append.prev_log_id = None;
+        let frame = wire::Envelope::encode_request(
+            envelope.id,
+            envelope.source,
+            envelope.destination,
+            wire::Request::Append(append, learner),
+        )
+        .expect("the fixture must fit in one append");
+        links.replay_append_prefix.remove(&self.direction);
+        frame
+    }
+
     async fn transmit(&self, frame: Vec<u8>) -> io::Result<()> {
         self.sender.send(frame).await.map_err(|_| unavailable())
     }
@@ -298,6 +362,8 @@ impl FaultCounts {
 impl SendFrames for SendMemory {
     fn send(&mut self, frame: Vec<u8>) -> Task<'_, io::Result<()>> {
         Box::pin(async move {
+            #[cfg(test)]
+            let frame = self.with_replayed_prefix(frame);
             if frame.len() > MAX_FRAME_BYTES {
                 return Err(invalid());
             }

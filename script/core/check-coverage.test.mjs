@@ -174,6 +174,30 @@ test('installer public surface is derived from Rust and CLI inventory', () => {
 test('replication traits, limits, membership and gate changes are derived from Rust', () => {
   const names = replicationCapabilities();
   assert.ok(names.trait.includes('ConsensusGate.authorize'));
+  assert.ok(names.trait.includes('ConsensusGate.requires_leader_proof'));
+  assert.ok(names.trait.includes('ConsensusGate.requires_single_voter'));
+  assert.ok(names.trait.includes('ConsensusGate.allow_node_relay'));
+  assert.ok(names.trait.includes('ConsensusGate.apply_leader_command'));
+  assert.ok(names.trait.includes('ConsensusGate.authorize_timed_loss'));
+  assert.ok(names.trait.includes('ConsensusGate.validate_loss_target'));
+  assert.ok(names.trait.includes('ConsensusGate.lookup_loss_outcome'));
+  assert.ok(names.trait.includes('ConsensusGate.renewal_clock'));
+  assert.ok(names.trait.includes('ConsensusGate.renewal_execution_key'));
+  assert.ok(names.trait.includes('ConsensusGate.retired_renewal_execution_key'));
+  assert.ok(names['leader-command-op'].includes('propose_leader_command'));
+  assert.ok(names['leader-command-op'].includes('leader_command_authority'));
+  assert.ok(names['renewal-op'].includes('sign_renewal'));
+  assert.ok(names['renewal-op'].includes('lookup_renewal_confirmation'));
+  assert.ok(names['renewal-error'].includes('RenewalMembershipChanged'));
+  assert.deepEqual(names['loss-history-op'], [
+    'assigned_configuration',
+    'historical_loss_pins',
+    'oldest_historical_loss_pin',
+    'loss_commit_evidence',
+    'lookup_loss_outcome',
+    'oldest_retained_loss_slot',
+  ]);
+  assert.ok(names.trait.includes('MembershipDomainEffect.eligible_learner'));
   assert.ok(names.trait.includes('MembershipPolicy.allow'));
   assert.ok(names.trait.includes('ReceiveFrames.receive_frame'));
   assert.ok(names['membership-op'].includes('transition'));

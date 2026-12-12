@@ -33,6 +33,16 @@ impl MembershipDomainEffect for DomainRemovalFixture {
         "test-removal/1"
     }
 
+    fn eligible_learner(
+        &self,
+        _: Option<&canaveral_domain::Node>,
+        _: &Peer,
+        _: &canaveral_domain::PublicControlCa,
+        _: Option<&[u8]>,
+    ) -> bool {
+        true
+    }
+
     fn remove_control_authority(
         &self,
         rows: &mut dyn canaveral_domain::Transaction,
@@ -253,6 +263,28 @@ impl Process {
             "seed {SEED}: {message} failed: {value}"
         );
         value
+    }
+
+    async fn edit_receipt(&mut self, sequence: u64) -> Value {
+        // The operation ID is derived from sequence. A transient transport
+        // failure or unsettled election leaves its commit status unknown.
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                self.send(&json!({"action":"edit", "sequence":sequence}))
+                    .await;
+                let reply = next_response(&mut self.output).await;
+                if reply["error"] != "Unavailable" {
+                    assert!(
+                        reply["error"].is_null(),
+                        "seed {SEED}: edit {sequence}: {reply}"
+                    );
+                    return reply;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("seed {SEED}: edit {sequence} never returned a receipt"))
     }
 
     async fn kill(&mut self) {
@@ -643,7 +675,7 @@ async fn tls_trial(measure: bool, crash_seed: u64) {
             .ask(json!({"action":"wait","index":promoted["index"]}))
             .await;
     }
-    let initial = first.ask(json!({"action":"edit","sequence":1})).await;
+    let initial = first.edit_receipt(1).await;
     let start = Instant::now();
     let count = if measure { 1000 } else { 6 };
     let writes = first
@@ -670,7 +702,7 @@ async fn tls_trial(measure: bool, crash_seed: u64) {
     victim
         .ask(json!({"action":"parkAppend","before":before_append}))
         .await;
-    let (mid_append, ()) = tokio::join!(first.ask(json!({"action":"edit","sequence":2})), async {
+    let (mid_append, ()) = tokio::join!(first.edit_receipt(2), async {
         victim.await_parked_append().await;
         victim.kill().await;
     },);
@@ -711,12 +743,12 @@ async fn tls_trial(measure: bool, crash_seed: u64) {
     } else {
         (&mut third, &mut second)
     };
-    let replay = leader.ask(json!({"action":"edit","sequence":1})).await;
+    let replay = leader.edit_receipt(1).await;
     assert_eq!(
         initial["outcome"], replay["outcome"],
         "seed {SEED}: TLS receipt"
     );
-    let replay = leader.ask(json!({"action":"edit","sequence":2})).await;
+    let replay = leader.edit_receipt(2).await;
     assert_eq!(
         mid_append["outcome"], replay["outcome"],
         "seed {crash_seed}: killed write receipt"
@@ -787,7 +819,7 @@ async fn tls_trial(measure: bool, crash_seed: u64) {
         "seed {SEED}"
     );
     leader.ask(json!({"action":"promote","voters":fixture.identities.map(|identity| identity.node_id)})).await;
-    let last = leader.ask(json!({"action":"edit","sequence":3})).await;
+    let last = leader.edit_receipt(3).await;
     wiped
         .ask(json!({"action":"wait","index":last["index"]}))
         .await;
@@ -1289,8 +1321,13 @@ async fn control_membership_sigkill_preserves_atomic_trust() {
                     .collect(),
             },
         };
-        leader
+        let prepared = leader
             .ask(json!({"action":"prepareControl","intent":intent}))
+            .await;
+        // The joint-flush crash can preempt this follower's apply worker.
+        // Establish the pending intent before arming the crash point.
+        victim
+            .ask(json!({"action":"wait","index":prepared["position"]["index"]}))
             .await;
         victim
             .ask(json!({"action":"parkControl","point":point}))
@@ -1380,4 +1417,147 @@ async fn control_membership_sigkill_preserves_atomic_trust() {
         victim.close().await;
         third.close().await;
     }
+}
+
+#[tokio::test]
+async fn obsolete_alpn_is_refused_as_a_version_mismatch() {
+    use rustls::{pki_types::ServerName, ClientConfig};
+    let fixture = Fixture::new();
+    let ca = roots(fixture.issuer.der().clone());
+    let own = fixture.identities[0];
+    let (leaf, key) = certificate(&fixture.issuer, own);
+    let listener = TlsTransport::bind("127.0.0.1:0".parse().unwrap(), ca.clone(), vec![leaf], key)
+        .await
+        .unwrap();
+    for alpn in [b"canaveral-store/1".as_slice(), b"canaveral-store/2"] {
+        let (leaf, key) = certificate(&fixture.issuer, fixture.identities[1]);
+        let mut old =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(ca.clone())
+                .with_client_auth_cert(vec![leaf], key)
+                .unwrap();
+        old.alpn_protocols = vec![alpn.to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(old));
+        let (inbound, outbound) = tokio::time::timeout(TEST_TIMEOUT, async {
+            let socket = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let name = ServerName::try_from(own.certificate_dns_name()).unwrap();
+            tokio::join!(listener.accept(), connector.connect(name, socket))
+        })
+        .await
+        .unwrap();
+        assert!(inbound.is_err());
+        let refusal = outbound.err().unwrap();
+        assert!(matches!(
+            refusal
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::AlertReceived(
+                rustls::AlertDescription::NoApplicationProtocol
+            ))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn transport_takes_over_a_reserved_listener() {
+    let fixture = Fixture::new();
+    let [first_id, second_id, _] = fixture.identities;
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reserved.local_addr().unwrap();
+    reserved.set_nonblocking(true).unwrap();
+    let reserved = tokio::net::TcpListener::from_std(reserved).unwrap();
+    let (leaf, key) = certificate(&fixture.issuer, first_id);
+    let first = TlsTransport::from_listener(
+        reserved,
+        roots(fixture.issuer.der().clone()),
+        vec![leaf],
+        key,
+    )
+    .unwrap();
+    assert_eq!(first.local_addr().unwrap(), address);
+    let (leaf, key) = certificate(&fixture.issuer, second_id);
+    let second = TlsTransport::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        roots(fixture.issuer.der().clone()),
+        vec![leaf],
+        key,
+    )
+    .await
+    .unwrap();
+    let destination = Peer {
+        identity: first_id,
+        addresses: vec![address],
+    };
+    let (inbound, outbound) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(first.accept(), second.open(&destination))
+    })
+    .await
+    .unwrap();
+    assert_eq!(inbound.unwrap().peer, second_id);
+    assert_eq!(outbound.unwrap().peer, first_id);
+}
+
+#[tokio::test]
+async fn first_leaf_pin_cannot_disable_a_running_tls_voter() {
+    let fixture = Fixture::new();
+    let identity = fixture.identities[0];
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = CertifiedIssuer::self_signed(
+        params,
+        KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap(),
+    )
+    .unwrap();
+    let (leaf, key) = certificate(&ca, identity);
+    let transport = Arc::new(
+        TlsTransport::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            roots(ca.der().clone()),
+            vec![leaf],
+            key,
+        )
+        .await
+        .unwrap(),
+    );
+    let mut options = ReplicationOptions::new(transport.clone());
+    options.advertised_addresses = vec![transport.local_addr().unwrap()];
+    options.gate = Arc::new(TestGate::default());
+    options.bootstrap_ca = Some(canaveral_domain::PublicControlCa::from_der(ca.der()).unwrap());
+    let directory = fixture.directory.path().join("first-pin");
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("state.db");
+    let store = SqliteStore::create_replicated(&path, OpenOptions::default(), options)
+        .await
+        .unwrap();
+    let revision = store.view().await.unwrap().committed.revision.unwrap();
+    let wrong = rcgen::PublicKeyData::subject_public_key_info(&KeyPair::generate().unwrap());
+    assert_ne!(transport.active_leaf_pin().unwrap(), wrong);
+    let change = MembershipIntent {
+        operation_id: Uuid::from_u128(9_200),
+        expected_revision: revision,
+        change: MembershipChange::UpdateEndpoints {
+            identity,
+            endpoints: ControlEndpoints::default(),
+            leaf_spki: Some(wrong),
+        },
+    };
+    let prepared = store.prepare_membership(change.clone()).await;
+    if prepared.is_ok() {
+        let result = store.apply_membership(change.operation_id, revision).await;
+        assert!(
+            store.health().await.unwrap().raft_running,
+            "committing a first unserved pin stopped the TLS voter: {result:?}"
+        );
+    }
+    assert_eq!(prepared, Err(MembershipError::InvalidConfiguration));
+    assert!(store.view().await.unwrap().pending.is_none());
+    assert_eq!(
+        store.view().await.unwrap().committed.revision,
+        Some(revision)
+    );
+    store.shutdown().await.unwrap();
 }

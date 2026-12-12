@@ -158,6 +158,9 @@ Schema and state 41, Raft 38 and `CNVSNP33` carry these records forward
 and add service replica health, retiring replica spans and restart streaks.
 Schema and state 42, Raft 39 and `CNVSNP34` carry them forward and add leaf
 pins, endpoint updates and trust checkpoint archives to the control state.
+Schema and state 43, Raft 40 and `CNVSNP35` carry them forward and add
+leader-proven internal commands, renewal confirmations and the loss prefix
+hold.
 
 This package defines the domain and host exchange. The local adapter owns
 actual provision, I/O and attach. The local engine's raw sparse binding and

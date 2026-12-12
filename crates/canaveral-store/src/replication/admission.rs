@@ -52,7 +52,8 @@ pub(super) enum AppendRelay {
     LocalOnly,
 }
 
-/// The membership commands enter through local store APIs. Only a
+/// The membership, leader-command and loss-release entries enter through
+/// local store APIs. Only a
 /// verified Raft leader can relay the resulting entries in Append.
 pub(super) fn append_relay(payload: &Payload) -> AppendRelay {
     match payload {
@@ -61,7 +62,10 @@ pub(super) fn append_relay(payload: &Payload) -> AppendRelay {
         | Payload::Normal(
             Prepared::MembershipIntent(_)
             | Prepared::MembershipAbort { .. }
-            | Prepared::ArchiveTrust(_),
+            | Prepared::ArchiveTrust(_)
+            | Prepared::LeaderIntent(_)
+            | Prepared::LeaderConfirmation { .. }
+            | Prepared::ReleaseLossRetention(_),
         )
         | Payload::Membership(_)
         | Payload::Control(..) => AppendRelay::LeaderOnly,
@@ -430,6 +434,7 @@ mod tests {
         use super::super::{
             MembershipChange, MembershipEffect, MembershipIntent, MembershipStep, Revision,
         };
+        use openraft::vote::RaftLeaderId as _;
         let revision = Revision {
             term: 1,
             leader: Uuid::from_u128(1),
@@ -448,6 +453,20 @@ mod tests {
             step,
             domain_effect: None,
         };
+        let leader = super::super::PeerIdentity {
+            installation_id: Uuid::from_u128(1),
+            node_id: revision.leader,
+            incarnation: 1,
+            epoch: 1,
+        };
+        let leader_command = Box::new(super::super::LeaderCommand {
+            authority: super::super::LeaderCommandAuthority {
+                leader,
+                term: 1,
+                membership: revision,
+            },
+            command: crate::tests::leader_test_command(),
+        });
         let entries = [
             (
                 "membership_intent",
@@ -476,6 +495,34 @@ mod tests {
                         position: effect(MembershipStep::Prepare).intent_position,
                         signatures: BTreeMap::new(),
                     },
+                ))),
+                AppendRelay::LeaderOnly,
+            ),
+            (
+                "leader_intent",
+                Payload::Normal(Prepared::LeaderIntent(leader_command.clone())),
+                AppendRelay::LeaderOnly,
+            ),
+            (
+                "leader_confirmation",
+                Payload::Normal(Prepared::LeaderConfirmation {
+                    intent: effect(MembershipStep::Prepare).intent_position,
+                    request: leader_command.clone(),
+                }),
+                AppendRelay::LeaderOnly,
+            ),
+            (
+                "release_loss_retention",
+                Payload::Normal(Prepared::ReleaseLossRetention(Box::new(
+                    super::super::loss_retention::Release::fixture(
+                        leader_command.authority,
+                        crate::raft::LogId::new(
+                            crate::raft::Vote::new_committed(1, revision.leader)
+                                .leader_id()
+                                .to_committed(),
+                            3,
+                        ),
+                    ),
                 ))),
                 AppendRelay::LeaderOnly,
             ),

@@ -145,6 +145,7 @@ pub struct StoreHealth {
     /// has not committed, from this replica's Raft state.
     pub pending_transition: Option<replication::PendingTransition>,
     pub peer_progress: std::collections::BTreeMap<Uuid, replication::PeerProgress>,
+    pub loss_retention: Option<replication::LossRetentionHealth>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -424,6 +425,9 @@ impl SqliteStore {
                 .map(|options| replication::Replication::new(database.clone(), options))
                 .transpose()
                 .map_err(|_| OpenError::RaftStartup)?;
+            replication::renewal::startup(&database)
+                .await
+                .map_err(OpenError::Storage)?;
             let backend = raft::Backend(database.clone());
             let raft = raft::Node::new(
                 marker.node_id,
@@ -578,6 +582,7 @@ impl SqliteStore {
             Default::default()
         };
         Ok(StoreHealth {
+            loss_retention: self.loss_retention_health().await?,
             peer_progress,
             pending_transition,
             last_applied,
@@ -662,7 +667,7 @@ impl Store for SqliteStore {
             return Ok(Applied::Rejected(ErrorCode::InvalidRequest).into());
         }
         if let Some(lane) = &self.replication {
-            if !replication::bounded_command(&command) {
+            if !replication::bounded_command(&command) || lane.requires_leader_proof(&command) {
                 return Ok(Applied::Rejected(ErrorCode::InvalidRequest).into());
             }
             return Box::pin(async move {

@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 42;
-pub(crate) const RAFT_FORMAT: u32 = 39;
+pub(crate) const SCHEMA_VERSION: u32 = 43;
+pub(crate) const RAFT_FORMAT: u32 = 40;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -36,6 +36,7 @@ struct Connections {
     reader: Mutex<Option<Connection>>,
     snapshot_reader: Mutex<Option<Connection>>,
     writer: Mutex<Option<Handle>>,
+    loss_retention_limits: Mutex<crate::replication::LossRetentionLimits>,
     snapshot_limits: Mutex<SnapshotLimits>,
     snapshot_build: snapshot::BuildQueue,
     gate: std::sync::OnceLock<(
@@ -49,6 +50,9 @@ struct Connections {
         std::sync::OnceLock<Arc<dyn crate::replication::MembershipDomainEffect>>,
     trust: tokio::sync::watch::Sender<crate::replication::AppliedTrust>,
     gate_fault: std::sync::atomic::AtomicBool,
+    renewal_commit_pending: std::sync::atomic::AtomicBool,
+    loss_commit_pending: std::sync::atomic::AtomicBool,
+    loss_prefix_held: tokio::sync::watch::Sender<bool>,
     append_flushed: tokio::sync::watch::Sender<Option<crate::raft::LogId>>,
     #[cfg(test)]
     size_probe_failures: std::sync::atomic::AtomicUsize,
@@ -287,6 +291,7 @@ impl Database {
                 reader: Mutex::new(Some(reader)),
                 snapshot_reader: Mutex::new(Some(snapshot_reader)),
                 writer: Mutex::new(Some(handle)),
+                loss_retention_limits: Mutex::default(),
                 snapshot_limits: Mutex::default(),
                 snapshot_build: snapshot::BuildQueue::default(),
                 gate: Default::default(),
@@ -295,6 +300,9 @@ impl Database {
                 membership_domain_effect: Default::default(),
                 trust: tokio::sync::watch::Sender::new(crate::replication::AppliedTrust::default()),
                 gate_fault: Default::default(),
+                renewal_commit_pending: Default::default(),
+                loss_commit_pending: Default::default(),
+                loss_prefix_held: tokio::sync::watch::Sender::new(false),
                 append_flushed: tokio::sync::watch::Sender::new(None),
                 #[cfg(test)]
                 size_probe_failures: Default::default(),
@@ -327,6 +335,25 @@ impl Database {
                 .membership_reply_delay
                 .load(std::sync::atomic::Ordering::Acquire),
         )
+    }
+
+    pub(crate) fn loss_retention_limits(&self) -> crate::replication::LossRetentionLimits {
+        *self
+            .connections
+            .loss_retention_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_loss_retention_limits(
+        &self,
+        limits: crate::replication::LossRetentionLimits,
+    ) {
+        *self
+            .connections
+            .loss_retention_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = limits;
     }
 
     pub(crate) fn snapshot_limits(&self) -> SnapshotLimits {
@@ -454,6 +481,10 @@ impl Database {
             .await
     }
 
+    pub(crate) fn is_replicated(&self) -> bool {
+        self.connections.trust_transport.get().is_some()
+    }
+
     pub(crate) fn applied_trust(
         &self,
     ) -> tokio::sync::watch::Receiver<crate::replication::AppliedTrust> {
@@ -512,6 +543,48 @@ impl Database {
 
     pub(crate) fn append_flushed(&self, id: crate::raft::LogId) {
         self.connections.append_flushed.send_replace(Some(id));
+    }
+
+    pub(crate) fn renewal_commit_pending(&self) -> bool {
+        self.connections
+            .renewal_commit_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn set_renewal_commit_pending(&self, pending: bool) {
+        self.connections
+            .renewal_commit_pending
+            .store(pending, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn loss_commit_pending(&self) -> bool {
+        self.connections
+            .loss_commit_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn set_loss_commit_pending(&self, pending: bool) {
+        self.connections
+            .loss_commit_pending
+            .store(pending, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn loss_prefix_held(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.connections.loss_prefix_held.subscribe()
+    }
+
+    pub(crate) fn has_loss_prefix_hold(&self) -> bool {
+        *self.connections.loss_prefix_held.borrow()
+    }
+
+    pub(crate) fn set_loss_prefix_held(&self, held: bool) {
+        self.connections
+            .loss_prefix_held
+            .send_if_modified(|previous| {
+                let changed = *previous != held;
+                *previous = held;
+                changed
+            });
     }
 
     pub(crate) fn gate(
@@ -877,7 +950,7 @@ fn migrate(
         .map_err(open_sql)?;
     // Schema IDs 10 through 37 belong to other drafts.
     // Existing stores must pass the format check before this initializer runs.
-    for next in (version + 1..=9).chain([38, 39, 40, 41, SCHEMA_VERSION]) {
+    for next in (version + 1..=9).chain([38, 39, 40, 41, 42, SCHEMA_VERSION]) {
         match next {
             1 => {
                 tx.execute_batch(include_str!("schema_v1.sql"))
@@ -951,7 +1024,15 @@ fn migrate(
             }
             // Format 42 adds leaf pins, endpoint updates, departing-voter
             // dispositions, domain-effect versions and trust checkpoint archives.
+            42 => {
+                tx.execute("UPDATE identity SET raft_format = 39", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 43 adds leader-proven internal commands: retained
+            // loss positions and pins, and durable renewal confirmations.
             SCHEMA_VERSION => {
+                tx.execute_batch(include_str!("schema_leader_command.sql"))
+                    .map_err(open_sql)?;
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;
             }

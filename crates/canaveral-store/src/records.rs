@@ -1,13 +1,15 @@
 use crate::database::{decode, encode, sql_error, sql_index};
 use canaveral_domain::{
-    Change, ChangeRecord, Collection, Cursor, Object, Reader, Record, RecordKey, StorageResult,
-    StoreError, Subject, Transaction, PHASE_ZERO_CHANGE_RETENTION,
+    Change, ChangeRecord, Collection, Cursor, Node, Object, Reader, Record, RecordKey, Resource,
+    StorageResult, StoreError, Subject, Transaction, PHASE_ZERO_CHANGE_RETENTION,
 };
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub(crate) struct Rows<'db> {
     connection: &'db Connection,
+    node_writes: Option<BTreeMap<Uuid, Option<Node>>>,
     #[cfg(test)]
     fault: Option<&'db crate::tests::Fault>,
 }
@@ -19,8 +21,30 @@ impl<'db> Rows<'db> {
     ) -> Self {
         Self {
             connection,
+            node_writes: None,
             #[cfg(test)]
             fault,
+        }
+    }
+
+    pub(crate) fn track_node_writes(&mut self) {
+        self.node_writes = Some(BTreeMap::new());
+    }
+
+    pub(crate) fn node_writes(&self) -> Option<&BTreeMap<Uuid, Option<Node>>> {
+        self.node_writes
+            .as_ref()
+            .filter(|writes| !writes.is_empty())
+    }
+
+    pub(crate) fn node(&self, id: Uuid) -> StorageResult<Option<Node>> {
+        match self.get(&RecordKey::Subject(Subject::Object(Object {
+            collection: Collection::Nodes,
+            id,
+        })))? {
+            Some(Record::Resource(Resource::Node(node))) => Ok(Some(node)),
+            Some(Record::Tombstone) | None => Ok(None),
+            _ => Err(StoreError::Corrupt),
         }
     }
 }
@@ -132,6 +156,23 @@ impl Reader for Rows<'_> {
 
 impl Transaction for Rows<'_> {
     fn put(&mut self, key: RecordKey, record: Record) -> StorageResult<()> {
+        if let RecordKey::Subject(Subject::Object(Object {
+            collection: Collection::Nodes,
+            id,
+        })) = &key
+        {
+            if self
+                .node_writes
+                .as_ref()
+                .is_some_and(|writes| !writes.contains_key(id))
+            {
+                let before = self.node(*id)?;
+                self.node_writes
+                    .as_mut()
+                    .expect("tracking node writes")
+                    .insert(*id, before);
+            }
+        }
         let encoded_key = encode(&key)?;
         if record == Record::Pruned {
             self.connection

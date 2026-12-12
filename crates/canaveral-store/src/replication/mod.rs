@@ -59,11 +59,24 @@ pub(crate) use archive::apply_trust_archive;
 pub use archive::TrustCheckpointArchive;
 mod control;
 mod diagnostics;
+mod leader_command;
+pub(crate) mod loss_history;
+pub(crate) mod loss_retention;
+pub(crate) use leader_command::{
+    confirmed, pending, pending_survives, rejected as rejected_leader_command, save_pending, stage,
+    LeaderCommand, PendingLeaderCommand,
+};
+pub use leader_command::{LeaderCommandAuthority, LeaderCommandPhase, LeaderCommandReceipt};
+pub use loss_history::{
+    AssignedConfiguration, EntryIdentity, HistoricalLossPin, LossAdmission, LossApplyEvidence,
+    LossCommitEvidence, LossSubject,
+};
+pub use loss_retention::{LossRetentionHealth, LossRetentionLimits};
 mod membership;
 
 pub(crate) use control::{
     abort_control_intent, applied_trust, apply_control_membership, commit_control_intent,
-    MembershipEffect,
+    node_write_rejection, MembershipEffect,
 };
 pub(crate) use control::{
     control_state, save_control_state, valid_control_endpoints, valid_pin, ControlState,
@@ -74,7 +87,12 @@ pub use control::{
     PendingMembership,
 };
 mod memory;
-mod persistence;
+pub(crate) mod persistence;
+pub(crate) mod renewal;
+pub use renewal::{
+    RenewalCommitEvidence, RenewalCutoff, RenewalError, RenewalInstant,
+    MAX_ACTIVE_RENEWAL_CONFIRMATIONS,
+};
 mod session;
 mod tls;
 mod transport;
@@ -118,7 +136,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{mpsc, oneshot, Mutex},
+    sync::{mpsc, oneshot, Mutex, Semaphore},
     task::JoinHandle,
 };
 use transport::deadline;
@@ -189,6 +207,7 @@ pub struct GateEntry<'a> {
     pub position: Option<LogPosition>,
     pub command: Option<&'a Command>,
     pub voter_sets: Option<&'a [std::collections::BTreeSet<Uuid>]>,
+    pub leader_command: Option<LeaderCommandPhase>,
 }
 
 pub enum GateRequest<'a> {
@@ -223,6 +242,8 @@ pub trait ConsensusGate: Send + Sync {
     }
 
     /// Fast policy screen for campaigns, local proposals and inbound requests.
+    /// Inbound append entries are the writable suffix. Probes and matching
+    /// prefix replays pass an empty slice.
     fn check(&self, _request: GateRequest<'_>) -> GateDecision {
         GateDecision::Allow
     }
@@ -235,6 +256,140 @@ pub trait ConsensusGate: Send + Sync {
         _state: &mut GateState<'_>,
     ) -> io::Result<GateDecision> {
         Ok(GateDecision::Allow)
+    }
+
+    /// Select proof-only command kinds. Every voter and learner must use the
+    /// same classification, including during replay. Enable durable admission.
+    fn requires_leader_proof(&self, _command: &Command) -> bool {
+        false
+    }
+
+    /// Observe a newly applied, proven command in the FULL apply transaction.
+    /// Persist local cutoff and clock origin here. Run no network operations.
+    fn apply_leader_command(
+        &self,
+        _authority: LeaderCommandAuthority,
+        _position: LogPosition,
+        _command: &Command,
+        _outcome: &Outcome,
+        _state: &mut GateState<'_>,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Classify loss commands identically on every replica with durable admission.
+    fn loss_subject(&self, _command: &Command) -> Option<LossSubject> {
+        None
+    }
+
+    /// Check exact assigned loss evidence during rollback preflight and again
+    /// inside the durable append. Default refusal keeps this path opt-in.
+    fn authorize_loss_append(
+        &self,
+        _assigned: &AssignedConfiguration,
+        _phase: LeaderCommandPhase,
+        _subject: LossSubject,
+        _command: &Command,
+        _state: &mut GateState<'_>,
+    ) -> io::Result<GateDecision> {
+        Ok(GateDecision::Refuse)
+    }
+
+    /// Validate the complete protected inventory and elapsed bound at the
+    /// originating leader's exact assigned append. Called again at flush.
+    fn authorize_timed_loss(
+        &self,
+        _admission: &LossAdmission<'_>,
+        _command: &Command,
+        _rows: &dyn canaveral_domain::Reader,
+    ) -> bool {
+        false
+    }
+
+    /// Check the exact host incarnation, inventory and durable authority in
+    /// the supplied transaction. This predicate must be replica-deterministic.
+    fn validate_loss_target(
+        &self,
+        _subject: LossSubject,
+        _command: &Command,
+        _rows: &dyn canaveral_domain::Reader,
+    ) -> bool {
+        false
+    }
+
+    /// Apply a new loss decision with replica-identical evidence inside the
+    /// FULL domain transaction. Return None to use the ordinary domain apply.
+    /// A callback returning None must leave the transaction untouched.
+    fn apply_loss_command(
+        &self,
+        _evidence: &LossApplyEvidence,
+        _command: &Command,
+        _transaction: &mut dyn canaveral_domain::Transaction,
+    ) -> canaveral_domain::StorageResult<Option<Outcome>> {
+        Ok(None)
+    }
+
+    /// Resolve an operation using the durable domain record and its immutable
+    /// payload. Return a rejection for different bytes under the same ID.
+    fn lookup_loss_outcome(
+        &self,
+        _command: &Command,
+        _rows: &dyn canaveral_domain::Reader,
+    ) -> canaveral_domain::StorageResult<Option<Outcome>> {
+        Ok(None)
+    }
+
+    /// Classify renewal commands identically on every replica. This class
+    /// uses the leader proof path and requires durable admission.
+    fn is_renewal(&self, _command: &Command) -> bool {
+        false
+    }
+
+    /// Return the immutable admission-ledger execution key for a renewal.
+    /// Use the same classification on every replica, even with signing off.
+    fn renewal_execution_key(&self, _command: &Command) -> Option<Uuid> {
+        None
+    }
+
+    /// Identify commands that retire a ledger execution. The store removes
+    /// its confirmation only in the transaction applying a successful outcome.
+    fn retired_renewal_execution_key(&self, _command: &Command) -> Option<Uuid> {
+        None
+    }
+
+    /// Read this replica's suspend-counting clock. Return None if continuity
+    /// is uncertain. This callback must be fast, local and safe to call in apply.
+    fn renewal_clock(&self) -> Option<RenewalInstant> {
+        None
+    }
+
+    /// Recheck the exact request against applied placement and authority in
+    /// the signing transaction. The caller owns the domain eligibility rule.
+    fn validate_renewal_signing(
+        &self,
+        _command: &Command,
+        _rows: &dyn canaveral_domain::Reader,
+    ) -> bool {
+        false
+    }
+
+    /// Narrow a voter's relay of another node's command, scoped to the exact
+    /// authenticated sender, requested node actor and command. The leader asks
+    /// only after forwarded-command admission allowed the relay, so the
+    /// default adds nothing. Learners can speak only for themselves.
+    fn allow_node_relay(
+        &self,
+        _sender: PeerIdentity,
+        _actor: canaveral_domain::NodeActor,
+        _command: &Command,
+    ) -> bool {
+        true
+    }
+
+    /// Select commands that require a same-term proof in one stable voter.
+    /// Provision the same classifier on every replica with durable admission.
+    fn requires_single_voter(&self, _command: &Command) -> bool {
+        false
     }
 
     /// Observe one committed change under the writer lock.
@@ -265,6 +420,7 @@ pub struct ReplicationOptions {
     pub membership_domain_effect: Option<Arc<dyn MembershipDomainEffect>>,
     pub advertised_addresses: Vec<SocketAddr>,
     pub snapshot_limits: SnapshotLimits,
+    pub loss_retention: LossRetentionLimits,
     pub timing_seed: u64,
     /// Test only: never ask trusted voters to vouch.
     #[cfg(test)]
@@ -286,6 +442,7 @@ impl ReplicationOptions {
             membership_domain_effect: None,
             advertised_addresses: Vec::new(),
             snapshot_limits: SnapshotLimits::default(),
+            loss_retention: LossRetentionLimits::default(),
             timing_seed: 0,
             #[cfg(test)]
             vouch_disabled: Arc::default(),
@@ -295,9 +452,10 @@ impl ReplicationOptions {
 
 const WRITE_QUEUE: usize = 64;
 const WRITE_BATCH: usize = 32;
+const LEADER_COMMAND_CAPACITY: usize = 8;
 type ProposalReply = oneshot::Sender<io::Result<Outcome>>;
 type QueuedWrite = (Prepared, ProposalReply);
-type SubmittedBatch = (WriteStream, Option<Option<WriteReply>>, Vec<ProposalReply>);
+type SubmittedBatch = (WriteStream, Option<Option<WriteReply>>);
 type WriteReply = Result<openraft::raft::WriteResult<Types>, openraft::errors::Fatal<Types>>;
 type WriteStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = WriteReply> + Send>>;
 
@@ -311,8 +469,15 @@ pub(crate) struct Replication {
     sessions: session::Sessions,
     authority: Arc<Mutex<()>>,
     membership_operation: Arc<Mutex<()>>,
+    leader_command_operation: Arc<Mutex<()>>,
+    leader_command_slots: Arc<Semaphore>,
     last_contact: StateLock<Instant>,
     contacts: StateLock<std::collections::BTreeMap<Uuid, PeerContact>>,
+    loss_release_observation: StateLock<loss_retention::Observation>,
+    #[cfg(test)]
+    pause_loss_release: StateLock<Option<tests::Pause>>,
+    #[cfg(test)]
+    manual_loss_release: AtomicBool,
     has_history: AtomicBool,
     vouched: StateLock<Vouched>,
     /// Set when this node refused a peer of its group that its own
@@ -322,6 +487,12 @@ pub(crate) struct Replication {
     pause_install: StateLock<Option<tests::Pause>>,
     #[cfg(test)]
     pause_membership_submission: StateLock<Option<tests::Pause>>,
+    #[cfg(test)]
+    pause_leader_confirmation: StateLock<Option<tests::Pause>>,
+    #[cfg(test)]
+    pause_loss_append_reply: StateLock<Option<tests::Pause>>,
+    #[cfg(test)]
+    test_progress: StateLock<Option<crate::raft::LogId>>,
     #[cfg(test)]
     pause_snapshot_reply: StateLock<Option<tests::Pause>>,
     #[cfg(test)]
@@ -364,6 +535,12 @@ impl Replication {
         {
             return Err(refused());
         }
+        if options.loss_retention.warning_bytes == 0
+            || options.loss_retention.warning_bytes >= options.loss_retention.max_bytes
+        {
+            return Err(refused());
+        }
+        database.set_loss_retention_limits(options.loss_retention);
         database.set_snapshot_limits(options.snapshot_limits);
         if options.gate.requires_durable_admission() {
             database.set_gate(local, options.gate.clone());
@@ -380,6 +557,8 @@ impl Replication {
             sessions: session::Sessions::default(),
             authority: Arc::new(Mutex::new(())),
             membership_operation: Arc::new(Mutex::new(())),
+            leader_command_operation: Arc::new(Mutex::new(())),
+            leader_command_slots: Arc::new(Semaphore::new(LEADER_COMMAND_CAPACITY)),
             last_contact: StateLock::new(started),
             contacts: StateLock::default(),
             has_history: AtomicBool::new(false),
@@ -389,6 +568,17 @@ impl Replication {
             pause_install: StateLock::default(),
             #[cfg(test)]
             pause_membership_submission: StateLock::default(),
+            #[cfg(test)]
+            pause_leader_confirmation: StateLock::default(),
+            #[cfg(test)]
+            pause_loss_append_reply: StateLock::default(),
+            #[cfg(test)]
+            pause_loss_release: StateLock::default(),
+            #[cfg(test)]
+            manual_loss_release: AtomicBool::default(),
+            loss_release_observation: StateLock::default(),
+            #[cfg(test)]
+            test_progress: StateLock::default(),
             #[cfg(test)]
             pause_snapshot_reply: StateLock::default(),
             #[cfg(test)]
@@ -412,6 +602,9 @@ impl Replication {
             tokio::spawn(async move { resuming.resume_transitions().await }),
             tokio::spawn(async move { vouching.vouch().await }),
         ];
+        if self.database.gate().is_some() {
+            workers.push(tokio::spawn(self.clone().release_loss_prefix()));
+        }
         for _ in 0..16 {
             let incoming = self.clone();
             workers.push(tokio::spawn(async move { incoming.accept().await }));
@@ -666,7 +859,10 @@ impl Replication {
             })
             .await
             .map_err(|_| unavailable())?;
-        if !voter {
+        if !voter
+            || (entries.iter().any(|entry| entry.voter_sets.is_some())
+                && renewal::membership_fenced(&self.database).await?)
+        {
             return Err(refused());
         }
         self.gate(GateRequest::Append {
@@ -708,6 +904,27 @@ impl Replication {
         Ok(())
     }
 
+    pub(crate) fn requires_leader_proof(&self, command: &Command) -> bool {
+        self.options.gate.requires_leader_proof(command)
+            || self.options.gate.requires_single_voter(command)
+            || self.options.gate.is_renewal(command)
+            || self.options.gate.loss_subject(command).is_some()
+    }
+
+    /// The gate's extra screen for a voter relaying another node's command.
+    /// Forwarded-command admission has already allowed the relay.
+    fn allows_node_relay(&self, from: PeerIdentity, command: &Command) -> bool {
+        let Command::V2(body) = command;
+        match body.actor {
+            canaveral_domain::Actor::Node(actor)
+                if actor.node_id != from.node_id || actor.incarnation != from.incarnation =>
+            {
+                self.options.gate.allow_node_relay(from, actor, command)
+            }
+            _ => true,
+        }
+    }
+
     pub(crate) async fn write_local(&self, command: Command) -> io::Result<Outcome> {
         self.write(Prepared::local(command)).await
     }
@@ -717,11 +934,15 @@ impl Replication {
         let Prepared::Command { command, .. } = &prepared else {
             return Err(refused());
         };
+        if self.requires_leader_proof(command) {
+            return Err(refused());
+        }
         self.allow_local(&[GateEntry {
             index: None,
             position: None,
             command: Some(command),
             voter_sets: None,
+            leader_command: None,
         }])
         .await?;
         let (reply, result) = oneshot::channel();
@@ -734,40 +955,94 @@ impl Replication {
     }
 
     async fn write_batches(&self, mut queue: mpsc::Receiver<QueuedWrite>) {
-        use futures_util::StreamExt;
         while let Some(first) = queue.recv().await {
-            self.clock().sleep(Duration::from_millis(1)).await;
             let mut batch = vec![first];
-            while batch.len() < WRITE_BATCH {
-                let Ok(next) = queue.try_recv() else {
-                    break;
-                };
-                batch.push(next);
+            if !self.database.has_loss_prefix_hold() {
+                self.clock().sleep(Duration::from_millis(1)).await;
+                while batch.len() < WRITE_BATCH {
+                    let Ok(next) = queue.try_recv() else {
+                        break;
+                    };
+                    batch.push(next);
+                }
             }
-            let Ok((mut responses, mut first, replies)) = self.submit_batch(batch).await else {
-                continue;
-            };
-            let _ = deadline(self.clock(), RPC_TIMEOUT, async {
-                for reply in replies {
-                    if let Some(Ok(Ok(result))) = match first.take() {
-                        Some(first) => first,
-                        None => responses.next().await,
-                    } {
-                        if let Some(outcome) = result.response {
-                            let _ = reply.send(Ok(outcome));
+            let commands = batch.iter().map(|(command, _)| command.clone()).collect();
+            match self.submit_batch(commands).await {
+                Ok(responses) => {
+                    self.send_batch_replies(responses, batch.into_iter().map(|(_, reply)| reply))
+                        .await
+                }
+                Err(error)
+                    if loss_retention::write_error(&error) == StoreError::LossRetentionFull =>
+                {
+                    // A hold can begin while collecting a batch. Split only a
+                    // refused batch so its first command can resolve a slot.
+                    for (command, reply) in batch {
+                        match self.submit_batch(vec![command]).await {
+                            Ok(responses) => self.send_batch_replies(responses, [reply]).await,
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                            }
                         }
                     }
                 }
-                Ok(())
-            })
-            .await;
+                Err(_) => {}
+            }
         }
     }
 
-    async fn submit_batch(&self, batch: Vec<QueuedWrite>) -> io::Result<SubmittedBatch> {
+    async fn send_batch_replies(
+        &self,
+        (mut responses, mut first): SubmittedBatch,
+        replies: impl IntoIterator<Item = ProposalReply>,
+    ) {
+        use futures_util::StreamExt;
+        let _ = deadline(self.clock(), RPC_TIMEOUT, async {
+            for reply in replies {
+                if let Some(Ok(Ok(result))) = match first.take() {
+                    Some(first) => first,
+                    None => responses.next().await,
+                } {
+                    if let Some(outcome) = result.response {
+                        let _ = reply.send(Ok(outcome));
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await;
+    }
+
+    async fn submit_batch(&self, commands: Vec<Prepared>) -> io::Result<SubmittedBatch> {
+        self.submit_batch_bound(commands, None).await
+    }
+
+    async fn submit_batch_bound(
+        &self,
+        commands: Vec<Prepared>,
+        stamped: Option<LeaderCommandAuthority>,
+    ) -> io::Result<SubmittedBatch> {
         use futures_util::StreamExt;
         use openraft::raft::WriteOption;
         let node = self.node()?;
+        let mut commands_for_policy = commands.iter().filter_map(|prepared| match prepared {
+            Prepared::Command { command, .. } => Some(command.as_ref()),
+            Prepared::LeaderIntent(request) | Prepared::LeaderConfirmation { request, .. } => {
+                Some(request.command())
+            }
+            _ => None,
+        });
+        let single_voter = commands_for_policy
+            .clone()
+            .any(|command| self.options.gate.requires_single_voter(command));
+        let renewal = commands_for_policy
+            .clone()
+            .any(|command| self.options.gate.is_renewal(command));
+        let loss =
+            commands_for_policy.any(|command| self.options.gate.loss_subject(command).is_some());
+        if (single_voter || renewal || loss) && stamped.is_none() {
+            return Err(refused());
+        }
         // Serialize with inbound Raft operations and membership changes
         // through submission. With a durable gate, hold through the append.
         let guard = self.authority.lock().await;
@@ -775,26 +1050,52 @@ impl Replication {
         // A trust archive verifies against committed evidence when it applies,
         // so any Raft leader may append it, including one that leaves at the
         // final step of the joint configuration it must be committed in.
-        let archive_only = batch
+        let archive_only = commands
             .iter()
-            .all(|(command, _)| matches!(command, crate::raft::Prepared::ArchiveTrust(_)));
-        let (vote, tail, can_propose) = node
+            .all(|command| matches!(command, crate::raft::Prepared::ArchiveTrust(_)));
+        let pinned = if renewal || loss {
+            Some(self.signing_roster().await.map_err(|_| refused())?)
+        } else {
+            None
+        };
+        let (vote, engine_tail, can_propose, membership, stable_single, roster_matches) = node
             .with_raft_state(move |state| {
+                let effective = state.membership_state.effective();
+                let stable_single = matches!(effective.get_joint_config().as_slice(), [voters] if voters.len() == 1)
+                    && state.membership_state.committed().log_id() == effective.log_id();
                 (
                     *state.vote_ref(),
                     state.log_ids.last().copied(),
                     state.server_state.is_leader()
                         && (voter_authority(local, state)
-                            || (archive_only
-                                && raft_voter(local, state.membership_state.effective()))),
+                            || (archive_only && raft_voter(local, effective))),
+                    effective.log_id().map(Revision::from_log_id),
+                    stable_single,
+                    pinned.is_none_or(|roster| renewal::agrees(state, &roster)),
                 )
             })
             .await
             .map_err(|_| unavailable())?;
+        if !roster_matches {
+            self.refuse_renewal().await.map_err(|_| unavailable())?;
+            return Err(refused());
+        }
+        // A stamped leader command waits for the same leader, term and
+        // roster it sampled. Another leadership makes it unavailable.
+        if (single_voter && !stable_single)
+            || stamped.is_some_and(|authority| {
+                !vote.is_committed()
+                    || *vote.leader_id().node_id() != local.node_id
+                    || authority.leader != local
+                    || authority.term != vote.leader_id().term()
+                    || Some(authority.membership) != membership
+            })
+        {
+            return Err(unavailable());
+        }
         if !can_propose {
             return Err(refused());
         }
-        let (commands, replies): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
         let options = WriteOption::expect_leader(vote.leader_id().to_committed());
         let (expected, mut flushed, options) = if self.database.gate().is_some() {
             let mut flushed = self.database.flushed_appends();
@@ -813,16 +1114,22 @@ impl Replication {
             else {
                 return Err(io::ErrorKind::WouldBlock.into());
             };
+            if (single_voter || renewal || loss) && Some(tail) != engine_tail {
+                return Err(unavailable());
+            }
             (
                 Some(expected),
                 Some(flushed),
                 options.with_last_log_id(tail),
             )
+        } else if stamped.is_some() {
+            // Leader commands need the durable gate to check their proof.
+            return Err(refused());
         } else {
             (
                 None,
                 None,
-                options.with_last_log_id(tail.ok_or_else(unavailable)?),
+                options.with_last_log_id(engine_tail.ok_or_else(unavailable)?),
             )
         };
         let mut responses = node
@@ -838,7 +1145,7 @@ impl Replication {
             None
         };
         drop(guard);
-        Ok((responses, first, replies))
+        Ok((responses, first))
     }
 
     async fn has_history(&self) -> io::Result<bool> {
@@ -967,34 +1274,54 @@ impl Replication {
                 }) {
                     return Err(invalid());
                 }
-                let entries = persistence::gate_entries(&request.entries);
-                if self.options.gate.check(GateRequest::Append {
-                    leader: from,
-                    term,
-                    committed_index: request.leader_commit.map(|id| id.index),
-                    entries: &entries,
-                }) == GateDecision::Refuse
-                {
-                    return Ok(Response::Deferred);
-                }
-                if self.database.gate().is_some() {
-                    let committed = node
-                        .with_raft_state(|state| state.local_committed().copied())
-                        .await
-                        .map_err(|_| unavailable())?;
-                    let planned = request.clone();
-                    let local = self.local;
-                    if !persistence::admit(&self.database, move |tx, gate| {
-                        persistence::admits_append(tx, gate, local, from, &planned, committed)
-                    })
-                    .await?
+                let mut previous = request.prev_log_id.map(|id| id.index);
+                for entry in &request.entries {
+                    if previous.map_or(Some(0), |index| index.checked_add(1))
+                        != Some(entry.log_id.index)
                     {
-                        return Ok(Response::Deferred);
+                        return Err(invalid());
                     }
+                    previous = Some(entry.log_id.index);
                 }
+                let committed = node
+                    .with_raft_state(|state| state.local_committed().copied())
+                    .await
+                    .map_err(|_| unavailable())?;
+                let request = match persistence::admit_append(
+                    &self.database,
+                    self.options.gate.clone(),
+                    self.local,
+                    from,
+                    request,
+                    committed,
+                )
+                .await?
+                {
+                    Ok(request) => request,
+                    Err(persistence::AppendRefusal::Deferred) => return Ok(Response::Deferred),
+                    Err(persistence::AppendRefusal::Compacted { through, anchor }) => {
+                        return Ok(Response::Append(
+                            Err(openraft::raft::StreamAppendError::Conflict(through)),
+                            Some(anchor),
+                        ));
+                    }
+                    Err(persistence::AppendRefusal::Conflict(id)) => {
+                        return Ok(Response::Append(
+                            Err(openraft::raft::StreamAppendError::Conflict(id)),
+                            None,
+                        ));
+                    }
+                };
                 let lane = self.clone();
                 let node = node.clone();
-                finish_admitted(guard, async move {
+                #[cfg(test)]
+                let loss_match = request.entries.iter().any(|entry| {
+                    matches!(
+                        loss_history::classified(self.options.gate.as_ref(), entry),
+                        Some((_, LeaderCommandPhase::Confirmation { .. }, _))
+                    )
+                });
+                let reply = finish_admitted(guard, async move {
                     let result = node
                         .append_entries(request)
                         .await
@@ -1034,7 +1361,12 @@ impl Replication {
                     let applied = diagnostics::applied_position(&node);
                     Ok(Response::Append(result.map_err(Into::into), applied))
                 })
-                .await
+                .await;
+                #[cfg(test)]
+                if loss_match && matches!(&reply, Ok(Response::Append(Ok(_), _))) {
+                    tests::pause(&self.pause_loss_append_reply).await;
+                }
+                reply
             }
             Request::Voters => {
                 let local = self.local;
@@ -1059,12 +1391,17 @@ impl Replication {
             Request::ActiveLeafPin => Ok(Response::ActiveLeafPin(
                 self.options.transport.active_leaf_pin(),
             )),
-            Request::Progress => self
-                .database
-                .run(|handle| crate::raft::last_applied(&handle.connection))
-                .await
-                .map(Response::Progress)
-                .map_err(|_| unavailable()),
+            Request::Progress => {
+                #[cfg(test)]
+                if let Some(position) = *self.test_progress.lock().unwrap() {
+                    return Ok(Response::Progress(Some(position)));
+                }
+                self.database
+                    .run(|handle| crate::raft::last_applied(&handle.connection))
+                    .await
+                    .map(Response::Progress)
+                    .map_err(|_| unavailable())
+            }
             Request::Barrier => {
                 self.require_voter().await?;
                 self.allow_local(&[]).await?;
@@ -1091,16 +1428,25 @@ impl Replication {
                 if !admission::permitted(&command, from, &committed)
                     || !admission::permitted(&command, from, &effective)
                     || !bounded_command(&command)
+                    || !self.allows_node_relay(from, &command)
                 {
                     return Err(refused());
                 }
-                Ok(Response::Outcome(
-                    self.write(Prepared::Command {
+                match self
+                    .write(Prepared::Command {
                         command: Box::new(command),
                         forwarded_by: Some(from),
                     })
-                    .await?,
-                ))
+                    .await
+                {
+                    Ok(outcome) => Ok(Response::Outcome(outcome)),
+                    Err(error)
+                        if loss_retention::write_error(&error) == StoreError::LossRetentionFull =>
+                    {
+                        Ok(Response::Deferred)
+                    }
+                    Err(error) => Err(error),
+                }
             }
             Request::SnapshotBegin {
                 vote,
@@ -1287,11 +1633,12 @@ impl Replication {
                 .await?;
             match response {
                 Response::Outcome(outcome) => Ok(outcome),
+                Response::Deferred => Err(io::Error::other(loss_retention::Full)),
                 _ => Err(invalid()),
             }
         })
         .await
-        .map_err(|_| StoreError::Unavailable)
+        .map_err(|error| loss_retention::write_error(&error))
     }
 
     pub(crate) async fn forward_read(self: &Arc<Self>) -> Result<(), StoreError> {
@@ -1455,6 +1802,8 @@ impl RaftNetworkV2<Types> for Client {
             .await
             .map_err(|_| Unreachable::from_string("Raft peer unavailable"))?;
         let suffix = !request.entries.is_empty();
+        let previous = request.prev_log_id;
+        let sent: Vec<_> = request.entries.iter().map(|entry| entry.log_id).collect();
         let remaining = loop {
             let now = clock.now();
             let remaining = expires.saturating_duration_since(now);
@@ -1490,6 +1839,43 @@ impl RaftNetworkV2<Types> for Client {
             Response::Deferred => Err(deferred()),
             Response::MissingHistory => {
                 Err(Unreachable::from_string("replication peer lost durable history").into())
+            }
+            Response::Append(
+                Err(openraft::raft::StreamAppendError::Conflict(through)),
+                Some(anchor),
+            ) if through.index < anchor.index => {
+                // Heartbeat replies have no replication plan to redirect.
+                if !suffix {
+                    return Err(deferred());
+                }
+                // Use the receiver's durable anchor only as a hint. A
+                // separate Raft probe must confirm it before match advances.
+                let next = lane
+                    .node()
+                    .map_err(|_| deferred())?
+                    .with_raft_state(move |state| {
+                        if state.log_ids.get(anchor.index) != Some(anchor) {
+                            return None;
+                        }
+                        state.log_ids.get(anchor.index.checked_add(1)?)
+                    })
+                    .await
+                    .map_err(|_| deferred())?;
+                match next {
+                    Some(next) => Ok(Err(openraft::raft::AppendError::Conflict {
+                        log_id: next,
+                        hint: Some(openraft::raft::ConflictHint::new(vec![anchor])),
+                    })),
+                    None => Err(deferred()),
+                }
+            }
+            Response::Append(Ok(matched), _)
+                if !append_match_in_request(previous, &sent, matched) =>
+            {
+                Err(
+                    Unreachable::from_string("append reply outside the authenticated request")
+                        .into(),
+                )
             }
             Response::Append(result, _) => Ok(result.map_err(Into::into)),
             _ => Err(Unreachable::from_string("invalid append response").into()),
@@ -1569,6 +1955,14 @@ fn deferred() -> RPCError<Types> {
     NetworkError::from_string("consensus admission deferred").into()
 }
 
+fn append_match_in_request(
+    previous: Option<crate::raft::LogId>,
+    sent: &[crate::raft::LogId],
+    matched: Option<crate::raft::LogId>,
+) -> bool {
+    matched == previous || matched.is_some_and(|id| sent.contains(&id))
+}
+
 pub(crate) fn bounded_command(command: &Command) -> bool {
     wire::encode(command, MAX_COMMAND_BYTES).is_ok()
 }
@@ -1579,7 +1973,7 @@ pub(crate) async fn timeout<T>(
 ) -> Result<T, StoreError> {
     deadline(lane.clock(), RPC_TIMEOUT, future)
         .await
-        .map_err(|_| StoreError::Unavailable)
+        .map_err(|error| loss_retention::write_error(&error))
 }
 
 pub(crate) async fn startup(

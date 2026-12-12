@@ -73,13 +73,25 @@ impl TlsTransport {
         certificates: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> io::Result<Self> {
+        let listener = TcpListener::bind(address).await?;
+        Self::from_listener(listener, authorities, certificates, key)
+    }
+
+    /// Take ownership of a listener whose address is already reserved, so
+    /// a port can be handed over without a release-and-rebind gap.
+    pub fn from_listener(
+        listener: TcpListener,
+        authorities: RootCertStore,
+        certificates: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> io::Result<Self> {
         let [leaf]: [CertificateDer<'static>; 1] =
             certificates.try_into().map_err(|_| refused())?;
         let (identity, expires) = certificate_identity(&leaf)?;
         let credentials = Credentials::new(authorities, leaf, key)?;
         let (trust_revision, _) = tokio::sync::watch::channel(0);
         Ok(Self {
-            listener: TcpListener::bind(address).await?,
+            listener,
             credentials: Mutex::new(credentials),
             trust_revision,
             handshakes: Mutex::default(),
