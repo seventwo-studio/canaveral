@@ -256,6 +256,10 @@
       "foundation",
       "capability"
     ],
+    "core/foundation-embedded": [
+      "foundation",
+      "capability"
+    ],
     "core/linux-capabilities": [
       "core",
       "linux-capabilities",
@@ -477,6 +481,7 @@
     "docs/architecture.md",
     "docs/cluster-hosts.md",
     "docs/cold-storage.md",
+    "docs/core/permanent.md",
     "docs/dashboard.md",
     "docs/doctor.md",
     "docs/error-codes.md",

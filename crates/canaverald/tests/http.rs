@@ -4616,7 +4616,48 @@ async fn permanent_cli_and_project_watch_use_the_same_resource_versions() {
         )
         .await;
         assert!(direct["drift"].is_null());
-        let delete = call(&["delete", object, "--version", "4"]);
+        let version = if kind == PermanentKind::Service {
+            let mut version = direct["version"].as_u64().unwrap();
+            for replicas in [3, 1] {
+                std::fs::write(
+                    &filename,
+                    json!({"workload":{"config":{"replicas":replicas}}}).to_string(),
+                )
+                .unwrap();
+                let args = call(&[
+                    "edit",
+                    object,
+                    "--version",
+                    &version.to_string(),
+                    "--spec",
+                    filename.to_str().unwrap(),
+                ]);
+                let scaled = cli(
+                    &server,
+                    &session,
+                    &args.iter().map(String::as_str).collect::<Vec<_>>(),
+                )
+                .await;
+                assert_eq!(scaled["spec"]["workload"]["config"]["replicas"], replicas);
+                assert_eq!(scaled["generation"], 2);
+                assert_eq!(
+                    scaled["conditions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|entry| {
+                            entry["type"] == "scaling_down"
+                                && entry["reason"] == "replica_retirement_pending"
+                        }),
+                    replicas == 1
+                );
+                version = scaled["version"].as_u64().unwrap();
+            }
+            version
+        } else {
+            4
+        };
+        let delete = call(&["delete", object, "--version", &version.to_string()]);
         let deleted = cli(
             &server,
             &session,

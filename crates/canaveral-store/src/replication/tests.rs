@@ -6030,6 +6030,25 @@ async fn committed_endpoint_update_supplies_the_leader_api_address() {
         evidence.configuration.endpoints[&group.id(0)],
         targets.enrolment
     );
+    assert_eq!(
+        evidence
+            .configuration
+            .api_endpoints
+            .get(&group.id(0))
+            .copied(),
+        targets.api
+    );
+    let encoded = serde_json::to_vec(&evidence.configuration).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Configuration>(&encoded).unwrap(),
+        evidence.configuration
+    );
+    let mut changed = evidence.clone();
+    changed.configuration.api_endpoints.clear();
+    assert_ne!(
+        evidence.checkpoint_bytes(None).unwrap(),
+        changed.checkpoint_bytes(None).unwrap()
+    );
     let view = leader.view().await.unwrap();
     assert_eq!(view.committed, evidence.configuration);
     assert_eq!(view.effective, evidence.configuration);

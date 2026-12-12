@@ -50,6 +50,8 @@ pub struct Configuration {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub alternate_leaf_pins: BTreeMap<Uuid, Vec<u8>>,
     pub endpoints: BTreeMap<Uuid, Vec<std::net::SocketAddr>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub api_endpoints: BTreeMap<Uuid, std::net::SocketAddr>,
 }
 
 /// A transition whose joint configuration is in the log and whose final

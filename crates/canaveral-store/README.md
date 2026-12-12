@@ -25,9 +25,11 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 The SQLite application ID identifies Canaveral. Open requires SQLite schema
-and state format 41 and Raft format 38 before replay. These markers add leaf
+and state format 42 and Raft format 39 before replay. These markers add leaf
 pins, endpoint updates, departing-voter dispositions, domain-effect versions
-and trust checkpoint archives to format 40 and Raft 37, which added control
+and trust checkpoint archives to format 41 and Raft 38. These added service
+replica health, retiring replica spans, restart streaks and the service probe,
+readiness and scale-down commands to format 40 and Raft 37, which added control
 membership intents, effects, receipts and trust evidence to format 39 and
 Raft 36. Those markers added volume resources, copy charges, attachment epochs and
 engine floors. Schema 38 and Raft 35 introduced the standalone or replicated
@@ -64,8 +66,10 @@ lease-key records bound to the request generation and one-time claim
 receipts. Raft format 34 adds permanent reconcile records to that format.
 Raft format 35 carries those records forward for control replication.
 Raft format 36 adds durable volume accounting and operation records.
-Raft format 37 adds control membership intents, effects and receipts.
-Raft format 38 adds leaf pins, endpoint and pin updates, pin retirement,
+Raft format 37 adds control membership intents, effects, receipts and trust
+evidence. Raft format 38 adds service replica health, retiring replica spans,
+restart streaks and the service probe, readiness and scale-down commands.
+Raft format 39 adds leaf pins, endpoint and pin updates, pin retirement,
 departing-voter dispositions, versioned domain effects and trust archives.
 Voter data carries the node ID and an optional address list.
 
@@ -79,11 +83,12 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-Snapshot install requires the exact marker `CNVSNP33` and Raft format 38.
-The header includes committed control membership state. `CNVSNP33` adds
+Snapshot install requires the exact marker `CNVSNP34` and Raft format 39.
+The header includes committed control membership state. `CNVSNP34` adds
 leaf pins, endpoint overrides, retiring pins, revoked learner CAs and
-archived checkpoint signatures to the control state of `CNVSNP32`, which
-added control membership state. `CNVSNP31` added
+archived checkpoint signatures to the control state of `CNVSNP33`, which added
+service replica health, retiring replica spans and restart streaks to
+`CNVSNP32`, which added control membership state. `CNVSNP31` added
 volume records to `CNVSNP30`, which carried permanent reconcile records
 forward for control replication. `CNVSNP29` added those reconcile records,
 including execution runs and restart deadlines. That format builds on the lease-key
@@ -205,7 +210,7 @@ and write races that deadline, so a peer that stalls inside a frame or
 stops reading cannot hold the channel past it. Renew a node's certificate
 before it expires and bind a new transport with it.
 
-On TLS, a four-byte network-order length prefixes each `CNV3` frame. The
+On TLS, a four-byte network-order length prefixes each `CNV4` frame. The
 frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
 64-bit correlation ID and the sender and destination identities. Control
 bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.
@@ -272,9 +277,9 @@ encoding; forwarded entries wrap it with the member's identity.
 | `AdmitEphemeral`, `ExpireEphemeral`, `NoticeEphemeralPreemption`, `CancelEphemeralPreemption`, `FinishEphemeralPreemption` | A voter acting as its own node, as the ephemeral scheduler | The member is a voter; the domain checks its active control role | Nothing: refused, because the lease may be on any node |
 | `ReadyEphemeral`, `FailEphemeral`, `DestroyEphemeral` | The member's own node, as the lease's host | The node and incarnation are the member's own; the domain binds the command to the lease assigned to that node | Act on a lease assigned to its own node |
 | `CreatePermanent`, `EditPermanent`, `DeletePermanent`, `ManagePermanent` | A voter carrying the caller's credential | The member is a voter; the domain checks the credential and project authority | Nothing: refused |
-| `SetPermanentProtection`, `PermitPermanentReport`, `FencePermanentExecution`, `ConfirmPermanentRemoval` | A voter acting as its own node | The member is a voter; the domain checks its active control role | Nothing: refused |
+| `SetPermanentProtection`, `PermitPermanentReport`, `FencePermanentExecution`, `FinishServiceScaleDown`, `ConfirmPermanentRemoval` | A voter acting as its own node | The member is a voter; the domain checks its active control role | Nothing: refused |
 | `ReportPermanent` | The member's own node, as the replica's host | The node and incarnation are the member's own; the domain checks the report permit | Report through a permit issued to its own node and incarnation |
-| `UpdatePermanentRun` | The member's own node, as the execution's host | The work names the member's node and incarnation; the domain checks the grant | Update a run on its own node and incarnation |
+| `UpdatePermanentRun`, `ReportServiceProbe`, `RefreshServiceReadiness` | The member's own node, as the execution's host | The work names the member's node and incarnation; the domain checks the grant | Update a run, or report its service probes and readiness, on its own node and incarnation |
 | `PublishControlCa` | A voter, for its own node | The member is a voter; the domain checks its control role | Nothing: refused, because a CA is a trust anchor for every node |
 | `Initialise` | A member, internal, for its own installation and node | The installation and node are the member's own | Initialise only an empty store as itself |
 | `SignIn` | A voter, internal | The member is a voter; the domain checks the account version the voter verified the password against | Nothing: refused |
@@ -809,7 +814,9 @@ part of the committed trust configuration and the checkpoint bytes. A pin
 must be a valid DER SubjectPublicKeyInfo, unique across members, and once
 any member is pinned every new learner needs one. Reissued CA keys are
 refused. `MembershipChange::UpdateEndpoints` commits replication, enrolment
-and HTTP API addresses separately from Openraft's immutable member data. An
+and HTTP API addresses separately from Openraft’s immutable member data.
+The checkpoint binds all three address types. When no API address is set,
+its map is omitted to preserve the earlier canonical encoding. An
 endpoint intent that changes the leaf SPKI first admits the prospective key
 alongside the current key. Applying that update makes the new pin primary
 only after every trusted replica reports application of the overlap intent,

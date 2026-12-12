@@ -209,6 +209,8 @@ impl CommittedTrustEvidence {
             voter_sets: &'a [BTreeSet<Uuid>],
             authorities: &'a BTreeMap<Uuid, PublicControlCa>,
             endpoints: &'a BTreeMap<Uuid, Vec<SocketAddr>>,
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            api_endpoints: &'a BTreeMap<Uuid, SocketAddr>,
             peers: &'a BTreeMap<Uuid, Peer>,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             leaf_pins: &'a BTreeMap<Uuid, Vec<u8>>,
@@ -240,6 +242,7 @@ impl CommittedTrustEvidence {
                 voter_sets: &self.configuration.voter_sets,
                 authorities: &self.trust_bundle,
                 endpoints: &self.configuration.endpoints,
+                api_endpoints: &self.configuration.api_endpoints,
                 peers: &self.configuration.peers,
                 leaf_pins: &self.configuration.leaf_pins,
                 final_disposition: &self.final_disposition,
@@ -461,6 +464,11 @@ pub(super) fn configuration(local: PeerIdentity, membership: &Membership) -> Con
             .filter_map(|(id, member)| member.leaf_spki.clone().map(|key| (*id, key)))
             .collect(),
         alternate_leaf_pins: Default::default(),
+        api_endpoints: membership
+            .nodes()
+            .filter(|(_, member)| member.ca.is_some())
+            .filter_map(|(id, member)| member.api_address.map(|address| (*id, address)))
+            .collect(),
         endpoints: membership
             .nodes()
             .filter(|(_, member)| member.ca.is_some())
@@ -484,6 +492,11 @@ pub(super) fn trust_configuration(
         }
         if let Some(current) = configuration.endpoints.get_mut(id) {
             current.clone_from(&endpoints.enrolment);
+            if let Some(address) = endpoints.api {
+                configuration.api_endpoints.insert(*id, address);
+            } else {
+                configuration.api_endpoints.remove(id);
+            }
         }
     }
     configuration.leaf_pins = leaf_pins(membership, state);
@@ -494,6 +507,9 @@ pub(super) fn trust_configuration(
         .collect();
     configuration
         .endpoints
+        .retain(|id, _| !state.revoked_learner_cas.contains(id));
+    configuration
+        .api_endpoints
         .retain(|id, _| !state.revoked_learner_cas.contains(id));
     configuration
 }
@@ -939,6 +955,7 @@ fn checkpoint_bytes_golden() {
             leaf_pins: BTreeMap::new(),
             alternate_leaf_pins: BTreeMap::new(),
             endpoints: BTreeMap::new(),
+            api_endpoints: BTreeMap::new(),
         },
         trust_bundle: BTreeMap::new(),
         predecessor_trust_bundle: None,

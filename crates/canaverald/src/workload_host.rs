@@ -1,4 +1,4 @@
-use canaveral_domain::PermanentSpec;
+use canaveral_domain::{PermanentSpec, ServiceProbeReport, ServiceSpec};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use uuid::Uuid;
@@ -88,6 +88,18 @@ pub trait WorkloadDriver: Send + Sync {
         execution: Execution,
         pending: Option<DriverOperation>,
     ) -> impl Future<Output = Result<DriverObservation, DriverFault>> + Send;
+
+    /// Return completed probes for this execution (at most eight, one per
+    /// configured container). The adapter schedules the declared intervals and
+    /// timeouts and preserves the per-container sample sequence across restarts.
+    /// Probing never performs an engine lifecycle effect.
+    fn probe_service(
+        &mut self,
+        _execution: Execution,
+        _spec: &ServiceSpec,
+    ) -> impl Future<Output = Result<Vec<ServiceProbeReport>, DriverFault>> + Send {
+        std::future::ready(Ok(Vec::new()))
+    }
 
     fn create(
         &mut self,
