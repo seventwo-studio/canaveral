@@ -1281,7 +1281,9 @@ async fn fifty_enrolled_hosts_share_the_fifo_renewal_lane() {
         50,
     )
     .await;
-    let lane = Arc::new(renewal::Lane::new(OrdinaryRenewal::FixedEpoch));
+    let lane = Arc::new(renewal::Lane::for_integration_test(
+        OrdinaryRenewal::FixedEpoch,
+    ));
     let attempt = Some(first_attempt(&fixture.store).await);
     let mut calls = JoinSet::new();
     let blocked = lane.pause().await;

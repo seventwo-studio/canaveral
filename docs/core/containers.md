@@ -14,7 +14,7 @@ authorization belongs to the caller.
 | Destroy | Remove owned records and active snapshots after confirmed stop. Keep the durable execution tombstone. |
 | Observe | Report member states, or a degraded replica when members disagree. A replica exit requires evidence from every member. Readiness is an independent sample. |
 | Record attested exclusion | Finish a pending destroy after the engine confirms absence. If the socket is unreachable, verify the supervisor's signed stop proof for the exact pending destroy. Keep the evidence identity with the tombstone. |
-| Prune cached image | Journal an explicit prune of an owned digest after all journal and engine references are gone. |
+| Prune cached image | Journal an explicit prune of an owned digest when no live journal entry references it. A confirmed engine reference resolves the attempt as `PruneFailed(ImageReferenced)`. |
 | Seal | Retire an acknowledged prefix of operation IDs after the reconciler commits it independently. A prefix with unresolved dispatch refuses to seal. |
 
 The reconciler allocates IDs monotonically and replays the same ID with the
@@ -72,8 +72,11 @@ namespace from an execution bound to a project attachment.
 
 The controller publishes the start stamp on each container before task
 effects. If a replay finds every previously owned object still on the
-preceding stamp, it can re-dispatch the same operation. A terminal start
-preparation failure can resolve as `Failed` after removal of all staged
+preceding stamp, it can re-dispatch the same operation. A start attempt can
+reuse an existing replica cgroup only when it opens as a directory directly
+under the delegated parent without following symlinks and reports
+`populated 0`. Transient predecessor lookups keep the operation held.
+A terminal start preparation failure can resolve as `Failed` after removal of all staged
 tasks and restoration of the preceding stamp. Stop and destroy can supersede
 a held operation using its existing stamp and its durable predecessor.
 Observation issues no engine mutations. It can complete a pending stop when the right stamp and
@@ -111,6 +114,10 @@ Keep the enclosing host cache and socket directories private. Active replica
 snapshots carry a containerd GC root label from preparation until explicit
 owned removal. Restarting a create during an in-flight image prune returns a
 retryable refusal and leaves the operation ID available.
+If containerd confirms a reference after journal admission, prune preserves
+the image and engine objects and releases the in-flight reservation. This
+includes stale container records left after a supervisor-attested destroy.
+Reconcile those objects before submitting another prune with a fresh ID.
 
 The OCI root is mounted read-only. The process runs as UID and GID 65534,
 regardless of the image's configured user. There is no user namespace, so

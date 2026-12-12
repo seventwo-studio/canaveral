@@ -47,15 +47,8 @@
       "script/core/run-firecracker-fixture.sh"
     ],
     "supervisor": [],
-    "container": [
-      "script/core/container-fixture.sh",
-      "crates/host-installer/src/pins.json"
-    ],
-    "host-executor": [
-      "script/core/host-executor-fixture.sh"
-    ],
-    "network": [],
     "capability": [],
+    "installer": [],
     "images": [
       "Dockerfile",
       ".dockerignore",
@@ -117,6 +110,25 @@
       "script/tooling.test.mjs",
       "script/verify_linux_boot_inputs.mjs",
       "script/verify_linux_boot_inputs.test.mjs"
+    ],
+    "storage": [],
+    "container": [
+      "script/core/container-fixture.sh",
+      "crates/host-installer/src/pins.json"
+    ],
+    "image-cache": [],
+    "project-network": [],
+    "foundation-web": [
+      "sdk/typescript/",
+      "dashboard/foundation/",
+      "api/",
+      "script/core/foundation-web.coverage.mjs",
+      "script/core/web-evidence.mjs",
+      "script/core/web-evidence.d.mts",
+      "script/core/vitest-evidence-reporter.mjs"
+    ],
+    "host-executor": [
+      "script/core/host-executor-fixture.sh"
     ]
   },
   "cargo": {
@@ -126,8 +138,12 @@
         "canaveral-store",
         "canaverald",
         "canaveral-vm",
+        "canaveral-mesh",
         "canaveral-supervisor",
-        "canaveral-mesh"
+        "canaveral-capability",
+        "canaveral-agent-protocol",
+        "canaveral-agent",
+        "canaveral-install"
       ]
     },
     "images": {
@@ -182,29 +198,43 @@
         "canaveral-supervisor"
       ]
     },
-    "container": {
-      "packages": [
-        "canaveral-container"
-      ]
-    },
-    "network": {
-      "packages": [
-        "canaveral-network"
-      ]
-    },
     "capability": {
       "packages": [
         "canaveral-capability",
         "canaveral-agent-protocol",
         "canaveral-agent"
-      ],
-      "optional": true
+      ]
+    },
+    "installer": {
+      "packages": [
+        "canaveral-install"
+      ]
     },
     "foundation": {
       "packages": [
         "canaveral-domain",
         "canaveral-store",
         "canaverald"
+      ]
+    },
+    "storage": {
+      "packages": [
+        "canaveral-storage"
+      ]
+    },
+    "container": {
+      "packages": [
+        "canaveral-container"
+      ]
+    },
+    "image-cache": {
+      "packages": [
+        "canaveral-image-cache"
+      ]
+    },
+    "project-network": {
+      "packages": [
+        "canaveral-network"
       ]
     }
   },
@@ -235,7 +265,12 @@
       "rust"
     ],
     "core/foundation": [
-      "foundation"
+      "foundation",
+      "capability"
+    ],
+    "core/foundation-embedded": [
+      "foundation",
+      "capability"
     ],
     "core/linux-capabilities": [
       "core",
@@ -250,27 +285,6 @@
     "core/vm-linux": [
       "vm"
     ],
-    "core/apple-helper": [
-      "vm",
-      "swift"
-    ],
-    "core/host-supervisor": [
-      "supervisor"
-    ],
-    "core/lease-protocol-model": [
-      "lease-model"
-    ],
-    "core/container": [
-      "container"
-    ],
-    "core/container-native": [
-      "container"
-    ],
-    "core/host-executor-native": [
-      "host-executor",
-      "container",
-      "foundation"
-    ],
     "core/mesh-control": [
       "mesh"
     ],
@@ -278,14 +292,57 @@
       "mesh",
       "foundation"
     ],
-    "core/project-network": [
-      "network"
+    "core/apple-helper": [
+      "vm",
+      "swift"
     ],
-    "core/project-network-native": [
-      "network"
+    "core/host-supervisor": [
+      "supervisor"
+    ],
+    "core/macos-mesh-wire": [
+      "mesh"
     ],
     "core/vm-firecracker": [
       "vm"
+    ],
+    "core/lab-linux": [
+      "lab",
+      "foundation"
+    ],
+    "core/lab-macos": [
+      "lab",
+      "foundation"
+    ],
+    "core/lease-proofs": [
+      "lease-model"
+    ],
+    "core/lease-projection": [
+      "lease-model"
+    ],
+    "core/lease-mutations": [
+      "lease-model"
+    ],
+    "core/lease-witnesses": [
+      "lease-model"
+    ],
+    "core/mcp": [
+      "foundation",
+      "capability"
+    ],
+    "core/capability-agent": [
+      "capability"
+    ],
+    "core/capability-windows": [
+      "capability"
+    ],
+    "core/installer": [
+      "installer",
+      "foundation",
+      "capability"
+    ],
+    "core/installer-windows": [
+      "installer",
+      "foundation"
     ],
     "legacy-validation": [
       "typescript",
@@ -329,35 +386,45 @@
     ],
     "browser-vm-image": [
       "browser"
+    ],
+    "core/storage-local": [
+      "storage"
+    ],
+    "core/container": [
+      "container"
+    ],
+    "core/container-native": [
+      "container"
+    ],
+    "core/storage-image": [
+      "image-cache"
+    ],
+    "core/project-network": [
+      "project-network"
+    ],
+    "core/project-network-native": [
+      "project-network"
+    ],
+    "core/foundation-web": [
+      "foundation-web"
+    ],
+    "core/foundation-web-portable": [
+      "foundation-web"
+    ],
+    "core/foundation-browser": [
+      "foundation-web",
+      "foundation"
+    ],
+    "core/host-executor-native": [
+      "host-executor",
+      "container",
+      "foundation"
     ]
   },
-  "optionalJobs": {
-    "core/lab": [
-      "lab"
-    ],
-    "core/macos-mesh-wire": [
-      "mesh"
-    ],
-    "core/lease-proofs": [
-      "lease-model"
-    ],
-    "core/lease-projection": [
-      "lease-model"
-    ],
-    "core/lease-mutations": [
-      "lease-model"
-    ],
-    "core/lease-witnesses": [
-      "lease-model"
-    ],
-    "core/capability-agent": [
-      "capability"
-    ],
-    "core/capability-windows": [
-      "capability"
-    ]
-  },
+  "optionalJobs": {},
   "sharedInputs": [
+    ".githooks/commit-msg",
+    ".githooks/pre-commit",
     ".github/workflows/browser-image.yaml",
     ".github/workflows/coordination-shard.yaml",
     ".github/workflows/core.yaml",
@@ -411,9 +478,16 @@
     "crates/canaveral-domain/tests/command_v2.json",
     "crates/canaveral-domain/tests/fixtures/control-ca-1.b64",
     "crates/canaveral-domain/tests/fixtures/control-ca-2.b64",
+    "crates/canaveral-network/Cargo.toml",
+    "crates/canaveral-network/tests/project_network_native.rs",
     "crates/canaveral-supervisor/tests/supervision/goldens/heartbeat.json",
+    "crates/canaveral-vm/Cargo.toml",
+    "crates/canaveral-vm/src/apple.rs",
+    "crates/canaveral-vm/src/lib.rs",
     "crates/canaveral-vm/tests/apple-control-transitions.json",
     "crates/canaveral-vm/tests/apple-protocol-v1.json",
+    "crates/canaveral-vm/tests/macos-restore-spec.json",
+    "crates/canaverald/tests/mesh_linux_wire.rs",
     "crates/guest-agent/worker.test.ts",
     "crates/guest-protocol/fixtures/canonical.json",
     "crates/guest-protocol/fixtures/launch-v2.json",
@@ -500,6 +574,8 @@
     "script/core/linux-mesh-fixture.test.mjs",
     "script/core/repeat-tests.sh",
     "script/core/run-firecracker-fixture.sh",
+    "script/core/vitest-evidence-reporter.mjs",
+    "script/core/web-evidence.mjs",
     "script/core/workflow-startup.test.mjs",
     "script/lab/lab.test.mjs",
     "script/package_checks.mjs",
@@ -618,17 +694,23 @@
       ],
       "reason": "Its run() helper starts `node --test` on coordination/dist/test/control/guest-bootstrap.test.js and `swift test` on a scratch package linking VirtualMachines/ sources."
     },
-    "script/core/container-fixture.sh": {
-      "areas": [
-        "container"
-      ],
-      "reason": "Sourced by core/container-native. Runs the containerd, ctr and runc release binaries it downloads and checks against the digests pinned in crates/host-installer/src/pins.json, and an isolation probe it compiles from crates/canaveral-container/tests/fixtures/isolation.c. It starts no Cargo command; the job step runs cargo test itself."
-    },
     "script/test_mesh_linux.sh": {
       "areas": [
         "mesh"
       ],
       "reason": "Runs the local arrays probe (ip netns exec ... ping) and command (ip netns exec ... timeout ... tcpdump). Its one Cargo command is read and is on canaveral-mesh."
+    },
+    "script/lab/lab.test.mjs": {
+      "areas": [
+        "lab"
+      ],
+      "reason": "Runs script/lab/lab and its helpers (apple, apple-host, apple-disk, provision.sh, container-runtime.sh) by computed paths, with a stubbed limactl and fixture tools built in temporary directories. Its literal Cargo commands are guest recipes it expects the lab to send to stubbed Lima guests; it starts no Cargo command on the runner."
+    },
+    "script/core/container-fixture.sh": {
+      "areas": [
+        "container"
+      ],
+      "reason": "Sourced by core/container-native. Runs the containerd, ctr and runc release binaries it downloads and checks against the digests pinned in crates/host-installer/src/pins.json, and an isolation probe it compiles from crates/canaveral-container/tests/fixtures/isolation.c. It starts no Cargo command; the job step runs cargo test itself."
     },
     "script/provision_mesh_linux.sh": {
       "areas": [

@@ -555,25 +555,23 @@ fn replacement_after_host_loss_prefers_a_host_without_a_replica() {
 
 fn fence(tx: &mut MemoryTransaction, seq: u64, node: NodeActor) {
     let revision = mutation::node_ledger(tx, node.node_id).unwrap().revision;
-    assert!(matches!(
-        run(
-            tx,
-            command(
-                Actor::Node(CONTROL),
-                seq,
-                None,
-                Mutation::SetPlacementHold {
-                    node,
-                    expected_revision: revision,
-                    hold: PlacementHold {
-                        fenced: true,
-                        draining: false,
-                    },
+    let result = run(
+        tx,
+        command(
+            Actor::Node(CONTROL),
+            seq,
+            None,
+            Mutation::SetPlacementHold {
+                node,
+                expected_revision: revision,
+                hold: PlacementHold {
+                    fenced: true,
+                    draining: false,
                 },
-            ),
+            },
         ),
-        Applied::Resource(Resource::Node(_))
-    ));
+    );
+    assert!(matches!(result, Applied::Recorded { .. }), "{result:?}");
 }
 
 #[test]
@@ -2093,6 +2091,7 @@ fn remote_natural_exit_reoffers_only_after_policy_backoff() {
             tx.get(&RecordKey::PermanentRestart(object, 0)).unwrap(),
             Some(Record::PermanentRestart(PermanentRestart {
                 generation: 1,
+                attempts: 1,
                 retry_at: restarts.then_some(retry_at),
             }))
         );
@@ -2831,6 +2830,7 @@ fn every_placement_block_reason_is_reachable_and_shown() {
             RecordKey::PermanentRestart(object, 0),
             Record::PermanentRestart(PermanentRestart {
                 generation: 1,
+                attempts: 1,
                 retry_at: None,
             }),
         ),
@@ -2854,6 +2854,7 @@ fn every_placement_block_reason_is_reachable_and_shown() {
         "trigger": EphemeralPreemption::HigherPriority {
             project: scope,
             request_id: id(4_041),
+            generation: 1,
         },
         "expires_at": maintenance::clock(&tx).unwrap().at + 100,
         "deadline_key": object,

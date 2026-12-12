@@ -236,7 +236,7 @@ mod native {
         let config = InterfaceConfig {
             scope,
             node: subject.node_id,
-            private_key,
+            private_key: canaveral_mesh::PrivateKey::new(private_key),
             overlay_addresses: [address].into(),
             listen: SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), listen_port),
         };

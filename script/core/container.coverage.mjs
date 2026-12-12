@@ -7,6 +7,12 @@ export const rustRuns = [
   },
   {
     job: 'core/container-native',
+    command: 'cargo test -p canaveral-container --lib --locked',
+    targets: ['canaveral_container'],
+    platformJob: true,
+  },
+  {
+    job: 'core/container-native',
     command: 'cargo test -p canaveral-container --features native-fixture --test containerd_native --locked',
     targets: ['containerd_native'],
     customTargets: ['containerd_native'],

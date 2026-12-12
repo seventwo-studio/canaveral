@@ -7,6 +7,7 @@ mod authorization;
 mod cluster;
 mod credentials;
 mod ephemeral;
+mod host_contact;
 mod lease;
 mod model;
 mod permanent;
@@ -17,14 +18,15 @@ mod store;
 mod wire;
 
 pub use apply::{
-    apply, read_view, scan_changes, validate_setup_note, Maintenance, PruneTarget, Reader,
-    ReceiptBudget, ReceiptKey, ReceiptPrincipal, Record, RecordKey, SetupRecord, Transaction,
-    PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
+    apply, read_view, scan_changes, validate_setup_note, LeaseCredential, Maintenance, PruneTarget,
+    Reader, ReceiptBudget, ReceiptKey, ReceiptPrincipal, ReceiptQueue, Record, RecordKey,
+    SetupRecord, Transaction, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
 pub use authorization::*;
 pub use cluster::*;
 pub use credentials::*;
 pub use ephemeral::*;
+pub use host_contact::HostContact;
 pub use lease::*;
 pub use model::*;
 pub use permanent::*;

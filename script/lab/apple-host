@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+budget() {
+  awk -v bytes="$1" -v free="$2" -v average="$3" -v guests="$4" '
+    BEGIN {
+      if (bytes !~ /^[0-9]+$/ || bytes <= 0 || free !~ /^[0-9]+$/ ||
+          free > 100 || average !~ /^[0-9]+([.][0-9]+)?$/ || guests !~ /^[12]$/)
+        exit 2
+      projected = free - 100 * guests * 8589934592 / bytes
+      printf "Free memory: %s%%. Projected after %s guest(s) at 8 GiB: %.2f%%. One-minute load: %s.\n",
+        free, guests, projected, average
+      exit !(projected >= 40 && average < 12)
+    }'
+}
+
+inventory() {
+  local snapshot row pid command home guest entry files matched directory
+  local is_agent='^([^[:space:]]*/)?limactl[[:space:]]+hostagent[[:space:]]'
+  local agent='--pidfile[=[:space:]]+(.+)/([^/[:space:]]+)/ha\.pid([[:space:]]|$)'
+  local machine='^[^[:space:]]*(Virtualization\.VirtualMachine|qemu-system-[^[:space:]]+|vmware-vmx|VBoxHeadless|prl_vm_app)([[:space:]]|$)'
+  local lima_dirs=()
+  snapshot=$(ps -axo pid=,command=) || return 2
+  while read -r pid command; do
+    [[ $command =~ $is_agent ]] || continue
+    if [[ ! $command =~ $agent ]]; then
+      printf 'Cannot resolve Lima host agent PID %s.\n' "$pid" >&2
+      return 2
+    fi
+    home=${BASH_REMATCH[1]}
+    guest=${BASH_REMATCH[2]}
+    entry=$(LIMA_HOME="$home" limactl --tty=false list --json "$guest" 2>/dev/null) || return 2
+    row=$(jq -er 'select((.cpus | type) == "number" and (.memory | type) == "number") |
+      [.name, .cpus, .memory, .vmType] | @tsv' <<< "$entry") || return 2
+    printf 'Active Lima guest (name, CPUs, memory bytes, driver): %s\n' "$row"
+    directory=$(cd "$home/$guest" && pwd -P) || return 2
+    lima_dirs+=("$directory")
+  done <<< "$snapshot"
+  while read -r pid command; do
+    if [[ $command =~ ^([^[:space:]]*/)?CanaveralVMHelper([[:space:]]|$) ]]; then
+      printf 'Another Canaveral VM helper is active (PID %s).\n' "$pid" >&2
+      return 1
+    fi
+    [[ $command =~ $machine ]] || continue
+    matched=false
+    files=$(/usr/sbin/lsof -nP -a -p "$pid" -Fn 2>/dev/null) || files=''
+    for row in ${lima_dirs[@]+"${lima_dirs[@]}"}; do
+      if [[ $files == *"n$row/"* ]]; then matched=true; break; fi
+    done
+    if ! $matched; then
+      printf 'VM process PID %s could not be identified as a Lima Linux guest.\n' "$pid" >&2
+      return 1
+    fi
+  done <<< "$snapshot"
+  if [[ ${#lima_dirs[@]} == 0 ]]; then printf '%s\n' 'No other VM detected.'; fi
+}
+
+case ${1:-} in
+  budget) budget "$2" "$3" "$4" "$5" ;;
+  sample)
+    bytes=$(/usr/sbin/sysctl -n hw.memsize)
+    free=$(/usr/bin/memory_pressure -Q | awk '/System-wide memory free percentage:/ { sub(/%$/, "", $NF); print $NF }')
+    load=$(/usr/sbin/sysctl -n vm.loadavg | awk '{ print $2 }')
+    budget "$bytes" "$free" "$load" "$2"
+    ;;
+  inventory) inventory ;;
+  *) exit 2 ;;
+esac

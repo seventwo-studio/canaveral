@@ -66,7 +66,7 @@ fn single_voter(view: &MembershipView, local: Uuid) -> Result<Revision, StartupR
     {
         return Err(StartupRefusal::RequiresSingleVoter);
     }
-    if view.pending.is_some() || view.committed != view.effective {
+    if view.pending.is_some() || view.pending_intent.is_some() || view.committed != view.effective {
         return Err(StartupRefusal::RosterUnsettled);
     }
     view.committed
@@ -93,6 +93,7 @@ fn ordinary_renewal_refuses_unsupported_rosters_and_latches_membership_changes()
         leaf_pins: BTreeMap::new(),
         alternate_leaf_pins: BTreeMap::new(),
         endpoints: BTreeMap::new(),
+        api_endpoints: BTreeMap::new(),
     };
     let original = MembershipView {
         epoch: LEASE_EPOCH,
@@ -100,6 +101,7 @@ fn ordinary_renewal_refuses_unsupported_rosters_and_latches_membership_changes()
         effective: roster.clone(),
         progress: BTreeMap::new(),
         pending: None,
+        pending_intent: None,
         checkpoint_blocker: None,
     };
     assert_eq!(single_voter(&original, local), Ok(revision));
@@ -237,12 +239,26 @@ pub(super) struct Lane {
     serial: Arc<tokio::sync::Mutex<Option<Revision>>>,
     clock: Option<canaveral_supervisor::BootClock>,
     #[cfg(test)]
+    progress_budget: Duration,
+    #[cfg(test)]
     pub(super) test_clock: Option<Arc<dyn Fn() -> (Uuid, LeaseInstant) + Send + Sync>>,
     #[cfg(test)]
     pub(super) before_write: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Lane {
+    const PROGRESS_BUDGET: Duration = Duration::from_millis(20);
+
+    // FIFO and election fixtures share a busy runtime. Allow scheduling
+    // jitter there while still requiring real boot-clock progress.
+    #[cfg(test)]
+    pub(super) fn for_integration_test(feature: OrdinaryRenewal) -> Self {
+        Self {
+            progress_budget: Duration::from_millis(250),
+            ..Self::new(feature)
+        }
+    }
+
     pub(super) fn new(feature: OrdinaryRenewal) -> Self {
         Self {
             fixed_roster: None,
@@ -252,6 +268,8 @@ impl Lane {
                 .enabled()
                 .then(canaveral_supervisor::BootClock::open)
                 .flatten(),
+            #[cfg(test)]
+            progress_budget: Self::PROGRESS_BUDGET,
             #[cfg(test)]
             test_clock: None,
             #[cfg(test)]
@@ -312,7 +330,11 @@ impl Lane {
 
     async fn clock_progress(&self) -> Result<(Uuid, LeaseInstant), Refused> {
         let before = self.sample()?;
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+        #[cfg(not(test))]
+        let budget = Self::PROGRESS_BUDGET;
+        #[cfg(test)]
+        let budget = self.progress_budget;
+        let deadline = tokio::time::Instant::now() + budget;
         loop {
             tokio::time::sleep_until(
                 (tokio::time::Instant::now() + Duration::from_millis(1)).min(deadline),
@@ -428,6 +450,12 @@ async fn signing_clock_tolerates_equal_samples_until_it_advances() {
         (origin, LeaseInstant(100 + tick))
     }));
     assert_eq!(lane.clock_progress().await, Ok((origin, LeaseInstant(101))));
+
+    // The sample is now stationary. Pin the default refusal deadline
+    // independently of the scheduler and the host's clock resolution.
+    let frozen = tokio::time::Instant::now();
+    assert_eq!(lane.clock_progress().await, Err(Refused::ClockUnavailable));
+    assert_eq!(frozen.elapsed(), Duration::from_millis(20));
 }
 
 fn position(id: LogId) -> LeasePosition {

@@ -1243,13 +1243,13 @@ impl Host {
                 Ok(binding.dispatch(ss::Event::Start))
             },
         )?;
-        if started.report.inventory.state != VmState::Running {
+        if started.report.inventory.state() != VmState::Running {
             return Err(local("host_executor_start_unconfirmed"));
         }
         cut.start_confirmed = true;
-        cut.armed_deadline = started.report.armed.map(|armed| ArmedDeadline {
+        cut.armed_deadline = started.report.inventory.armed().map(|armed| ArmedDeadline {
             boot: started.report.origin.boot,
-            due: armed.due,
+            due: armed.deadline.due,
         });
         save(cut_file, cut, true)?;
         self.publications()?.insert(
@@ -1309,13 +1309,13 @@ impl Host {
             let report = tick.report;
             let detail = (
                 tick.outcome,
-                report.inventory.state,
+                report.inventory.state(),
                 last_renewal,
                 installed.millis.get(),
             );
             let due = match liveness::after_observation(
-                report.armed.map(|armed| armed.due),
-                report.inventory.state == VmState::Running,
+                report.inventory.armed().map(|armed| armed.deadline.due),
+                report.inventory.state() == VmState::Running,
                 report
                     .protected_lease_expired
                     .is_some_and(|expiry| expiry.execution == intent.generation),
@@ -1329,7 +1329,7 @@ impl Host {
                     return Ok(());
                 }
             };
-            let observed = liveness::observation_anchor(report.observed_at, before);
+            let observed = liveness::observation_anchor(report.inventory.observed_at(), before);
             lease = Some((report.origin.boot, due, observed));
             let certified = attachment_deadline(report.origin.boot, due)?;
             if certified.millis > installed.millis {
@@ -1526,10 +1526,11 @@ impl Host {
                 next = std::time::Instant::now() + Duration::from_secs(4);
                 if let Some(response) = response.as_ref() {
                     let renewed = binding.dispatch(ss::Event::Renewal(response));
-                    let armed_deadline = renewed.report.armed.map(|armed| ArmedDeadline {
-                        boot: renewed.report.origin.boot,
-                        due: armed.due,
-                    });
+                    let armed_deadline =
+                        renewed.report.inventory.armed().map(|armed| ArmedDeadline {
+                            boot: renewed.report.origin.boot,
+                            due: armed.deadline.due,
+                        });
                     if cut.armed_deadline != armed_deadline {
                         cut.armed_deadline = armed_deadline;
                         save(cut_file, cut, true)?;
@@ -1537,8 +1538,12 @@ impl Host {
                     // Dispatch checks inventory before applying a grant.
                     // A workload can exit while the reply is in flight.
                     if let liveness::TickVerdict::Ended(loss) = liveness::after_observation(
-                        renewed.report.armed.map(|armed| armed.due),
-                        renewed.report.inventory.state == VmState::Running,
+                        renewed
+                            .report
+                            .inventory
+                            .armed()
+                            .map(|armed| armed.deadline.due),
+                        renewed.report.inventory.state() == VmState::Running,
                         renewed
                             .report
                             .protected_lease_expired
@@ -1549,7 +1554,7 @@ impl Host {
                             self.queue.record_authority_loss(
                                 intent,
                                 loss,
-                                &(renewed.outcome, renewed.report.inventory.state),
+                                &(renewed.outcome, renewed.report.inventory.state()),
                             )?;
                         }
                         return Ok(());
@@ -1571,7 +1576,7 @@ impl Host {
                         permit = work.permit.id,
                         challenge = heartbeat.request.challenge,
                         lease_due_before_ns = due.0,
-                        lease_due_after_ns = renewed.report.armed.map(|lease| lease.due.0),
+                        lease_due_after_ns = renewed.report.inventory.armed().map(|lease| lease.deadline.due.0),
                         outcome = ?renewed.outcome,
                         "supervisor processed lease renewal"
                     );

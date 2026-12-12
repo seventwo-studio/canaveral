@@ -35,6 +35,9 @@ Physical == (IF OldLive THEN {Original} ELSE {}) \cup
             {s.candidate[c].started: c \in {k \in Voters: s.candidate[k].started # No}}
 Guarantee == Cardinality(Physical) <= 1 /\
              (OldLive => \A c \in Voters: ~s.candidate[c].booted)
+(* Physical is a set of hosts, so it cannot count two groups or two starts
+   on one host. A voter takes part in at most one recovery of an epoch. *)
+SingleRecovery == Cardinality({c \in Voters: s.candidate[c].booted}) <= 1
 
 Fence(v) ==
     /\ Act("fence",v,No) /\ v \in Listed

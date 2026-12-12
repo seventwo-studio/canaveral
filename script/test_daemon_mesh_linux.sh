@@ -86,7 +86,7 @@ touch "$scratch/control.log" "$scratch/member.log"
 printf 'Daemon mesh fixture operator password\n' >"$scratch/password"
 
 "$daemon" --output json serve --state-dir "$control_dir" --runtime-dir "$control_dir/runtime" \
-  --bind 127.0.0.1:0 --replication-bind 127.0.0.1:0 --enrolment-bind 127.0.0.1:0 \
+  --bind 127.0.0.1:0 --replication-bind 127.0.0.1:27131 --enrolment-bind 127.0.0.1:0 \
   --mesh-advertise 198.18.124.1:51820 >"$scratch/control.log" 2>&1 &
 control_pid=$!
 pids+=("$control_pid")
