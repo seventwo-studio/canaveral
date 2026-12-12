@@ -293,7 +293,10 @@ version 1. SQLite schema and state format 38, Raft format 35 and snapshot
 `CNVSNP30` carry the scheduler, ephemeral and permanent records forward for
 control replication. Volume records extend those formats to schema and state
 39, Raft 36 and `CNVSNP31`. Schema and state 40, Raft 37 and `CNVSNP32`
-add control membership intents, effects, receipts and trust evidence. The
+add control membership intents, effects, receipts and trust evidence. Schema
+and state 41, Raft 38 and `CNVSNP33` add service replica health, retiring
+replica spans, restart streaks and the service probe, readiness and
+scale-down commands. The
 store exposes applied trust evidence for the last 16 membership positions.
 `CNVSNP29` added permanent reconcile records to `CNVSNP28`. Open checks the
 exact SQLite schema and Raft markers before

@@ -29,8 +29,10 @@ use uuid::Uuid;
 /// lease-key records, and format 29 added permanent reconcile records.
 /// Format 30 carries that state for control replication. Format 31 adds
 /// durable volume records. Format 32 adds control membership intents,
-/// effects, receipts and trust evidence. Install requires the exact marker.
-pub(crate) const FORMAT: &str = "CNVSNP32";
+/// effects, receipts and trust evidence. Format 33 adds service replica
+/// health, retiring spans and restart streaks. Install requires the exact
+/// marker.
+pub(crate) const FORMAT: &str = "CNVSNP33";
 const MAGIC: &[u8; 8] = match FORMAT.as_bytes().first_chunk() {
     Some(magic) if FORMAT.len() == 8 => magic,
     _ => panic!("snapshot format is eight bytes"),
@@ -857,6 +859,7 @@ fn format_version_is_checked_independently_of_checksum() {
         b"CNVSNP29",
         b"CNVSNP30",
         b"CNVSNP31",
+        b"CNVSNP32",
     ] {
         let mut legacy = tempfile::tempfile().unwrap();
         legacy.write_all(earlier).unwrap();
@@ -1121,6 +1124,7 @@ async fn install_refuses_an_image_in_the_earlier_format() {
         b"CNVSNP29",
         b"CNVSNP30",
         b"CNVSNP31",
+        b"CNVSNP32",
     ] {
         let earlier = reframe(&mut built.snapshot, magic);
         let error = install(&receiver.database, built.meta.clone(), earlier)
@@ -1690,12 +1694,13 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
         (
             service,
             PermanentKind::Service,
-            serde_json::json!({"kind":"service","config":{"architecture":"aarch64","replicas":1,
+            serde_json::json!({"kind":"service","config":{"architecture":"aarch64","replicas":2,
             "containers":[{"name":"web","image":image_ref,"resources":resources,"ports":[],"healthCheck":null,
-                "restartPolicy":"never","volumes":[],"secrets":[]}]}}),
+                "restartPolicy":"always","volumes":[],"secrets":[]}]}}),
         ),
     ];
     let mut replay = None;
+    let mut service_permit = None;
     for (offset, (id, resource_kind, workload)) in specs.into_iter().enumerate() {
         let object = Object {
             collection: Collection::Permanent {
@@ -1844,12 +1849,89 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
             }
         }
         if id == service {
+            service_permit = Some(permit);
+            let work = PermanentWork {
+                object,
+                replica: 0,
+                permit,
+            };
+            for (offset, update) in [
+                PermanentRunUpdate::Track { retiring: false },
+                PermanentRunUpdate::MarkDispatched {
+                    operation_id: Uuid::from_u128(212),
+                    unstarted: false,
+                },
+                PermanentRunUpdate::Observe(PermanentObservation {
+                    sequence: 1,
+                    exits: 0,
+                    restarts: 0,
+                    state: PermanentObservationState::Running { ready: true },
+                    uncertain_if_live: true,
+                }),
+                PermanentRunUpdate::Observe(PermanentObservation {
+                    sequence: 2,
+                    exits: 1,
+                    restarts: 0,
+                    state: PermanentObservationState::Exited {
+                        container: Some(0),
+                        failed: true,
+                        pending_hold: None,
+                    },
+                    uncertain_if_live: true,
+                }),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let Outcome::V1(outcome) = source
+                    .propose(command(
+                        Actor::Node(node),
+                        1_200 + offset as u64,
+                        None,
+                        Mutation::UpdatePermanentRun { work, update },
+                    ))
+                    .await
+                    .unwrap();
+                assert!(!matches!(outcome, Applied::Rejected(_)), "{outcome:?}");
+            }
+            let View::PermanentExecution(view) = source
+                .read(Query {
+                    actor: Actor::Node(node),
+                    at: 0,
+                    kind: QueryKind::PermanentExecution { object, replica: 0 },
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+            else {
+                panic!("missing service execution");
+            };
+            let Outcome::V1(Applied::Resource(updated)) = source
+                .propose(command(
+                    operator(),
+                    1_204,
+                    Some(view.resource.version),
+                    Mutation::EditPermanent {
+                        object,
+                        patch: serde_json::json!({"workload":{"config":{"replicas":1}}}),
+                        manager: PermanentManager::Direct,
+                    },
+                ))
+                .await
+                .unwrap()
+            else {
+                panic!("scale-down was refused");
+            };
+            let Resource::Permanent(updated) = updated else {
+                unreachable!()
+            };
             assert!(matches!(
                 source
                     .propose(command(
                         operator(),
                         base + 4,
-                        Some(2),
+                        Some(updated.version),
                         Mutation::DeletePermanent { object }
                     ))
                     .await
@@ -1881,13 +1963,28 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
             }
         }
     }
+    let service_permit = service_permit.unwrap();
+    let View::Clock(clock) = source
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::Clock,
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("missing committed clock");
+    };
     let mut image = build(&source.database).await.unwrap();
     let mut magic = [0; 8];
     image.snapshot.rewind().unwrap();
     image.snapshot.read_exact(&mut magic).unwrap();
-    assert_eq!(&magic, b"CNVSNP32");
+    assert_eq!(&magic, b"CNVSNP33");
     let limits = crate::SnapshotLimits::default();
     let (header, bytes) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
+    assert_eq!(header.raft_format, crate::database::RAFT_FORMAT);
     let mut present = std::collections::BTreeSet::new();
     visit(
         &header,
@@ -1969,8 +2066,28 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                     {
                         present.insert("held-cleanup");
                     }
+                    (RecordKey::ServiceHealth(id), Record::ServiceHealth(health))
+                        if id == service_permit.id
+                            && serde_json::to_value(&health).unwrap()["observed_at"] == clock =>
+                    {
+                        present.insert("service-health");
+                    }
+                    (RecordKey::ServiceReplicaSpan(object), Record::ServiceReplicaSpan(2))
+                        if object.id == service =>
+                    {
+                        present.insert("service-retiring-span");
+                    }
+                    (
+                        RecordKey::ServiceRestartStreak(object, 0),
+                        Record::ServiceRestartStreak {
+                            generation: 1,
+                            count: 1,
+                        },
+                    ) if object.id == service => {
+                        present.insert("service-restart-streak");
+                    }
                     (RecordKey::PermanentUsage(_), Record::PermanentUsage(value))
-                        if value.count == 3 =>
+                        if value.count == 4 =>
                     {
                         present.insert("quota");
                     }
@@ -2046,7 +2163,10 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
             "cleanup-run-index",
             "held-cleanup",
             "restart-gate",
-            "accepted-sample-and-exit"
+            "accepted-sample-and-exit",
+            "service-health",
+            "service-retiring-span",
+            "service-restart-streak"
         ]
         .into_iter()
         .collect()

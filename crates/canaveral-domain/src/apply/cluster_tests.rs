@@ -1386,6 +1386,9 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::PermitPermanentReport { .. }
         | Mutation::ReportPermanent { .. }
         | Mutation::SetPermanentProtection { .. }
+        | Mutation::FinishServiceScaleDown { .. }
+        | Mutation::ReportServiceProbe { .. }
+        | Mutation::RefreshServiceReadiness { .. }
         | Mutation::UpdatePermanentRun { .. }
         | Mutation::FencePermanentExecution { .. }
         | Mutation::ConfirmPermanentRemoval { .. }

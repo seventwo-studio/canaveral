@@ -160,6 +160,7 @@ fn node_bound(actor: NodeActor, command: &CommandV2) -> Option<Relay> {
         | Mutation::SetPermanentProtection { .. }
         | Mutation::PermitPermanentReport { .. }
         | Mutation::FencePermanentExecution { .. }
+        | Mutation::FinishServiceScaleDown { .. }
         | Mutation::ConfirmPermanentRemoval { .. } => Some(Relay::Voter),
         // The actor is the host of the lease; the domain binds the command
         // to the lease assigned to that node and incarnation.
@@ -174,7 +175,9 @@ fn node_bound(actor: NodeActor, command: &CommandV2) -> Option<Relay> {
         Mutation::GrantVolumeAttachments { work } => {
             (work.node() == actor).then_some(Relay::OwnNode)
         }
-        Mutation::UpdatePermanentRun { work, .. } => {
+        Mutation::UpdatePermanentRun { work, .. }
+        | Mutation::ReportServiceProbe { work, .. }
+        | Mutation::RefreshServiceReadiness { work } => {
             (work.node() == actor).then_some(Relay::OwnNode)
         }
         _ => None,
@@ -235,8 +238,11 @@ fn credential_authorized(mutation: &Mutation) -> bool {
         | Mutation::AssignPermanent { .. }
         | Mutation::SetPermanentProtection { .. }
         | Mutation::UpdatePermanentRun { .. }
+        | Mutation::ReportServiceProbe { .. }
+        | Mutation::RefreshServiceReadiness { .. }
         | Mutation::PermitPermanentReport { .. }
         | Mutation::FencePermanentExecution { .. }
+        | Mutation::FinishServiceScaleDown { .. }
         | Mutation::ConfirmPermanentRemoval { .. }
         | Mutation::ReportPermanent { .. }
         | Mutation::AllocateVolume { .. }
@@ -310,6 +316,8 @@ mod tests {
             | "fail_ephemeral"
             | "destroy_ephemeral"
             | "update_permanent_run"
+            | "report_service_probe"
+            | "refresh_service_readiness"
             | "report_permanent" => Some(Relay::OwnNode),
             "advance_clock" => None,
             // The fixture wraps an internal sign-in.
@@ -329,6 +337,7 @@ mod tests {
             | "set_permanent_protection"
             | "permit_permanent_report"
             | "fence_permanent_execution"
+            | "finish_service_scale_down"
             | "confirm_permanent_removal"
             | "sign_in"
             | "unassign" => Some(Relay::Voter),
@@ -536,6 +545,8 @@ mod tests {
             | Mutation::Unassign { node, .. } => *node = other,
             Mutation::Initialise { node_id, .. } => *node_id = other.node_id,
             Mutation::UpdatePermanentRun { work, .. }
+            | Mutation::ReportServiceProbe { work, .. }
+            | Mutation::RefreshServiceReadiness { work }
             | Mutation::GrantVolumeAttachments { work } => work.permit.node = other,
             _ => {}
         }
@@ -571,7 +582,7 @@ mod tests {
         let learner = peer(3, 1);
         let commands = fixtures();
         let kinds: BTreeSet<_> = commands.iter().map(|(kind, _)| kind.as_str()).collect();
-        assert_eq!(kinds.len(), 73, "the fixture names every mutation kind");
+        assert_eq!(kinds.len(), 76, "the fixture names every mutation kind");
         for (kind, command) in &commands {
             let rule = table(kind);
             // The originator's own command follows the table.

@@ -1487,6 +1487,8 @@ export interface components {
             intervalSeconds: number;
             timeoutSeconds: number;
             failureThreshold: number;
+            /** @default 2 */
+            successThreshold: number;
         };
         PermanentServicePort: {
             name: string;
@@ -1507,6 +1509,7 @@ export interface components {
             /** @enum {unknown} */
             architecture: "aarch64" | "x86_64";
             containers: components["schemas"]["PermanentContainer"][];
+            /** @description Desired count. Scale-down retires highest ordinals first and retains reservations pending proof. A service with writable volumes is limited to one replica. */
             replicas: number;
         };
         PermanentRouteConfig: {
@@ -1595,7 +1598,7 @@ export interface components {
             watchCursor: components["schemas"]["Cursor"] | null;
         };
         /** @enum {unknown} */
-        PermanentConditionType: "reference_unresolved" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "publication_pending" | "readiness_pending" | "not_ready" | "host_uncertain" | "management_drift" | "deletion_pending";
+        PermanentConditionType: "reference_unresolved" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "publication_pending" | "readiness_pending" | "not_ready" | "host_uncertain" | "management_drift" | "deletion_pending" | "scaling_down";
         PermanentCondition: {
             type: components["schemas"]["PermanentConditionType"];
             reason: string;
@@ -1972,7 +1975,7 @@ export interface components {
         /** @description Opaque cursor scoped to the authenticated principal, view and installation. */
         Cursor: string;
         /** @enum {string} */
-        ErrorCode: "volume_size_invalid" | "volume_shrink" | "volume_topology_unsupported" | "volume_quota" | "volume_contribution" | "volume_referenced" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "volume_report_stale" | "volume_report_authority" | "lease_key_already_issued" | "lease_key_claim_raced" | "capability_not_found" | "capability_unsupported" | "capability_unavailable" | "capability_remote" | "capability_busy" | "capability_lease_ended" | "capability_channel_lost" | "capability_publish_uncertain" | "ssh_host_key_changed" | "invalid_path" | "permission_denied" | "conflict" | "limit_exceeded" | "display_size_exceeded" | "integrity_mismatch" | "cancelled" | "deadline_exceeded" | "io" | "invalid_request" | "unauthenticated" | "invalid_credentials" | "forbidden" | "origin_rejected" | "not_found" | "method_not_allowed" | "request_timeout" | "operation_conflict" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "cursor_expired" | "version_conflict" | "payload_too_large" | "unsupported_media_type" | "upgrade_required" | "precondition_required" | "receipt_quota_exceeded" | "rate_limited" | "certificate_change_forbidden" | "node_identity_in_use" | "untrusted_certificate_issuer" | "role_has_reservations" | "assignment_already_reserved" | "reservation_limit_exceeded" | "stale_incarnation" | "last_control_node" | "node_has_reservations" | "node_has_direct_reservations" | "node_not_active" | "no_eligible_node" | "node_affinity_mismatch" | "node_excluded" | "node_fenced" | "node_draining" | "node_over_committed" | "node_tenancy_mismatch" | "platform_mismatch" | "macos_guest_limit" | "preemption_required" | "no_role" | "architecture_mismatch" | "insufficient_cpu" | "insufficient_memory" | "insufficient_disk" | "insufficient_gpu_memory" | "insufficient_failover_reserve" | "failover_reserve_occupied" | "budget_cpu_exceeded" | "budget_memory_exceeded" | "budget_disk_exceeded" | "budget_gpu_memory_exceeded" | "invalid_failover_reserve" | "permanent_quota" | "permanent_busy" | "permanent_management_conflict" | "permanent_report_authority" | "permanent_report_stale" | "permanent_placement_stale" | "ephemeral_intent_conflict" | "ephemeral_transition" | "ephemeral_quota" | "ephemeral_clock_unavailable" | "ephemeral_policy_denied" | "ephemeral_unsatisfiable" | "ephemeral_admission_changed" | "internal" | "unavailable" | "voter_required";
+        ErrorCode: "volume_size_invalid" | "volume_shrink" | "volume_topology_unsupported" | "volume_quota" | "volume_contribution" | "volume_referenced" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "volume_report_stale" | "volume_report_authority" | "lease_key_already_issued" | "lease_key_claim_raced" | "capability_not_found" | "capability_unsupported" | "capability_unavailable" | "capability_remote" | "capability_busy" | "capability_lease_ended" | "capability_channel_lost" | "capability_publish_uncertain" | "ssh_host_key_changed" | "invalid_path" | "permission_denied" | "conflict" | "limit_exceeded" | "display_size_exceeded" | "integrity_mismatch" | "cancelled" | "deadline_exceeded" | "io" | "invalid_request" | "unauthenticated" | "invalid_credentials" | "forbidden" | "origin_rejected" | "not_found" | "method_not_allowed" | "request_timeout" | "operation_conflict" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "cursor_expired" | "version_conflict" | "payload_too_large" | "unsupported_media_type" | "upgrade_required" | "precondition_required" | "receipt_quota_exceeded" | "rate_limited" | "certificate_change_forbidden" | "node_identity_in_use" | "untrusted_certificate_issuer" | "role_has_reservations" | "assignment_already_reserved" | "reservation_limit_exceeded" | "stale_incarnation" | "last_control_node" | "node_has_reservations" | "node_has_direct_reservations" | "node_not_active" | "no_eligible_node" | "node_affinity_mismatch" | "node_excluded" | "node_fenced" | "node_draining" | "node_over_committed" | "node_tenancy_mismatch" | "platform_mismatch" | "macos_guest_limit" | "preemption_required" | "no_role" | "architecture_mismatch" | "insufficient_cpu" | "insufficient_memory" | "insufficient_disk" | "insufficient_gpu_memory" | "insufficient_failover_reserve" | "failover_reserve_occupied" | "budget_cpu_exceeded" | "budget_memory_exceeded" | "budget_disk_exceeded" | "budget_gpu_memory_exceeded" | "invalid_failover_reserve" | "permanent_quota" | "permanent_busy" | "permanent_management_conflict" | "permanent_report_authority" | "permanent_report_stale" | "permanent_placement_stale" | "ephemeral_intent_conflict" | "ephemeral_transition" | "ephemeral_quota" | "ephemeral_clock_unavailable" | "service_clock_unavailable" | "ephemeral_policy_denied" | "ephemeral_unsatisfiable" | "ephemeral_admission_changed" | "internal" | "unavailable" | "voter_required";
         /** @description Internal refusal when an issuing control node or CA fingerprint does not match the trust bundle. */
         EnrolmentProblem: components["schemas"]["Problem"] & {
             /** @constant */
@@ -2616,7 +2619,7 @@ export interface components {
                 };
             };
         };
-        /** @description The store, ephemeral clock, or capability session is unavailable, a lease claim should be retried, or the node holds no voter's authority for the write (`voter_required`). Retry with backoff; for `voter_required`, send the request to a control voter. */
+        /** @description The store, the clock required for ephemeral leases or service endpoints, or a capability session is unavailable, a lease claim should be retried, or the node holds no voter's authority for the write (`voter_required`). Retry with backoff; for `voter_required`, send the request to a control voter. */
         Problem503: {
             headers: {
                 /** @description For lease_key_claim_raced, wait this many seconds and retry using the same Operation-Id. */
@@ -2628,7 +2631,7 @@ export interface components {
                     /** @constant */
                     status?: 503;
                     /** @enum {unknown} */
-                    code?: "unavailable" | "ephemeral_clock_unavailable" | "capability_unavailable" | "capability_remote" | "capability_channel_lost" | "capability_publish_uncertain" | "lease_key_claim_raced" | "voter_required";
+                    code?: "unavailable" | "ephemeral_clock_unavailable" | "service_clock_unavailable" | "capability_unavailable" | "capability_remote" | "capability_channel_lost" | "capability_publish_uncertain" | "lease_key_claim_raced" | "voter_required";
                 };
             };
         };

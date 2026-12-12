@@ -44,8 +44,13 @@ Lima guests on Apple silicon, including nested KVM when available.
 [Validate Canaveral](../../.github/workflows/validate.yaml) calls the
 [core workflow](../../.github/workflows/core.yaml) on every pull request.
 `ci-required` requires both `validate` and the `core` caller to succeed.
-The foundation group's fixture tests and license/advisory checks keep their
-30-minute bound. The Linux capability job is bounded to 5 minutes. The
+On Linux and macOS, `core/foundation` tests the domain, store and default
+daemon and checks licenses and advisories. In parallel,
+`core/foundation-embedded` lints and tests the daemon with the embedded
+dashboard fixture. Both jobs build their own test agent because the HTTP
+tests expect it beside the test binaries. Both are required on ready PRs
+and merge groups. Drafts select them from the same source areas.
+The Linux capability job is bounded to 5 minutes. The
 `validate` job has 15 minutes, including compilation of test binaries to
 list their names. The jobs run in parallel.
 
