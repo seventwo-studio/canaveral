@@ -81,6 +81,17 @@ enum Operation {
     #[command(about = "Serve project-scoped MCP tools over stdio")]
     Mcp(mcp::Options),
     Join(crate::node_enrolment::Join),
+    /// Create a public learner request using this enrolled node's local keys.
+    ControlRequest {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        system: bool,
+        #[arg(long)]
+        replication_address: std::net::SocketAddr,
+        #[arg(long)]
+        enrolment_address: Vec<std::net::SocketAddr>,
+    },
     Node {
         #[command(subcommand)]
         command: cluster::Node,
@@ -182,6 +193,7 @@ enum Operation {
 pub enum Failure {
     Api(ErrorCode),
     CurrentVersion { code: ErrorCode, version: u64 },
+    ControlLeader(std::net::SocketAddr),
     Local(&'static str),
     Startup(String),
     Network,
@@ -191,7 +203,7 @@ impl Failure {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Local(_) | Self::Startup(_) => 2,
-            Self::Network => 7,
+            Self::Network | Self::ControlLeader(_) => 7,
             Self::Api(code) | Self::CurrentVersion { code, .. } => match code.status() {
                 401 | 403 => 3,
                 404 | 410 => 4,
@@ -211,6 +223,9 @@ impl Failure {
                 problem["etag"] = json!(format!("\"{version}\""));
                 problem
             }
+            Self::ControlLeader(address) => {
+                json!({"code": "control_leader_required", "leader": address})
+            }
             Self::Network => json!({"code": "network_error", "title": self.to_string()}),
             _ => json!({"code": "local_error", "title": self.to_string()}),
         }
@@ -226,6 +241,10 @@ impl fmt::Display for Failure {
                 "{} ({}). Current ETag: \"{version}\"",
                 code.title(),
                 code.code()
+            ),
+            Self::ControlLeader(address) => write!(
+                out,
+                "Retry on control leader {address} (control_leader_required)"
             ),
             Self::Local(message) => out.write_str(message),
             Self::Startup(message) => out.write_str(message),
@@ -357,6 +376,11 @@ impl Api {
             .and_then(|s| s.strip_prefix('"')?.strip_suffix('"')?.parse::<u64>().ok());
         if !res.status().is_success() {
             let conflict = res.status() == reqwest::StatusCode::PRECONDITION_FAILED;
+            let leader = res
+                .headers()
+                .get("canaveral-leader")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|address| address.parse().ok());
             #[derive(Deserialize)]
             struct Code {
                 code: ErrorCode,
@@ -367,6 +391,11 @@ impl Api {
                     code: problem.code,
                     version,
                 });
+            }
+            if let Some(address) =
+                leader.filter(|_| problem.code == ErrorCode::ControlLeaderRequired)
+            {
+                return Err(Failure::ControlLeader(address));
             }
             return Err(Failure::Api(problem.code));
         }
@@ -420,6 +449,21 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
     if let Operation::Join(join) = command {
         return crate::node_enrolment::join(join).await.map(Some);
     }
+    if let Operation::ControlRequest {
+        state_dir,
+        system,
+        replication_address,
+        enrolment_address,
+    } = command
+    {
+        let state = config::state_path(system, state_dir)?;
+        return crate::node_enrolment::BootstrapReplica::learner_request(
+            &state,
+            replication_address,
+            enrolment_address,
+        )
+        .map(Some);
+    }
     #[cfg(feature = "installer")]
     if let Operation::Service(command) = &command {
         return command
@@ -458,7 +502,8 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
         Operation::Serve(_)
         | Operation::Join(_)
         | Operation::Mcp(_)
-        | Operation::SetupCredential { .. } => {
+        | Operation::SetupCredential { .. }
+        | Operation::ControlRequest { .. } => {
             unreachable!()
         }
         Operation::Node { command } => command.run(&api).await?,

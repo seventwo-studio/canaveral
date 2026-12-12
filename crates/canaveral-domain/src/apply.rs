@@ -93,6 +93,8 @@ pub enum RecordKey {
     PruneQueue(u64),
     SchedulerMaintenance,
     SchedulerPruneQueue(u64),
+    LeaseAdmission(Uuid),
+    LeasePermit(Version),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -301,6 +303,8 @@ pub enum Record {
         fingerprint: Fingerprint,
         outcome: Outcome,
     },
+    LeaseLedger(LeaseLedger),
+    LeaseExecution(Uuid),
 }
 
 /// The caller supplies one transaction/snapshot for the entire call. Results
@@ -1001,7 +1005,10 @@ fn settle(tx: &impl Reader, command: &CommandV2) -> Decision<Settled> {
     storage::guard(tx, identity, &command.mutation)?;
     let binding_replay = mutation::cluster_guard(tx, identity, command)?;
     if access.method != Some("INTERNAL")
-        && !matches!(command.mutation, Mutation::ReportInventory { .. })
+        && !matches!(
+            command.mutation,
+            Mutation::ReportInventory { .. } | Mutation::ConfirmControlSet { .. }
+        )
         && !matches!(
             (&command.mutation, identity),
             (Mutation::RotateNodeIdentity { .. }, Identity::Node(_))
@@ -1381,6 +1388,12 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
         QueryKind::LocalNode { node_id } => {
             check(reader, identity, Action::Internal, Target::Public)?;
             View::Resource(required(reader, obj(Collection::Nodes, node_id))?)
+        }
+        QueryKind::LeaseAdmission {
+            execution_generation,
+        } => {
+            check(reader, identity, Action::Internal, Target::Public)?;
+            View::LeaseAdmission(lease_admission(reader, execution_generation)?)
         }
         QueryKind::ExplainPlacement(request) => {
             check(

@@ -107,7 +107,7 @@ export function rustMembers(path, declaration, memberPattern) {
 
 export function configLimits() {
   return [
-    ...rustMembers(`${daemon}/config.rs`, 'pub struct Settings', /^    pub ((?:max_|watch_|snapshot_|node_certificate_|node_renew_)\w+):/gm),
+    ...rustMembers(`${daemon}/config.rs`, 'pub struct Settings', /^    pub ((?:max_|watch_|snapshot_|node_certificate_|node_renew_)\w+|enrolment_advertise|api_advertise):/gm),
     ...rustMembers(`${store}/lib.rs`, 'pub struct CompactionOptions', /^    pub (\w+):/gm)
       .map(name => `compaction.${name}`),
   ];
@@ -128,6 +128,7 @@ export function replicationCapabilities() {
           .map(method => `${name}.${method}`)),
     ],
     'leader-command-op': rustMembers(`${replication}/leader_command.rs`, 'impl SqliteStore', /^    pub async fn (\w+)\b/gm),
+    'leader-command-error': rustMembers(`${replication}/leader_command.rs`, 'pub enum LeaderCommandError', variants),
     'renewal-op': rustMembers(`${replication}/renewal.rs`, 'impl SqliteStore', /^    pub async fn (\w+)\b/gm),
     'loss-history-op': ['loss_history', 'loss_retention'].flatMap(file =>
       rustMembers(`${replication}/${file}.rs`, 'impl SqliteStore', /^    pub async fn (\w+)\b/gm)),
@@ -741,7 +742,7 @@ async function main() {
     ? invoke('models/lease/check.sh', ['inventory'])
     : undefined));
   const quarantine = readYaml('script/core/quarantine.yaml');
-  const relevant = ({ job }) => selectedJob ? job === selectedJob : !job;
+  const relevant = ({ job }) => selectedJob ? job === selectedJob || (!job && selectedJob === foundation) : !job;
   checkSkippedTests({
     quarantine: quarantine.quarantine.filter(relevant),
     extended: quarantine.extended.filter(relevant),

@@ -47,6 +47,7 @@ pub(crate) struct State<S> {
     pub capability_clock: Arc<crate::capability_host::ClockProgress>,
     pub capability_node: Option<NodeActor>,
     pub capability_remote_files: bool,
+    pub archive_failure: std::sync::Mutex<Option<crate::control_membership::ArchiveFailure>>,
     pub config: ApiConfig,
     pub sealer: Sealer,
     pub dummy: PasswordHash,
@@ -139,6 +140,8 @@ enum Endpoint {
     PermanentList(PermanentKind),
     PermanentItem(PermanentKind),
     PermanentManagement(PermanentKind),
+    ControlSet,
+    ControlMembership,
     Nodes,
     Placement,
     EphemeralRequests,
@@ -235,6 +238,8 @@ routes! {
     PUT "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/management" => PermanentManagement(PermanentKind::Route),
     GET "/installation" => Installation,
     GET "/installation/diagnostics" => Diagnostics,
+    GET "/installation/control-set" => ControlSet,
+    PUT "/installation/control-membership" => ControlMembership,
     PATCH "/installation" => Installation,
     GET "/nodes" => Nodes,
     GET "/placement" => Placement,
@@ -439,6 +444,7 @@ async fn build_state_with_connector<S: Store + 'static>(
         .is_some_and(|client| client.has_data_route());
     let capabilities = Arc::new(crate::capability_host::remote::RoutingHop { local, remote });
     Ok(Arc::new(State {
+        archive_failure: std::sync::Mutex::new(None),
         store,
         capabilities,
         capability_sockets: Arc::default(),
@@ -624,7 +630,13 @@ async fn dispatch<S: Store + 'static>(
         auth::origin(&parts.headers, &state.config.origin, false)?;
     }
     let credentials = auth::authenticate(&parts.headers).map_err(|error| {
-        if matches!(endpoint, Endpoint::Diagnostics | Endpoint::GrantCandidates) {
+        if matches!(
+            endpoint,
+            Endpoint::Diagnostics
+                | Endpoint::ControlSet
+                | Endpoint::ControlMembership
+                | Endpoint::GrantCandidates
+        ) {
             ErrorCode::NotFound.into()
         } else {
             error
@@ -666,9 +678,29 @@ async fn dispatch<S: Store + 'static>(
         }
         return Ok(response);
     }
+    if matches!(endpoint, Endpoint::ControlMembership) {
+        diagnostics::require_operator(&state, credentials.actor, Action::ManageCluster)
+            .await
+            .map_err(|error| {
+                if error.0 == ErrorCode::Unavailable
+                    && state
+                        .diagnostics
+                        .as_ref()
+                        .is_some_and(|config| config.membership.is_some())
+                {
+                    ErrorCode::ControlQuorumUnavailable.into()
+                } else {
+                    error
+                }
+            })?;
+    }
     let id = auth::single_header(&parts.headers, "operation-id", ErrorCode::InvalidRequest)?
         .and_then(|value| Uuid::parse_str(value).ok())
         .ok_or(ErrorCode::InvalidRequest)?;
+    if matches!(endpoint, Endpoint::ControlMembership) {
+        let request = self::body(Request::from_parts(parts, body)).await?;
+        return diagnostics::membership(&state, id, request).await;
+    }
     let if_match = if matches!(endpoint, Endpoint::PermanentManagement(_))
         || expected == Method::PATCH
         || (expected == Method::DELETE && !matches!(endpoint, Endpoint::Logout))
@@ -949,6 +981,7 @@ async fn get<S: Store>(
         },
         Endpoint::JoinMaterial => QueryKind::JoinMaterial,
         Endpoint::Diagnostics => return diagnostics::get(state, actor).await,
+        Endpoint::ControlSet => return diagnostics::control_set(state, actor).await,
         Endpoint::GrantCandidates => return grant_candidates(state, actor, ids, query).await,
         Endpoint::Nodes
         | Endpoint::Volumes
@@ -972,7 +1005,25 @@ async fn get<S: Store>(
         View::Me(me) => Ok(Json(me).into_response()),
         View::VolumeRecovery(status) => Ok(Json(status).into_response()),
         View::NodeUsage(usage) => Ok(Json(usage).into_response()),
-        View::JoinMaterial(material) => Ok(Json(material).into_response()),
+        View::JoinMaterial(mut material) => {
+            if let Some(probe) = state
+                .diagnostics
+                .as_ref()
+                .and_then(|config| config.join_material)
+            {
+                material = probe(&state.store).await?;
+            } else if let Some(address) = state
+                .diagnostics
+                .as_ref()
+                .and_then(|config| config.enrolment_address)
+            {
+                material.endpoints = vec![address];
+            }
+            if material.endpoints.is_empty() || material.authorities.is_empty() {
+                return Err(ErrorCode::EnrolmentUnavailable.into());
+            }
+            Ok(Json(material).into_response())
+        }
         View::Placement(explanation) => Ok(Json(explanation).into_response()),
         View::EphemeralPlacement(explanation) => Ok(Json(explanation).into_response()),
         View::EphemeralPolicy(policy) => Ok(Json(policy).into_response()),

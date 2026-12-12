@@ -115,6 +115,10 @@ impl fmt::Debug for Verifier {
 pub struct Fingerprint([u8; 32]);
 
 impl Fingerprint {
+    pub fn into_bytes(self) -> [u8; 32] {
+        self.0
+    }
+
     pub fn bytes(self) -> [u8; 32] {
         self.0
     }

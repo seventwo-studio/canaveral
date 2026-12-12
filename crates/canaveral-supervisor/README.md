@@ -211,7 +211,7 @@ controller reservation and proposal formulas are inputs to that calibration
 and remain on the controller side.
 
 Before an arm or extension, the binding must successfully commit the record.
-Version 5 has a bounded JSON payload and a SHA-256 checksum in a versioned
+Version 6 has a bounded JSON payload and a SHA-256 checksum in a versioned
 header. The local store writes a private temporary file, syncs it, atomically
 renames it over the record, and syncs the containing directory. The directory
 must be trusted, owner-only, and have one writer. The record carries placement
@@ -220,8 +220,8 @@ send time and accepted grant, candidate deadline, and last report. Decoding
 checks generation identity and timestamp ordering before accepting evidence. A record
 of an older version is refused rather than reinterpreted, so it takes the load
 failure path below and fences the workload. Version 5 adds the VM supervisor
-token, which never changes after provisioning; version 4 and older records
-carry no token and are refused. A successful
+token, which never changes after provisioning. Version 6 adds transition
+receipts and rejects earlier layouts rather than restoring them as authority. A successful
 write followed by a crash may leave only the older timer armed. `DriverBinding::recover`
 uses the record as a floor and collects inventory before taking any new
 authority. All load failures, including a missing record, fence the workload.
@@ -249,8 +249,11 @@ stalled supervisor.
 Only the placement path can initialize a record through `FileStore::provision`
 with a `FirstPlacement` marker asserting verified first placement. Provisioning
 durably claims a separate one-shot receipt before creating the authority file.
-Each update syncs the receipt with the exact next record digest before writing
-the record. A restored older record, missing receipt, or interruption between
+Each update first syncs a transition receipt containing the predecessor and next
+digests and monotonic authority floors, then the record, then the final receipt.
+An interrupted publication recovers those floors while clearing the arm, request
+and usable deadline. A restored older record or missing receipt causes fencing.
+An interruption outside a verified transition between
 those writes fences the workload and requires operator reconciliation. Keep
 the receipt current when restoring data. Restoring both files from the same
 old snapshot would remove the local rollback protection.

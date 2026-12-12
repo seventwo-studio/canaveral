@@ -303,7 +303,10 @@ and archived checkpoint signatures.
 Schema and state 43, Raft 40 and `CNVSNP35` add leader-proven internal
 commands, exact committed renewal confirmations across snapshot and restart,
 and a loss log prefix that holds until all pinned voters apply the resolving
-slot. The store exposes applied trust evidence
+slot. Schema and state 44, Raft 41 and `CNVSNP36` add protected execution
+admissions, renewal identities and retirement records. Control checkpoints
+sign committed HTTP API endpoints alongside enrolment endpoints and peer pins.
+The store exposes applied trust evidence
 for the last 16 membership positions.
 `CNVSNP29` added permanent reconcile records to `CNVSNP28`. Open checks the
 exact SQLite schema and Raft markers before

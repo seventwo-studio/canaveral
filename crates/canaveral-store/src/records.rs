@@ -49,6 +49,22 @@ impl<'db> Rows<'db> {
     }
 }
 
+impl Rows<'_> {
+    pub(crate) fn control_state(&self) -> StorageResult<crate::replication::ControlState> {
+        crate::replication::control_state(self.connection)
+    }
+    pub(crate) fn applied_membership(
+        &self,
+    ) -> StorageResult<Option<(crate::raft::LogId, crate::raft::Membership)>> {
+        let Some(applied) = crate::raft::last_applied(self.connection)? else {
+            return Ok(None);
+        };
+        let membership = crate::database::raft_state(self.connection, crate::raft::MEMBERSHIP)?
+            .ok_or(StoreError::Corrupt)?;
+        Ok(Some((applied, membership)))
+    }
+}
+
 impl Reader for Rows<'_> {
     fn get(&self, key: &RecordKey) -> StorageResult<Option<Record>> {
         self.connection

@@ -250,6 +250,16 @@ export const routes = {
     "path": "/installation/diagnostics",
     "query": []
   },
+  "getControlSet": {
+    "method": "GET",
+    "path": "/installation/control-set",
+    "query": []
+  },
+  "manageControlMembership": {
+    "method": "PUT",
+    "path": "/installation/control-membership",
+    "query": []
+  },
   "explainPlacement": {
     "method": "GET",
     "path": "/placement",

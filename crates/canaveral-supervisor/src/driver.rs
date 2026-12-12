@@ -111,6 +111,23 @@ pub struct DriverBinding<'a, D, S> {
 /// ```
 pub struct RenewalClient<'binding, 'store, D, S>(&'binding mut DriverBinding<'store, D, S>);
 
+/// Lets a transport hand work to the thread that owns a supervisor. The loan
+/// never crosses the network wait and carries no placement authority.
+pub trait RenewalAccess {
+    fn record_request(&mut self, retry: Option<u64>) -> Result<Heartbeat, Outcome>;
+    fn deliver(&mut self, reply: &VerifiedEnvelope);
+}
+
+impl<D: Driver + 'static, S: Store> RenewalAccess for RenewalClient<'_, '_, D, S> {
+    fn record_request(&mut self, retry: Option<u64>) -> Result<Heartbeat, Outcome> {
+        RenewalClient::record_request(self, retry)
+    }
+
+    fn deliver(&mut self, reply: &VerifiedEnvelope) {
+        RenewalClient::deliver(self, reply);
+    }
+}
+
 impl<D: Driver + 'static, S: Store> RenewalClient<'_, '_, D, S> {
     pub fn record_request(&mut self, retry: Option<u64>) -> Result<Heartbeat, Outcome> {
         self.0.record_request(retry)

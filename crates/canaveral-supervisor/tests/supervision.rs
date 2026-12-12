@@ -2206,10 +2206,10 @@ fn earlier_records_are_refused_and_fence() {
     let without_report = initial_record(TARGET, PLACEMENT);
     for record in [with_report, without_report] {
         let mut bytes = record.encode().unwrap();
-        assert_eq!(bytes[4], 5);
+        assert_eq!(bytes[4], 6);
         assert_eq!(Record::decode(&bytes).unwrap(), record);
         // Only the version byte differs; the checksum covers the payload.
-        for older in [2, 4] {
+        for older in [2, 4, 5] {
             bytes[4] = older;
             assert!(matches!(
                 Record::decode(&bytes),

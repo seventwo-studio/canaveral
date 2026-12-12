@@ -418,8 +418,8 @@ fn watermark_refuses_only_fresh_loss_intents() {
         .unwrap();
     let intent = 7;
     retain(&tx, intent).unwrap();
-    assert!(can_start(&tx, intent + MAX_HELD_ENTRIES - 1).unwrap());
-    assert!(!can_start(&tx, intent + MAX_HELD_ENTRIES).unwrap());
+    assert!(can_start(&tx, intent + 4_095).unwrap());
+    assert!(!can_start(&tx, intent + 4_096).unwrap());
     assert!(blocks_compaction(&tx, intent).unwrap());
     assert!(!blocks_compaction(&tx, intent - 1).unwrap());
     assert!(installed(&tx, intent).is_err());

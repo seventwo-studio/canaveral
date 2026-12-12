@@ -644,11 +644,17 @@ pub enum Mutation {
     PublishControlCa {
         node: NodeActor,
         ca: PublicControlCa,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enrolment_public_key: Option<String>,
     },
     ReplaceNodeEnrolmentKey {
         node: NodeActor,
         previous_key: String,
         replacement_key: String,
+    },
+    ConfirmControlSet {
+        node: NodeActor,
+        confirmation: crate::ControlSetConfirmation,
     },
     RemoveNode {
         node: NodeActor,
@@ -860,6 +866,16 @@ pub enum Mutation {
         generation: u64,
         lease_id: Uuid,
     },
+    AdmitProtectedExecution {
+        admission: crate::LeaseAdmission,
+    },
+    RenewProtectedExecution {
+        renewal: crate::LeaseRenewal,
+        committing_term: u64,
+    },
+    RetireProtectedExecution {
+        execution_generation: Uuid,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -917,7 +933,7 @@ pub enum Applied {
         held: u32,
     },
     Empty,
-    Rejected(ErrorCode),
+    Rejected(#[serde(with = "applied_error")] ErrorCode),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -961,6 +977,9 @@ errors! {
     MethodNotAllowed => ("method_not_allowed", 405, "Method not allowed"),
     RequestTimeout => ("request_timeout", 408, "Request timeout"),
     OperationConflict => ("operation_conflict", 409, "Operation ID already used for different intent"),
+    ControlMembershipRequired => ("control_membership_required", 409, "Change control authority through membership"),
+    ControlCheckpointRequired => ("control_checkpoint_required", 409, "Archive the required control checkpoint before applying"),
+    ControlLeafKeyInactive => ("control_leaf_key_inactive", 409, "The replacement control key is inactive"),
     AlreadyExists => ("already_exists", 409, "Resource already exists"),
     FirstOwnerSetupComplete => ("first_owner_setup_complete", 409, "First owner setup is complete"),
     ParentNotEmpty => ("parent_not_empty", 409, "Parent has remaining children"),
@@ -982,7 +1001,6 @@ errors! {
     AssignmentAlreadyReserved => ("assignment_already_reserved", 409, "Assignment is reserved on another node"),
     StaleIncarnation => ("stale_incarnation", 409, "Node incarnation changed"),
     LastControlNode => ("last_control_node", 409, "At least one control node is required"),
-    ControlMembershipRequired => ("control_membership_required", 409, "Change the node through control membership"),
     NodeHasReservations => ("node_has_reservations", 409, "Node still has reservations"),
     NodeHasDirectReservations => ("node_has_direct_reservations", 409, "Node still runs containers outside an organisation VM"),
     NodeNotActive => ("node_not_active", 409, "Node is not active"),
@@ -1046,6 +1064,42 @@ errors! {
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
     VoterRequired => ("voter_required", 503, "Send the request to a control voter"),
+    LossRetentionFull => ("loss_retention_full", 503, "Loss retention limit reached"),
+    ControlQuorumUnavailable => ("control_quorum_unavailable", 503, "Control quorum unavailable"),
+    ControlLeaderRequired => ("control_leader_required", 503, "Retry on the control leader"),
+    ControlLeaderAddressUnavailable => ("control_leader_address_unavailable", 503, "Control leader address unavailable"),
+    EnrolmentUnavailable => ("enrolment_unavailable", 503, "No advertised enrolment endpoint"),
+}
+
+// Admission errors raised before append are API responses, not Raft outcomes.
+mod applied_error {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::ErrorCode;
+
+    pub(super) fn serialize<S: Serializer>(
+        code: &ErrorCode,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if *code == ErrorCode::LossRetentionFull {
+            return Err(serde::ser::Error::custom(
+                "loss retention refusal is not an applied outcome",
+            ));
+        }
+        code.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ErrorCode, D::Error> {
+        let code = ErrorCode::deserialize(deserializer)?;
+        if code == ErrorCode::LossRetentionFull {
+            return Err(serde::de::Error::custom(
+                "loss retention refusal is not an applied outcome",
+            ));
+        }
+        Ok(code)
+    }
 }
 
 /// Safe RFC 9457 body. Adapters return the same representation for all 404s.

@@ -25,7 +25,9 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 The SQLite application ID identifies Canaveral. Open requires SQLite schema
-and state format 43 and Raft format 40 before replay. These markers add
+and state format 44 and Raft format 41 before replay. These markers add
+protected execution admission, renewal ledgers and retirement to format 43
+and Raft 40. Those markers added
 leader-proven internal commands, retained loss positions and pins, the loss
 prefix hold and renewal confirmations to format 42 and Raft 39. Those markers added leaf
 pins, endpoint updates, departing-voter dispositions, domain-effect versions
@@ -90,8 +92,9 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-Snapshot install requires the exact marker `CNVSNP35` and Raft format 40.
-The header includes committed control membership state. `CNVSNP35` adds
+Snapshot install requires the exact marker `CNVSNP36` and Raft format 41.
+The header includes committed control membership state. `CNVSNP36` adds
+protected execution ledgers to `CNVSNP35`, which added
 the identity of the boundary entry, a pending leader-command intent and
 retained renewal history to `CNVSNP34`, which added
 leaf pins, endpoint overrides, retiring pins, revoked learner CAs and
@@ -198,7 +201,7 @@ socket's existing address, so a port can be handed over without a
 release-and-rebind gap.
 
 Each TLS connection uses TLS 1.3, client and server certificate validation,
-and ALPN `canaveral-store/3`. Version 2 carried the membership entries and
+and ALPN `canaveral-store/15`. Version 2 carried the membership entries and
 reports applied positions in append replies. Version 3 adds leaf pins,
 endpoint updates, trust archives and the `ActiveLeafPin` query. Its single leaf needs the URI SAN
 `urn:canaveral:store:<installation>:<node>:<incarnation>:<epoch>` and the
@@ -224,7 +227,7 @@ and write races that deadline, so a peer that stalls inside a frame or
 stops reading cannot hold the channel past it. Renew a node's certificate
 before it expires and bind a new transport with it.
 
-On TLS, a four-byte network-order length prefixes each `CNV4` frame. The
+On TLS, a four-byte network-order length prefixes each wire v15 `CNVF` frame. The
 frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
 64-bit correlation ID and the sender and destination identities. Control
 bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.
@@ -266,7 +269,7 @@ learner forwards only commands about its own node and incarnation.
 Authority to change state for anyone else belongs to a voter, which is a
 control node: it forwards commands made with a client credential, which the
 domain then checks, signs in an account whose password it verified, and
-relays the inventory report of a node it authenticated over mutual TLS.
+relays reports and confirmations from a node it authenticated over mutual TLS.
 
 The leader checks the rule below before proposing a forwarded command,
 against both its committed and effective membership. The log entry records
@@ -284,8 +287,8 @@ encoding; forwarded entries wrap it with the member's identity.
 | `EnrolNode`, `ConfigureNode`, `SetNodeDefaults`, `SetEphemeralCeiling`, `SetEphemeralPolicy`, `SubmitEphemeral`, `CancelEphemeral`, `RenewEphemeral`, `ReleaseEphemeral`, `IssueLeaseKey`, `CreateJoinToken`, `RevokeJoinToken`, `RemoveNode`, `EditInstallation`, `EditNode`, `CreateOrganisation`, `EditOrganisation`, `CreateOrganisationMember`, `EditOrganisationMember`, `IssueSetup`, `IssueFirstOwnerSetup`, `CreateProject`, `EditProject`, `CreateProjectMember`, `EditProjectMember`, `CreateProjectKey`, `Delete`, `EditMe`, `RedeemSetup`, `AcceptSetup`, `SignOut` | A voter, with a session, project key, setup or join credential | The member is a voter; the domain checks the credential | Nothing: refused, because its replica holds every verifier |
 | `RotateNodeIdentity` with an operator session | A voter | The member is a voter; the domain checks the session | Nothing: refused |
 | `RotateNodeIdentity` as a node | The member's own node | The node and incarnation are the member's own | Rotate its own node's identity |
-| `ReportInventory` for itself | The member's own node | The node and incarnation are the member's own | Report its own inventory |
-| `ReportInventory` relayed | A voter, for a node outside the replication membership | The member is a voter; the reported node is no member when the entry applies | Nothing: refused |
+| `ReportInventory` or `ConfirmControlSet` for itself | The member's own node | The node and incarnation are the member's own | Report or confirm only for itself |
+| `ReportInventory` or `ConfirmControlSet` relayed | A voter, for a node outside the replication membership | The member is a voter; the reported node is no member when the entry applies | Nothing: refused |
 | `ActivateNode`, `ReplaceNodeEnrolmentKey` | A voter acting as its own node | The member is a voter; the domain checks its control role and, for activation, that the issuer is its CA | Nothing: refused |
 | `Assign`, `AssignPermanent`, `Unassign`, `SetPlacementHold` | A voter acting as its own node, as the scheduler, for any target node | The member is a voter; the domain checks its active control role and the target's ledger revision | Nothing: refused, because the target may be any node |
 | `AdmitEphemeral`, `ExpireEphemeral`, `NoticeEphemeralPreemption`, `CancelEphemeralPreemption`, `FinishEphemeralPreemption` | A voter acting as its own node, as the ephemeral scheduler | The member is a voter; the domain checks its active control role | Nothing: refused, because the lease may be on any node |
@@ -362,6 +365,8 @@ and the union of the voter sets for eligibility.
 | `view` | Committed member, voter or learner | The local incarnation is a member of this replica's committed membership; returns that membership, the effective one and any pending transition from the same observation, and no domain state | `learner_transport_admits_only_its_own_proposals`, `disjoint_transition_resumes_after_an_interruption_at_each_step` |
 | `add_learner` | Leader with control voter authority | Local authority, peer identity, limits and exact membership revision in `membership` | `learner_transport_admits_only_its_own_proposals`, `rejects_lagging_promotion_and_serializes_leader_removal` |
 | `prepare_membership` | Operator authorized by the caller | Current leader, exact revision and one durable intent at a time | `control_membership_resumes_and_preserves_exact_evidence` |
+| `applied_control_snapshot` | Local applied evidence | Reads domain state and committed membership from one SQLite snapshot; supplies no quorum read authority | `learner_reinstalls_seed_pins_on_restart_before_catch_up` |
+| `read_control_snapshot` | Current voter with ReadIndex | Confirms a quorum before returning the same applied snapshot | `joined_daemon_reports_over_mtls_and_survives_restart` |
 | `abort_membership` | Operator authorized by the caller | Commits an abort receipt for the exact pending intent before Joint after the membership policy allows `Abort` | `abort_before_joint_is_replay_safe_and_survives_snapshot`, `abort_releases_a_stalled_membership_intent`, `aborted_receipt_and_endpoint_survive_new_leader_and_snapshot` |
 | `apply_membership` | Operator authorized by the caller | Matches the durable intent and revision before appending each membership step | `control_membership_sigkill_preserves_atomic_trust` |
 | `committed_trust_evidence` | Local process | Exact applied membership position in the retained history | `control_membership_resumes_and_preserves_exact_evidence` |
@@ -1167,6 +1172,13 @@ per encoded record. At capacity a new key returns `ReceiptQuotaExceeded`
 before the domain writes its grant. Unkeyed renewal commands use a separate
 64-entry window.
 
+A caller must settle admission before retiring the same execution. A
+retirement that returns `NotFound` does not cancel an in-flight admission.
+If admission later commits, retry retirement against the committed ledger.
+Admission alone reserves no confirmation slot. Account for the 512-key limit
+before starting work and retire obsolete executions explicitly. Replacing a
+node incarnation alone does not release its retained confirmations.
+
 `lookup_renewal_confirmation(term, command)` requires the full original
 envelope and heartbeat stamp. A same-term retry reuses the exact retained
 confirmation and outcome. Missing, superseded or retired confirmations are
@@ -1189,11 +1201,16 @@ history. Signing requires a confirmation committed in the current term.
 Supply a suspend-counting `renewal_clock` with a local origin identity.
 The successful apply transaction persists the grant, its position and its
 local cutoff together. Snapshot install conservatively charges a fresh
-wait from the receiver's clock. A new or uncertain origin invalidates the old
-elapsed reading.
-`renewal_cutoff` returns the rebased sample only after the writer commits
-it. The caller must enforce the model's full wait from the returned
-cutoff and keep loss disabled while the clock is unavailable.
+wait from the receiver's clock. A new boot origin needs a durably written
+cutoff and a full wait in that origin. An absent sample or a same-boot sample
+below the durable cutoff makes `renewal_cutoff` unavailable. A restart
+preserves that cutoff until the clock catches up. The caller must enforce
+the model's full wait from the returned cutoff.
+
+`sign_renewal_with_check` gives the daemon a bounded local check after the
+quorum read and confirmation validation. The store rechecks leadership,
+membership, the committed frontier and clock continuity before calling the
+synchronous signer.
 
 The lane clock drives these timings and compaction retries. Openraft's
 leader lease, last-quorum-acknowledged time and metrics use Tokio's monotonic

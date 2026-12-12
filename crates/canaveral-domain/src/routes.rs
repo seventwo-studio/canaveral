@@ -734,7 +734,25 @@ route!(
     [EditNode]
 );
 
+route!(
+    GET_CONTROL_SET,
+    "GET",
+    "/installation/control-set",
+    "getControlSet",
+    "NodeLocal::ControlSetConfirmations",
+    [ReadInstallationDiagnostics]
+);
+route!(
+    CONTROL_MEMBERSHIP,
+    "PUT",
+    "/installation/control-membership",
+    "manageControlMembership",
+    "NodeLocal::ControlMembership",
+    [ManageCluster]
+);
 pub const HTTP_ROUTES: &[HttpRoute] = &[
+    CONTROL_MEMBERSHIP,
+    GET_CONTROL_SET,
     GET_VOLUME_RECOVERY,
     CLEAR_VOLUME_HOLD,
     DISCARD_VOLUME_COPY,

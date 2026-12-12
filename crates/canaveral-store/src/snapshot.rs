@@ -34,8 +34,9 @@ use uuid::Uuid;
 /// endpoint updates, departing-voter dispositions and trust checkpoint
 /// archives to the control state. Format 35 adds leader-command intents, renewal
 /// confirmations and the snapshot boundary entry identity. Install requires
-/// the exact marker.
-pub(crate) const FORMAT: &str = "CNVSNP35";
+/// the exact marker. Format 36 adds protected execution admission and renewal
+/// ledgers to the record stream.
+pub(crate) const FORMAT: &str = "CNVSNP36";
 const MAGIC: &[u8; 8] = match FORMAT.as_bytes().first_chunk() {
     Some(magic) if FORMAT.len() == 8 => magic,
     _ => panic!("snapshot format is eight bytes"),
@@ -951,6 +952,17 @@ fn format_version_is_checked_independently_of_checksum() {
         b"CNVSNP32",
         b"CNVSNP33",
         b"CNVSNP34",
+        b"CNVSNP06",
+        b"CNVSNP07",
+        b"CNVSNP08",
+        b"CNVSNP09",
+        b"CNVSNP10",
+        b"CNVSNP11",
+        b"CNVSNP12",
+        b"CNVSNP13",
+        b"CNVSNP14",
+        b"CNVSNP15",
+        b"CNVSNP35",
     ] {
         let mut legacy = tempfile::tempfile().unwrap();
         legacy.write_all(earlier).unwrap();
@@ -1244,6 +1256,7 @@ async fn install_refuses_an_image_in_the_earlier_format() {
         b"CNVSNP32",
         b"CNVSNP33",
         b"CNVSNP34",
+        b"CNVSNP35",
     ] {
         let earlier = reframe(&mut built.snapshot, magic);
         let error = install(&receiver.database, built.meta.clone(), earlier)
@@ -2100,7 +2113,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
     let mut magic = [0; 8];
     image.snapshot.rewind().unwrap();
     image.snapshot.read_exact(&mut magic).unwrap();
-    assert_eq!(&magic, b"CNVSNP35");
+    assert_eq!(&magic, b"CNVSNP36");
     let limits = crate::SnapshotLimits::default();
     let (header, bytes) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
     assert_eq!(header.raft_format, crate::database::RAFT_FORMAT);

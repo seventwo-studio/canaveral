@@ -1739,6 +1739,7 @@ async fn verify_cluster(
         Mutation::PublishControlCa {
             node: control,
             ca: ca.clone(),
+            enrolment_public_key: None,
         },
     )
     .await

@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 43;
-pub(crate) const RAFT_FORMAT: u32 = 40;
+pub(crate) const SCHEMA_VERSION: u32 = 44;
+pub(crate) const RAFT_FORMAT: u32 = 41;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -146,6 +146,25 @@ impl Database {
         }
         // SQLite can use flock internally on macOS, so lock a separate file.
         let lock_path = sidecar(&path, "-lock");
+        // Inspect the checkpointed identity before creating a lock sidecar.
+        // Recovery SQLite opens must hold the ownership lock. The immutable
+        // read can reject a checkpointed old format without opening its WAL.
+        let preflight = !lock_path.try_exists().map_err(|_| unavailable())?
+            && path.try_exists().map_err(|_| unavailable())?
+            && !matches!(mode, OpenMode::EmptyMember(_));
+        if preflight {
+            inspect_checkpointed_format(&path)?;
+            if !lock_path.try_exists().map_err(|_| unavailable())? {
+                for suffix in ["-wal", "-journal", "-shm"] {
+                    if sidecar(&path, suffix)
+                        .try_exists()
+                        .map_err(|_| unavailable())?
+                    {
+                        return Err(OpenError::OrphanedRecoveryFiles);
+                    }
+                }
+            }
+        }
         let lock = file_options.open(&lock_path).map_err(|_| unavailable())?;
         match lock.try_lock() {
             Ok(()) => {}
@@ -209,6 +228,9 @@ impl Database {
             } else {
                 OpenError::EmptyDatabase
             });
+        }
+        if fresh.is_none() {
+            inspect_checkpointed_format(&path)?;
         }
         let mut connection =
             Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
@@ -777,6 +799,48 @@ pub(crate) fn quick_check(db: &Connection) -> Result<(), OpenError> {
     }
 }
 
+fn inspect_checkpointed_format(path: &Path) -> Result<(), OpenError> {
+    use std::fmt::Write as _;
+    let mut uri = String::from("file:");
+    for byte in path.as_os_str().as_encoded_bytes() {
+        write!(uri, "%{byte:02X}").expect("writing to a string");
+    }
+    uri.push_str("?immutable=1");
+    let inspection = Connection::open_with_flags(
+        uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .map_err(open_sql)?;
+    if pragma(&inspection, "application_id")? == APPLICATION_ID {
+        inspect_format(&inspection, pragma(&inspection, "user_version")?)?;
+    }
+    Ok(())
+}
+
+fn inspect_format(db: &Connection, version: u32) -> Result<(), OpenError> {
+    require_supported_schema(version, SCHEMA_VERSION)?;
+    let raft_format: u32 = match version {
+        0 => return Err(OpenError::InvalidSchema),
+        1 => 0,
+        _ => db
+            .query_row(
+                "SELECT raft_format FROM identity WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(open_sql)?,
+    };
+    if version < SCHEMA_VERSION || raft_format != RAFT_FORMAT {
+        return Err(OpenError::UnsupportedRaftFormat {
+            found_schema: version,
+            expected_schema: SCHEMA_VERSION,
+            found_format: raft_format,
+            expected_format: RAFT_FORMAT,
+        });
+    }
+    Ok(())
+}
+
 fn inspect_existing(
     db: &Connection,
     expected: OpenIdentity,
@@ -950,7 +1014,7 @@ fn migrate(
         .map_err(open_sql)?;
     // Schema IDs 10 through 37 belong to other drafts.
     // Existing stores must pass the format check before this initializer runs.
-    for next in (version + 1..=9).chain([38, 39, 40, 41, 42, SCHEMA_VERSION]) {
+    for next in (version + 1..=9).chain([38, 39, 40, 41, 42, 43, SCHEMA_VERSION]) {
         match next {
             1 => {
                 tx.execute_batch(include_str!("schema_v1.sql"))
@@ -1030,9 +1094,14 @@ fn migrate(
             }
             // Format 43 adds leader-proven internal commands: retained
             // loss positions and pins, and durable renewal confirmations.
-            SCHEMA_VERSION => {
+            43 => {
                 tx.execute_batch(include_str!("schema_leader_command.sql"))
                     .map_err(open_sql)?;
+                tx.execute("UPDATE identity SET raft_format = 40", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 44 adds protected execution admission and renewal records.
+            SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;
             }

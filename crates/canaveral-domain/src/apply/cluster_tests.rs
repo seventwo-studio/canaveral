@@ -250,6 +250,404 @@ fn fixture_node(tx: &impl Reader, actor: NodeActor) -> Node {
     mutation::current_node(tx, actor).unwrap_or_else(|_| panic!("missing fixture node"))
 }
 
+#[test]
+fn protected_admission_is_internal_immutable_and_bound_to_the_active_execution() {
+    let (mut tx, operator) = fixture();
+    let position = LeasePosition {
+        term: 1,
+        index: 51,
+        leader: CONTROL.node_id,
+    };
+    let execution = ProtectedExecution {
+        installation_id: id(90),
+        workload_id: id(91),
+        node: HOST,
+        generation: 3,
+        execution_generation: id(92),
+        epoch: LEASE_EPOCH,
+        boot_origin: id(93),
+        supervisor_origin: 5,
+    };
+    let admission = LeaseAdmission {
+        execution,
+        permit_id: 4,
+        admission: LeasePosition {
+            index: 52,
+            ..position
+        },
+        required_revocation: 50,
+        roster: position,
+        voter_keys_digest: [7; 32],
+    };
+    let renewal = LeaseRenewal {
+        execution,
+        challenge: 11,
+        sent_nanos: 19,
+        roster: position,
+        voter_keys_digest: [7; 32],
+        duration_nanos: LEASE_DURATION_NS,
+        term_floor: 1,
+        permit_id: admission.permit_id,
+        admission: admission.admission,
+        required_revocation: admission.required_revocation,
+    };
+    let admit = Mutation::AdmitProtectedExecution { admission };
+    let renew = Mutation::RenewProtectedExecution {
+        renewal,
+        committing_term: 1,
+    };
+    let retire = Mutation::RetireProtectedExecution {
+        execution_generation: execution.execution_generation,
+    };
+    let query = QueryKind::LeaseAdmission {
+        execution_generation: execution.execution_generation,
+    };
+    let propose = |tx: &mut MemoryTransaction, actor, mutation| {
+        apply(
+            tx,
+            Command::V2(CommandV2 {
+                actor,
+                at: AT,
+                operation: None,
+                if_match: None,
+                mutation,
+            }),
+        )
+        .unwrap()
+    };
+    for actor in [
+        operator,
+        Actor::Anonymous,
+        Actor::Node(HOST),
+        Actor::Setup(verifier(61)),
+        Actor::Join(verifier(62)),
+        Actor::ProjectKey(verifier(63)),
+    ] {
+        assert!(read_as(&tx, actor, query.clone()).is_err());
+        for mutation in [admit.clone(), renew.clone(), retire.clone()] {
+            assert!(matches!(
+                propose(&mut tx, actor, mutation),
+                Outcome::V1(Applied::Rejected(_))
+            ));
+        }
+    }
+    assert_eq!(
+        read_as(&tx, Actor::Internal, query.clone()),
+        Ok(View::LeaseAdmission(None))
+    );
+    assert_eq!(
+        propose(&mut tx, Actor::Internal, retire.clone()),
+        Applied::Rejected(ErrorCode::NotFound).into()
+    );
+    tx.put(
+        RecordKey::AssignmentNode(execution.workload_id),
+        Record::AssignmentNode(HOST.node_id),
+    )
+    .unwrap();
+    assert_eq!(
+        check_lease_renewal(&tx, &renewal).unwrap(),
+        Err(LeaseRefusal::NotAdmitted)
+    );
+    // The isolated index proves a reservation alone grants no lease authority.
+    // Remove it before full-state invariant checks resume.
+    tx.put(
+        RecordKey::AssignmentNode(execution.workload_id),
+        Record::Pruned,
+    )
+    .unwrap();
+    let changes = tx.change_bounds().unwrap();
+    assert_eq!(
+        propose(&mut tx, Actor::Internal, admit.clone()),
+        Applied::Empty.into()
+    );
+    assert_eq!(
+        propose(&mut tx, Actor::Internal, admit.clone()),
+        Applied::Empty.into()
+    );
+    let mut conflicting = admission;
+    conflicting.permit_id += 1;
+    assert_eq!(
+        propose(
+            &mut tx,
+            Actor::Internal,
+            Mutation::AdmitProtectedExecution {
+                admission: conflicting
+            }
+        ),
+        Applied::Rejected(ErrorCode::AlreadyExists).into()
+    );
+    let another_execution = LeaseAdmission {
+        execution: ProtectedExecution {
+            execution_generation: id(97),
+            ..execution
+        },
+        ..admission
+    };
+    assert_eq!(
+        propose(
+            &mut tx,
+            Actor::Internal,
+            Mutation::AdmitProtectedExecution {
+                admission: another_execution
+            }
+        ),
+        Applied::Rejected(ErrorCode::AlreadyExists).into()
+    );
+    assert_eq!(
+        read_as(&tx, Actor::Internal, query.clone()),
+        Ok(View::LeaseAdmission(Some(admission)))
+    );
+    assert_eq!(
+        propose(&mut tx, Actor::Internal, renew.clone()),
+        Applied::Empty.into()
+    );
+    assert_eq!(
+        propose(&mut tx, Actor::Internal, renew.clone()),
+        Applied::Rejected(ErrorCode::AlreadyExists).into()
+    );
+    assert_eq!(
+        propose(
+            &mut tx,
+            Actor::Internal,
+            Mutation::RenewProtectedExecution {
+                committing_term: 1,
+                renewal: LeaseRenewal {
+                    sent_nanos: renewal.sent_nanos + 1,
+                    ..renewal
+                },
+            }
+        ),
+        Applied::Rejected(ErrorCode::OperationConflict).into()
+    );
+    let repropose = |tx: &mut MemoryTransaction, renewal, committing_term| {
+        propose(
+            tx,
+            Actor::Internal,
+            Mutation::RenewProtectedExecution {
+                renewal,
+                committing_term,
+            },
+        )
+    };
+    let ledger_key = RecordKey::LeaseAdmission(execution.execution_generation);
+    let row = serde_json::to_vec(&tx.get(&ledger_key).unwrap().unwrap()).unwrap();
+    tx.put(ledger_key, serde_json::from_slice(&row).unwrap())
+        .unwrap();
+    assert_eq!(
+        repropose(&mut tx, renewal, 1),
+        Applied::Rejected(ErrorCode::AlreadyExists).into()
+    );
+    assert_eq!(repropose(&mut tx, renewal, 2), Applied::Empty.into());
+    let changed = LeaseRenewal {
+        sent_nanos: renewal.sent_nanos + 1,
+        ..renewal
+    };
+    assert_eq!(
+        repropose(&mut tx, changed, 3),
+        Applied::Rejected(ErrorCode::OperationConflict).into()
+    );
+    let next = LeaseRenewal {
+        challenge: renewal.challenge + 1,
+        ..renewal
+    };
+    assert_eq!(
+        repropose(&mut tx, next, 2),
+        Applied::Rejected(ErrorCode::OperationConflict).into()
+    );
+    let next = LeaseRenewal {
+        sent_nanos: next.sent_nanos + 1,
+        ..next
+    };
+    assert_eq!(repropose(&mut tx, next, 2), Applied::Empty.into());
+    assert_eq!(
+        repropose(
+            &mut tx,
+            LeaseRenewal {
+                sent_nanos: next.sent_nanos + 1,
+                ..renewal
+            },
+            3
+        ),
+        Applied::Rejected(ErrorCode::OperationConflict).into()
+    );
+    for (modified, reason) in [
+        (
+            LeaseRenewal {
+                permit_id: admission.permit_id + 1,
+                ..renewal
+            },
+            LeaseRefusal::ExecutionMismatch,
+        ),
+        (
+            LeaseRenewal {
+                execution: ProtectedExecution {
+                    node: SECOND,
+                    ..execution
+                },
+                ..renewal
+            },
+            LeaseRefusal::ExecutionMismatch,
+        ),
+        (
+            LeaseRenewal {
+                execution: ProtectedExecution {
+                    generation: 99,
+                    ..execution
+                },
+                ..renewal
+            },
+            LeaseRefusal::ExecutionMismatch,
+        ),
+        (
+            LeaseRenewal {
+                execution: ProtectedExecution {
+                    boot_origin: id(999),
+                    ..execution
+                },
+                ..renewal
+            },
+            LeaseRefusal::ExecutionMismatch,
+        ),
+        (
+            LeaseRenewal {
+                execution: ProtectedExecution {
+                    supervisor_origin: 99,
+                    ..execution
+                },
+                ..renewal
+            },
+            LeaseRefusal::ExecutionMismatch,
+        ),
+        (
+            LeaseRenewal {
+                execution: ProtectedExecution {
+                    epoch: 2,
+                    ..execution
+                },
+                ..renewal
+            },
+            LeaseRefusal::UnsupportedEpoch,
+        ),
+        (
+            LeaseRenewal {
+                duration_nanos: 1,
+                ..renewal
+            },
+            LeaseRefusal::InvalidRequest,
+        ),
+        (
+            LeaseRenewal {
+                required_revocation: 0,
+                ..renewal
+            },
+            LeaseRefusal::ExecutionMismatch,
+        ),
+        (
+            LeaseRenewal {
+                roster: LeasePosition {
+                    index: 50,
+                    ..position
+                },
+                ..renewal
+            },
+            LeaseRefusal::RosterMismatch,
+        ),
+        (
+            LeaseRenewal {
+                voter_keys_digest: [8; 32],
+                ..renewal
+            },
+            LeaseRefusal::RosterMismatch,
+        ),
+    ] {
+        assert_eq!(
+            check_lease_renewal(&tx, &modified).unwrap(),
+            Err(reason),
+            "{modified:?}"
+        );
+    }
+    assert_eq!(tx.change_bounds().unwrap(), changes);
+    let active = fixture_node(&tx, HOST);
+    let mut inactive = active.clone();
+    inactive.cluster.state = NodeState::Joining;
+    put_node(&mut tx, inactive);
+    assert_eq!(
+        check_lease_renewal(&tx, &renewal).unwrap(),
+        Err(LeaseRefusal::NotAdmitted)
+    );
+    let mut reincarnated = active.clone();
+    reincarnated.cluster.incarnation += 1;
+    put_node(&mut tx, reincarnated);
+    assert_eq!(
+        check_lease_renewal(&tx, &renewal).unwrap(),
+        Err(LeaseRefusal::NotAdmitted)
+    );
+    assert_eq!(
+        propose(&mut tx, Actor::Internal, renew),
+        Applied::Rejected(ErrorCode::InvalidRequest).into()
+    );
+    put_node(&mut tx, active);
+    assert_eq!(
+        propose(&mut tx, Actor::Internal, retire.clone()),
+        Applied::Empty.into()
+    );
+    assert_eq!(
+        propose(&mut tx, Actor::Internal, retire),
+        Applied::Empty.into()
+    );
+    assert_eq!(
+        read_as(&tx, Actor::Internal, query),
+        Ok(View::LeaseAdmission(None))
+    );
+    assert_eq!(
+        check_lease_renewal(&tx, &renewal).unwrap(),
+        Err(LeaseRefusal::NotAdmitted)
+    );
+    assert_eq!(
+        propose(&mut tx, Actor::Internal, admit),
+        Applied::Rejected(ErrorCode::AlreadyExists).into()
+    );
+}
+
+#[test]
+fn operator_role_loss_refuses_established_installation_scope() {
+    let (mut tx, operator) = fixture();
+    let kind = QueryKind::WatchCheckpoint(WatchScope::Installation);
+    let grant = read_as(&tx, operator, kind.clone()).unwrap();
+    let View::WatchCheckpoint(grant) = grant else {
+        panic!("installation watch grant missing")
+    };
+    let View::Me(me) = read_as(&tx, operator, QueryKind::Me).unwrap() else {
+        panic!("operator account missing");
+    };
+    let subject = Subject::Account(me.account.id);
+    let key = RecordKey::Subject(subject);
+    let Some(Record::Resource(Resource::Account(mut account))) = tx.get(&key).unwrap() else {
+        panic!("operator account missing");
+    };
+    account.operator = false;
+    put_resource(&mut tx, subject, Resource::Account(account));
+    assert!(matches!(
+        read_as(&tx, operator, kind),
+        Err(ErrorCode::Forbidden | ErrorCode::NotFound)
+    ));
+    let result = scan_changes(
+        &tx,
+        Scope {
+            actor: operator,
+            watch: WatchScope::Installation,
+            grant,
+            at: AT,
+            limit: 1,
+        },
+        Cursor::default(),
+    );
+    assert!(matches!(
+        result,
+        Ok(Err(ErrorCode::Forbidden | ErrorCode::NotFound))
+    ));
+}
+
 fn command(actor: Actor, seq: u64, version: Option<u64>, mutation: Mutation) -> CommandV2 {
     CommandV2 {
         actor,
@@ -1322,6 +1720,7 @@ enum AccessCase {
     Enrol,
     Activate,
     PublishCa,
+    ConfirmSet,
     ReplaceKey,
     Remove,
     Rotate,
@@ -1342,6 +1741,7 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         Mutation::EnrolNode { .. } => Enrol,
         Mutation::ActivateNode { .. } => Activate,
         Mutation::PublishControlCa { .. } => PublishCa,
+        Mutation::ConfirmControlSet { .. } => ConfirmSet,
         Mutation::ReplaceNodeEnrolmentKey { .. } => ReplaceKey,
         Mutation::RemoveNode { .. } => Remove,
         Mutation::RotateNodeIdentity { .. } => Rotate,
@@ -1349,7 +1749,10 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         Mutation::Unassign { .. } => Unassign,
         Mutation::SetPlacementHold { .. } => Hold,
         Mutation::EditNode { .. } => EditNode,
-        Mutation::Initialise { .. }
+        Mutation::AdmitProtectedExecution { .. }
+        | Mutation::RenewProtectedExecution { .. }
+        | Mutation::RetireProtectedExecution { .. }
+        | Mutation::Initialise { .. }
         | Mutation::RefreshOperatorSetup { .. }
         | Mutation::EditInstallation { .. }
         | Mutation::CreateOrganisation { .. }
@@ -1584,8 +1987,8 @@ fn http_denial(who: Who) -> ErrorCode {
 
 fn expected(case: AccessCase, who: Who) -> Result<(), ErrorCode> {
     match (case, who) {
-        (AccessCase::Report | AccessCase::Rotate, Who::SelfNode)
-        | (AccessCase::Activate | AccessCase::PublishCa | AccessCase::ReplaceKey, Who::Control)
+        (AccessCase::Report | AccessCase::Rotate | AccessCase::ConfirmSet, Who::SelfNode)
+        | (AccessCase::Activate | AccessCase::ReplaceKey | AccessCase::PublishCa, Who::Control)
         | (AccessCase::Assign | AccessCase::Unassign | AccessCase::Hold, Who::Control)
         | (AccessCase::Enrol, Who::Join)
         | (
@@ -1598,10 +2001,12 @@ fn expected(case: AccessCase, who: Who) -> Result<(), ErrorCode> {
             | AccessCase::EditNode,
             Who::Operator,
         ) => Ok(()),
-        (AccessCase::Report | AccessCase::Rotate, Who::StaleNode) => {
+        (AccessCase::Report | AccessCase::Rotate | AccessCase::ConfirmSet, Who::StaleNode) => {
             Err(ErrorCode::StaleIncarnation)
         }
-        (AccessCase::Report, Who::OtherNode | Who::Control) => Err(ErrorCode::NotFound),
+        (AccessCase::Report | AccessCase::ConfirmSet, Who::OtherNode | Who::Control) => {
+            Err(ErrorCode::NotFound)
+        }
         (AccessCase::PublishCa, Who::SelfNode | Who::OtherNode | Who::StaleNode) => {
             Err(ErrorCode::NotFound)
         }
@@ -1624,6 +2029,7 @@ fn expected(case: AccessCase, who: Who) -> Result<(), ErrorCode> {
         (AccessCase::Enrol, _) => Err(ErrorCode::InvalidCredentials),
         (
             AccessCase::Report
+            | AccessCase::ConfirmSet
             | AccessCase::Activate
             | AccessCase::PublishCa
             | AccessCase::ReplaceKey
@@ -1698,6 +2104,7 @@ fn command_rows() -> Vec<(Mutation, Option<u64>)> {
             Mutation::PublishControlCa {
                 node: CONTROL,
                 ca: fixture_ca(1),
+                enrolment_public_key: None,
             },
             None,
         ),
@@ -1706,6 +2113,19 @@ fn command_rows() -> Vec<(Mutation, Option<u64>)> {
                 node,
                 previous_key: "old-enrolment-key".into(),
                 replacement_key: "replacement".into(),
+            },
+            None,
+        ),
+        (
+            Mutation::ConfirmControlSet {
+                node,
+                confirmation: ControlSetConfirmation {
+                    epoch: 1,
+                    term: 1,
+                    index: 4,
+                    leader: CONTROL.node_id,
+                    voter_sets: vec![[CONTROL.node_id].into_iter().collect()],
+                },
             },
             None,
         ),
@@ -1790,7 +2210,7 @@ fn cluster_authority_matrix_and_indistinguishable_node_errors() {
             .filter_map(|(mutation, _)| access_case(mutation))
             .collect::<BTreeSet<_>>()
             .len(),
-        15
+        16
     );
     let forbidden = serde_json::to_vec(&Problem::from(ErrorCode::NotFound)).unwrap();
     for (who, actor) in actors {
@@ -2115,7 +2535,8 @@ fn control_ca_follows_activation_and_control_membership() {
                     None,
                     Mutation::PublishControlCa {
                         node: CONTROL,
-                        ca: fixture_ca(1)
+                        ca: fixture_ca(1),
+                        enrolment_public_key: None,
                     }
                 )
             ),

@@ -66,7 +66,9 @@ pub(crate) use leader_command::{
     confirmed, pending, pending_survives, rejected as rejected_leader_command, save_pending, stage,
     LeaderCommand, PendingLeaderCommand,
 };
-pub use leader_command::{LeaderCommandAuthority, LeaderCommandPhase, LeaderCommandReceipt};
+pub use leader_command::{
+    LeaderCommandAuthority, LeaderCommandError, LeaderCommandPhase, LeaderCommandReceipt,
+};
 pub use loss_history::{
     AssignedConfiguration, EntryIdentity, HistoricalLossPin, LossAdmission, LossApplyEvidence,
     LossCommitEvidence, LossSubject,
@@ -103,13 +105,13 @@ mod wire;
 mod tests;
 
 pub use membership::{
-    Configuration, LeaderBarrier, LeaderBarrierError, MembershipError, MembershipView,
-    PeerProgress, PendingTransition, PromotionBlocker, Revision,
+    Configuration, ControlSnapshot, LeaderBarrier, LeaderBarrierError, MembershipError,
+    MembershipView, PeerProgress, PendingTransition, PromotionBlocker, Revision,
 };
 pub use memory::{FaultAction, MemoryNetwork};
 pub(crate) use persistence::{gate_entries, vote_change};
 pub use persistence::{DurableChange, GateState, LogPosition};
-pub use tls::TlsTransport;
+pub use tls::{EnrolledPeers, TlsTransport};
 pub use transport::{Channel, Clock, ReceiveFrames, SendFrames, Task, TokioClock, Transport};
 
 use crate::{

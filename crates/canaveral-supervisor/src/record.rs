@@ -15,13 +15,129 @@ use std::{
 const MAGIC: &[u8; 4] = b"CNVS";
 // Version 4 stores displaced runs as a set and derives execution bounds from halt proof.
 // Version 5 adds the supervisor token that scopes every driver mutation.
-const VERSION: u8 = 5;
+// Version 6 retains monotonic renewal floors across interrupted record publication.
+const VERSION: u8 = 6;
 const HEADER: usize = MAGIC.len() + 1 + 32;
 const MAX_SIZE: usize = 1024 * 1024;
 pub const EXPIRY_BATCH: usize = 32;
+const DIGEST_SIZE: usize = 32;
+const TRANSITION_MAGIC: &[u8; 4] = b"CNVT";
 
 pub(crate) fn expiry_order(expiry: ProtectedLeaseExpired) -> (u64, crate::Instant, uuid::Uuid) {
     (expiry.origin.supervisor, expiry.due, expiry.execution)
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+struct Floor {
+    placement: Placement,
+    admitted: bool,
+    required_revocation: u64,
+    applied_revocation: u64,
+    process_counter: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renewal_policy: Option<RenewalPolicy>,
+    #[serde(default)]
+    renewal_term: u64,
+    #[serde(default)]
+    renewal_disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_expiry: Option<ProtectedLeaseExpired>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_expiry: Option<ProtectedLeaseExpired>,
+}
+
+impl From<&Record> for Floor {
+    fn from(record: &Record) -> Self {
+        Self {
+            placement: record.placement,
+            admitted: record.admitted,
+            required_revocation: record.required_revocation,
+            applied_revocation: record.applied_revocation,
+            process_counter: record.process_counter,
+            renewal_policy: record.renewal_policy,
+            renewal_term: record.renewal_term,
+            renewal_disabled: record.renewal_disabled,
+            last_expiry: record
+                .last_report
+                .as_ref()
+                .and_then(|report| report.protected_lease_expired),
+            pending_expiry: record.pending_expiry,
+        }
+    }
+}
+
+impl Floor {
+    fn permits(self, next: Self) -> bool {
+        next.placement.epoch >= self.placement.epoch
+            && next.placement.incarnation >= self.placement.incarnation
+            && next.placement.generation >= self.placement.generation
+            && next.process_counter >= self.process_counter
+            && (next.placement.epoch != self.placement.epoch
+                || (next.required_revocation >= self.required_revocation
+                    && next.applied_revocation >= self.applied_revocation
+                    && next.renewal_term >= self.renewal_term
+                    && (!self.renewal_disabled || next.renewal_disabled)
+                    && self
+                        .renewal_policy
+                        .is_none_or(|policy| next.renewal_policy == Some(policy))))
+            && (self.admitted
+                || !next.admitted
+                || next.placement != self.placement
+                || next.applied_revocation > self.required_revocation.max(self.applied_revocation))
+    }
+
+    fn recover(self, record: &mut Record) {
+        record.placement = self.placement;
+        record.admitted = self.admitted;
+        record.required_revocation = self.required_revocation;
+        record.applied_revocation = self.applied_revocation;
+        record.process_counter = self.process_counter;
+        record.renewal_policy = self.renewal_policy;
+        record.renewal_term = self.renewal_term;
+        record.renewal_disabled = self.renewal_disabled;
+        record.renewal_journal = None;
+        record.pending_expiry = self.pending_expiry;
+        if let Some(report) = &mut record.last_report {
+            report.protected_lease_expired = self.last_expiry;
+        }
+        // The predecessor contributes identity and physical inventory evidence.
+        // Its request, admission proof and deadline cannot authorize this floor.
+        record.caught_up = false;
+        record.outstanding = None;
+        record.request = None;
+        record.duration_ns = 0;
+        record.deadline = None;
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct TransitionReceipt {
+    previous: [u8; DIGEST_SIZE],
+    next: [u8; DIGEST_SIZE],
+    floor: Floor,
+}
+
+impl TransitionReceipt {
+    fn encode(&self) -> Result<Vec<u8>, RecordError> {
+        let payload = serde_json::to_vec(self).map_err(|_| RecordError::Malformed)?;
+        let mut bytes = TRANSITION_MAGIC.to_vec();
+        bytes.extend_from_slice(&Sha256::digest(&payload));
+        bytes.extend_from_slice(&payload);
+        Ok(bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
+        let body = bytes
+            .strip_prefix(TRANSITION_MAGIC)
+            .ok_or(RecordError::ReceiptMismatch)?;
+        let (checksum, payload) = body
+            .split_at_checked(DIGEST_SIZE)
+            .ok_or(RecordError::ReceiptMismatch)?;
+        if checksum != &Sha256::digest(payload)[..] {
+            return Err(RecordError::ReceiptMismatch);
+        }
+        serde_json::from_slice(payload).map_err(|_| RecordError::ReceiptMismatch)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -365,22 +481,41 @@ impl FileStore {
     }
 }
 
+impl FileStore {
+    fn read_committed(&self) -> Result<(Record, [u8; DIGEST_SIZE]), RecordError> {
+        let mut bytes = Vec::new();
+        File::open(&self.path)?
+            .take((MAX_SIZE + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        let mut record = Record::decode(&bytes)?;
+        let digest: [u8; DIGEST_SIZE] = Sha256::digest(&bytes).into();
+        let mut receipt = Vec::new();
+        File::open(self.receipt())?
+            .take((MAX_SIZE + 1) as u64)
+            .read_to_end(&mut receipt)?;
+        if receipt != digest {
+            let transition = TransitionReceipt::decode(&receipt)?;
+            let floor = Floor::from(&record);
+            if digest == transition.previous
+                && digest != transition.next
+                && floor.permits(transition.floor)
+            {
+                transition.floor.recover(&mut record);
+            } else if digest != transition.next || floor != transition.floor {
+                return Err(RecordError::ReceiptMismatch);
+            }
+        }
+        Ok((record, digest))
+    }
+}
+
 impl Store for FileStore {
     fn containment(&self) -> Result<Containment, RecordError> {
         Record::containment(&self.read()?)
     }
 
     fn load(&self) -> Result<Record, RecordError> {
-        let bytes = self.read()?;
-        let record = Record::decode(&bytes)?;
-        let mut receipt = Vec::new();
-        File::open(self.receipt())?
-            .take(33)
-            .read_to_end(&mut receipt)?;
-        if receipt != Sha256::digest(&bytes)[..] {
-            return Err(RecordError::ReceiptMismatch);
-        }
-        Ok(record)
+        self.read_committed().map(|(record, _)| record)
     }
 
     fn save(&mut self, record: &Record) -> Result<(), RecordError> {
@@ -465,27 +600,27 @@ impl FileStore {
         record: &Record,
         mut publish: impl FnMut(&std::path::Path, &[u8]) -> Result<(), RecordError>,
     ) -> Result<(), RecordError> {
-        let previous = self.load()?;
+        let (previous, previous_digest) = self.read_committed()?;
         if record.target != previous.target
             || record.supervisor_token != previous.supervisor_token
-            || record.placement.epoch < previous.placement.epoch
-            || record.placement.incarnation < previous.placement.incarnation
-            || record.placement.generation < previous.placement.generation
-            || record.process_counter < previous.process_counter
-            // Within an epoch the renewal term never falls, a disablement is
-            // never cleared and the pinned renewal policy never changes.
-            || (record.placement.epoch == previous.placement.epoch
-                && (record.renewal_term < previous.renewal_term
-                    || (previous.renewal_disabled && !record.renewal_disabled)
-                    || previous
-                        .renewal_policy
-                        .is_some_and(|policy| record.renewal_policy != Some(policy))))
+            || !Floor::from(&previous).permits(Floor::from(record))
         {
             return Err(RecordError::ReceiptMismatch);
         }
         let bytes = record.encode()?;
-        publish(&self.receipt(), &Sha256::digest(&bytes))?;
-        publish(&self.path, &bytes)
+        let next_digest: [u8; DIGEST_SIZE] = Sha256::digest(&bytes).into();
+        let transition = TransitionReceipt {
+            previous: previous_digest,
+            next: next_digest,
+            floor: Floor::from(record),
+        };
+        let receipt = self.receipt();
+        publish(&receipt, &transition.encode()?)?;
+        publish(&self.path, &bytes)?;
+        // The caller can change driver state only after this durable
+        // narrowing. A completed save therefore cannot be rolled back by
+        // restoring its predecessor alone.
+        publish(&receipt, &next_digest)
     }
 }
 
@@ -532,7 +667,7 @@ mod tests {
             voter_keys_digest: [1; 32],
         };
         // A save publishes the receipt digest, then the record.
-        for (write, cut) in (0..2).flat_map(|write| (0..4).map(move |cut| (write, cut))) {
+        for (write, cut) in (0..3).flat_map(|write| (0..4).map(move |cut| (write, cut))) {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("authority");
             let mut store = FileStore::new(path.clone());
@@ -616,23 +751,28 @@ mod tests {
             assert!(result.is_err());
             // An unsynced rename can also be lost, represented by cut 1.
             let publications = write + usize::from(cut >= 2);
+            let recovered = store.load().unwrap();
+            assert!(recovered.renewal_disabled);
+            assert_eq!(
+                recovered.renewal_term,
+                if publications == 0 { 2 } else { 9 }
+            );
             if publications == 1 {
-                // The receipt names a record that never became durable.
-                assert!(matches!(store.load(), Err(RecordError::ReceiptMismatch)));
+                assert_eq!(recovered.deadline, None);
+                assert_eq!(recovered.request, None);
+                assert_eq!(recovered.outstanding, None);
             } else {
-                let recovered = store.load().unwrap();
                 assert_eq!(
                     &recovered,
                     if publications == 0 { &previous } else { &next }
                 );
-                // Recovery never restores an arm or start eligibility.
-                let mut machine = Machine::recover(config, Instant(5), Some(&recovered));
-                machine.startup_committed();
-                assert_eq!(
-                    machine.step(Instant(5), Event::Start).outcome,
-                    Some(Outcome::StartRefused)
-                );
             }
+            let mut machine = Machine::recover(config, Instant(5), Some(&recovered));
+            machine.startup_committed();
+            assert_eq!(
+                machine.step(Instant(5), Event::Start).outcome,
+                Some(Outcome::StartRefused)
+            );
             // Restoring the older record alone never lowers the floor.
             std::fs::write(&path, &old_bytes).unwrap();
             assert!(matches!(store.load(), Err(RecordError::ReceiptMismatch)));
@@ -705,5 +845,115 @@ mod tests {
         reopened.save_expiry(last).unwrap();
         assert!(!old_sidecar.exists());
         assert_eq!(reopened.load_expiries().unwrap(), evidence[EXPIRY_BATCH..]);
+    }
+    #[test]
+    fn renewal_crash_cuts_keep_the_term_floor_without_restoring_an_arm() {
+        let target = Target {
+            installation: Uuid::from_u128(1),
+            host: Uuid::from_u128(2),
+            workload: Uuid::from_u128(3),
+        };
+        let placement = Placement {
+            epoch: 2,
+            incarnation: 2,
+            generation: 2,
+        };
+        let config = Config {
+            target,
+            boot: Uuid::from_u128(4),
+            protected: true,
+            has_other_node: true,
+            timing: Timing::new(TimingLimits {
+                fast_rate_ppm: 1_000_000,
+                max_duration_ns: 20,
+                initiation_real_ns: 2,
+                completion_host_ns: 2,
+                lost_host_ns: 0,
+                timer_quantum_ns: 1,
+            })
+            .unwrap(),
+        };
+        for (write, cut) in (0..3).flat_map(|write| (0..4).map(move |cut| (write, cut))) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("authority");
+            let mut store = FileStore::new(path.clone());
+            store
+                .provision(FirstPlacement::from_verified_new_placement(
+                    AppliedPlacement { target, placement },
+                    SupervisorToken::issue(),
+                ))
+                .unwrap();
+            let mut previous = store.load().unwrap();
+            previous.process_counter = 1;
+            previous.renewal_term = 2;
+            previous.request = Some(Request {
+                origin: ClockOrigin {
+                    boot: config.boot,
+                    supervisor: 1,
+                },
+                challenge: 1,
+                sent: Instant(1),
+            });
+            previous.duration_ns = 10;
+            previous.deadline = config.timing.deadline(Instant(1), 10);
+            store.save(&previous).unwrap();
+            let old_bytes = std::fs::read(&path).unwrap();
+            let mut next = previous.clone();
+            next.renewal_term = 9;
+            next.request = previous.request.map(|old| Request {
+                challenge: 2,
+                sent: Instant(4),
+                ..old
+            });
+            next.deadline = config.timing.deadline(Instant(4), 10);
+
+            let mut index = 0;
+            let result = store.save_with(&next, |name, bytes| {
+                if index < write {
+                    index += 1;
+                    return store.write(name, bytes, true);
+                }
+                let mut temp = tempfile::NamedTempFile::new_in(dir.path())?;
+                temp.write_all(bytes)?;
+                if cut >= 1 {
+                    temp.as_file().sync_all()?;
+                }
+                if cut >= 2 {
+                    temp.persist(name).map_err(|error| error.error)?;
+                }
+                if cut == 3 {
+                    File::open(dir.path())?.sync_all()?;
+                }
+                Err(io::Error::from(io::ErrorKind::Interrupted).into())
+            });
+            assert!(result.is_err());
+            // An unsynced rename can also be lost, represented by cut 1.
+            let publications = write + usize::from(cut >= 2);
+            let recovered = store.load().unwrap();
+            assert_eq!(
+                recovered.renewal_term,
+                if publications == 0 { 2 } else { 9 }
+            );
+            assert_eq!(
+                recovered.deadline,
+                match publications {
+                    0 => previous.deadline,
+                    1 => None,
+                    _ => next.deadline,
+                }
+            );
+            let mut machine = Machine::recover(config, Instant(5), Some(&recovered));
+            machine.startup_committed();
+            assert_eq!(
+                machine.step(Instant(5), Event::Start).outcome,
+                Some(Outcome::StartRefused)
+            );
+            std::fs::write(&path, old_bytes).unwrap();
+            if publications == 3 {
+                assert!(matches!(store.load(), Err(RecordError::ReceiptMismatch)));
+            } else {
+                assert_eq!(store.load().unwrap().renewal_term, recovered.renewal_term);
+            }
+        }
     }
 }

@@ -106,7 +106,11 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         ConfirmPermanentRemoval { object } => {
             return permanent::internal_path(object, "confirm-removal")
         }
-        Initialise { .. } | RefreshOperatorSetup { .. } => {
+        Initialise { .. }
+        | RefreshOperatorSetup { .. }
+        | AdmitProtectedExecution { .. }
+        | RenewProtectedExecution { .. }
+        | RetireProtectedExecution { .. } => {
             return Ok(Access {
                 action: Action::Internal,
                 target: Target::Public,
@@ -114,7 +118,7 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
                 path: String::new(),
             });
         }
-        ReportInventory { .. } => {
+        ReportInventory { .. } | ConfirmControlSet { .. } => {
             return Ok(Access {
                 action: Action::Internal,
                 target: Target::Public,
@@ -409,6 +413,56 @@ pub(super) fn prepare(
         | Mutation::FencePermanentExecution { .. }
         | Mutation::FinishServiceScaleDown { .. }
         | Mutation::ConfirmPermanentRemoval { .. } => permanent::prepare(reader, identity, command),
+        Mutation::AdmitProtectedExecution { admission } => {
+            crate::lease::check_admission(reader, admission)?
+                .map_err(|_| ErrorCode::InvalidRequest)?;
+            let id = admission.execution.execution_generation;
+            let mut plan = Plan::new(Applied::Empty);
+            let permit = RecordKey::LeasePermit(admission.permit_id);
+            match crate::lease::lease_ledger(reader, id)? {
+                Some(current) if !current.retired && current.admission == *admission => {}
+                Some(_) => return Err(ErrorCode::AlreadyExists.into()),
+                None if reader.get(&permit)?.is_none() => {
+                    plan.put(permit, Record::LeaseExecution(id));
+                    plan.put(
+                        RecordKey::LeaseAdmission(id),
+                        Record::LeaseLedger(LeaseLedger {
+                            admission: *admission,
+                            retired: false,
+                            last: None,
+                        }),
+                    );
+                }
+                None => return Err(ErrorCode::AlreadyExists.into()),
+            }
+            Ok(plan)
+        }
+        Mutation::RenewProtectedExecution {
+            renewal,
+            committing_term,
+        } => {
+            check_lease_renewal(reader, renewal)?.map_err(|_| ErrorCode::InvalidRequest)?;
+            let id = renewal.execution.execution_generation;
+            let ledger = crate::lease::lease_ledger(reader, id)?.ok_or(StoreError::Corrupt)?;
+            let mut plan = Plan::new(Applied::Empty);
+            plan.put(
+                RecordKey::LeaseAdmission(id),
+                Record::LeaseLedger(ledger.record(renewal, *committing_term)??),
+            );
+            Ok(plan)
+        }
+        Mutation::RetireProtectedExecution {
+            execution_generation,
+        } => {
+            let id = *execution_generation;
+            let mut ledger = crate::lease::lease_ledger(reader, id)?.ok_or(ErrorCode::NotFound)?;
+            let mut plan = Plan::new(Applied::Empty);
+            if !ledger.retired {
+                ledger.retired = true;
+                plan.put(RecordKey::LeaseAdmission(id), Record::LeaseLedger(ledger));
+            }
+            Ok(plan)
+        }
         Mutation::RelativeTime { .. } | Mutation::AdvanceClock { .. } => {
             Err(StoreError::Corrupt.into())
         }

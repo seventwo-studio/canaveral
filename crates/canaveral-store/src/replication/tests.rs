@@ -1818,21 +1818,25 @@ async fn commit_joint_and_stop_the_leader(
         group.node(0).transition(vec![target.clone()], revision),
         stored
     );
-    let joint = group
+    let leader = group
         .await_view(0, |view| {
             view.committed.revision.map(|revision| revision.index) == Some(next)
         })
-        .await
-        .committed
-        .revision
-        .unwrap();
+        .await;
+    let joint = leader.committed.revision.unwrap();
+    // Dropped replies can outlast the confirmation deadline even after
+    // every follower has stored the joint entry. In that case the leader
+    // stops at confirmation (InProgress), before the blocked final append.
     assert!(
-        matches!(
-            result,
-            Err(MembershipError::Interrupted(interrupted)) if interrupted == joint
-        ),
+        result == Err(MembershipError::Interrupted(joint))
+            || result == Err(MembershipError::InProgress),
         "seed {seed}: {result:?}"
     );
+    assert_eq!(leader.effective.revision, Some(joint), "seed {seed}");
+    let pending = leader.pending.expect("leader must retain the joint change");
+    assert_eq!(pending.revision, joint, "seed {seed}");
+    assert_eq!(&pending.target, target, "seed {seed}");
+    assert!(pending.joint_committed, "seed {seed}");
     for index in followers.clone() {
         let view = group.node(index).view().await.unwrap();
         assert_eq!(view.effective.revision, Some(joint), "seed {seed}");
@@ -8858,12 +8862,26 @@ async fn cancelled_leader_command_allows_the_next_queued_renewal_to_complete() {
     let pause = Pause::default();
     *lane.pause_leader_confirmation.lock().unwrap() = Some(pause.clone());
     let first = heartbeat_fixture(store, 9_550, "Cancelled renewal");
-    let mut caller = Box::pin(store.propose_leader_command(authority, first.clone()));
+    let stale = LeaderCommandAuthority {
+        term: authority.term + 1,
+        ..authority
+    };
+    assert!(matches!(
+        store
+            .propose_leader_command_with_guard(stale, first.clone(), ())
+            .await,
+        Err(LeaderCommandError::Unavailable)
+    ));
+    let guard = Arc::new(());
+    let owner = Arc::downgrade(&guard);
+    let mut caller =
+        Box::pin(store.propose_leader_command_with_guard(authority, first.clone(), guard));
     tokio::select! {
         result = &mut caller => panic!("seed {seed}: first renewal finished before its pause: {result:?}"),
         result = tokio::time::timeout(TEST_TIMEOUT, pause.entered.notified()) => result.unwrap(),
     }
     drop(caller);
+    assert_eq!(owner.strong_count(), 1);
 
     let mut waiting = Vec::new();
     for index in 1..LEADER_COMMAND_CAPACITY {
@@ -8879,6 +8897,15 @@ async fn cancelled_leader_command_allows_the_next_queued_renewal_to_complete() {
         std::task::Poll::Ready(Err(canaveral_domain::StoreError::Unavailable))
     ));
 
+    assert!(matches!(
+        futures_util::poll!(Box::pin(store.propose_leader_command_with_guard(
+            authority,
+            heartbeat_fixture(store, 9_571, "Classified overflow"),
+            (),
+        ))),
+        std::task::Poll::Ready(Err(LeaderCommandError::QueueFull))
+    ));
+
     let next = waiting.remove(0);
     drop(waiting);
     assert_eq!(
@@ -8887,6 +8914,7 @@ async fn cancelled_leader_command_allows_the_next_queued_renewal_to_complete() {
     );
     pause.resume.notify_one();
     let second = next.await.unwrap();
+    assert_eq!(owner.strong_count(), 0);
     let original = store
         .lookup_renewal_confirmation(authority.term, &first)
         .await
@@ -9910,7 +9938,7 @@ async fn leave_loss_for_successor(
     *successor.pause_loss_append_reply.lock().unwrap() = Some(pause.clone());
     let lane = group.node(0).replication.as_ref().unwrap().clone();
     let original = tokio::spawn(async move {
-        lane.write_leader_command(authority, leader_test_command())
+        lane.write_leader_command(authority, leader_test_command(), ())
             .await
     });
     tokio::time::timeout(TEST_TIMEOUT, pause.entered.notified())
@@ -10338,7 +10366,7 @@ async fn held_loss_slot_survives_compaction_with_or_without_leader_change() {
             .unwrap() = Some(pause.clone());
         let lane = leader.replication.as_ref().unwrap().clone();
         let write = tokio::spawn(async move {
-            lane.write_leader_command(authority, leader_test_command())
+            lane.write_leader_command(authority, leader_test_command(), ())
                 .await
         });
         tokio::time::timeout(TEST_TIMEOUT, pause.entered.notified())
@@ -10357,7 +10385,7 @@ async fn held_loss_slot_survives_compaction_with_or_without_leader_change() {
         group.stop(1).await;
         pause.resume.notify_one();
         hold_loss(group.node(2), false).await;
-        let receipt = write.await.unwrap().unwrap();
+        let (_, receipt) = write.await.unwrap().unwrap();
         assert_eq!(receipt.applied.index, slot);
         // The release worker must actually attempt to collect witnesses
         // while voter 1 is absent, even on a paused Tokio clock.
@@ -10385,8 +10413,8 @@ async fn held_loss_slot_survives_compaction_with_or_without_leader_change() {
                 handle
                     .connection
                     .execute_batch(
-                        "CREATE TEMP TRIGGER assert_full_apply BEFORE UPDATE ON change_bounds
-                 WHEN (SELECT synchronous FROM pragma_synchronous) != 2
+                        "CREATE TEMP TRIGGER assert_full_apply BEFORE UPDATE ON raft_state
+                 WHEN NEW.key = 'applied' AND (SELECT synchronous FROM pragma_synchronous) != 2
                  BEGIN SELECT RAISE(ABORT, 'held-prefix apply requires FULL'); END;",
                     )
                     .map_err(crate::database::sql_error)?;
@@ -10397,6 +10425,40 @@ async fn held_loss_slot_survives_compaction_with_or_without_leader_change() {
         for sequence in 1..=4 {
             group.node(0).propose(edit(sequence)).await.unwrap();
         }
+        let leader = group.node(0);
+        let pause = Pause::default();
+        *leader
+            .replication
+            .as_ref()
+            .unwrap()
+            .pause_leader_confirmation
+            .lock()
+            .unwrap() = Some(pause.clone());
+        let first = heartbeat_fixture(leader, 9_550, "Renewal during loss retention");
+        let guard = Arc::new(());
+        let owner = Arc::downgrade(&guard);
+        let mut caller =
+            Box::pin(leader.propose_leader_command_with_guard(authority, first.clone(), guard));
+        tokio::select! {
+            result = &mut caller => panic!("seed {seed}: renewal finished before its pause: {result:?}"),
+            result = tokio::time::timeout(TEST_TIMEOUT, pause.entered.notified()) => result.unwrap(),
+        }
+        drop(caller);
+        assert_eq!(owner.strong_count(), 1);
+        let next = heartbeat_fixture(leader, 9_551, "Queued renewal during loss retention");
+        let mut waiting = Box::pin(leader.propose_leader_command(authority, next));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        pause.resume.notify_one();
+        let second = waiting.await.unwrap();
+        let first = leader
+            .lookup_renewal_confirmation(authority.term, &first)
+            .await
+            .unwrap();
+        assert_eq!(first.outcome, canaveral_domain::Applied::Empty.into());
+        assert_eq!(second.outcome, canaveral_domain::Applied::Empty.into());
+        assert!(first.applied.index < second.intent.index);
+        assert_eq!(owner.strong_count(), 0);
+
         let through = group.node(0).health().await.unwrap().last_applied.unwrap();
         group.applied(2, through).await;
         for index in [0, 2] {

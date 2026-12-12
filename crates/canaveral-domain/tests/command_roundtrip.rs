@@ -48,6 +48,24 @@ fn samples() -> Golden {
     };
     let password: PasswordHash =
         serde_json::from_value(serde_json::json!("fixture-phc-placeholder")).unwrap();
+    let position = LeasePosition {
+        term: 1,
+        index: 2,
+        leader: id,
+    };
+    let execution = ProtectedExecution {
+        installation_id: id,
+        workload_id: id,
+        node: NodeActor {
+            node_id: id,
+            incarnation: 1,
+        },
+        generation: 1,
+        execution_generation: id,
+        epoch: LEASE_EPOCH,
+        boot_origin: id,
+        supervisor_origin: 1,
+    };
     let mutations = [
         (
             Actor::ProjectKey(verifier),
@@ -80,6 +98,43 @@ fn samples() -> Golden {
             Mutation::AdvanceClock {
                 expected_at: at,
                 elapsed_seconds: 1,
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::AdmitProtectedExecution {
+                admission: LeaseAdmission {
+                    execution,
+                    permit_id: 1,
+                    admission: position,
+                    required_revocation: 1,
+                    roster: position,
+                    voter_keys_digest: [1; 32],
+                },
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::RenewProtectedExecution {
+                committing_term: 1,
+                renewal: LeaseRenewal {
+                    execution,
+                    permit_id: 1,
+                    admission: position,
+                    required_revocation: 1,
+                    roster: position,
+                    voter_keys_digest: [1; 32],
+                    challenge: 1,
+                    sent_nanos: 100,
+                    duration_nanos: LEASE_DURATION_NS,
+                    term_floor: 1,
+                },
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::RetireProtectedExecution {
+                execution_generation: id,
             },
         ),
         (
@@ -347,6 +402,7 @@ fn samples() -> Golden {
             Mutation::PublishControlCa {
                 node,
                 ca: ca.clone(),
+                enrolment_public_key: Some("bootstrap-public-key".into()),
             },
         ),
         (
@@ -355,6 +411,19 @@ fn samples() -> Golden {
                 node,
                 previous_key: "enrolled-public-key".into(),
                 replacement_key: "other-public-key".into(),
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::ConfirmControlSet {
+                node,
+                confirmation: ControlSetConfirmation {
+                    epoch: 1,
+                    term: 1,
+                    index: 3,
+                    leader: node.node_id,
+                    voter_sets: vec![[node.node_id].into_iter().collect()],
+                },
             },
         ),
         (
@@ -1225,7 +1294,13 @@ fn samples() -> Golden {
             Applied::Timed { outcome: Box::new(Applied::Empty), expires_at },
             Applied::Empty,
         ])
-        .chain(ErrorCode::ALL.iter().copied().map(Applied::Rejected))
+        .chain(
+            ErrorCode::ALL
+                .iter()
+                .copied()
+                .filter(|code| *code != ErrorCode::LossRetentionFull)
+                .map(Applied::Rejected),
+        )
         .map(Outcome::from)
         .collect();
     Golden { commands, outcomes }
@@ -1260,6 +1335,14 @@ fn command_roundtrip() {
         .unwrap();
         return;
     }
+    assert!(serde_json::to_string(&Outcome::from(Applied::Rejected(
+        ErrorCode::LossRetentionFull
+    )))
+    .is_err());
+    assert!(serde_json::from_str::<Outcome>(
+        r#"{"version":"1","outcome":{"kind":"rejected","value":"loss_retention_full"}}"#
+    )
+    .is_err());
     let golden = include_str!("command_v2.json");
     assert_eq!(encoded, golden);
     assert_eq!(serde_json::from_str::<Golden>(golden).unwrap(), fixture);

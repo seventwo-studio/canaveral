@@ -168,6 +168,7 @@ pub enum OpenError {
     InUse,
     DatabaseExists,
     NonEmptyDirectory,
+    OrphanedRecoveryFiles,
     MissingDatabase,
     EmptyDatabase,
     BootstrapPending,
@@ -208,6 +209,9 @@ impl fmt::Display for OpenError {
             Self::InUse => f.write_str("store is already open"),
             Self::DatabaseExists => f.write_str("store database already exists"),
             Self::NonEmptyDirectory => f.write_str("new store requires an empty directory"),
+            Self::OrphanedRecoveryFiles => {
+                f.write_str("database recovery files exist without the store ownership lock")
+            }
             Self::MissingDatabase => f.write_str("existing store database is missing"),
             Self::EmptyDatabase => f.write_str("existing store database is empty"),
             Self::StoreModeMismatch => {

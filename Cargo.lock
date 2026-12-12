@@ -560,6 +560,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "canaveral-image-cache"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "canaveral-install"
 version = "0.1.0"
 dependencies = [
@@ -572,19 +585,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "uuid",
-]
-
-[[package]]
-name = "canaveral-image-cache"
-version = "0.1.0"
-dependencies = [
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
  "uuid",
 ]
 
@@ -708,6 +708,7 @@ name = "canaveral-supervisor"
 version = "0.1.0"
 dependencies = [
  "canaveral-vm",
+ "libc",
  "ring",
  "serde",
  "serde_json",
@@ -743,6 +744,7 @@ dependencies = [
  "canaveral-domain",
  "canaveral-install",
  "canaveral-store",
+ "canaveral-supervisor",
  "clap",
  "flate2",
  "futures-util",

@@ -6981,7 +6981,7 @@ coverage:
         tests:
           - canaverald::control_proof::tests::rejects_one_former_control_and_conflicting_same_position
           - canaverald::control_proof::tests::verifies_both_joint_majorities_and_refuses_a_skipped_joint_step
-          - canaverald::control_proof::tests::refuses_sole_pin_expansion_and_preserves_anchor_on_a_fork
+          - canaverald::control_proof::tests::majority_of_one_expansion_preserves_anchor_on_a_fork
           - canaverald::control_proof::tests::rejects_ca_with_a_non_p256_public_key
   - capabilities:
       - feature:replication-enrolment-identity
@@ -9257,6 +9257,298 @@ coverage:
       - job: core/foundation-browser
         tests: *foundation-ui-variants
 
+  # Protected execution renewal and committed control trust port (#211).
+  - capabilities:
+      - error:loss_retention_full
+    checks:
+      - job: core/foundation
+        tests:
+          - http::store_failures_match_openapi
+          - http::watch_refusals_are_bounded_and_identical
+  - capabilities:
+      - feature:archived-control-proof-after-replacement
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::archived_checkpoint_survives_replacement_of_the_only_old_voter
+  - capabilities:
+      - feature:committed-leaf-key-overlap
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::leaf_rotation_waits_for_offline_learner_to_apply_overlap
+  - capabilities:
+      - feature:promotion-around-failed-departing-voter
+      - feature:seeded-managed-membership-model
+      - feature:withdrawal-replay-and-leader-endpoint-after-failover
+      - feature:replicated-domain-effect-version-mismatch
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::departing_failed_voter_does_not_block_promotion
+          - canaveral_store::replication::tests::managed_membership_scripts_match_the_durable_model
+          - canaveral_store::replication::tests::aborted_receipt_and_endpoint_survive_new_leader_and_snapshot
+          - canaveral_store::replication::tests::replica_refuses_membership_with_a_different_domain_effect_version
+  - capabilities:
+      - feature:enrolled-tls-prebound-listener
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::tls_processes::enrolled_transport_rejects_a_trusted_ca_forgery_and_cuts_removed_pins
+  - capabilities:
+      - feature:tls-alternate-pin-overlap
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::tls_processes::first_leaf_pin_cannot_disable_a_running_tls_voter
+          - canaveral_store::replication::tests::tls_processes::enrolled_tls_accepts_only_the_primary_and_unretired_alternate_keys
+  - capabilities:
+      - feature:renewal-cancellation-during-loss-prefix-retention
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::held_loss_slot_survives_compaction_with_or_without_leader_change
+  - capabilities:
+      - leader-command-op:propose_leader_command_with_guard
+      - leader-command-error:QueueFull
+      - leader-command-error:Unavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::cancelled_leader_command_allows_the_next_queued_renewal_to_complete
+          - canaveral_store::replication::tests::leader_command_awaits_both_phases_past_one_rpc_deadline
+  - capabilities:
+      - feature:replication-protocol-version-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::tls_processes::obsolete_alpn_is_refused_as_a_version_mismatch
+  - capabilities:
+      - feature:applied-issuer-reconciliation
+      - feature:duplicate-control-keys-refused
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::tls_processes::enrolled_transport_rejects_the_right_pin_signed_by_the_wrong_member_ca
+          - canaveral_store::replication::tests::tls_processes::learner_intent_refuses_reissued_ca_and_duplicate_leaf_keys
+  - capabilities:
+      - feature:managed-learner-rotation
+      - feature:committed-learner-seed-pins
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::managed_rotation_requires_resolving_unpromoted_learners
+          - canaveral_store::replication::tests::tls_processes::empty_learner_uses_the_admitted_issuers_and_voter_pins
+  - capabilities:
+      - feature:committed-control-endpoints
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::committed_endpoint_update_supplies_the_leader_api_address
+  - capabilities:
+      - feature:enrolment-managed-checkpoint-refuses-downgrade
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::member::tests::member_refuses_a_removed_control_trust_proposal
+  - capabilities:
+      - error:enrolment_unavailable
+      - feature:standalone-enrolment-advertisement
+      - config-limit:enrolment_advertise
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::join_material_requires_an_advertised_endpoint
+          - durable::enrolment_advertisement_requires_a_concrete_address
+  - capabilities:
+      - api:getControlSet
+      - command:ConfirmControlSet
+      - cli:node control-set
+      - feature:member-confirmed-control-set
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::joined_daemon_reports_over_mtls_and_survives_restart
+          - canaveral_domain::apply::cluster_tests::cluster_authority_matrix_and_indistinguishable_node_errors
+          - http::tenant_matrix
+  - capabilities:
+      - error:control_checkpoint_required
+      - error:control_leaf_key_inactive
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::three_daemons_grow_and_fence_lost_quorum
+          - durable::addressless_leader_can_commit_its_api_address
+          - canaverald::control_membership::tests::membership_execution_maps_a_failed_quorum_barrier
+          - canaverald-bin::node_enrolment::control::replica::tests::first_voter_refuses_a_missing_api_address_before_creating_store
+          - canaverald::control_proof::tests::joint_checkpoint_encoding_matches_store
+          - contract_lint::resource_event_and_problem_samples_match_the_contract
+  - capabilities:
+      - api:manageControlMembership
+      - cli:node membership
+      - cli:control-request
+      - feature:daemon-learner-admission
+      - feature:daemon-control-membership
+      - feature:daemon-archived-control-proofs
+      - feature:daemon-archive-failure-diagnostics
+      - feature:daemon-retired-learner-removal-order
+      - feature:daemon-transactional-control-membership
+      - feature:daemon-authenticated-enrolment-relay
+      - feature:daemon-forwarded-receipt-recovery
+      - feature:daemon-learner-restart-before-catch-up
+      - error:control_quorum_unavailable
+      - error:control_leader_required
+      - error:control_leader_address_unavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::three_daemons_grow_and_fence_lost_quorum
+          - durable::store_rolls_back_control_authority_removal
+          - canaverald::control_membership::tests::membership_execution_requires_an_address_only_for_a_remote_leader
+          - canaverald::control_membership::tests::node_relay_is_bound_to_the_reporting_identity_and_command
+          - canaverald-bin::node_enrolment::control::replica::tests::learner_reinstalls_seed_pins_on_restart_before_catch_up
+          - canaverald-bin::node_enrolment::control::replica::tests::ca_cleanup_waits_for_applied_trust_to_release_the_local_issuer
+          - canaverald::control_proof::tests::archived_successor_is_verifiable_without_contacting_its_signers
+          - http::forwarded_write_replays_after_lost_raft_reply
+          - http::tenant_matrix
+          - contract_lint::resource_event_and_problem_samples_match_the_contract
+  - capabilities:
+      - feature:ephemeral-single-voter-clock
+      - feature:installation-watch-operator-role-loss
+      - config-limit:api_advertise
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::control_features::tests::ephemeral_clock_requires_a_stable_single_voter
+          - http::ephemeral_permit_requires_the_same_membership_at_submission
+          - http::production_relay_gate_refuses_ephemeral_submission
+          - canaveral_domain::apply::cluster_tests::operator_role_loss_refuses_established_installation_scope
+          - http::revoke_during_watch
+          - durable::enrolment_advertisement_requires_a_concrete_address
+  - capabilities:
+      - feature:control-checkpoint-exchange
+      - feature:control-checkpoint-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::control_proof::tests::rejects_one_former_control_and_conflicting_same_position
+          - canaverald::control_proof::tests::final_projection_needs_target_majority_and_refuses_a_skipped_step
+          - canaverald::control_proof::tests::sole_pin_authorizes_expansion_and_a_fork_preserves_the_anchor
+          - canaverald::control_proof::tests::signer_requires_matching_evidence_at_the_requested_position
+          - canaverald-bin::node_enrolment::control::tests::checkpoint_budget_leaves_room_for_reports
+          - durable::joined_daemon_reports_over_mtls_and_survives_restart
+  - capabilities:
+      - membership-op:applied_control_snapshot
+      - membership-op:read_control_snapshot
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::provisioned_replica_refuses_to_bootstrap_after_database_loss
+          - durable::acknowledged_cli_writes_survive_sigkill
+  - capabilities:
+      - command:AdmitProtectedExecution
+      - command:RenewProtectedExecution
+      - command:RetireProtectedExecution
+      - query:LeaseAdmission
+      - feature:lease-control-committed-execution-admission
+      - feature:lease-control-retirement-and-request-identity
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::protected_admission_is_internal_immutable_and_bound_to_the_active_execution
+          - command_roundtrip::command_roundtrip
+          - canaverald-bin::node_enrolment::control::renewal_tests::signing_rechecks_retired_admission_after_confirmation
+          - canaveral_store::tests::snapshot_install_preserves_renewal_identity_and_retirement
+  - capabilities:
+      - feature:lease-control-heartbeat-mtls
+      - feature:lease-control-same-term-transport-retry
+      - feature:lease-control-follower-leader-hint
+      - feature:lease-control-deposed-leader-refusal
+      - feature:lease-control-successor-keeps-original-send-stamp
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::renewal_tests::heartbeat_listener_authenticates_the_sender_and_refuses_missing_committed_admission
+          - canaverald-bin::node_enrolment::control::renewal_tests::same_term_retry_over_mtls_survives_queue_cancellation_and_reply_loss
+          - canaverald-bin::node_enrolment::control::renewal_replication_tests::follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp
+  - capabilities:
+      - feature:lease-control-committed-issuer-key
+      - feature:lease-control-cutoff-restart
+      - feature:lease-control-default-off
+      - feature:lease-control-verified-roster-projection
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::renewal_tests::applied_confirmation_produces_a_grant_from_the_committed_voter_key
+          - canaverald-bin::node_enrolment::control::renewal_tests::same_boot_clock_regression_does_not_rebase_the_durable_cutoff
+          - canaverald::control_proof::tests::renewal_projection_pins_only_the_verified_stable_voters
+  - capabilities:
+      - feature:lease-control-fixed-epoch-gate
+      - feature:lease-control-mixed-rollout
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::control_renewal::tests::fixed_epoch_rejects_both_voter_changes_and_learner_only_entries
+          - canaverald::control_renewal::tests::proposal_switch_does_not_change_follower_admission
+          - canaverald-bin::node_enrolment::control::renewal_replication_tests::disabled_voter_applies_renewal_and_refuses_heartbeat_authority
+  - capabilities:
+      - feature:lease-control-bounded-concurrent-renewal
+      - feature:lease-control-store-queue-overflow-not-submitted
+      - feature:lease-control-keyed-confirmation-retention
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::renewal::omitted_or_oversized_wait_uses_the_cadence_limit
+          - canaverald-bin::node_enrolment::control::renewal_tests::fifty_enrolled_hosts_share_the_fifo_renewal_lane
+          - canaverald-bin::node_enrolment::control::renewal_tests::saturated_store_queue_refuses_without_submitting_over_mtls
+          - canaverald-bin::node_enrolment::control::renewal_replication_tests::delayed_quorum_does_not_drop_mtls_renewals_or_release_the_active_writer
+  - capabilities:
+      - feature:lease-daemon-supervisor-mailbox
+      - feature:lease-daemon-host-heartbeat-interval
+      - feature:lease-daemon-heartbeat-endpoint-fairness
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::control_renewal::tests::heartbeat_mailbox_passes_only_the_original_challenge_to_the_supervisor
+          - canaverald-bin::node_enrolment::member::tests::heartbeat_worker_retries_at_five_seconds_with_the_original_request
+          - canaverald-bin::node_enrolment::member::tests::heartbeat_ignores_hint_for_a_trusted_nonvoter
+          - canaverald-bin::node_enrolment::member::tests::heartbeat_rejects_a_valid_signature_from_the_wrong_term
+  - capabilities:
+      - renewal-op:sign_renewal_with_check
+      - feature:lease-control-clock-progress-at-signing
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::renewal_tests::stale_term_and_stalled_signer_never_get_a_grant
+          - canaverald-bin::node_enrolment::control::renewal_tests::signing_requires_clock_progress_after_quorum
+          - canaverald-bin::node_enrolment::renewal::signing_clock_tolerates_equal_samples_until_it_advances
+  - capabilities:
+      - feature:lease-control-boot-origin-clock
+    checks:
+      - job: core/host-supervisor
+        tests:
+          - canaveral_supervisor::clock::tests::native_boot_origin_survives_reopen
+          - canaveral_supervisor::clock::tests::stalled_and_reversed_samples_are_refused_and_a_forward_jump_is_retained
+  - capabilities:
+      - feature:control-checkpoint-api-address-integrity
+      - feature:supervisor-renewal-transition-floor-recovery
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::control_proof::tests::checkpoint_signatures_bind_committed_api_addresses
+          - canaverald::control_proof::tests::joint_checkpoint_encoding_matches_store
+      - job: core/host-supervisor
+        tests:
+          - canaveral_supervisor::record::tests::renewal_crash_cuts_keep_the_term_floor_without_restoring_an_arm
+
+  - capabilities:
+      - feature:forwarded-control-set-confirmation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::admission::tests::only_a_voter_relays_a_non_member_report
+          - durable::three_daemons_grow_and_fence_lost_quorum
+
 unhosted:
   - capability: local-volume-native-writer-handoff
     reason: Requires production VM disk wiring and approved Linux and Apple guest I/O trials
@@ -9459,5 +9751,11 @@ uncovered:
     package: sdk/typescript
     reason: Not yet wrapped by a CanaveralClient method
   - capability: sdk-method:getJoinMaterial
+    package: sdk/typescript
+    reason: Not yet wrapped by a CanaveralClient method
+  - capability: sdk-method:getControlSet
+    package: sdk/typescript
+    reason: Not yet wrapped by a CanaveralClient method
+  - capability: sdk-method:manageControlMembership
     package: sdk/typescript
     reason: Not yet wrapped by a CanaveralClient method

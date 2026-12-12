@@ -215,6 +215,9 @@ pub enum QueryKind {
     /// Runs the same authentication, authorisation and receipt lookup as
     /// apply and changes nothing.
     Replay(Box<crate::CommandV2>),
+    LeaseAdmission {
+        execution_generation: Uuid,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -298,6 +301,7 @@ pub enum View {
     Session(Session),
     WatchCheckpoint(WatchGrant),
     Replay(Option<Outcome>),
+    LeaseAdmission(Option<crate::LeaseAdmission>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

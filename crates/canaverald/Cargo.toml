@@ -23,6 +23,7 @@ canaveral-capability = { path = "../canaveral-capability" }
 canaveral-domain = { path = "../canaveral-domain" }
 canaveral-store = { path = "../canaveral-store" }
 futures-util = "0.3"
+canaveral-supervisor = { path = "../canaveral-supervisor" }
 getrandom = "0.4"
 libc = "0.2"
 httpdate = "1"

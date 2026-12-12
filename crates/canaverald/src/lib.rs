@@ -7,7 +7,11 @@ mod api;
 mod asset_types;
 mod auth;
 mod capability_host;
+pub mod control_features;
+pub mod control_membership;
+pub use control_membership::{ControlDomainEffect, ControlMembershipRequest, MembershipRefusal};
 pub mod control_proof;
+pub mod control_renewal;
 mod cursor;
 pub use capability_host::remote as capability_channel;
 mod dashboard;
@@ -33,7 +37,7 @@ pub use capability_host::{
     TargetAdvertisement, TargetConnector,
 };
 pub use dashboard::embedded_digest;
-pub use diagnostics::Diagnostics;
+pub use diagnostics::{ControlSetReport, Diagnostics, UnconfirmedMember};
 pub use host::{initialise, initialise_durable, inventory, Bootstrap, NodeIdentity};
 pub use limits::Limits;
 pub use transport::{
@@ -64,7 +68,8 @@ impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::Corrupt => ErrorCode::Internal,
-            StoreError::Unavailable | StoreError::LossRetentionFull => ErrorCode::Unavailable,
+            StoreError::Unavailable => ErrorCode::Unavailable,
+            StoreError::LossRetentionFull => ErrorCode::LossRetentionFull,
         }
         .into()
     }
@@ -72,16 +77,36 @@ impl From<StoreError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let detail = (self.0 == ErrorCode::ControlMembershipRequired).then(|| {
+            "Remove the learner from the control set first. For a voter, change its role through a control-set transition.".into()
+        });
+        self.problem_response(detail)
+    }
+}
+
+impl ApiError {
+    fn with_detail(self, detail: String) -> Response {
+        self.problem_response(Some(detail))
+    }
+
+    fn problem_response(self, detail: Option<String>) -> Response {
+        #[derive(serde::Serialize)]
+        struct Body {
+            #[serde(flatten)]
+            problem: Problem,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            detail: Option<String>,
+        }
         let problem = Problem::from(self.0);
         let status = StatusCode::from_u16(problem.status).expect("fixed error status");
-        let mut response = (status, Json(problem)).into_response();
+        let mut response = (status, Json(Body { problem, detail })).into_response();
         let headers = response.headers_mut();
         headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json"),
         );
         match self.0 {
-            ErrorCode::RateLimited => {
+            ErrorCode::RateLimited | ErrorCode::LossRetentionFull => {
                 headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
             }
             ErrorCode::CapabilityBusy | ErrorCode::LeaseKeyClaimRaced => {

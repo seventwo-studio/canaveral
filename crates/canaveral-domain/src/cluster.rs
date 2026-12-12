@@ -377,6 +377,8 @@ pub struct NodeCluster {
     pub budgets: NodeBudgets,
     pub identity: PublicNodeIdentity,
     pub control_ca: Option<PublicControlCa>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_set_confirmation: Option<ControlSetConfirmation>,
     pub joined_at: Timestamp,
     pub updated_at: Timestamp,
     pub ledger_revision: Version,
@@ -397,6 +399,7 @@ impl Default for NodeCluster {
             budgets: NodeBudgets::default(),
             identity: PublicNodeIdentity::default(),
             control_ca: None,
+            control_set_confirmation: None,
             joined_at: 0,
             updated_at: 0,
             ledger_revision: 1,
@@ -405,6 +408,16 @@ impl Default for NodeCluster {
             tenancy: NodeTenancy::default(),
         }
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ControlSetConfirmation {
+    pub epoch: u64,
+    pub term: u64,
+    pub index: u64,
+    pub leader: Uuid,
+    pub voter_sets: Vec<BTreeSet<Uuid>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -891,7 +891,7 @@ async fn refuse_foreign_certificates(fixture: &Fixture, leader: &mut Process) {
                 .with_root_certificates(roots(fixture.issuer.der().clone()))
                 .with_client_auth_cert(vec![leaf], key)
                 .unwrap();
-        config.alpn_protocols = vec![b"canaveral-store/3".to_vec()];
+        config.alpn_protocols = vec![b"canaveral-store/15".to_vec()];
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         let result = tokio::time::timeout(TEST_TIMEOUT, async {
             let socket = TcpStream::connect(target.addresses[0]).await.unwrap();
@@ -933,6 +933,128 @@ async fn refuse_foreign_certificates(fixture: &Fixture, leader: &mut Process) {
             );
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn learner_intent_refuses_reissued_ca_and_duplicate_leaf_keys() {
+    use canaveral_domain::PublicControlCa;
+    let fixture = Fixture::new();
+    let [first, second, _] = fixture.identities;
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let authority = |serial| {
+        let mut params = CertificateParams::default();
+        params.serial_number = Some(rcgen::SerialNumber::from(serial));
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        PublicControlCa::from_der(params.self_signed(&ca_key).unwrap().der()).unwrap()
+    };
+    let original = authority(71_u64);
+    let reissued = authority(72_u64);
+    assert_ne!(original, reissued);
+    let other_ca = control_ca(5);
+    let leaf_pin = || rcgen::PublicKeyData::subject_public_key_info(&KeyPair::generate().unwrap());
+    let pin = leaf_pin();
+    let network = MemoryNetwork::new(SEED, Arc::new(TokioClock));
+    let mut options = ReplicationOptions::new(network.attach(first).unwrap());
+    options.bootstrap_ca = Some(original);
+    options.bootstrap_leaf_spki = Some(pin.clone());
+    let directory = fixture.directory.path().join("store");
+    std::fs::create_dir(&directory).unwrap();
+    let store =
+        SqliteStore::create_replicated(directory.join("store.db"), OpenOptions::default(), options)
+            .await
+            .unwrap();
+    bootstrap(&store).await;
+    let revision = store.view().await.unwrap().committed.revision.unwrap();
+    let grant = |ca, leaf_spki| MembershipIntent {
+        operation_id: Uuid::from_u128(101),
+        expected_revision: revision,
+        change: MembershipChange::AddLearner {
+            peer: Peer {
+                identity: second,
+                addresses: Vec::new(),
+            },
+            ca,
+            endpoints: Vec::new(),
+            leaf_spki: Some(leaf_spki),
+        },
+    };
+    for intent in [grant(reissued, leaf_pin()), grant(other_ca.clone(), pin)] {
+        assert_eq!(
+            store.prepare_membership(intent).await,
+            Err(MembershipError::InvalidConfiguration)
+        );
+        assert!(store.view().await.unwrap().pending.is_none());
+    }
+    assert!(store
+        .prepare_membership(grant(other_ca, leaf_pin()))
+        .await
+        .is_ok());
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn empty_learner_uses_the_admitted_issuers_and_voter_pins() {
+    let fixture = Fixture::new();
+    let [voter, learner, other] = fixture.identities;
+    let (leaf, key) = certificate(&fixture.issuer, learner);
+    let listener = TlsTransport::bind_enrolled(
+        "127.0.0.1:0".parse().unwrap(),
+        roots(fixture.issuer.der().clone()),
+        leaf,
+        key,
+        EnrolledPeers::new(),
+    )
+    .await
+    .unwrap();
+    let (leaf, key) = certificate(&fixture.issuer, voter);
+    let (_, parsed) = x509_parser::parse_x509_certificate(&leaf).unwrap();
+    let pin = parsed.public_key().raw.to_vec();
+    let issuer = canaveral_domain::PublicControlCa::from_der(fixture.issuer.der()).unwrap();
+    let authorities = [(voter.node_id, issuer)].into_iter().collect();
+    let peer = |identity| Peer {
+        identity,
+        addresses: Vec::new(),
+    };
+    let mut admission = Configuration {
+        revision: Some(Revision {
+            index: 4,
+            term: 1,
+            leader: voter.node_id,
+        }),
+        voter_sets: vec![BTreeSet::from([voter.node_id])],
+        learners: [(learner.node_id, peer(other))].into_iter().collect(),
+        peers: [(voter.node_id, peer(voter))].into_iter().collect(),
+        leaf_pins: [(voter.node_id, pin.clone())].into_iter().collect(),
+        alternate_leaf_pins: Default::default(),
+        endpoints: Default::default(),
+        api_endpoints: Default::default(),
+    };
+    assert!(listener.pin_seed_issuers(&admission, &authorities).is_err());
+    admission.learners.insert(learner.node_id, peer(learner));
+    admission.leaf_pins.clear();
+    assert!(listener.pin_seed_issuers(&admission, &authorities).is_err());
+    admission.leaf_pins.insert(voter.node_id, pin);
+    listener.pin_seed_issuers(&admission, &authorities).unwrap();
+    assert!(listener.pin_seed_issuers(&admission, &authorities).is_err());
+    let connector = TlsTransport::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        roots(fixture.issuer.der().clone()),
+        vec![leaf],
+        key,
+    )
+    .await
+    .unwrap();
+    let destination = Peer {
+        identity: learner,
+        addresses: vec![listener.local_addr().unwrap()],
+    };
+    let (inbound, outbound) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(listener.accept(), connector.open(&destination))
+    })
+    .await
+    .unwrap();
+    assert_eq!(inbound.unwrap().peer, voter);
+    assert_eq!(outbound.unwrap().peer, learner);
 }
 
 #[tokio::test]
@@ -1101,7 +1223,7 @@ async fn frames_in_flight_end_when_a_certificate_expires() {
             .with_root_certificates(roots(ca.der().clone()))
             .with_client_auth_cert(vec![short], short_key)
             .unwrap();
-    config.alpn_protocols = vec![b"canaveral-store/3".to_vec()];
+    config.alpn_protocols = vec![b"canaveral-store/15".to_vec()];
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let address = server.local_addr().unwrap();
     let name = ServerName::try_from(identity(1).certificate_dns_name()).unwrap();
@@ -1421,7 +1543,7 @@ async fn control_membership_sigkill_preserves_atomic_trust() {
 
 #[tokio::test]
 async fn obsolete_alpn_is_refused_as_a_version_mismatch() {
-    use rustls::{pki_types::ServerName, ClientConfig};
+    use rustls::{pki_types::ServerName, server::WebPkiClientVerifier, ClientConfig, ServerConfig};
     let fixture = Fixture::new();
     let ca = roots(fixture.issuer.der().clone());
     let own = fixture.identities[0];
@@ -1429,7 +1551,22 @@ async fn obsolete_alpn_is_refused_as_a_version_mismatch() {
     let listener = TlsTransport::bind("127.0.0.1:0".parse().unwrap(), ca.clone(), vec![leaf], key)
         .await
         .unwrap();
-    for alpn in [b"canaveral-store/1".as_slice(), b"canaveral-store/2"] {
+    for alpn in [
+        b"canaveral-store/1".as_slice(),
+        b"canaveral-store/2",
+        b"canaveral-store/3",
+        b"canaveral-store/4",
+        b"canaveral-store/5",
+        b"canaveral-store/6",
+        b"canaveral-store/7",
+        b"canaveral-store/8",
+        b"canaveral-store/9",
+        b"canaveral-store/10",
+        b"canaveral-store/11",
+        b"canaveral-store/12",
+        b"canaveral-store/13",
+        b"canaveral-store/14",
+    ] {
         let (leaf, key) = certificate(&fixture.issuer, fixture.identities[1]);
         let mut old =
             ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -1449,7 +1586,12 @@ async fn obsolete_alpn_is_refused_as_a_version_mismatch() {
         })
         .await
         .unwrap();
-        assert!(inbound.is_err());
+        let refusal = inbound.err().unwrap();
+        assert_eq!(refusal.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            refusal.to_string(),
+            "incompatible replication protocol version"
+        );
         let refusal = outbound.err().unwrap();
         assert!(matches!(
             refusal
@@ -1460,6 +1602,46 @@ async fn obsolete_alpn_is_refused_as_a_version_mismatch() {
             ))
         ));
     }
+
+    // Both predecessor layouts advertised /13 on their listening sockets.
+    let (leaf, key) = certificate(&fixture.issuer, own);
+    let mut old =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_client_cert_verifier(
+                WebPkiClientVerifier::builder(Arc::new(ca.clone()))
+                    .build()
+                    .unwrap(),
+            )
+            .with_single_cert(vec![leaf], key)
+            .unwrap();
+    old.alpn_protocols = vec![b"canaveral-store/13".to_vec()];
+    let old = tokio_rustls::TlsAcceptor::from(Arc::new(old));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer = Peer {
+        identity: own,
+        addresses: vec![socket.local_addr().unwrap()],
+    };
+    let (leaf, key) = certificate(&fixture.issuer, fixture.identities[1]);
+    let connector = TlsTransport::bind("127.0.0.1:0".parse().unwrap(), ca, vec![leaf], key)
+        .await
+        .unwrap();
+    let (inbound, outbound) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(
+            async { old.accept(socket.accept().await.unwrap().0).await },
+            connector.open(&peer)
+        )
+    })
+    .await
+    .unwrap();
+    assert!(inbound.is_err());
+    let refusal = outbound.err().unwrap();
+    assert_eq!(refusal.kind(), io::ErrorKind::Unsupported);
+    assert_eq!(
+        refusal.to_string(),
+        "incompatible replication protocol version"
+    );
 }
 
 #[tokio::test]
@@ -1560,4 +1742,318 @@ async fn first_leaf_pin_cannot_disable_a_running_tls_voter() {
         Some(revision)
     );
     store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn enrolled_transport_rejects_a_trusted_ca_forgery_and_cuts_removed_pins() {
+    let ca = issuer();
+    let identity = |node| PeerIdentity {
+        installation_id: Uuid::from_u128(194),
+        node_id: Uuid::from_u128(node),
+        epoch: 1,
+        incarnation: 1,
+    };
+    let (a_leaf, a_key) = certificate(&ca, identity(1));
+    let (b_leaf, b_key) = certificate(&ca, identity(2));
+    let (forged_leaf, forged_key) = certificate(&ca, identity(2));
+    let (_, parsed) = x509_parser::parse_x509_certificate(&b_leaf).unwrap();
+    let enrolled = [(identity(2), parsed.public_key().raw.to_vec())]
+        .into_iter()
+        .collect();
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reserved.local_addr().unwrap();
+    reserved.set_nonblocking(true).unwrap();
+    let reserved = tokio::net::TcpListener::from_std(reserved).unwrap();
+    let first = TlsTransport::from_enrolled_listener(
+        reserved,
+        roots(ca.der().clone()),
+        a_leaf.clone(),
+        a_key.clone_key(),
+        enrolled,
+    )
+    .unwrap();
+    assert_eq!(first.local_addr().unwrap(), address);
+    let forged = TlsTransport::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        roots(ca.der().clone()),
+        vec![forged_leaf],
+        forged_key,
+    )
+    .await
+    .unwrap();
+    let legitimate = TlsTransport::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        roots(ca.der().clone()),
+        vec![b_leaf],
+        b_key,
+    )
+    .await
+    .unwrap();
+    let peer = Peer {
+        identity: first.identity(),
+        addresses: vec![first.local_addr().unwrap()],
+    };
+    let (inbound, _) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(first.accept(), forged.open(&peer))
+    })
+    .await
+    .unwrap();
+    assert_eq!(inbound.err().unwrap().to_string(), REFUSED);
+    let (inbound, outbound) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(first.accept(), legitimate.open(&peer))
+    })
+    .await
+    .unwrap();
+    let mut inbound = inbound.unwrap();
+    let mut outbound = outbound.unwrap();
+    outbound.send.send(vec![1]).await.unwrap();
+    assert_eq!(inbound.receive.receive().await.unwrap(), [1]);
+
+    first
+        .replace_enrolment(roots(ca.der().clone()), a_leaf, a_key, EnrolledPeers::new())
+        .unwrap();
+    assert_eq!(
+        inbound.receive.receive().await.unwrap_err().to_string(),
+        REFUSED
+    );
+    let (inbound, _) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(first.accept(), legitimate.open(&peer))
+    })
+    .await
+    .unwrap();
+    assert_eq!(inbound.err().unwrap().to_string(), REFUSED);
+}
+
+#[tokio::test]
+async fn enrolled_transport_rejects_the_right_pin_signed_by_the_wrong_member_ca() {
+    let own_ca = issuer();
+    let peer_ca = issuer();
+    let first_id = PeerIdentity {
+        installation_id: Uuid::from_u128(197),
+        node_id: Uuid::from_u128(1),
+        incarnation: 1,
+        epoch: 1,
+    };
+    let second_id = PeerIdentity {
+        node_id: Uuid::from_u128(2),
+        ..first_id
+    };
+    let (own_leaf, own_key) = certificate(&own_ca, first_id);
+    // The pinned key is correct. Its leaf was signed by a different member.
+    let (wrong_leaf, wrong_key) = certificate(&own_ca, second_id);
+    let (_, parsed) = x509_parser::parse_x509_certificate(&wrong_leaf).unwrap();
+    let enrolled = [(second_id, parsed.public_key().raw.to_vec())]
+        .into_iter()
+        .collect();
+    let listener = TlsTransport::bind_enrolled(
+        "127.0.0.1:0".parse().unwrap(),
+        roots(own_ca.der().clone()),
+        own_leaf,
+        own_key,
+        enrolled,
+    )
+    .await
+    .unwrap();
+    let issuer_records = [
+        (
+            first_id.node_id,
+            (
+                first_id,
+                canaveral_domain::PublicControlCa::from_der(own_ca.der()).unwrap(),
+            ),
+        ),
+        (
+            second_id.node_id,
+            (
+                second_id,
+                canaveral_domain::PublicControlCa::from_der(peer_ca.der()).unwrap(),
+            ),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let mut trust = AppliedTrust {
+        revision: None,
+        issuers: issuer_records,
+        pending_learner: None,
+        endpoints: Default::default(),
+        leaf_pins: Default::default(),
+        alternate_leaf_pins: Default::default(),
+        staged_key: None,
+    };
+    listener.apply_trust(&trust).unwrap();
+    let wrong = TlsTransport::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        roots(own_ca.der().clone()),
+        vec![wrong_leaf],
+        wrong_key,
+    )
+    .await
+    .unwrap();
+    let destination = Peer {
+        identity: first_id,
+        addresses: vec![listener.local_addr().unwrap()],
+    };
+    let (inbound, _) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(listener.accept(), wrong.open(&destination))
+    })
+    .await
+    .unwrap();
+    assert_eq!(inbound.err().unwrap().to_string(), REFUSED);
+    let (correct, correct_key) = certificate(&peer_ca, second_id);
+    let (_, parsed) = x509_parser::parse_x509_certificate(&correct).unwrap();
+    trust
+        .leaf_pins
+        .insert(second_id.node_id, parsed.public_key().raw.to_vec());
+    listener.apply_trust(&trust).unwrap();
+    let legitimate = TlsTransport::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        roots(own_ca.der().clone()),
+        vec![correct],
+        correct_key,
+    )
+    .await
+    .unwrap();
+    let (inbound, outbound) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(listener.accept(), legitimate.open(&destination))
+    })
+    .await
+    .unwrap();
+    let mut inbound = inbound.unwrap();
+    let _outbound = outbound.unwrap();
+    let (rotated, rotated_key) = certificate(&peer_ca, second_id);
+    let (_, parsed) = x509_parser::parse_x509_certificate(&rotated).unwrap();
+    trust
+        .leaf_pins
+        .insert(second_id.node_id, parsed.public_key().raw.to_vec());
+    listener.apply_trust(&trust).unwrap();
+    assert_eq!(
+        inbound.receive.receive().await.unwrap_err().to_string(),
+        REFUSED
+    );
+    let replacement = TlsTransport::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        roots(own_ca.der().clone()),
+        vec![rotated],
+        rotated_key,
+    )
+    .await
+    .unwrap();
+    let (inbound, outbound) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(listener.accept(), replacement.open(&destination))
+    })
+    .await
+    .unwrap();
+    assert!(inbound.is_ok() && outbound.is_ok());
+}
+
+#[tokio::test]
+async fn enrolled_tls_accepts_only_the_primary_and_unretired_alternate_keys() {
+    let own_ca = issuer();
+    let peer_ca = issuer();
+    let own = PeerIdentity {
+        installation_id: Uuid::from_u128(9250),
+        node_id: Uuid::from_u128(1),
+        incarnation: 1,
+        epoch: 1,
+    };
+    let remote = PeerIdentity {
+        node_id: Uuid::from_u128(2),
+        ..own
+    };
+    let (own_leaf, own_key) = certificate(&own_ca, own);
+    let (old_leaf, old_key) = certificate(&peer_ca, remote);
+    let (new_leaf, new_key) = certificate(&peer_ca, remote);
+    let (third_leaf, third_key) = certificate(&peer_ca, remote);
+    let pin = |leaf: &CertificateDer<'_>| {
+        x509_parser::parse_x509_certificate(leaf)
+            .unwrap()
+            .1
+            .public_key()
+            .raw
+            .to_vec()
+    };
+    let old = pin(&old_leaf);
+    let new = pin(&new_leaf);
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let receiver = TlsTransport::bind_enrolled(
+        addr,
+        roots(own_ca.der().clone()),
+        own_leaf,
+        own_key,
+        EnrolledPeers::from([(remote, old.clone())]),
+    )
+    .await
+    .unwrap();
+    let old_sender = TlsTransport::bind(addr, roots(own_ca.der().clone()), vec![old_leaf], old_key)
+        .await
+        .unwrap();
+    let new_sender = TlsTransport::bind(addr, roots(own_ca.der().clone()), vec![new_leaf], new_key)
+        .await
+        .unwrap();
+    let third_sender = TlsTransport::bind(
+        addr,
+        roots(own_ca.der().clone()),
+        vec![third_leaf],
+        third_key,
+    )
+    .await
+    .unwrap();
+    let mut trust = AppliedTrust {
+        revision: None,
+        issuers: [(own, &own_ca), (remote, &peer_ca)]
+            .into_iter()
+            .map(|(identity, ca)| {
+                (
+                    identity.node_id,
+                    (
+                        identity,
+                        canaveral_domain::PublicControlCa::from_der(ca.der()).unwrap(),
+                    ),
+                )
+            })
+            .collect(),
+        pending_learner: None,
+        endpoints: Default::default(),
+        leaf_pins: [(remote.node_id, new)].into_iter().collect(),
+        alternate_leaf_pins: [(remote.node_id, old)].into_iter().collect(),
+        staged_key: None,
+    };
+    let receiver_peer = Peer {
+        identity: own,
+        addresses: vec![receiver.local_addr().unwrap()],
+    };
+    receiver.apply_trust(&trust).unwrap();
+    for (sender, allowed) in [
+        (&old_sender, true),
+        (&new_sender, true),
+        (&third_sender, false),
+    ] {
+        let (inbound, _) = tokio::time::timeout(TEST_TIMEOUT, async {
+            tokio::join!(receiver.accept(), sender.open(&receiver_peer))
+        })
+        .await
+        .unwrap();
+        assert_eq!(inbound.is_ok(), allowed);
+    }
+
+    // Install the trust projection of RetireLeafPin and check both directions.
+    trust.alternate_leaf_pins.clear();
+    receiver.apply_trust(&trust).unwrap();
+    let old_peer = Peer {
+        identity: remote,
+        addresses: vec![old_sender.local_addr().unwrap()],
+    };
+    let (inbound, _) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(receiver.accept(), old_sender.open(&receiver_peer))
+    })
+    .await
+    .unwrap();
+    assert!(inbound.is_err());
+    let (_, outbound) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(old_sender.accept(), receiver.open(&old_peer))
+    })
+    .await
+    .unwrap();
+    assert!(outbound.is_err());
 }

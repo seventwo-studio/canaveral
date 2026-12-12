@@ -7,6 +7,9 @@ use crate::{
     raft::{LogId, Member, Membership, Payload, Prepared, Voters},
     SqliteStore,
 };
+use canaveral_domain::{
+    read_view, Actor, Cursor, Query, QueryKind, StorageResult, StoreError, View,
+};
 use openraft::{raft::Precondition, vote::RaftLeaderId};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -180,6 +183,37 @@ pub(super) fn committed_joint(
         return None;
     }
     committed.log_id().map(Revision::from_log_id)
+}
+
+pub struct ControlSnapshot {
+    pub applied: Revision,
+    pub membership: Revision,
+    pub voters: Vec<BTreeSet<Uuid>>,
+    pub peers: BTreeMap<Uuid, Peer>,
+    pub installation_id: Uuid,
+    pub epoch: u64,
+    pub cursor: Cursor,
+    pub nodes: Vec<canaveral_domain::Node>,
+}
+
+impl Configuration {
+    pub fn seed_pins(&self) -> Result<super::EnrolledPeers, MembershipError> {
+        self.voter_sets
+            .iter()
+            .flatten()
+            .map(|id| {
+                let peer = self
+                    .peers
+                    .get(id)
+                    .ok_or(MembershipError::EvidenceUnavailable)?;
+                let pin = self
+                    .leaf_pins
+                    .get(id)
+                    .ok_or(MembershipError::EvidenceUnavailable)?;
+                Ok((peer.identity, pin.clone()))
+            })
+            .collect()
+    }
 }
 
 impl Replication {
@@ -668,6 +702,60 @@ impl Replication {
 }
 
 impl SqliteStore {
+    pub async fn applied_control_snapshot(&self) -> StorageResult<Option<ControlSnapshot>> {
+        let lane = self.replication.as_ref().ok_or(StoreError::Unavailable)?;
+        let local = lane.local;
+        self.database
+            .snapshot(move |rows| {
+                let Some((applied, membership)) = rows.applied_membership()? else {
+                    return Ok(None);
+                };
+                let position = membership
+                    .log_id()
+                    .map(Revision::from_log_id)
+                    .ok_or(StoreError::Corrupt)?;
+                let observation = read_view(
+                    rows,
+                    Query {
+                        actor: Actor::Internal,
+                        at: 0,
+                        kind: QueryKind::LocalCluster,
+                    },
+                )?;
+                let observation = match observation {
+                    Ok(observation) => observation,
+                    Err(canaveral_domain::ErrorCode::NotFound) => return Ok(None),
+                    Err(_) => return Err(StoreError::Corrupt),
+                };
+                let View::LocalCluster {
+                    installation_id,
+                    nodes,
+                } = observation.value
+                else {
+                    return Err(StoreError::Corrupt);
+                };
+                if installation_id != local.installation_id || position.index > applied.index {
+                    return Err(StoreError::Corrupt);
+                }
+                let control = rows.control_state()?;
+                Ok(Some(ControlSnapshot {
+                    applied: Revision::from_log_id(applied),
+                    membership: position,
+                    voters: membership.get_joint_config().clone(),
+                    peers: control::trust_configuration(local, &membership, &control).peers,
+                    installation_id,
+                    epoch: local.epoch,
+                    cursor: observation.cursor,
+                    nodes,
+                }))
+            })
+            .await
+    }
+    pub async fn read_control_snapshot(&self) -> StorageResult<Option<ControlSnapshot>> {
+        self.barrier().await?;
+        self.applied_control_snapshot().await
+    }
+
     pub async fn view(&self) -> Result<MembershipView, MembershipError> {
         let cluster = self
             .replication

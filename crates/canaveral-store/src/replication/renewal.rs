@@ -347,13 +347,31 @@ fn signing_clock(
     }
 }
 
-fn recover(state: &mut State, now: Option<RenewalInstant>) {
-    if state.floor.is_some()
-        && !matches!((state.cutoff, now), (Some(cutoff), Some(now)) if continuous(cutoff, now))
-        && state.cutoff != now
-    {
-        set_cutoff(state, now);
+fn recover(state: &mut State, now: Option<RenewalInstant>) -> bool {
+    let Some(now) = now else { return false };
+    // Keep the durable sample across a clock failure and same-boot restart.
+    // A lower sample in that origin does not start a new wait.
+    if let Some(cutoff) = state.cutoff.filter(|cutoff| cutoff.origin == now.origin) {
+        return continuous(cutoff, now);
     }
+    if state.floor.is_some() {
+        set_cutoff(state, Some(now));
+    }
+    true
+}
+
+fn stamp(state: &mut State, now: Option<RenewalInstant>) {
+    // If a later floor arrives while this clock is behind its last cutoff,
+    // the full wait starts no earlier than when the clock catches up.
+    let at = now.map(|now| match state.cutoff {
+        Some(previous)
+            if previous.origin == now.origin && previous.elapsed_nanos > now.elapsed_nanos =>
+        {
+            previous
+        }
+        _ => now,
+    });
+    set_cutoff(state, at);
 }
 
 fn set_cutoff(state: &mut State, at: Option<RenewalInstant>) {
@@ -580,7 +598,7 @@ pub(crate) fn installed(
     // A snapshot can cover grants this replica never applied. Charge the
     // receiver a full wait from installation using its own elapsed clock.
     state.floor = Some(LogPosition::from_log_id(&through));
-    set_cutoff(&mut state, clock(db));
+    stamp(&mut state, clock(db));
     state.candidates.retain(|index, _| *index > through.index);
     let positions = history.positions();
     state.evidence.retain(|index, proof| {
@@ -623,7 +641,7 @@ pub(crate) fn applied(
 ) -> StorageResult<bool> {
     let mut state = read(tx)?;
     state.floor = Some(confirmation);
-    set_cutoff(&mut state, clock(db));
+    stamp(&mut state, clock(db));
     let grant = Grant {
         authority: request.authority,
         intent,
@@ -753,10 +771,11 @@ impl SqliteStore {
             .run(move |handle| {
                 let tx = handle.connection.transaction().map_err(sql_error)?;
                 let mut state = read(&tx)?;
-                recover(&mut state, clock(&db));
+                let available = recover(&mut state, clock(&db));
                 let cutoff = state
                     .floor
                     .zip(state.cutoff)
+                    .filter(|_| available)
                     .map(|(through, at)| RenewalCutoff { through, at });
                 save_raft_state(&tx, STATE, &state)?;
                 tx.commit().map_err(sql_error)?;
@@ -807,6 +826,20 @@ impl SqliteStore {
         &self,
         receipt: &LeaderCommandReceipt,
         sign: impl FnOnce(RenewalCommitEvidence, &Command) -> T + Send + 'static,
+    ) -> Result<T, RenewalError> {
+        self.sign_renewal_with_check(receipt, async { Ok(()) }, move |evidence, command, ()| {
+            sign(evidence, command)
+        })
+        .await
+    }
+
+    /// Run a bounded local check after quorum and durable confirmation checks,
+    /// then revalidate authority and invoke the signer synchronously.
+    pub async fn sign_renewal_with_check<P: Send + 'static, T: Send + 'static>(
+        &self,
+        receipt: &LeaderCommandReceipt,
+        check: impl std::future::Future<Output = Result<P, RenewalError>> + Send,
+        sign: impl FnOnce(RenewalCommitEvidence, &Command, P) -> T + Send + 'static,
     ) -> Result<T, RenewalError> {
         let lane = self.replication.as_ref().ok_or(RenewalError::Unavailable)?;
         let authority = receipt.authority;
@@ -859,12 +892,18 @@ impl SqliteStore {
                 let tx = handle.connection.transaction().map_err(sql_error)?;
                 let mut state = read(&tx)?;
                 observe(&mut state, applied_roster(&tx, &db)?.as_ref());
-                recover(&mut state, clock(&db));
-                let result = prepare_signing(&tx, &db, &state, authority, intent, confirmation)?;
+                let result = if recover(&mut state, clock(&db)) {
+                    prepare_signing(&tx, &db, &state, authority, intent, confirmation)?
+                } else {
+                    Err(RenewalError::ClockUnavailable)
+                };
                 save_raft_state(&tx, STATE, &state)?;
                 tx.commit().map_err(sql_error)?;
                 Ok(result)
             })
+            .await
+            .map_err(unavailable)??;
+        let progress = super::timeout(lane, async { Ok(check.await) })
             .await
             .map_err(unavailable)??;
         let db = self.database.clone();
@@ -878,7 +917,7 @@ impl SqliteStore {
                     (Err(RenewalError::ConfirmationUnavailable), false)
                 } else {
                     match signing_clock(before, cutoff, clock(&db)) {
-                        SigningClock::Advanced => (Ok(sign(evidence, &command)), false),
+                        SigningClock::Advanced => (Ok(sign(evidence, &command, progress)), false),
                         SigningClock::Stationary => (Err(RenewalError::ClockUnavailable), false),
                         SigningClock::Discontinuous => (Err(RenewalError::ClockUnavailable), true),
                     }
@@ -896,12 +935,17 @@ impl SqliteStore {
             Err(RenewalError::ClockUnavailable) if clock_discontinuous => {
                 self.database
                     .run(move |handle| {
-                        let mut state = read(&handle.connection)?;
+                        let tx = handle.connection.transaction().map_err(sql_error)?;
+                        let mut state = read(&tx)?;
                         if state.cutoff_revision == cutoff_revision {
-                            set_cutoff(&mut state, None);
-                            save_raft_state(&handle.connection, STATE, &state)?;
+                            // Invalidate timed loss admission without erasing
+                            // the same-boot elapsed high-water mark.
+                            let retained = state.cutoff;
+                            set_cutoff(&mut state, retained);
+                            save_raft_state(&tx, STATE, &state)?;
+                            super::loss_history::save_anchor(&tx, None)?;
                         }
-                        Ok(())
+                        tx.commit().map_err(sql_error)
                     })
                     .await
                     .map_err(unavailable)?;

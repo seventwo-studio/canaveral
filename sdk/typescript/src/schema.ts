@@ -682,6 +682,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/installation/control-set": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the committed control set and member confirmations
+         * @description A linearizable read. Members whose last persisted confirmation differs from the current set are listed with the last position and voter sets they confirmed.
+         */
+        get: operations["getControlSet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/installation/control-membership": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Prepare, apply, archive or withdraw a control membership intent
+         * @description Reuse Operation-Id for every phase and retry of a change. Apply resumes against the pending joint revision when present. If a checkpoint is required, submit an archive request for the position shown by getControlSet and retry apply. A follower returns control_leader_required with the committed leader address in Canaveral-Leader.
+         */
+        put: operations["manageControlMembership"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/placement": {
         parameters: {
             query?: never;
@@ -1894,6 +1934,116 @@ export interface components {
         };
         /** @enum {string} */
         NodeState: "joining" | "active" | "removed";
+        ControlSetConfirmation: {
+            epoch: components["schemas"]["Version"];
+            term: number;
+            index: number;
+            leader: components["schemas"]["Id"];
+            voterSets: components["schemas"]["Id"][][];
+        };
+        ControlSetReport: {
+            current: components["schemas"]["ControlSetConfirmation"];
+            /** @description The answering node's observed replication progress and promotion blockers. */
+            progress: {
+                nodeId: components["schemas"]["Id"];
+                matched: components["schemas"]["ControlLogPosition"] | null;
+                applied: components["schemas"]["ControlLogPosition"] | null;
+                lastContactAgeMillis: number | null;
+                /** @enum {unknown} */
+                promotionBlocker: "configuration_changing" | "unknown_progress" | "enrolment_not_applied" | "behind_leader" | null;
+            }[];
+            awaitingConfirmation: {
+                nodeId: components["schemas"]["Id"];
+                lastConfirmed: components["schemas"]["ControlSetConfirmation"] | null;
+            }[];
+            pending: null | {
+                operationId: components["schemas"]["Id"];
+                intentPosition: components["schemas"]["ControlLogPosition"];
+                expectedRevision: components["schemas"]["ControlLogPosition"];
+                jointRevision: components["schemas"]["ControlLogPosition"] | null;
+                checkpointRequired?: components["schemas"]["ControlLogPosition"];
+                /** @description The answering node's latest failed archive attempt for this position. */
+                archiveFailure?: {
+                    position: components["schemas"]["ControlLogPosition"];
+                    reason: string;
+                    missingSigners: {
+                        [key: string]: string;
+                    };
+                };
+                /** @enum {unknown} */
+                kind: "add_learner" | "remove_learner" | "transition_voters" | "update_endpoints" | "retire_leaf_pin";
+                nodes: components["schemas"]["Id"][];
+            };
+        };
+        ControlMembershipRequest: {
+            /** @constant */
+            action: "archive";
+            position: components["schemas"]["ControlLogPosition"];
+        } | {
+            /** @constant */
+            action: "prepare";
+            expectedRevision: components["schemas"]["ControlLogPosition"];
+            change: components["schemas"]["ControlMembershipChange"];
+        } | {
+            /** @constant */
+            action: "apply";
+            expectedRevision: components["schemas"]["ControlLogPosition"];
+        } | {
+            /** @constant */
+            action: "withdraw";
+            intentPosition: components["schemas"]["ControlLogPosition"];
+        };
+        ControlPeerIdentity: {
+            installation_id: components["schemas"]["Id"];
+            node_id: components["schemas"]["Id"];
+            incarnation: components["schemas"]["Version"];
+            epoch: components["schemas"]["Version"];
+        };
+        ControlEndpoints: {
+            replication: string[];
+            enrolment: string[];
+            api: string | null;
+        };
+        ControlLeafSpki: number[] | null;
+        ControlMembershipChange: {
+            AddLearner?: {
+                peer: {
+                    identity: components["schemas"]["ControlPeerIdentity"];
+                    addresses: string[];
+                };
+                ca: components["schemas"]["PublicControlCa"];
+                endpoints: string[];
+                leaf_spki: components["schemas"]["ControlLeafSpki"];
+            };
+            RemoveLearner?: {
+                identity: components["schemas"]["ControlPeerIdentity"];
+            };
+            UpdateEndpoints?: {
+                identity: components["schemas"]["ControlPeerIdentity"];
+                endpoints: components["schemas"]["ControlEndpoints"];
+                leaf_spki?: components["schemas"]["ControlLeafSpki"];
+            };
+            Transition?: {
+                voters: components["schemas"]["Id"][];
+                departing: {
+                    [key: string]: "Remove" | {
+                        RetainLearner: {
+                            keep_ca: boolean;
+                        };
+                    };
+                };
+            };
+        };
+        ControlMembershipReceipt: {
+            operationId: components["schemas"]["Id"];
+            position: components["schemas"]["ControlLogPosition"];
+            withdrawn?: boolean;
+        };
+        ControlLogPosition: {
+            term: number;
+            index: number;
+            leader: components["schemas"]["Id"];
+        };
         NodeCluster: {
             state: components["schemas"]["NodeState"];
             incarnation: components["schemas"]["Version"];
@@ -1902,6 +2052,7 @@ export interface components {
             identity: components["schemas"]["PublicNodeIdentity"];
             /** @description This node's trust-bundle entry. Null until published and after removal or loss of the control role. */
             readonly controlCa: components["schemas"]["PublicControlCa"] | null;
+            readonly controlSetConfirmation?: components["schemas"]["ControlSetConfirmation"];
             joinedAt: components["schemas"]["Timestamp"];
             updatedAt: components["schemas"]["Timestamp"];
             ledgerRevision: components["schemas"]["Version"];
@@ -1975,7 +2126,7 @@ export interface components {
         /** @description Opaque cursor scoped to the authenticated principal, view and installation. */
         Cursor: string;
         /** @enum {string} */
-        ErrorCode: "volume_size_invalid" | "volume_shrink" | "volume_topology_unsupported" | "volume_quota" | "volume_contribution" | "volume_referenced" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "volume_report_stale" | "volume_report_authority" | "lease_key_already_issued" | "lease_key_claim_raced" | "capability_not_found" | "capability_unsupported" | "capability_unavailable" | "capability_remote" | "capability_busy" | "capability_lease_ended" | "capability_channel_lost" | "capability_publish_uncertain" | "ssh_host_key_changed" | "invalid_path" | "permission_denied" | "conflict" | "limit_exceeded" | "display_size_exceeded" | "integrity_mismatch" | "cancelled" | "deadline_exceeded" | "io" | "invalid_request" | "unauthenticated" | "invalid_credentials" | "forbidden" | "origin_rejected" | "not_found" | "method_not_allowed" | "request_timeout" | "operation_conflict" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "cursor_expired" | "version_conflict" | "payload_too_large" | "unsupported_media_type" | "upgrade_required" | "precondition_required" | "receipt_quota_exceeded" | "rate_limited" | "certificate_change_forbidden" | "node_identity_in_use" | "untrusted_certificate_issuer" | "role_has_reservations" | "assignment_already_reserved" | "reservation_limit_exceeded" | "stale_incarnation" | "last_control_node" | "control_membership_required" | "node_has_reservations" | "node_has_direct_reservations" | "node_not_active" | "no_eligible_node" | "node_affinity_mismatch" | "node_excluded" | "node_fenced" | "node_draining" | "node_over_committed" | "node_tenancy_mismatch" | "platform_mismatch" | "macos_guest_limit" | "preemption_required" | "no_role" | "architecture_mismatch" | "insufficient_cpu" | "insufficient_memory" | "insufficient_disk" | "insufficient_gpu_memory" | "insufficient_failover_reserve" | "failover_reserve_occupied" | "budget_cpu_exceeded" | "budget_memory_exceeded" | "budget_disk_exceeded" | "budget_gpu_memory_exceeded" | "invalid_failover_reserve" | "permanent_quota" | "permanent_busy" | "permanent_management_conflict" | "permanent_report_authority" | "permanent_report_stale" | "permanent_placement_stale" | "ephemeral_intent_conflict" | "ephemeral_transition" | "ephemeral_quota" | "ephemeral_clock_unavailable" | "service_clock_unavailable" | "ephemeral_policy_denied" | "ephemeral_unsatisfiable" | "ephemeral_admission_changed" | "internal" | "unavailable" | "voter_required";
+        ErrorCode: "volume_size_invalid" | "volume_shrink" | "volume_topology_unsupported" | "volume_quota" | "volume_contribution" | "volume_referenced" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "volume_report_stale" | "volume_report_authority" | "lease_key_already_issued" | "lease_key_claim_raced" | "capability_not_found" | "capability_unsupported" | "capability_unavailable" | "capability_remote" | "capability_busy" | "capability_lease_ended" | "capability_channel_lost" | "capability_publish_uncertain" | "ssh_host_key_changed" | "invalid_path" | "permission_denied" | "conflict" | "limit_exceeded" | "display_size_exceeded" | "integrity_mismatch" | "cancelled" | "deadline_exceeded" | "io" | "invalid_request" | "unauthenticated" | "invalid_credentials" | "forbidden" | "origin_rejected" | "not_found" | "method_not_allowed" | "request_timeout" | "operation_conflict" | "control_membership_required" | "control_checkpoint_required" | "control_leaf_key_inactive" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "cursor_expired" | "version_conflict" | "payload_too_large" | "unsupported_media_type" | "upgrade_required" | "precondition_required" | "receipt_quota_exceeded" | "rate_limited" | "certificate_change_forbidden" | "node_identity_in_use" | "untrusted_certificate_issuer" | "role_has_reservations" | "assignment_already_reserved" | "reservation_limit_exceeded" | "stale_incarnation" | "last_control_node" | "node_has_reservations" | "node_has_direct_reservations" | "node_not_active" | "no_eligible_node" | "node_affinity_mismatch" | "node_excluded" | "node_fenced" | "node_draining" | "node_over_committed" | "node_tenancy_mismatch" | "platform_mismatch" | "macos_guest_limit" | "preemption_required" | "no_role" | "architecture_mismatch" | "insufficient_cpu" | "insufficient_memory" | "insufficient_disk" | "insufficient_gpu_memory" | "insufficient_failover_reserve" | "failover_reserve_occupied" | "budget_cpu_exceeded" | "budget_memory_exceeded" | "budget_disk_exceeded" | "budget_gpu_memory_exceeded" | "invalid_failover_reserve" | "permanent_quota" | "permanent_busy" | "permanent_management_conflict" | "permanent_report_authority" | "permanent_report_stale" | "permanent_placement_stale" | "ephemeral_intent_conflict" | "ephemeral_transition" | "ephemeral_quota" | "ephemeral_clock_unavailable" | "service_clock_unavailable" | "ephemeral_policy_denied" | "ephemeral_unsatisfiable" | "ephemeral_admission_changed" | "internal" | "unavailable" | "voter_required" | "loss_retention_full" | "control_quorum_unavailable" | "control_leader_required" | "control_leader_address_unavailable" | "enrolment_unavailable";
         /** @description Internal refusal when an issuing control node or CA fingerprint does not match the trust bundle. */
         EnrolmentProblem: components["schemas"]["Problem"] & {
             /** @constant */
@@ -2024,6 +2175,8 @@ export interface components {
             code: components["schemas"]["ErrorCode"];
             /** @description JSON Pointer to the invalid field when supplied. */
             field?: string;
+            /** @description Operator diagnostics for a control membership request. */
+            detail?: string;
         };
         ProjectScope: {
             organisationId: components["schemas"]["Id"];
@@ -2479,7 +2632,7 @@ export interface components {
                     /** @constant */
                     status?: 409;
                     /** @enum {unknown} */
-                    code?: "volume_shrink" | "volume_topology_unsupported" | "volume_quota" | "volume_contribution" | "volume_referenced" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "volume_report_stale" | "permanent_quota" | "permanent_busy" | "permanent_management_conflict" | "permanent_report_authority" | "permanent_report_stale" | "permanent_placement_stale" | "ephemeral_intent_conflict" | "ephemeral_transition" | "ephemeral_quota" | "ephemeral_policy_denied" | "ephemeral_unsatisfiable" | "ephemeral_admission_changed" | "operation_conflict" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "stale_incarnation" | "last_control_node" | "control_membership_required" | "node_has_reservations" | "node_has_direct_reservations" | "node_identity_in_use" | "role_has_reservations" | "node_not_active" | "failover_reserve_occupied" | "lease_key_already_issued" | "conflict" | "cancelled";
+                    code?: "volume_shrink" | "volume_topology_unsupported" | "volume_quota" | "volume_contribution" | "volume_referenced" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "volume_report_stale" | "permanent_quota" | "permanent_busy" | "permanent_management_conflict" | "permanent_report_authority" | "permanent_report_stale" | "permanent_placement_stale" | "ephemeral_intent_conflict" | "ephemeral_transition" | "ephemeral_quota" | "ephemeral_policy_denied" | "ephemeral_unsatisfiable" | "ephemeral_admission_changed" | "operation_conflict" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "stale_incarnation" | "last_control_node" | "control_membership_required" | "node_has_reservations" | "node_has_direct_reservations" | "node_identity_in_use" | "role_has_reservations" | "node_not_active" | "failover_reserve_occupied" | "lease_key_already_issued" | "conflict" | "cancelled" | "control_checkpoint_required" | "control_leaf_key_inactive";
                 };
             };
         };
@@ -2622,8 +2775,10 @@ export interface components {
         /** @description The store, the clock required for ephemeral leases or service endpoints, or a capability session is unavailable, a lease claim should be retried, or the node holds no voter's authority for the write (`voter_required`). Retry with backoff; for `voter_required`, send the request to a control voter. */
         Problem503: {
             headers: {
-                /** @description For lease_key_claim_raced, wait this many seconds and retry using the same Operation-Id. */
+                /** @description For lease_key_claim_raced or loss_retention_full, wait this many seconds and retry using the same Operation-Id. */
                 "Retry-After"?: number;
+                /** @description The committed leader's API address for a control_leader_required response. */
+                "Canaveral-Leader"?: string;
                 [name: string]: unknown;
             };
             content: {
@@ -2631,7 +2786,7 @@ export interface components {
                     /** @constant */
                     status?: 503;
                     /** @enum {unknown} */
-                    code?: "unavailable" | "ephemeral_clock_unavailable" | "service_clock_unavailable" | "capability_unavailable" | "capability_remote" | "capability_channel_lost" | "capability_publish_uncertain" | "lease_key_claim_raced" | "voter_required";
+                    code?: "unavailable" | "ephemeral_clock_unavailable" | "service_clock_unavailable" | "capability_unavailable" | "capability_remote" | "capability_channel_lost" | "capability_publish_uncertain" | "lease_key_claim_raced" | "voter_required" | "loss_retention_full" | "control_quorum_unavailable" | "control_leader_required" | "control_leader_address_unavailable";
                 };
             };
         };
@@ -2660,6 +2815,20 @@ export interface components {
                     status?: 504;
                     /** @enum {unknown} */
                     code?: "deadline_exceeded";
+                };
+            };
+        };
+        /** @description Store unavailable or no enrolment endpoint is advertised. */
+        JoinMaterialUnavailable: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["Problem"] & {
+                    /** @constant */
+                    status?: 503;
+                    /** @enum {unknown} */
+                    code?: "unavailable" | "enrolment_unavailable";
                 };
             };
         };
@@ -4675,6 +4844,68 @@ export interface operations {
             503: components["responses"]["Problem503"];
         };
     };
+    getControlSet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The current control set and any host members awaiting confirmation. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ControlSetReport"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    manageControlMembership: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ControlMembershipRequest"];
+            };
+        };
+        responses: {
+            /** @description The committed phase position. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ControlMembershipReceipt"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            413: components["responses"]["Problem413"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
     explainPlacement: {
         parameters: {
             query: {
@@ -4803,7 +5034,7 @@ export interface operations {
             405: components["responses"]["Problem405"];
             408: components["responses"]["Problem408"];
             500: components["responses"]["Problem500"];
-            503: components["responses"]["Problem503"];
+            503: components["responses"]["JoinMaterialUnavailable"];
         };
     };
     getNode: {

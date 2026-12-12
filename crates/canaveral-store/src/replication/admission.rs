@@ -142,6 +142,7 @@ fn node_bound(actor: NodeActor, command: &CommandV2) -> Option<Relay> {
         Mutation::ReportInventory { .. } => {
             reports_itself(actor, command).then_some(Relay::OwnNode)
         }
+        Mutation::ConfirmControlSet { node, .. } => (*node == actor).then_some(Relay::OwnNode),
         Mutation::RotateNodeIdentity { node, .. } => (*node == actor).then_some(Relay::OwnNode),
         // Publishing a CA adds a trust anchor for every node.
         Mutation::PublishControlCa { node, .. } => (*node == actor).then_some(Relay::Voter),
@@ -194,11 +195,20 @@ fn node_bound(actor: NodeActor, command: &CommandV2) -> Option<Relay> {
 
 /// An inventory report that names its own actor, as the domain requires.
 fn reports_itself(actor: NodeActor, command: &CommandV2) -> bool {
-    matches!(
-        command.mutation,
-        Mutation::ReportInventory { node_id, incarnation, .. }
-            if NodeActor { node_id, incarnation } == actor
-    )
+    match command.mutation {
+        Mutation::ReportInventory {
+            node_id,
+            incarnation,
+            ..
+        } => {
+            NodeActor {
+                node_id,
+                incarnation,
+            } == actor
+        }
+        Mutation::ConfirmControlSet { node, .. } => node == actor,
+        _ => false,
+    }
 }
 
 /// Internal authority is trusted by the domain without a credential, so a
@@ -224,6 +234,10 @@ fn credential_authorized(mutation: &Mutation) -> bool {
         // Node or internal authority only.
         Mutation::Initialise { .. }
         | Mutation::RefreshOperatorSetup { .. }
+        | Mutation::ConfirmControlSet { .. }
+        | Mutation::AdmitProtectedExecution { .. }
+        | Mutation::RenewProtectedExecution { .. }
+        | Mutation::RetireProtectedExecution { .. }
         | Mutation::ReportInventory { .. }
         | Mutation::ActivateNode { .. }
         | Mutation::PublishControlCa { .. }
@@ -314,8 +328,13 @@ mod tests {
     /// the rule for the member that originates it.
     fn table(kind: &str) -> Option<Relay> {
         match kind {
-            "refresh_operator_setup" => None,
-            "initialise" | "report_inventory" | "rotate_node_identity" => Some(Relay::OwnNode),
+            "refresh_operator_setup"
+            | "admit_protected_execution"
+            | "renew_protected_execution"
+            | "retire_protected_execution" => None,
+            "initialise" | "report_inventory" | "rotate_node_identity" | "confirm_control_set" => {
+                Some(Relay::OwnNode)
+            }
             "begin_volume_operation"
             | "report_volume"
             | "grant_volume_attachments"
@@ -613,7 +632,8 @@ mod tests {
                 *node_id = other.node_id;
                 *incarnation = other.incarnation;
             }
-            Mutation::ActivateNode { node, .. }
+            Mutation::ConfirmControlSet { node, .. }
+            | Mutation::ActivateNode { node, .. }
             | Mutation::PublishControlCa { node, .. }
             | Mutation::ReplaceNodeEnrolmentKey { node, .. }
             | Mutation::RotateNodeIdentity { node, .. }
@@ -661,7 +681,7 @@ mod tests {
         let learner = peer(3, 1);
         let commands = fixtures();
         let kinds: BTreeSet<_> = commands.iter().map(|(kind, _)| kind.as_str()).collect();
-        assert_eq!(kinds.len(), 76, "the fixture names every mutation kind");
+        assert_eq!(kinds.len(), 80, "the fixture names every mutation kind");
         for (kind, command) in &commands {
             let rule = table(kind);
             // The originator's own command follows the table.
@@ -827,7 +847,7 @@ mod tests {
         };
         for (kind, command) in fixtures() {
             let relayed = with_actor(&with_node(&command, worker), Actor::Node(worker));
-            let report = kind == "report_inventory";
+            let report = matches!(kind.as_str(), "report_inventory" | "confirm_control_set");
             assert_eq!(
                 requirement(&relayed, peer(1, 1)),
                 report.then_some(Relay::Report {
