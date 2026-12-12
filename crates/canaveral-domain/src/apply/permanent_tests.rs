@@ -849,6 +849,16 @@ impl Reader for Counted<'_> {
     }
 }
 
+impl Transaction for Counted<'_> {
+    fn put(&mut self, _: RecordKey, _: Record) -> StorageResult<()> {
+        panic!("unexpected row write in a read-only transaction")
+    }
+
+    fn append_change(&mut self, _: Subject, _: Change) -> StorageResult<()> {
+        panic!("unexpected change in a read-only transaction")
+    }
+}
+
 #[test]
 fn permanent_project_list_and_watch_are_bounded_at_scale() {
     // Checking the whole state after each of 10,000 creates is quadratic;
@@ -4355,10 +4365,14 @@ fn running_observation(sequence: Version, ready: bool) -> PermanentRunUpdate {
     })
 }
 
-fn report_without_receipt(tx: &mut MemoryTransaction, mutation: Mutation) -> Applied {
+fn unmetered_report(mutation: Mutation) -> Command {
     let mut prepared = command(Actor::Node(HOST), 99, None, mutation);
     prepared.operation = None;
-    let Outcome::V1(applied) = apply(tx, Command::V2(prepared)).unwrap();
+    Command::V2(prepared)
+}
+
+fn report_without_receipt(tx: &mut MemoryTransaction, mutation: Mutation) -> Applied {
+    let Outcome::V1(applied) = apply(tx, unmetered_report(mutation)).unwrap();
     applied
 }
 
@@ -4423,23 +4437,24 @@ fn frozen_clock_repeated_run_observations_do_not_write_state() {
     let budget = ReceiptBudget::Observation(HOST);
     let now = maintenance::clock(&tx).unwrap().at;
     fill_budget(&mut tx, budget, now);
-    let before = tx.clone();
+    // Check the full 60,000-receipt fixture once. Each duplicate must
+    // leave it untouched, so trap writes instead of rescanning every row.
+    assert_invariants(&tx, &"full observation budget");
+    let mut read_only = Counted {
+        rows: &tx,
+        object_rows: Cell::new(0),
+        change_rows: Cell::new(0),
+    };
     for sequence in 2..=2_001 {
+        let report = unmetered_report(Mutation::UpdatePermanentRun {
+            work,
+            update: running_observation(sequence, true),
+        });
         assert_eq!(
-            report_without_receipt(
-                &mut tx,
-                Mutation::UpdatePermanentRun {
-                    work,
-                    update: running_observation(sequence, true),
-                }
-            ),
-            Applied::Empty
+            super::super::apply(&mut read_only, report).unwrap(),
+            Outcome::V1(Applied::Empty)
         );
     }
-    assert!(
-        tx == before,
-        "same-tick duplicate observations changed replicated state"
-    );
     assert!(matches!(
         report_without_receipt(
             &mut tx,
