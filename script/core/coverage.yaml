@@ -1,6 +1,42 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
   - capabilities:
+      - daemon:status
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::system_install_contract
+  - capabilities:
+      - feature:removed-dashboard-configuration
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::config::tests::removed_dashboard_configuration_has_a_named_error
+  - capabilities:
+      - feature:standalone-version-probes
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::version_is_a_standalone_probe
+          - client_binary::version_uses_the_installed_command_name
+  - capabilities:
+      - feature:api-client-boundary
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::local_cli::tests::daemon_command_surface_is_local
+          - canaverald-bin::local_cli::tests::command_paths_include_nested_and_flattened_commands
+          - http::cli_end_to_end
+      - job: legacy-validation
+        tests:
+          - boundaries::core boundaries reject indirect internal crates and daemon HTTP clients
+          - boundaries::daemon boundary rejects API subcommands
+          - boundaries::boundary runner reports when cargo is missing
+      - job: validate
+        tests:
+          - coverage-checker::client and daemon status commands have separate coverage IDs
+          - coverage-checker::Windows installer inventory never invokes Unix command discovery
+  - capabilities:
       - feature:bounded-container-output
       - feature:container-terminal-output-escaping
     checks:
@@ -27,7 +63,7 @@ coverage:
           - canaverald-bin::node_enrolment::executor::output::tests::exit_tail_is_scoped_and_published_only_after_confirmed_cleanup
           - canaverald-bin::node_enrolment::executor::output::tests::confirmed_natural_exit_resolves_to_the_retained_tail
           - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::remote_natural_exit_reoffers_only_after_policy_backoff
-          - canaverald-bin::cli::permanent::tests::logs_command_escapes_untrusted_service_output
+          - canaveral-bin::cli::permanent::tests::logs_command_escapes_untrusted_service_output
       - job: core/host-executor-native
         tests:
           - canaverald-bin::node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end
@@ -243,20 +279,20 @@ coverage:
           - http::capability_routes::rfb::mcp::mcp_cancellation_and_retry_keep_lease_authority
           - http::capability_routes::rfb::mcp::mcp_claim_sweeps_expired_leases_at_capacity
           - http::capability_routes::rfb::mcp::mcp_lifecycle_preemption_notice_keeps_cached_key
-          - canaverald-bin::cli::mcp::client::tests::mcp_capability_lease_ended_evicts_except_during_lifecycle_notice
+          - canaveral-bin::cli::mcp::client::tests::mcp_capability_lease_ended_evicts_except_during_lifecycle_notice
   - capabilities:
       - feature:mcp-safe-api-errors
     checks:
       - job: core/mcp
         tests:
-          - canaverald-bin::cli::mcp::client::tests::mcp_preserves_stable_api_errors
+          - canaveral-bin::cli::mcp::client::tests::mcp_preserves_stable_api_errors
   - capabilities:
       - feature:mcp-credential-redaction
     checks:
       - job: core/mcp
         tests:
-          - canaverald-bin::cli::mcp::client::tests::mcp_redacts_credential_shaped_output
-          - canaverald-bin::cli::mcp::client::tests::mcp_redacts_dense_markers_in_one_pass
+          - canaveral-bin::cli::mcp::client::tests::mcp_redacts_credential_shaped_output
+          - canaveral-bin::cli::mcp::client::tests::mcp_redacts_dense_markers_in_one_pass
   - capabilities:
       - api:getInstallation
       - api:editInstallation
@@ -386,7 +422,7 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - http::static_hosting_and_cursor_isolation
+          - http::cursor_isolation
   - capabilities:
       - error:receipt_quota_exceeded
     checks:
@@ -495,7 +531,7 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - http::static_hosting_and_cursor_isolation
+          - http::cursor_isolation
           - http::tenant_matrix
           - canaveral_store::tests::domain_conformance
   - capabilities:
@@ -537,15 +573,15 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - http::static_hosting_and_cursor_isolation
+          - http::cursor_isolation
   - capabilities:
-      - cli:serve
+      - daemon:serve
     checks:
       - job: core/foundation
         tests:
           - durable::acknowledged_cli_writes_survive_sigkill
   - capabilities:
-      - cli:setup-credential
+      - daemon:setup-credential
     checks:
       - job: core/foundation
         tests:
@@ -700,18 +736,14 @@ coverage:
           - http::no_secret_in_output
           - canaveral_store::tests::no_plaintext_credentials
   - capabilities:
-      - feature:static-hosting
+      - feature:api-only-serving
     checks:
       - job: core/foundation
         tests:
-          - canaverald::dashboard::tests::dashboard_directory_obeys_hosting_rules_and_overrides_default
-          - canaverald::dashboard::tests::dashboard_without_assets_serves_the_builtin_page
-  - capabilities:
-      - feature:embedded-dashboard
-    checks:
-      - job: core/foundation-embedded
+          - http::api_does_not_serve_dashboard_assets
+      - job: legacy-validation
         tests:
-          - canaverald-embedded::dashboard::tests::embedded_dashboard_obeys_hosting_rules_and_negotiates_gzip
+          - boundaries::daemon boundary rejects static asset serving and embedding
   - capabilities:
       - feature:watch-delivery
       - feature:watch-revocation
@@ -727,7 +759,7 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - http::static_hosting_and_cursor_isolation
+          - http::cursor_isolation
           - http::hidden_nested_objects_are_indistinguishable_from_missing
   - capabilities:
       - feature:watch-pending-auth-limit
@@ -2559,7 +2591,7 @@ coverage:
           - canaveral_domain::apply::cluster_tests::cluster_authority_matrix_and_indistinguishable_node_errors
           - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
   - capabilities:
-      - cli:join
+      - daemon:join
       - cli:node
       - cli:node list
       - cli:node show
@@ -3637,8 +3669,8 @@ coverage:
           - canaveral_mesh::linux::program::tests::relay_expiry_mutation_has_no_unreachable_instructions
           - canaveral_mesh::linux::program::tests::renewal_commit_checks_kernel_clock_and_expected_state_before_update
   - capabilities:
-      - cli:install
-      - cli:uninstall
+      - daemon:install
+      - daemon:uninstall
     checks:
       - job: core/installer
         tests:
@@ -7009,7 +7041,7 @@ coverage:
         tests:
           - http::permanent_partial_writes_require_versions_and_redact_write_only_receipts
           - contract_lint::permanent_additive_responses_and_architecture_principle
-          - canaverald-bin::cli::permanent::tests::cli_requires_resource_id_and_validates_known_response_types
+          - canaveral-bin::cli::permanent::tests::cli_requires_resource_id_and_validates_known_response_types
   - capabilities:
       - feature:permanent-budget-independent-operation-identity
       - feature:permanent-terminal-progress-at-capacity
@@ -7030,8 +7062,8 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - canaverald-bin::cli::permanent::tests::all_permanent_cli_responses_accept_additive_fields_at_each_level
-          - canaverald-bin::cli::permanent::tests::cli_edit_preserves_future_intent_and_surfaces_the_conflict_etag
+          - canaveral-bin::cli::permanent::tests::all_permanent_cli_responses_accept_additive_fields_at_each_level
+          - canaveral-bin::cli::permanent::tests::cli_edit_preserves_future_intent_and_surfaces_the_conflict_etag
   - capabilities:
       - api:getNodeUsage
       - query:NodeUsage
@@ -9129,10 +9161,10 @@ coverage:
         tests: ["sdk-unit::never relists while an earlier connection's callback is in flight after a 4409 close", "sdk-unit::reports a callback that rejects after its socket closed and relists before the next frame", "sdk-unit::bounds frames queued behind a pending callback, then closes and resumes from the cursor", "sdk-unit::ignores a callback that settles after the caller stopped the watch", "sdk-unit::holds later frames while a callback is pending and reconnects only after it settles"]
       - job: core/foundation-web-portable
         tests: ["sdk-unit::never relists while an earlier connection's callback is in flight after a 4409 close", "sdk-unit::reports a callback that rejects after its socket closed and relists before the next frame", "sdk-unit::bounds frames queued behind a pending callback, then closes and resumes from the cursor", "sdk-unit::ignores a callback that settles after the caller stopped the watch", "sdk-unit::holds later frames while a callback is pending and reconnects only after it settles"]
-  - capabilities: ["feature:dashboard.embedded-assets"]
+  - capabilities: ["feature:dashboard.hosted-assets"]
     checks:
       - job: core/foundation-browser
-        commands: ["npm --prefix dashboard/foundation run test:embedded"]
+        commands: ["npm --prefix dashboard/foundation run test:assets"]
   - capabilities: ["feature:dashboard.bundle-budget-and-licences"]
     checks:
       - job: core/foundation-web
@@ -9461,7 +9493,7 @@ coverage:
   - capabilities:
       - api:manageControlMembership
       - cli:node membership
-      - cli:control-request
+      - daemon:control-request
       - feature:daemon-learner-admission
       - feature:daemon-control-membership
       - feature:daemon-archived-control-proofs
@@ -9666,7 +9698,7 @@ coverage:
           - canaverald-bin::node_enrolment::placement::tests::uncertain_execution_reopens_for_observation_only
           - canaverald-bin::remote_placement::tests::imports_are_private_scoped_and_digest_pinned
   - capabilities:
-      - cli:mesh-rotate-local
+      - daemon:mesh-rotate-local
       - feature:daemon-mesh-durable-key
     checks:
       - job: core/foundation
@@ -9715,7 +9747,7 @@ coverage:
         tests:
           - mesh::direct_probes_need_a_current_gate_and_do_not_select_a_path
   - capabilities:
-      - cli:mesh-worker
+      - daemon:mesh-worker
       - feature:daemon-mesh-linux-wire
       - feature:daemon-mesh-separate-authority-lane
     checks:
@@ -9908,7 +9940,7 @@ coverage:
           - canaveral_domain::permanent::process_tests::overrides_follow_the_kubernetes_command_and_args_rule
           - canaveral_domain::permanent::process_tests::absent_overrides_are_omitted_and_null_is_not_a_write_value
           - http::service_command_and_arguments_are_bounded_and_merge_patched
-          - canaverald-bin::cli::permanent::tests::all_permanent_cli_responses_accept_additive_fields_at_each_level
+          - canaveral-bin::cli::permanent::tests::all_permanent_cli_responses_accept_additive_fields_at_each_level
           - command_roundtrip::command_roundtrip
       - job: core/container
         tests:
@@ -10020,7 +10052,7 @@ coverage:
           - http::permanent_partial_writes_require_versions_and_redact_write_only_receipts
           - contract_lint::placement_block_reasons_and_steps_match_contract
           - contract_lint::permanent_condition_types_match_contract
-          - canaverald-bin::cli::permanent::tests::service_show_prints_each_replica_placement_step_and_reason
+          - canaveral-bin::cli::permanent::tests::service_show_prints_each_replica_placement_step_and_reason
   - capabilities:
       - feature:container-launch-store-format-fence
     checks:
@@ -10378,14 +10410,14 @@ coverage:
         tests:
           - canaverald-bin::node_enrolment::placement::tests::every_running_execution_reports_within_seven_seconds_inside_its_budget
   - capabilities:
-      - cli:host-executor
+      - daemon:host-executor
       - feature:host-executor-exact-durable-handoff
       - feature:host-executor-observation-freshness
       - feature:host-executor-verified-first-authority
     checks:
       - job: core/foundation
         tests:
-          - canaverald-bin::cli::tests::subcommand_inventory
+          - canaveral-bin::cli::tests::subcommand_inventory
           - canaverald-bin::node_enrolment::executor::tests::executor_observes_exact_durable_work_without_launching
           - canaverald-bin::node_enrolment::first_placement::tests::first_placement_checks_signed_horizon_and_full_committed_binding
   - capabilities:
@@ -10586,7 +10618,7 @@ coverage:
           - http::permanent_partial_writes_require_versions_and_redact_write_only_receipts
           - contract_lint::placement_block_reasons_and_steps_match_contract
           - contract_lint::permanent_condition_types_match_contract
-          - canaverald-bin::cli::permanent::tests::service_show_prints_each_replica_placement_step_and_reason
+          - canaveral-bin::cli::permanent::tests::service_show_prints_each_replica_placement_step_and_reason
   - capabilities:
       - feature:project-network-store-format-fence
     checks:
@@ -10800,13 +10832,13 @@ coverage:
           - canaverald-bin::node_enrolment::executor::tests::a_restart_keeps_the_images_for_a_replacement_dispatched_after_the_old_replicas_go
           - canaverald-bin::node_enrolment::executor::tests::a_retained_namespace_is_named_once_and_retried_after_a_pause
   - capabilities:
-      - cli:host-executor-clear-namespace
+      - daemon:host-executor-clear-namespace
       - feature:host-executor-operator-clears-a-foreign-namespace
       - container-operation:Runtime.clear_foreign_namespace
     checks:
       - job: core/foundation
         tests:
-          - canaverald-bin::cli::tests::subcommand_inventory
+          - canaveral-bin::cli::tests::subcommand_inventory
           - canaverald-bin::node_enrolment::executor::tests::a_namespace_clear_needs_the_stopped_executor_and_names_each_refusal
       - job: core/container
         tests:
@@ -11311,8 +11343,8 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - canaverald-bin::cli::tests::subcommand_inventory
-          - canaverald-bin::cli::ingress_client::tests::ingress_client_uses_the_public_operator_and_project_resources
+          - canaveral-bin::cli::tests::subcommand_inventory
+          - canaveral-bin::cli::ingress_client::tests::ingress_client_uses_the_public_operator_and_project_resources
           - http::ingress_cases::publication_rechecks_permission_before_replay
   - capabilities:
       - feature:ingress-native-packet-isolation-and-withdrawal
@@ -11494,7 +11526,7 @@ coverage:
           - canaverald::acme::worker::tests::worker_records_a_rejected_csr_once
           - canaverald::acme::worker::tests::worker_records_a_validation_refusal_after_confirmation
           - http::hostname_cases::hostname_claim_verifies_replays_hides_and_withdraws_via_http
-          - canaverald-bin::cli::ingress_client::tests::hostname_client_uses_only_public_http_resources
+          - canaveral-bin::cli::ingress_client::tests::hostname_client_uses_only_public_http_resources
   - capabilities:
       - feature:ingress-certificate-key-custody
       - command:CheckHostnameWrappingKey
@@ -11640,7 +11672,7 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - canaverald-bin::cli::ingress_client::tests::hostname_client_uses_only_public_http_resources
+          - canaveral-bin::cli::ingress_client::tests::hostname_client_uses_only_public_http_resources
 
 unhosted:
   - capability: local-volume-native-writer-handoff

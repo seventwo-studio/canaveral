@@ -34,7 +34,7 @@ await withDaemon(async ({ origin }) => {
   assert.equal(asset.headers.get("content-encoding"), "gzip");
   assert.equal(asset.headers.get("vary"), "Accept-Encoding");
   assert.equal(asset.headers.get("x-content-type-options"), "nosniff");
-  assert.equal(asset.headers.get("last-modified"), null, "Embedded assets have no filesystem modification time");
+  assert.equal(asset.headers.get("last-modified"), null, "Hosted assets have no filesystem modification time");
   const etag = asset.headers.get("etag") ?? "";
   assert.match(etag, /^"sha256-[a-f0-9]{64}"$/);
   assert.ok(Buffer.from(await asset.arrayBuffer()).equals(await readFile(new URL(script.slice(1), dist))),
@@ -45,5 +45,5 @@ await withDaemon(async ({ origin }) => {
   });
   assert.equal(cached.status, 304);
   assert.equal(cached.headers.get("etag"), etag);
-  console.log("The embedded production index and hashed script passed their content and header checks.");
-}, "embedded");
+  console.log("The hosted production index and hashed script passed their content and header checks.");
+});

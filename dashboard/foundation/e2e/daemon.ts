@@ -1,9 +1,10 @@
 import { createServer } from "node:net";
+import { hostDashboard } from "./host.ts";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -27,14 +28,14 @@ async function replicationAddress() {
 
 export async function withDaemon(
   run: (daemon: { origin: string; setup: string; enrolment?: string; cli(token: string, args: string[]): Promise<unknown> }) => Promise<void>,
-  source: "embedded" | "directory" = "directory",
   { enrolment: enrol = false } = {},
 ) {
   const binary = process.env.CANAVERALD_BIN ? resolve(process.env.CANAVERALD_BIN) : defaultBinary;
   await access(binary);
-  const dashboardArgs = source === "directory" ? ["--dashboard", dashboard] : [];
-  if (source === "directory") await access(join(dashboard, "index.html"));
+  await access(join(dashboard, "index.html"));
   const root = await mkdtemp(join(tmpdir(), "canaveral-browser-"));
+  const host = await hostDashboard(dashboard);
+  const { origin } = host;
   const state = join(root, "state");
   const config = join(root, "config.json");
   try {
@@ -43,7 +44,7 @@ export async function withDaemon(
       .filter(([name]) => !name.startsWith("CANAVERAL_CORE_")));
     const daemon = spawn(binary, ["--output", "json", "serve", "--config", config,
       "--bind", "127.0.0.1:0", "--state-dir", state, "--runtime-dir", join(root, "run"),
-      ...dashboardArgs, ...(enrol ? ["--enrolment-bind", "127.0.0.1:0", "--replication-bind", await replicationAddress()] : []),
+      "--origin", origin, ...(enrol ? ["--enrolment-bind", "127.0.0.1:0", "--replication-bind", await replicationAddress()] : []),
       "--control", "true", "--host", "true"], {
       env: { ...env, RUST_LOG: "info" }, stdio: ["ignore", "ignore", "pipe"],
     });
@@ -76,14 +77,15 @@ export async function withDaemon(
       const timeout = new Promise<never>((_, reject) => {
         controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
       });
-      const { origin, enrolment } = await Promise.race([startup, timeout]).finally(() => clearTimeout(timer));
+      const { origin: api, enrolment } = await Promise.race([startup, timeout]).finally(() => clearTimeout(timer));
+      host.route(api);
       const setup = (await readFile(join(state, "operator-setup.token"), "utf8")).trim();
       if (!/^cnv_setup_[A-Za-z0-9_-]+$/.test(setup)) throw new Error("Invalid first-run credential file.");
       await run({ origin, setup, enrolment, async cli(token, args) {
         const session = join(root, "cli-session.json");
         await writeFile(session, JSON.stringify({ origin, token }), { mode: 0o600 });
         try {
-          const { stdout } = await execute(binary, ["--output", "json", "--api", origin, "--session-file", session, ...args],
+          const { stdout } = await execute(join(dirname(binary), "canaveral"), ["--output", "json", "--api", origin, "--session-file", session, ...args],
             { timeout: 15_000 });
           return JSON.parse(stdout);
         } catch {
@@ -99,6 +101,7 @@ export async function withDaemon(
       lines.close();
     }
   } finally {
+    host.close();
     await rm(root, { recursive: true, force: true });
   }
 }

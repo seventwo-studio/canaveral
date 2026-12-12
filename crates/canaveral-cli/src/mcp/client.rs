@@ -1,3 +1,10 @@
+use sha2::{Digest, Sha256};
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    bytes: u64,
+    sha256: String,
+}
 use super::{Api, Failure, Options};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures_util::{stream, SinkExt, StreamExt};
@@ -596,7 +603,7 @@ impl Target<'_> {
                             Some("frame")
                                 if manifest.is_none() && frame["frame"]["mime"] == "image/png" =>
                             {
-                                let expected: canaveral_capability::Manifest =
+                                let expected: Manifest =
                                     serde_json::from_value(frame["frame"]["manifest"].clone())
                                         .map_err(|_| Problem::local("invalid_api_response"))?;
                                 if expected.bytes > MAX_DISPLAY_BYTES as u64 {
@@ -620,7 +627,8 @@ impl Target<'_> {
                                 let (expected, sequence, width, height) = manifest
                                     .ok_or_else(|| Problem::local("invalid_api_response"))?;
                                 if frame["sequence"].as_u64() != Some(sequence)
-                                    || canaveral_capability::Manifest::of(&image) != expected
+                                    || expected.bytes != image.len() as u64
+                                    || expected.sha256 != format!("{:x}", Sha256::digest(&image))
                                     || !valid_png_header(&image, width, height)
                                 {
                                     return Err(Problem::local("integrity_mismatch"));

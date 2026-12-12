@@ -1,6 +1,6 @@
 use crate::{
-    cli::{Failure, Output},
     local,
+    local_cli::{Failure, Output},
     local_status::{self, Monitor},
     node_enrolment::{self, HostEnrolmentFailure},
     private_file,
@@ -127,8 +127,6 @@ pub struct Settings {
     pub tls_cert: Option<PathBuf>,
     #[arg(long, env = "CANAVERAL_CORE_TLS_KEY")]
     pub tls_key: Option<PathBuf>,
-    #[arg(long, env = "CANAVERAL_CORE_DASHBOARD")]
-    pub dashboard: Option<PathBuf>,
     #[arg(long, env = "CANAVERAL_CORE_STATE_DIR")]
     pub state_dir: Option<PathBuf>,
     #[arg(long, env = "CANAVERAL_CORE_RUNTIME_DIR")]
@@ -273,10 +271,6 @@ pub fn setup_credential(state: Option<PathBuf>, system: bool) -> Result<String, 
     Ok(token)
 }
 
-pub fn session_path() -> Result<PathBuf, Failure> {
-    Ok(paths(false)?.state.join("session.json"))
-}
-
 pub(crate) fn state_path(system: bool, path: Option<PathBuf>) -> Result<PathBuf, Failure> {
     match path {
         Some(path) => Ok(path),
@@ -381,7 +375,6 @@ impl Serve {
             certificate: flags.tls_cert.or(file.tls_cert),
             private_key: flags.tls_key.or(file.tls_key),
             origin: flags.origin.or(file.origin),
-            dashboard: flags.dashboard.or(file.dashboard),
             limits: Limits {
                 connections: flags
                     .max_connections
@@ -789,9 +782,15 @@ fn clock_step(previous: &mut tokio::time::Instant, observed: tokio::time::Instan
 fn read_settings(path: Option<PathBuf>, default: &Path) -> Result<Settings, Failure> {
     let explicit = path.is_some();
     match fs::read(path.as_deref().unwrap_or(default)) {
-        Ok(bytes) => {
-            serde_json::from_slice(&bytes).map_err(|_| local("invalid daemon configuration"))
-        }
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
+            let removed_dashboard = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .is_ok_and(|value| value.get("dashboard").is_some());
+            if removed_dashboard {
+                Failure::DashboardConfigRemoved
+            } else {
+                local("invalid daemon configuration")
+            }
+        }),
         Err(error) if !explicit && error.kind() == std::io::ErrorKind::NotFound => {
             Ok(Settings::default())
         }
@@ -948,6 +947,24 @@ mod tests {
         assert!(invalid.acme_directory(&staging).is_err());
     }
     use super::*;
+
+    #[test]
+    fn removed_dashboard_configuration_has_a_named_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config.json");
+        fs::write(&config, br#"{"dashboard":null}"#).unwrap();
+        let error = read_settings(Some(config.clone()), &config).err().unwrap();
+        assert_eq!(error.exit_code(), 2);
+        assert_eq!(error.json()["code"], "dashboard_config_removed");
+        assert_eq!(
+            error.to_string(),
+            "Remove the dashboard key from the daemon configuration file.",
+        );
+
+        fs::write(&config, br#"{"unknown":null}"#).unwrap();
+        let error = read_settings(Some(config.clone()), &config).err().unwrap();
+        assert_eq!(error.to_string(), "invalid daemon configuration");
+    }
 
     #[test]
     fn clock_step_consumes_elapsed_time_even_when_a_tick_fails() {

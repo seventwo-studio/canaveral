@@ -15,7 +15,7 @@ Before starting, record the OS version, architecture and candidate release versi
 
 ## Install and inspect
 
-In the directory containing the verified release executable, set these variables for the platform under test.
+In the directory containing both verified executables, `canaverald` and `canaveral`, set these variables for the platform under test.
 
 **macOS**
 
@@ -92,10 +92,10 @@ Confirm that the job PID belongs to the dedicated account, the API listens on `1
 Redeem the credential with the CLI reading the file directly.
 
 ```sh
-sudo ./canaverald setup --credential-file "$state/operator-setup.token" --display-name "Trial operator"
+sudo ./canaveral setup --credential-file "$state/operator-setup.token" --display-name "Trial operator"
 ```
 
-Sign in as the resulting account using `./canaverald login ACCOUNT_UUID` and check `./canaverald status`. After the daemon processes redemption, verify that the setup file disappears and a second install omits the setup file path.
+Sign in as the resulting account using `./canaveral login ACCOUNT_UUID` and check `./canaveral status`. After the daemon processes redemption, verify that the setup file disappears and a second install omits the setup file path.
 
 Look for the daemon startup event in the service logs. On macOS, confirm the account owns the mode-0700 log directory and launchd reports both configured paths.
 
@@ -118,11 +118,11 @@ Prepare two additional trial executables. Use a newer working release as `./cana
 ```sh
 sudo ./canaverald-next install
 sudo cmp ./canaverald-next "$installed"
-./canaverald status
+./canaveral status
 
 sudo ./canaverald-unready install
 sudo cmp ./canaverald-next "$installed"
-./canaverald status
+./canaveral status
 ```
 
 Expect the first upgrade to preserve the account, installation and acknowledged state. Expect the unready upgrade to exit nonzero and report restoration of the previous service. Recheck the service manager after both runs.
@@ -136,7 +136,7 @@ To test the compatibility gate, prepare a fourth higher-version binary that repo
 ./canaverald-format-change --state-format-version
 sudo ./canaverald-format-change install
 sudo cmp ./canaverald-next "$installed"
-./canaverald status
+./canaveral status
 ```
 
 Expect refusal and the same running PID. Then test a rollback across a format change. Build `./canaverald-format-unready` with a still higher version, the changed format, a migration that commits on startup and a deliberate early error after it. Record the database checksum and run the opted-in upgrade.
@@ -146,7 +146,7 @@ sudo shasum -a 256 "$state/store/state.sqlite3"
 sudo ./canaverald-format-unready install --allow-state-format-change
 sudo cmp ./canaverald-next "$installed"
 sudo shasum -a 256 "$state/store/state.sqlite3"
-./canaverald status
+./canaveral status
 ```
 
 Expect the restoration report, the earlier checksum and a healthy service. The state backup under the asset directory should be gone. Repeat from a snapshot and power off the machine while the failing release runs, then again during the restoration. After each reboot, confirm that the service is either absent or the previous release with readable state, rerun the same install command and check the same results.
@@ -169,7 +169,7 @@ sudo test -f "$state/store/state.sqlite3"
 sudo ./canaverald-next install
 ```
 
-Recheck the same installation ID with `./canaverald status`. Run the typed purge and enter the current installation name shown by the prompt.
+Recheck the same installation ID with `./canaveral status`. Run the typed purge and enter the current installation name shown by the prompt.
 
 ```sh
 sudo ./canaverald-next uninstall --purge

@@ -161,8 +161,8 @@ test('installer public surface is derived from Rust and CLI inventory', () => {
   const sources = deriveCapabilities({
     paths: { '/test': { get: { operationId: 'test' } } },
     components: { schemas: { ErrorCode: { enum: ['test'] }, TestState: { enum: ['ready'] } } },
-  }, { commands: new Set(['install']), installerFlags: new Set(['install --allow-state-format-change']) });
-  assert.ok(sources.cli.includes('cli:install'));
+  }, { commands: new Set(['login']), daemon: new Set(['install']), installerFlags: new Set(['install --allow-state-format-change']) });
+  assert.ok(sources.daemon.includes('daemon:install'));
   assert.ok(sources['installer-cli'].includes('installer-cli:install --allow-state-format-change'));
   assert.ok(sources.trait.includes('trait:Host.run_as'));
   assert.ok(sources.trait.includes('trait:FixtureDaemon.state_format'));
@@ -1034,4 +1034,39 @@ test('only the per-job check credits a capability whose evidence is in a deferre
   assert.deepEqual([...checkRegistry({ ...data, selectedJob: job }).pending], []);
   data.inventories[job].tests = new Set(['sdk-unit::other']);
   assert.throws(() => checkRegistry({ ...data, selectedJob: job }), /Unknown or ignored test sdk-unit::list/);
+});
+
+test('client and daemon status commands have separate coverage IDs', () => {
+  const cli = { commands: new Set(), daemon: new Set(), installerFlags: new Set() };
+  const targets = ['canaveral-bin', 'canaverald-bin'];
+  rustInventory({ targets, collectCli: true, command: 'cargo test --locked' }, cli, {
+    invokeTest(file, args) {
+      if (file === 'cargo') {
+        return ['canaveral', 'canaverald'].map(name => JSON.stringify({
+          reason: 'compiler-artifact', executable: name, profile: { test: true },
+          target: { name, kind: ['bin'] },
+        })).join('\n');
+      }
+      if (args.includes('--list')) return '';
+      const module = file === 'canaverald' ? 'local_cli' : 'cli';
+      assert.equal(args[1], `${module}::tests::subcommand_inventory`);
+      return 'CORE_CLI_SUBCOMMANDS=["status"]\nCORE_INSTALLER_CLI_FLAGS=[]';
+    },
+  });
+  assert.deepEqual([...cli.commands], ['status']);
+  assert.deepEqual([...cli.daemon], ['status']);
+});
+
+test('Windows installer inventory never invokes Unix command discovery', () => {
+  const result = rustInventory({ targets: ['canaverald-bin'], command: 'cargo test --locked' }, {}, {
+    invokeTest(file, args) {
+      if (file === 'cargo') return JSON.stringify({
+        reason: 'compiler-artifact', executable: 'canaverald.exe', profile: { test: true },
+        target: { name: 'canaverald', kind: ['bin'] },
+      });
+      assert.ok(args.includes('--list'));
+      return args.includes('--ignored') ? '' : 'installer_test: test\n';
+    },
+  });
+  assert.ok(result.names.has('canaverald-bin::installer_test'));
 });

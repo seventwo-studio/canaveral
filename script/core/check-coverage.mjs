@@ -37,16 +37,9 @@ const rustRuns = [
   },
   {
     job: foundation,
-    command: 'cargo test -p canaverald --locked',
-    targets: ['canaverald', 'canaverald-bin', 'http', 'durable'],
+    command: 'cargo test -p canaverald -p canaveral-cli --locked',
+    targets: ['canaverald', 'canaverald-bin', 'canaveral-bin', 'client_binary', 'http', 'durable'],
     collectCli: true,
-  },
-  {
-    job: 'core/foundation-embedded',
-    command: 'cargo test -p canaverald --features embedded-dashboard --locked',
-    targets: ['canaverald'],
-    suffix: '-embedded',
-    env: { CANAVERAL_DASHBOARD_DIST: resolve(root, 'crates/canaverald/tests/fixtures/dashboard') },
   },
   ...packages.flatMap(pkg => pkg.rustRuns ?? []),
 ];
@@ -69,6 +62,12 @@ const nodeRuns = [
     files: ['script/core/ci-plan.test.mjs', 'script/core/ci-gate.test.mjs', 'script/core/ci-history.test.mjs', 'script/core/ci-integration.test.mjs'],
     target: 'ci-scoping',
   },
+  {
+    job: 'legacy-validation',
+    command: 'npm run test:tools',
+    files: ['script/check_boundaries.test.mjs'],
+    target: 'boundaries',
+  },
   ...packages.flatMap(pkg => pkg.nodeRuns ?? []),
 ];
 const swiftRuns = packages.flatMap(pkg => pkg.swiftRuns ?? []);
@@ -76,7 +75,6 @@ const swiftRuns = packages.flatMap(pkg => pkg.swiftRuns ?? []);
 const webRuns = packages.flatMap(pkg => (pkg.webRuns ?? []).flatMap(({ jobs, ...run }) =>
   jobs.map(job => ({ ...run, job }))));
 export const registeredRunners = Object.assign({
-  'core/foundation-embedded': ['ubuntu-24.04', 'macos-15'],
 }, ...packages.map(pkg => pkg.runners ?? {}));
 
 export function checkRunners(core, runners) {
@@ -213,6 +211,7 @@ export function deriveCapabilities(contract, cli) {
   add('query', rustMembers(`${domain}/store.rs`, 'pub enum QueryKind', variant));
   add('watch-refusal', rustMembers(`${domain}/wire.rs`, 'pub enum WatchRefusal', variant));
   add('cli', [...cli.commands]);
+  add('daemon', [...(cli.daemon ?? [])]);
   add('limit', rustMembers(`${daemon}/limits.rs`, 'pub struct Limits', /^    pub (\w+):/gm));
   add('config-limit', configLimits());
   const traits = [
@@ -631,11 +630,15 @@ export function rustInventory({ targets, command, inventoryCommand = command, su
       customTargets.includes(target) ? [] : rustTests(artifact.executable, ['--ignored'], invokeTest), explicitIgnored);
     for (const name of listed.names) names.add(`${target}${suffix}::${name}`);
     for (const name of listed.skipped) skipped.add(`${target}${suffix}::${name}`);
-    if (collectCli && target === 'canaverald-bin') {
-      const inventory = invokeTest(artifact.executable, ['--exact', 'cli::tests::subcommand_inventory', '--nocapture']);
+    if (collectCli && (target === 'canaverald-bin' || target === 'canaveral-bin')) {
+      const module = target === 'canaverald-bin' ? 'local_cli' : 'cli';
+      const inventory = invokeTest(artifact.executable, ['--exact', `${module}::tests::subcommand_inventory`, '--nocapture']);
       const line = inventory.split('\n').find(line => line.startsWith('CORE_CLI_SUBCOMMANDS='));
-      if (!line) throw new Error('Canaverald did not report its CLI command tree');
-      for (const name of JSON.parse(line.slice('CORE_CLI_SUBCOMMANDS='.length))) cli.commands.add(name);
+      if (!line) throw new Error(`${target} did not report its CLI command tree`);
+      const commands = JSON.parse(line.slice('CORE_CLI_SUBCOMMANDS='.length));
+      const daemon = target === 'canaverald-bin';
+      for (const name of commands) (daemon ? cli.daemon : cli.commands).add(name);
+      if (!daemon) continue;
       const flags = inventory.split('\n').find(line => line.startsWith('CORE_INSTALLER_CLI_FLAGS='));
       if (!flags) throw new Error('Canaverald did not report its installer CLI flags');
       for (const name of JSON.parse(flags.slice('CORE_INSTALLER_CLI_FLAGS='.length))) cli.installerFlags.add(name);
@@ -722,7 +725,7 @@ async function main() {
   if (jobMode && !selectedJob) throw new Error('--job requires a hosted job ID');
   const inventories = {};
   const skipped = new Set();
-  const cli = { commands: new Set(), installerFlags: new Set() };
+  const cli = { daemon: new Set(), commands: new Set(), installerFlags: new Set() };
   for (const [runs, inventoryFor] of [[rustRuns, rustInventory], [nodeRuns, nodeInventory], [swiftRuns, swiftInventory], [webRuns, webRunInventory]]) {
     for (const spec of runs) {
       const { job, command, cwd = '.', platformJob = false } = spec;

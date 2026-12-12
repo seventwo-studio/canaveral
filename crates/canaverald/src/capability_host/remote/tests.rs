@@ -522,7 +522,6 @@ async fn control_api_discovers_remote_guest_and_prepares_only_file_operations() 
         ApiConfig {
             origin: format!("http://{address}"),
             secure: false,
-            dashboard: None,
             limits: crate::Limits::default(),
             change_signal: ChangeSignal::default(),
         },
@@ -1301,7 +1300,6 @@ async fn public_websocket_transfers_large_files_and_reports_uncertain_publish() 
         ApiConfig {
             origin: format!("http://{address}"),
             secure: false,
-            dashboard: None,
             limits: crate::Limits::default(),
             change_signal: ChangeSignal::default(),
         },

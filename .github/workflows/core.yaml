@@ -43,12 +43,13 @@ jobs:
             ~/.cargo/git
             target
           key: foundation-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - run: cargo fmt -p canaveral-domain -p canaveral-store -p canaverald --check
+      - run: cargo fmt -p canaveral-domain -p canaveral-store -p canaverald -p canaveral-cli --check
       - run: cargo clippy -p canaveral-domain -p canaveral-store --all-targets --all-features --locked -- -D warnings
-      - run: cargo clippy -p canaverald --all-targets --locked -- -D warnings
+      - run: cargo clippy -p canaverald -p canaveral-cli --all-targets --locked -- -D warnings
       - run: cargo test -p canaveral-domain -p canaveral-store --all-features --locked
       - run: cargo build -p canaveral-agent --features unverified-workspace --bin canaveral-agent-unverified-test --locked
-      - run: cargo test -p canaverald --locked
+      - run: cargo build -p canaveral-cli --locked
+      - run: cargo test -p canaverald -p canaveral-cli --locked
       - name: Report the RFB parser seed
         run: cargo test -p canaverald --locked --lib seeded_hostile_frames -- --nocapture
       - name: Install QEMU for the Unix-socket Display smoke test
@@ -76,42 +77,6 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$release.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$release" >> "$GITHUB_PATH"
       - run: cargo deny --locked check advisories licenses
-  foundation-embedded:
-    if: inputs.jobs == '' || fromJSON(inputs.jobs)['foundation-embedded'] == true
-    name: Foundation embedded (${{ matrix.os }})
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: foundation-embedded-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - run: cargo build -p canaveral-agent --features unverified-workspace --bin canaveral-agent-unverified-test --locked
-      - name: Install QEMU for the Unix-socket Display smoke test
-        if: runner.os == 'Linux'
-        run: |
-          if ! command -v qemu-system-x86_64; then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends qemu-system-x86
-          fi
-      - name: Check the daemon with an embedded dashboard fixture
-        env:
-          CANAVERAL_DASHBOARD_DIST: ${{ github.workspace }}/crates/canaverald/tests/fixtures/dashboard
-        run: |
-          cargo clippy -p canaverald --all-targets --features embedded-dashboard --locked -- -D warnings
-          cargo test -p canaverald --features embedded-dashboard --locked
 
   linux-capabilities:
     if: inputs.jobs == '' || fromJSON(inputs.jobs)['linux-capabilities'] == true
@@ -260,6 +225,7 @@ jobs:
       - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
       - run: node --test script/core/linux-mesh-fixture.test.mjs
       - run: bash script/test_mesh_linux.sh
+      - run: cargo build -p canaveral-cli --locked
       - run: cargo test -p canaverald --locked --test mesh_linux_wire -- --ignored --nocapture
       - run: node script/core/check-coverage.mjs --job core/linux-mesh-wire
 
@@ -429,6 +395,7 @@ jobs:
       - run: cargo test -p canaverald --bin canaverald --test install_commands --test installer --locked
       - run: cargo clippy -p canaverald --all-targets --no-default-features --locked -- -D warnings
       - run: cargo build -p canaveral-agent --features unverified-workspace --bin canaveral-agent-unverified-test --locked
+      - run: cargo build -p canaveral-cli --locked
       - run: cargo test -p canaverald --no-default-features --locked
       - run: node script/core/check-coverage.mjs --job core/installer
 
@@ -603,14 +570,10 @@ jobs:
       - name: Install locked Chromium
         if: runner.os == 'macOS'
         run: npm --prefix dashboard/foundation exec --offline -- playwright install chromium
-      - name: Build the daemon with the production dashboard embedded
-        env:
-          CANAVERAL_DASHBOARD_DIST: ${{ github.workspace }}/dashboard/foundation/dist
-        run: cargo build -p canaverald --features embedded-dashboard --locked
-      - name: Smoke-test the embedded dashboard
-        run: npm --prefix dashboard/foundation run test:embedded
-      - name: Build the daemon for browser acceptance
-        run: cargo build -p canaverald --locked
+      - name: Build the API daemon and standalone client for browser acceptance
+        run: cargo build -p canaverald -p canaveral-cli --locked
+      - name: Smoke-test the separately hosted dashboard
+        run: npm --prefix dashboard/foundation run test:assets
       - name: Run desktop and mobile acceptance in both themes
         env:
           CI: 'true'
@@ -758,7 +721,8 @@ jobs:
             target
           key: mcp-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - run: cargo build -p canaveral-agent --features unverified-workspace --bin canaveral-agent-unverified-test --locked
-      - run: cargo test -p canaverald --locked --bin canaverald --test http mcp_
+      - run: cargo build -p canaveral-cli --locked
+      - run: cargo test -p canaverald -p canaveral-cli --locked --bin canaveral --test http mcp_
 
   capability-agent:
     if: inputs.jobs == '' || fromJSON(inputs.jobs)['capability-agent'] == true

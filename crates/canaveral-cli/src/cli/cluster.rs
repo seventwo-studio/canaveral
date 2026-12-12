@@ -1,14 +1,43 @@
 use super::{Api, Failure};
-use crate::{local, node_enrolment::Offer};
+use crate::local;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use canaveral_domain::{CredentialKind, JoinMaterial, NodeBudgets, NodeRoles, NodeTenancy};
 use clap::Subcommand;
-use serde::de::DeserializeOwned;
+use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
+
+#[derive(Serialize)]
+struct Offer {
+    #[serde(flatten)]
+    material: JoinMaterial,
+    token: String,
+}
+
+impl Offer {
+    fn encode(&self) -> Result<String, Failure> {
+        let endpoints = &self.material.endpoints;
+        if endpoints.is_empty()
+            || endpoints.len() > 16
+            || self.material.authorities.is_empty()
+            || endpoints
+                .iter()
+                .any(|addr| addr.port() == 0 || addr.ip().is_unspecified())
+            || CredentialKind::Join.verifier(&self.token).is_err()
+        {
+            return Err(local("invalid join string"));
+        }
+        let data = serde_json::to_vec(self).map_err(|_| local("could not encode join string"))?;
+        if data.len() > 128 * 1024 {
+            return Err(local("join string exceeds the size limit"));
+        }
+        Ok(format!("cnv1.{}", URL_SAFE_NO_PAD.encode(data)))
+    }
+}
 
 #[derive(Subcommand)]
 pub(super) enum Node {
@@ -228,17 +257,14 @@ impl Token {
                 roles_file,
                 endpoint,
             } => {
-                let material: JoinMaterial =
+                let mut material: JoinMaterial =
                     serde_json::from_value(api.get("/installation/join-material").await?)
                         .map_err(|_| Failure::Network)?;
+                if !endpoint.is_empty() {
+                    material.endpoints = endpoint;
+                }
                 let offer = Offer {
-                    installation_id: material.installation_id,
-                    endpoints: if endpoint.is_empty() {
-                        material.endpoints
-                    } else {
-                        endpoint
-                    },
-                    authorities: material.authorities,
+                    material,
                     token: super::token(CredentialKind::Join)?,
                 };
                 let join_string = offer.encode()?;
@@ -251,6 +277,51 @@ impl Token {
                 let metadata = api.put(&format!("/join-tokens/{id}"), body).await?;
                 Ok(json!({"joinToken": metadata, "joinString": join_string}))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::Deserialize;
+
+    #[test]
+    fn join_string_matches_shared_wire_golden() {
+        #[derive(Deserialize)]
+        struct Fixture {
+            offer: serde_json::Value,
+            encoded: String,
+            #[serde(default, rename = "invalidEndpoints")]
+            invalid_endpoints: Vec<String>,
+        }
+
+        let mut fixture: Fixture =
+            serde_json::from_str(include_str!("../../../../api/fixtures/join-string-v1.json"))
+                .unwrap();
+        let token = fixture
+            .offer
+            .as_object_mut()
+            .unwrap()
+            .remove("token")
+            .unwrap();
+        let offer = Offer {
+            material: serde_json::from_value(fixture.offer).unwrap(),
+            token: serde_json::from_value(token).unwrap(),
+        };
+        assert_eq!(offer.encode().unwrap(), fixture.encoded);
+        for endpoint in fixture.invalid_endpoints {
+            let mut material = serde_json::to_value(&offer.material).unwrap();
+            material["endpoints"] = json!([endpoint]);
+            assert!(
+                serde_json::from_value::<JoinMaterial>(material).map_or(true, |material| Offer {
+                    material,
+                    token: offer.token.clone()
+                }
+                .encode()
+                .is_err()),
+                "accepted invalid endpoint {endpoint:?}"
+            );
         }
     }
 }

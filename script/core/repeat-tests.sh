@@ -20,9 +20,11 @@ record() {
 
 # Write the seed before the work, including when a job-level timeout interrupts it.
 echo "Core soak seed $seed" >> "$summary"
+cargo build -p canaveral-cli --locked
+
 for ((iteration = 1; iteration <= runs; ++iteration)); do
   record "Store run $iteration" cargo test -p canaveral-store --locked
-  record "Daemon run $iteration" cargo test -p canaverald --locked
+  record "Daemon run $iteration" cargo test -p canaverald -p canaveral-cli --locked
 done
 record "Seeded crash-window soak" cargo test -p canaveral-store --locked --lib tests::seeded_crash_soak -- --ignored --exact --nocapture
 record "Seeded replication soak" cargo test -p canaveral-store --release --all-features --locked --lib replication::tests::seeded_replication_soak -- --ignored --exact --nocapture

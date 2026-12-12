@@ -190,5 +190,5 @@ test("TypeScript SDK HTTP methods against the real daemon", async () => {
     await operator.deleteOrganisationMember({ ...member, version: (await operator.getOrganisationMember(member)).data.version });
     await user.signOut();
     await expect(user.getMe()).rejects.toMatchObject({ status: 401 });
-  }, "directory", { enrolment: true });
+  }, { enrolment: true });
 });

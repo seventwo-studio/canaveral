@@ -31,7 +31,6 @@ async fn hostname_claim_verifies_replays_hides_and_withdraws_via_http() {
         canaverald::ApiConfig {
             origin: "http://example.com".into(),
             secure: false,
-            dashboard: None,
             limits: Limits::default(),
             change_signal: canaverald::ChangeSignal::default(),
         },

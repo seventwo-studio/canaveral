@@ -25,7 +25,7 @@ impl Peer {
             project.project_id.to_string(),
         ];
         assert!(arguments.iter().all(|arg| !arg.contains(key)));
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_canaverald"))
+        let mut child = tokio::process::Command::new(crate::common::client_binary())
             .args(arguments)
             .env("CANAVERAL_MCP_PROJECT_KEY", key)
             .stdin(Stdio::piped())

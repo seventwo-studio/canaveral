@@ -12,7 +12,7 @@ an empty JSON object. The state path is the parent of the daemon's private
 `store/` directory and the mode-0600 `operator-setup.token`. The daemon
 preserves the token across restarts until redemption or expiry, then removes
 it. Pass the file directly to
-`sudo ./canaverald setup --credential-file PATH --display-name NAME`.
+`sudo ./canaveral setup --credential-file PATH --display-name NAME`.
 
 Health verification runs the installed executable as the service account
 with `status --local --system --state-dir PATH --runtime-dir PATH --output json`.

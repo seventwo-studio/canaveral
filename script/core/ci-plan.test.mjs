@@ -219,6 +219,9 @@ test('a job running a workspace-wide or globbed command must have an area that c
   assert.deepEqual(check({ mesh: ['cargo deny --locked check'] }),
     ['Job mesh runs cargo deny over the workspace graph but has no area in workspaceGraph']);
   assert.deepEqual(check({ foundation: ['cargo deny --locked check advisories licenses'] }), []);
+  assert.deepEqual(check({ mesh: ['cargo metadata --locked --format-version 1'] }),
+    ['Job mesh runs cargo metadata over the workspace graph but has no area in workspaceGraph']);
+  assert.deepEqual(check({ foundation: ['cargo metadata --locked --format-version 1'] }), []);
   // Binary-only areas cover `--workspace --bins` builds, as the Dockerfile runs, and nothing else.
   assert.deepEqual(check({ images: ['docker buildx build .', 'FROM rust\nRUN cargo build --release --workspace --bins --locked'] }), []);
   assert.equal(check({ images: ['RUN cargo build --release --workspace --locked'] }).length, 1);

@@ -1,6 +1,6 @@
 # Canaveral MCP over stdio
 
-Run `canaverald mcp` as a child process of the coding agent. It talks newline-delimited
+Run `canaveral mcp` as a child process of the coding agent. It talks newline-delimited
 MCP JSON-RPC on standard input and output and calls the daemon's existing versioned
 API. Diagnostic messages go to standard error. Each process uses one configured
 organisation, project and project key. The daemon authorises all requests.

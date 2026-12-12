@@ -212,7 +212,7 @@ impl registry::RegistryCredentials for Anonymous {
         _: registry::RegistryProject,
         _: &str,
         _: &str,
-        _: &reqwest::Url,
+        _: &url::Url,
     ) -> Result<Option<registry::RegistryLogin>, registry::PullError> {
         Ok(None)
     }
@@ -2397,7 +2397,7 @@ fn refusal_condition(error: &Failure) -> &'static str {
     match error {
         Failure::Local(condition) => condition,
         Failure::Api(code) => code.code(),
-        Failure::Network | Failure::ControlLeader(_) => "host_executor_authority_unreachable",
+        Failure::Network => "host_executor_authority_unreachable",
         _ => "host_executor_preparation_refused",
     }
 }

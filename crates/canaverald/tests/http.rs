@@ -1,4 +1,6 @@
 #![cfg(unix)]
+mod common;
+
 use canaveral_domain::*;
 use canaveral_store::{
     replication::{
@@ -258,20 +260,15 @@ struct Server {
     task: JoinHandle<()>,
 }
 impl Server {
-    async fn start(store: Arc<MemoryStore>, dashboard: Option<PathBuf>) -> Self {
-        Self::start_at(store, dashboard, ([127, 0, 0, 1], 0).into()).await
+    async fn start(store: Arc<MemoryStore>) -> Self {
+        Self::start_at(store, ([127, 0, 0, 1], 0).into()).await
     }
 
-    async fn start_at(
-        store: Arc<MemoryStore>,
-        dashboard: Option<PathBuf>,
-        addr: std::net::SocketAddr,
-    ) -> Self {
+    async fn start_at(store: Arc<MemoryStore>, addr: std::net::SocketAddr) -> Self {
         Self::start_with(
             store,
             ListenConfig {
                 bind: addr,
-                dashboard,
                 ..ListenConfig::default()
             },
         )
@@ -1348,7 +1345,7 @@ impl Fixture {
     }
 
     async fn serve(&self) -> Server {
-        Server::start(Arc::clone(&self.s), None).await
+        Server::start(Arc::clone(&self.s)).await
     }
     fn auth(&self, actor: &str) -> &Auth {
         &self.auth[actor]
@@ -3270,80 +3267,49 @@ async fn non_loopback_requires_tls() {
 }
 
 #[tokio::test]
-async fn static_hosting_and_cursor_isolation() {
-    let f = Fixture::build().await;
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(
-        root.path().join("index.html"),
-        "<!doctype html><title>Fixture</title>",
+async fn api_does_not_serve_dashboard_assets() {
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use hyper::service::Service;
+    use hyper_util::service::TowerToHyperService;
+
+    let router = canaverald::router(
+        Arc::new(MemoryStore::default()),
+        canaverald::ApiConfig {
+            origin: "http://127.0.0.1".into(),
+            secure: false,
+            limits: Limits::default(),
+            change_signal: Default::default(),
+        },
     )
+    .await
     .unwrap();
-    std::fs::write(root.path().join("app.js"), "console.log('fixture');").unwrap();
-    let server = Server::start(Arc::clone(&f.s), Some(root.path().to_owned())).await;
-    for path in ["/", "/projects/local"] {
-        let reply = collect(
-            server
-                .client
-                .get(format!("{}{path}", server.base))
-                .header("Accept", "text/html")
-                .send()
-                .await
-                .unwrap(),
-        )
-        .await;
-        reply.assert_status(200);
-        assert!(reply.headers["content-type"]
-            .to_str()
-            .unwrap()
-            .starts_with("text/html"));
-        assert_eq!(reply.headers["cache-control"], "no-cache");
-        assert!(reply.bytes.starts_with(b"<!doctype html>"));
-    }
-    let asset = collect(
-        server
-            .client
-            .get(format!("{}/app.js", server.base))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    asset.assert_status(200);
-    assert!(asset.headers["content-type"]
-        .to_str()
-        .unwrap()
-        .contains("javascript"));
-    let headers = asset.headers.clone();
-    let cached = collect(
-        server
-            .client
-            .get(format!("{}/app.js", server.base))
-            .header("If-Modified-Since", headers["last-modified"].clone())
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
-    cached.assert_status(304);
+    let service = TowerToHyperService::new(router);
     for path in [
-        "/missing.js",
+        "/",
+        "/projects/local",
+        "/app.js",
         "/api/v1/missing",
         "/api/v2/missing",
         "/api/v1",
         "/api",
     ] {
-        let reply = collect(
-            server
-                .client
-                .get(format!("{}{path}", server.base))
-                .header("Accept", "text/html")
-                .send()
-                .await
-                .unwrap(),
-        )
-        .await;
+        let request = Request::builder()
+            .uri(path)
+            .header("Accept", "text/html")
+            .body(Body::empty())
+            .unwrap();
+        let (parts, body) = service.call(request).await.unwrap().into_parts();
+        let reply = Reply {
+            status: parts.status.as_u16(),
+            headers: parts.headers,
+            bytes: to_bytes(body, 16 * 1024).await.unwrap().to_vec(),
+        };
         reply.assert_status(404);
         if path.starts_with("/api") {
+            assert_eq!(reply.headers["cache-control"], "no-store");
             reply.code(ErrorCode::NotFound);
             check_schema(
                 "api fallback".into(),
@@ -3352,7 +3318,12 @@ async fn static_hosting_and_cursor_isolation() {
             );
         }
     }
+}
 
+#[tokio::test]
+async fn cursor_isolation() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
     let op = f.auth("operator");
     let page = server
         .send(Method::GET, "/organisations?limit=1", op, None, None)
@@ -3408,7 +3379,7 @@ async fn static_hosting_and_cursor_isolation() {
 }
 
 async fn cli(server: &Server, session: &std::path::Path, args: &[&str]) -> Value {
-    let bin = env!("CARGO_BIN_EXE_canaverald");
+    let bin = common::client_binary();
     let base = server.base.clone();
     let session = session.to_owned();
     let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
@@ -3455,7 +3426,7 @@ async fn cli_end_to_end() {
         .unwrap()
         .setup_credential
         .unwrap();
-    let server = Server::start(Arc::clone(&store), None).await;
+    let server = Server::start(Arc::clone(&store)).await;
     let origin: reqwest::Url = server.base.parse().unwrap();
     let address = ([127, 0, 0, 1], origin.port().unwrap()).into();
     let operator_session = work.path().join("operator.json");
@@ -3578,7 +3549,7 @@ async fn cli_end_to_end() {
         );
     }
     server.stop().await;
-    let server = Server::start_at(store, None, address).await;
+    let server = Server::start_at(store, address).await;
     for (session, args, expected) in lists {
         assert_eq!(
             &cli(&server, session, args).await["items"][0]["id"],
@@ -4835,7 +4806,7 @@ async fn relative_lifetimes_after_downtime() {
         at,
     )
     .await;
-    let server = Server::start(Arc::clone(&store), None).await;
+    let server = Server::start(Arc::clone(&store)).await;
     macro_rules! put {
         ($path:expr, $auth:expr, $json:expr $(,)?) => {
             server.send(Method::PUT, $path, $auth, Some($json), None)

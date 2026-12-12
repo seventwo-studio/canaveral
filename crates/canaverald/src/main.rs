@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
 #[cfg(unix)]
-mod cli;
-#[cfg(unix)]
 mod config;
 #[cfg(any(feature = "installer", all(unix, test)))]
 mod install_cli;
+#[cfg(unix)]
+mod local_cli;
 #[cfg(unix)]
 mod local_status;
 #[cfg(unix)]
@@ -21,7 +21,7 @@ mod remote_placement;
 #[cfg(unix)]
 use clap::{CommandFactory, Parser};
 #[cfg(unix)]
-use cli::{Args, Failure, Output};
+use local_cli::{Args, Failure, Output};
 use std::process::ExitCode;
 
 #[cfg(unix)]
@@ -34,15 +34,6 @@ fn main() -> ExitCode {
             canaveral_store::RAFT_FORMAT_VERSION,
             canaveral_store::SNAPSHOT_FORMAT,
         );
-        return ExitCode::SUCCESS;
-    }
-    let options = || std::env::args_os().skip(1);
-    if options().eq(["--version", "--verbose"]) || options().eq(["--verbose", "--version"]) {
-        println!("canaverald {}", env!("CARGO_PKG_VERSION"));
-        match canaverald::embedded_digest() {
-            Some(digest) => println!("embedded dashboard: yes (sha256:{digest})"),
-            None => println!("embedded dashboard: no"),
-        }
         return ExitCode::SUCCESS;
     }
     let args = Args::parse();
@@ -79,7 +70,7 @@ async fn run(args: Args) -> ExitCode {
         .with(log_filter());
     tracing::subscriber::set_global_default(subscriber).expect("install daemon logger");
     let output = args.output;
-    match cli::run(args).await {
+    match local_cli::run(args).await {
         Ok(Some(value)) => {
             match output {
                 Output::Json => println!("{value}"),

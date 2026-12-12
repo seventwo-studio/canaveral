@@ -20,7 +20,7 @@ The foundation daemon and store currently target Linux and macOS.
 | Multi-process integration | Start the real `canaverald` executable on loopback with an ephemeral port and isolated state. Drive it with the real CLI and prove that acknowledged writes survive kill and restart. Wait for structured readiness and verify the restarted state independently. | Core foundation |
 | SDK contract generation | Check the generated OpenAPI bindings for drift and build the API reference. | Core foundation web, Linux |
 | SDK and dashboard unit tests | Check SDK request and response schemas, dashboard states and interaction failures. | Core foundation web, Linux, macOS and Windows |
-| SDK and browser end to end | Exercise SDK HTTP methods against the real daemon and the built dashboard on desktop and mobile in both themes. Verify watch recovery, text contrast and embedded same-origin assets. | Core foundation browser, Linux and macOS |
+| SDK and browser end to end | Exercise SDK HTTP methods against the real daemon and the built dashboard on desktop and mobile in both themes. Verify watch recovery, text contrast and separately hosted same-origin assets. | Core foundation browser, Linux and macOS |
 | Installer | Use a fake root and service manager to verify install, repair, upgrade and rollback, permissions, bootstrap credential delivery and removal. Run the daemon separately to check the contract at the service boundary. | Core installer on Linux and macOS. Windows runs CLI feature gating and unsupported-platform checks. |
 | Model checking | Run bounded TLA+ configurations for node and lease protocols. Check invariants for fencing and forced recovery, and keep counterexamples as replayable regressions. | Core lease protocol model, Linux. Four jobs run the proof, projection, mutation and witness suites. |
 | Privileged Linux | Create a disposable network namespace and verify loopback inside it. Add mesh dataplane tests in isolated namespaces and KVM smoke tests on runners where the device is usable. | Core Linux capability job |
@@ -45,11 +45,10 @@ Lima guests on Apple silicon, including nested KVM when available.
 [core workflow](../../.github/workflows/core.yaml) on every pull request.
 `ci-required` requires both `validate` and the `core` caller to succeed.
 On Linux and macOS, `core/foundation` tests the domain, store and default
-daemon and checks licenses and advisories. In parallel,
-`core/foundation-embedded` lints and tests the daemon with the embedded
-dashboard fixture. Both jobs build their own test agent because the HTTP
-tests expect it beside the test binaries. Both are required on ready PRs
-and merge groups. Drafts select them from the same source areas.
+daemon alongside the standalone CLI and checks licenses and advisories.
+The job builds the test agent and the CLI before the HTTP tests run.
+Browser acceptance uses a separate loopback server for the dashboard.
+It forwards API requests and watch connections to the daemon.
 The Linux capability job is bounded to 5 minutes. The
 `validate` job has 15 minutes, including compilation of test binaries to
 list their names. The jobs run in parallel.
@@ -80,7 +79,7 @@ permissions and no secrets. Register its test command and targets in the
 A group assigns one or more capability IDs to one or more hosted proofs.
 Qualified test names have the form `target::test_name`. A Rust library
 target uses its crate name, and a binary target uses a `-bin` suffix.
-The `-embedded` suffix selects the dashboard feature build. The job
+Daemon command IDs use `daemon:`, and API client command IDs use `cli:`. The job
 `core/foundation` is the foundation job inside the required `core` caller.
 
 | Capability ID | Hosted job | Example evidence |
@@ -133,7 +132,7 @@ as skipped, which fails the check unless quarantined. The reporters record
 every attempt, and configured retries above zero for a suite or an acceptance
 project fail the check. A checker test also scans the web test sources for
 expected-failure markers and retry settings. Commands such as
-generated-client drift and embedded smoke checks can also provide evidence
+generated-client drift and asset smoke checks can also provide evidence
 through a check's `commands` when they run unconditionally in a mandatory job.
 
 Rust tests skipped by their registered command and

@@ -149,7 +149,6 @@ async fn start_with_store<S: Store + 'static>(
     let config = ApiConfig {
         origin: base.clone(),
         secure: false,
-        dashboard: None,
         limits,
         change_signal: changes,
     };

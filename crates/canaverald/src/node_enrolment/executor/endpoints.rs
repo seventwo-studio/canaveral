@@ -149,8 +149,11 @@ impl Evidence {
         if !matches!(
             error,
             Failure::Network
-                | Failure::ControlLeader(_)
-                | Failure::Api(ErrorCode::Unavailable | ErrorCode::RateLimited)
+                | Failure::Api(
+                    ErrorCode::ControlLeaderRequired
+                        | ErrorCode::Unavailable
+                        | ErrorCode::RateLimited
+                )
         ) {
             self.withdraw();
         }

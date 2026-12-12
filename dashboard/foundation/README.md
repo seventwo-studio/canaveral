@@ -35,23 +35,22 @@ React, Radix, Vite and Tailwind match the 0.9 stack.
 
 Build the dashboard as above. The `foundation-browser` CI job installs Chromium
 and its system dependencies through the locked Playwright on Ubuntu. The same
-job runs the embedded smoke check and browser variants on macOS:
+job runs the hosted asset smoke check and browser variants on macOS:
 
 ```sh
 npm --prefix dashboard/foundation exec --offline -- playwright install --with-deps chromium
 ```
 
-On other platforms, omit `--with-deps`. With Chromium installed, run the embedded
+On other platforms, omit `--with-deps`. With Chromium installed, run the hosted asset
 smoke check and the directory-backed browser suite from the repository root:
 
 ```sh
-CANAVERAL_DASHBOARD_DIST="$PWD/dashboard/foundation/dist" cargo build -p canaverald --features embedded-dashboard --locked
-npm --prefix dashboard/foundation run test:embedded
-cargo build -p canaverald --locked
+cargo build -p canaverald -p canaveral-cli --locked
+npm --prefix dashboard/foundation run test:assets
 CI=1 npm --prefix dashboard/foundation run test:browser
 ```
 
-The smoke check starts the daemon without a dashboard directory and checks the
+The smoke check uses a separate loopback server for dashboard assets and the API proxy and checks the
 production index and a hashed script, including cache, compression and security
 headers. Playwright runs the desktop and mobile layouts in both themes. Each
 variant gets a fresh daemon on an ephemeral loopback port. The fixture reads the

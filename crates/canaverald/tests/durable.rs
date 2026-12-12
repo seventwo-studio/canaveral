@@ -5,6 +5,8 @@ use canaveral_domain::{
     SetupGrant, Store, View,
 };
 use canaveral_store::{OpenOptions, SqliteStore};
+mod common;
+
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
 use std::{
@@ -240,7 +242,7 @@ impl Daemon {
     async fn cli(&self, work: &WorkingDirectory, args: &[&str]) -> Value {
         let output = timeout(TIMEOUT, async {
             loop {
-                let output = Command::new(BIN)
+                let output = Command::new(common::client_binary())
                     .args([
                         "--output",
                         "json",
@@ -760,10 +762,11 @@ async fn nested_runtime_first_boot_and_restart() {
     })
     .await
     .expect("restarted daemon did not report nested store health");
-    let recovered = daemon
-        .cli(
-            &work,
-            &["setup-credential", "--state-dir", state.to_str().unwrap()],
+    let recovered = work
+        .read_status(
+            Command::new(BIN)
+                .args(["--output", "json", "setup-credential", "--state-dir"])
+                .arg(&state),
         )
         .await;
     assert!(
@@ -1047,8 +1050,8 @@ async fn pending_foreground_setup_survives_loss_of_runtime_files() {
     let daemon = Daemon::start(&work, 0).await;
     let state = work.path().join("state");
     let state = state.to_str().unwrap();
-    let args = ["setup-credential", "--state-dir", state];
-    let recovered = daemon.cli(&work, &args).await;
+    let args = ["--output", "json", "setup-credential", "--state-dir", state];
+    let recovered = work.read_status(Command::new(BIN).args(args)).await;
     assert!(
         recovered["setupCredential"].as_str() == Some(&original),
         "installed setup credential changed"
@@ -1111,30 +1114,18 @@ fn state_format_version_is_a_standalone_probe() {
 }
 
 #[test]
-fn verbose_version_reports_dashboard_embedding() {
-    for args in [["--version", "--verbose"], ["--verbose", "--version"]] {
-        let output = std::process::Command::new(BIN)
-            .args(args)
-            .env_clear()
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        assert!(output.stderr.is_empty());
-        let dashboard = if let Some(digest) = canaverald::embedded_digest() {
-            assert_eq!(digest.len(), 64);
-            assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
-            format!("yes (sha256:{digest})")
-        } else {
-            "no".to_owned()
-        };
-        assert_eq!(
-            String::from_utf8(output.stdout).unwrap(),
-            format!(
-                "canaverald {}\nembedded dashboard: {dashboard}\n",
-                env!("CARGO_PKG_VERSION")
-            ),
-        );
-    }
+fn version_is_a_standalone_probe() {
+    let output = std::process::Command::new(BIN)
+        .arg("--version")
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        output.stdout,
+        format!("canaverald {}\n", env!("CARGO_PKG_VERSION")).as_bytes(),
+    );
 }
 
 #[tokio::test]

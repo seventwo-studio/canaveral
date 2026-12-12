@@ -279,5 +279,5 @@ test("cluster operator views, revision recovery and tenant isolation", async ({ 
     } finally {
       await Promise.all([operator.close(), tenant.close()]);
     }
-  }, "directory", { enrolment: true });
+  }, { enrolment: true });
 });

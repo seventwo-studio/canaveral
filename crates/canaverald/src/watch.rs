@@ -559,7 +559,6 @@ mod tests {
             ApiConfig {
                 origin: "http://127.0.0.1".into(),
                 secure: false,
-                dashboard: None,
                 limits: Limits::default(),
                 change_signal: ChangeSignal::default(),
             },

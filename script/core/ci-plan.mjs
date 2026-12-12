@@ -935,9 +935,9 @@ export function commandScopeIssues(commands, { scopes = config, always = [], tra
         : token.startsWith(flag + '=') ? [token.slice(flag.length + 1)] : []);
       const packages = [...values('-p'), ...values('--package')];
       const excluded = values('--exclude');
-      if (command === 'deny') {
+      if (command === 'deny' || command === 'metadata') {
         if (!areas.some(([area]) => scopes.workspaceGraph?.includes(area))) {
-          report(`Job ${id} runs cargo deny over the workspace graph but has no area in workspaceGraph`, via);
+          report(`Job ${id} runs cargo ${command} over the workspace graph but has no area in workspaceGraph`, via);
         }
       } else if (args.includes('--workspace') || args.includes('--all') || !packages.length) {
         // Without a package list, Cargo reads every workspace member.

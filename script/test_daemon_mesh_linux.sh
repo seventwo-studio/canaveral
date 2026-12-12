@@ -5,7 +5,7 @@ set -Eeuo pipefail
 source "$(dirname "$0")/lib/mesh_linux_links.sh"
 
 if [[ $# == 0 ]]; then
-  artifacts=$(cargo build --locked -p canaverald --message-format=json)
+  artifacts=$(cargo build --locked -p canaverald -p canaveral-cli --message-format=json)
   set -- "$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "canaverald" and .executable != null) | .executable' <<<"$artifacts")"
 fi
 [[ $# == 1 && -x $1 ]]
@@ -14,6 +14,8 @@ if [[ $EUID != 0 ]]; then
 fi
 
 daemon=$1
+client="$(dirname "$daemon")/canaveral"
+[[ -x $client ]]
 umask 077
 scratch=$(mktemp -d)
 pins="$scratch/bpffs"
@@ -132,7 +134,7 @@ control_listening() {
 }
 wait_for 30 control_listening
 cli() {
-  ip netns exec "$host_a" "$daemon" --output json --api "http://$api" --session-file "$scratch/session.json" "$@"
+  ip netns exec "$host_a" "$client" --output json --api "http://$api" --session-file "$scratch/session.json" "$@"
 }
 cli setup --credential-file "$control_dir/operator-setup.token" --password-file "$scratch/password" \
   --display-name "Fixture operator" >"$scratch/account"

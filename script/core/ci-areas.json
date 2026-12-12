@@ -136,6 +136,7 @@
       "workspaceExcept": [
         "canaveral-domain",
         "canaveral-store",
+        "canaveral-cli",
         "canaverald",
         "canaveral-vm",
         "canaveral-mesh",
@@ -214,6 +215,7 @@
       "packages": [
         "canaveral-domain",
         "canaveral-store",
+        "canaveral-cli",
         "canaverald"
       ]
     },
@@ -265,10 +267,6 @@
       "rust"
     ],
     "core/foundation": [
-      "foundation",
-      "capability"
-    ],
-    "core/foundation-embedded": [
       "foundation",
       "capability"
     ],
@@ -345,6 +343,7 @@
       "foundation"
     ],
     "legacy-validation": [
+      "foundation",
       "typescript",
       "sdk",
       "dashboard",
@@ -423,6 +422,8 @@
   },
   "optionalJobs": {},
   "sharedInputs": [
+    "crates/canaverald/src/acme/transport.rs",
+    "crates/canaverald/src/local_cli.rs",
     ".githooks/commit-msg",
     ".githooks/pre-commit",
     ".github/workflows/browser-image.yaml",

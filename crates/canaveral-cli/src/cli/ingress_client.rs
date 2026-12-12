@@ -374,7 +374,7 @@ mod tests {
             std::iter::once("canaveral").chain(arguments.iter().copied()),
         )
         .unwrap();
-        let Some(super::super::Operation::Ingress { command }) = options.command else {
+        let super::super::Operation::Ingress { command } = options.command else {
             panic!("expected an ingress client command");
         };
         command.request().unwrap()
@@ -466,11 +466,9 @@ mod tests {
             route,
         ])
         .unwrap();
-        assert!(
-            matches!(service.command, Some(super::super::Operation::Service {
+        assert!(matches!(service.command, super::super::Operation::Service {
             command: Service::Show { id }, ..
-        }) if id.to_string() == route)
-        );
+        } if id.to_string() == route));
 
         let limits = parse(&["ingress", "operator", "limits"]);
         assert_eq!(

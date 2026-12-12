@@ -49,11 +49,10 @@ strangers to depend on once they are declared stable.
 1. **One machine is a complete installation.** Every feature that does not
    need a second machine works on one. Adding machines adds capacity and
    resilience, not a different product.
-2. **One program.** A machine runs one Canaveral binary. What that machine does
-   is a matter of roles and budgets, not of which software is installed (D9).
-3. **The core is the API.** The daemon exposes one API and nothing visual.
-   Every client, including the dashboard, the CLI and the Terraform provider,
-   uses that same API and has no private route (D14).
+2. **One daemon per node.** Roles and budgets determine what a node does.
+   One daemon binary contains both roles (D9).
+3. **The core is the API.** The CLI, MCP server, dashboard and other clients
+   ship separately and use the same public API (D14, D50).
 4. **Orchestrate, do not reinvent.** Canaveral owns the experience: one API,
    placement, lifecycle, credentials, backup and failover decisions. Data paths
    are proven open-source engines that Canaveral installs and supervises behind
@@ -107,7 +106,7 @@ resource) are 0.9 terms and are not part of this design.
 ## System shape
 
 ```text
- Clients (all use the one API)
+ Separately deployed clients (all use the one API)
  ┌───────────┬─────────┬──────────┬─────────────┬───────────────────┬──────────┐
  │ Dashboard │   CLI   │   MCP    │   SDK       │ Terraform, GitOps │ CI hooks │
  └─────┬─────┴────┬────┴────┬─────┴──────┬──────┴─────────┬─────────┴────┬─────┘
@@ -924,22 +923,30 @@ from which the SDK and reference documentation are generated.
 | --- | --- | --- |
 | **Dashboard** | TypeScript | A web application that talks only to the API. Covers both buckets, storage, nodes and budgets, the queue, live screens, pipelines (the block editor) and administration. |
 | **SDK** | TypeScript first | Generated from the API description, with hand-written helpers for streams. |
-| **CLI** | Rust, in the binary (A1) | `canaveral`, for operators, scripts and CI. Every node needs it to install and join, so it needs no second runtime. |
-| **MCP server** | Rust, in the binary (A1) | Lets coding agents request and drive environments. |
+| **CLI** | Rust, separate program (D50) | `canaveral`, for operators, scripts and CI. |
+| **MCP server** | Rust, separate program (D50) | Lets coding agents request and drive environments through the public API. |
 | **Terraform provider** | Go | Terraform's plugin framework is Go; this is the one component outside Rust, Swift and TypeScript. |
 
 ## Implementation
 
 - **Core**: Rust, one binary, no runtime to install (D14). It contains both
   roles, the cluster state, the mesh control, the drivers and engine
-  supervision.
+  supervision. The implementation reading of D50 keeps local node commands in
+  `canaverald`: serve, install and uninstall, enrolment, local status and
+  recovery, version and state-format probes, and local worker entry points.
+  These start or provision the API, use a node protocol, or operate on local
+  files and processes. Commands for a running installation belong in
+  `canaveral` and use the public API.
 - **Apple virtualisation**: Swift, the native language of Apple's framework
   and of the existing package that has booted real guests. A helper process
   the Apple VM driver supervises.
 - **Guest agent**: Rust, one codebase, built for Linux, macOS and Windows.
-- **Everything visual**: TypeScript. The daemon serves the dashboard's built
-  files as static files and contains no dashboard logic, so a single machine
-  has a UI with nothing else to deploy (A2).
+- **Everything visual**: TypeScript. Deploy the dashboard separately from the
+  daemon (D50). Daemon-side embedding and static asset serving are removed.
+  An HTTPS browser UI on a single node needs a gateway that serves dashboard
+  files and forwards the API over TLS to the daemon. The daemon requires its
+  configured origin scheme to match the listener scheme and sets Secure on
+  session cookies only when the listener uses TLS.
 - **Third-party engines** are separate processes that Canaveral downloads at
   pinned, verified versions and supervises. They are not linked into the
   binary.
@@ -1041,8 +1048,8 @@ overturn any of them, and a real-hardware trial can replace an engine.
 
 | # | Was | Topic | Default |
 | --- | --- | --- | --- |
-| A1 | O2 | CLI and MCP server | Rust, inside the one binary. Every node needs the CLI to install and join, and it then needs no second runtime. |
-| A2 | O3 | Dashboard files | The daemon serves the dashboard's built files as static files only. No dashboard logic in the daemon. |
+| A1 | O2 | CLI and MCP server | **Superseded by D50.** Rust, inside the one binary. Every node needs the CLI to install and join, and it then needs no second runtime. |
+| A2 | O3 | Dashboard files | **Superseded by D50.** The daemon serves the dashboard's built files as static files only. No dashboard logic in the daemon. |
 | A3 | O6 | First engines | See the table below. One engine per kind; alternatives stay behind the interface. |
 | A4 | O8 | Containers on a shared node | Each organisation's containers run inside its own VM on a node shared by several organisations, and directly on a node dedicated to one. |
 | A5 | O9 | iOS simulators | One organisation per Mac, for trusted code only. macOS guests would isolate properly, but Apple allows two per Mac. |
@@ -1073,8 +1080,16 @@ so each stays a first candidate until its phase's trial passes.
 
 ## Open decisions
 
-None on 9 December 2026. A new question is added here with a recommendation,
-and work does not build on it until it is settled.
+New questions are added here with a recommendation. Work does not build on
+an open question until it is settled.
+
+**Dashboard deployment (D50).** The recommended option is a same-origin
+HTTPS gateway that re-encrypts API traffic to the daemon and forwards Host,
+Origin and WebSocket upgrades. Terminating TLS at the gateway and forwarding
+plaintext cannot support browser cookie sessions with the current origin and
+cookie rules. Serving the dashboard on a distinct origin would require
+credentialed CORS and explicit browser-origin policy, plus cookie changes for
+cross-site deployments. That API design remains open.
 
 The earlier numbers are retired and not reused: O1 became D33, O4, O5, O7 and
 O15 became D24 to D32, and the rest became A1 to A11 as listed above.
@@ -1157,3 +1172,4 @@ it differed from the offered options.
 | D66 | Managed certificate worker | Enable ordering through explicit acceptance of the selected ACME directory terms. Only the leader with the existing committed ingress clock dispatches authority requests. Use the certificate lifetime and retry bounds from D62. Expose certificate state, expiry, last attempt and named failure through hostname status. |
 
 D61–D66 were taken as recommended by the lead and await owner confirmation.
+| D50 | Client deployment boundary (9 December 2026) | "Things like the CLI, MCP or a dashboard app all use the same API, and there is a strict boundary where no CLI, MCP or dashboard code is attached to the Canaveral you deploy." See the [HTTPS dashboard deployment consequence](#implementation) and [open deployment choice](#open-decisions). |

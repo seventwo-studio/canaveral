@@ -1,4 +1,4 @@
-use crate::{cli::Failure, local, private_file};
+use crate::{local, local_cli::Failure, private_file};
 use canaveral_container::registry::{
     PullError, PullLimits, RegistryClient, RegistryCredentials, RegistryLogin, RegistryProject,
     RegistryReference,
@@ -273,7 +273,7 @@ impl RegistryCredentials for Anonymous {
         project: RegistryProject,
         _: &str,
         _: &str,
-        _: &reqwest::Url,
+        _: &url::Url,
     ) -> Result<Option<RegistryLogin>, PullError> {
         if project != self.0 {
             return Err(PullError::Authentication);

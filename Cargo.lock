@@ -494,6 +494,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "canaveral-cli"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "canaveral-domain",
+ "clap",
+ "futures-util",
+ "libc",
+ "reqwest",
+ "rpassword",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "uuid",
+]
+
+[[package]]
 name = "canaveral-container"
 version = "0.1.0"
 dependencies = [
@@ -777,7 +799,6 @@ dependencies = [
  "canaveral-vm",
  "clap",
  "curve25519-dalek 5.1.0",
- "flate2",
  "futures-util",
  "getrandom 0.4.3",
  "hickory-resolver",
@@ -792,7 +813,6 @@ dependencies = [
  "rcgen",
  "reqwest",
  "ring",
- "rpassword",
  "russh",
  "russh-sftp",
  "rustix",
@@ -801,7 +821,6 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "serde_yaml_ng",
- "sha2 0.10.9",
  "socket2",
  "tempfile",
  "time",
@@ -810,6 +829,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "x509-parser",
  "zeroize",

@@ -31,7 +31,6 @@ pub struct ListenConfig {
     pub certificate: Option<PathBuf>,
     pub private_key: Option<PathBuf>,
     pub origin: Option<String>,
-    pub dashboard: Option<PathBuf>,
     pub limits: Limits,
 }
 
@@ -42,7 +41,6 @@ impl Default for ListenConfig {
             certificate: None,
             private_key: None,
             origin: None,
-            dashboard: None,
             limits: Limits::default(),
         }
     }
@@ -73,21 +71,20 @@ impl BoundListener {
         let scheme = if tls.is_some() { "https" } else { "http" };
         let origin = match config.origin {
             Some(origin) => {
-                let url = reqwest::Url::parse(&origin).map_err(|_| "invalid configured origin")?;
+                let url = url::Url::parse(&origin).map_err(|_| "invalid configured origin")?;
                 if url.scheme() != scheme || url.origin().ascii_serialization() != origin {
                     return Err("origin must be an HTTP(S) origin with the listener's scheme, without a path".into());
                 }
                 origin
             }
             None => {
-                let url = reqwest::Url::parse(&format!("{scheme}://{}", listener.local_addr()?))?;
+                let url = url::Url::parse(&format!("{scheme}://{}", listener.local_addr()?))?;
                 url.origin().ascii_serialization()
             }
         };
         let api = ApiConfig {
             origin,
             secure: tls.is_some(),
-            dashboard: config.dashboard,
             limits: config.limits,
             change_signal: ChangeSignal::default(),
         };

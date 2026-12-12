@@ -5,7 +5,6 @@
 
 pub mod acme;
 mod api;
-mod asset_types;
 mod auth;
 mod capability_host;
 #[doc(hidden)]
@@ -17,7 +16,7 @@ pub mod control_proof;
 pub mod control_renewal;
 mod cursor;
 pub use capability_host::remote as capability_channel;
-mod dashboard;
+
 mod diagnostics;
 mod host;
 pub mod ingress;
@@ -41,7 +40,7 @@ pub use capability_host::{
     SshProjectSecret, SshProvider, SshSecretResolver, SshSocket, SshTransports, SshUnresolved,
     TargetAdvertisement, TargetConnector,
 };
-pub use dashboard::embedded_digest;
+
 pub use diagnostics::{ControlSetReport, Diagnostics, UnconfirmedMember};
 pub use host::{initialise, initialise_durable, inventory, Bootstrap, NodeIdentity};
 pub use limits::Limits;

@@ -276,11 +276,11 @@ fn validate_resource(value: &Value, kind: &str) -> Result<(), Failure> {
 
 fn validate_output(value: &Value) -> Result<(), Failure> {
     if let Some(output) = value.get("replicaOutput") {
-        let entries: Vec<canaverald::container_output::ReplicaOutput> =
+        let entries: Vec<super::output::ReplicaOutput> =
             serde_json::from_value(output.clone()).map_err(|_| Failure::Network)?;
         for entry in entries {
-            if let canaverald::container_output::Tail::Running { members }
-            | canaverald::container_output::Tail::Exited { members } = entry.tail
+            if let super::output::Tail::Running { members }
+            | super::output::Tail::Exited { members } = entry.tail
             {
                 if members.iter().any(|member| {
                     !member.within_limit()

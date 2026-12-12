@@ -1,4 +1,4 @@
-use crate::{cli::Failure, local, private_file};
+use crate::{local, local_cli::Failure, private_file};
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
@@ -71,6 +71,7 @@ pub(crate) struct Offer {
 }
 
 impl Offer {
+    #[cfg(test)]
     pub fn encode(&self) -> Result<String, Failure> {
         self.validate()?;
         let data = serde_json::to_vec(self).map_err(|_| local("could not encode join string"))?;

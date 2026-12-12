@@ -323,3 +323,22 @@ tree. They do not show that a standalone host, a newly wrapped module or a
 direct host connection works on real hardware. Each provider wrapped in stage 3 or moved onto a capability contract in stage 4
 keeps its existing native acceptance status, and stage 5 needs native acceptance
 on at least one Apple and one Linux host before it is called supported.
+
+## Core daemon and API clients
+
+The Rust boundary check allows the API client to use only `canaveral-domain`
+among workspace dependencies. Name future client crates with a `cli`,
+`client`, `mcp`, or `dashboard` component separated by hyphens or
+underscores, or set `package.metadata.canaveral.component = "client"` in
+their manifest. The daemon cannot depend on workspace crates so marked.
+
+The HTTP-client check examines direct non-development dependency declarations,
+including explicit Hyper client features. Cargo metadata unifies resolved
+dependencies and features across workspace roots and development targets.
+The check therefore does not determine which transitive HTTP libraries or
+additive features are active in a daemon-only build, or whether a transitive
+library makes requests to the public API. The container engine legitimately
+uses HTTP for OCI registry requests.
+
+The daemon uses Hyper for ACME certificate issuance. The boundary check
+limits the client adapter to the ACME transport and its tests.

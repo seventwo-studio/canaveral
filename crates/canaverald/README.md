@@ -1,53 +1,22 @@
-# Canaveral daemon and CLI
+# Canaveral daemon
 
-`canaverald` serves the [foundation API](../../api/openapi.yaml), optionally
-hosts the built dashboard and supervises the local node's inventory reports.
-The library accepts an injected `Store`. The daemon uses durable SQLite with
+`canaverald` serves the [foundation API](../../api/openapi.yaml) and supervises the
+local node's inventory reports. The library accepts an injected `Store`. The daemon uses durable SQLite with
 single-voter Raft. It records the installation and node IDs in `identity.json`
 in the state directory before serving traffic. Once that marker exists,
 startup requires the matching database.
 
 ## Run locally
 
+Build and start the node service.
+
 ```sh
+cargo build -p canaverald --locked
 canaverald serve
-canaverald setup --credential-file /path/printed/by/serve --display-name "Local operator"
-canaverald login <account-id-from-setup>
-canaverald --output json status
 ```
 
-Setup and login prompt for passwords without echo. For automation, pass
-`--password-file` pointing to a user-only file. Keep the newly issued setup
-credentials and project keys printed by provisioning commands private. Those
-commands return the credential once. `login` saves the bearer token in a
-user-only file and prints the session metadata. Use `--session-file` for
-separate sign-ins, such as an operator and a tenant owner. To join under an
-existing account, sign in and use `setup --accept` with the invitation token.
-Use `org create --self-owner` to take the initial ownership grant directly.
-As an operator, use `org replace-setup <organisation-id>` while `ownerSetup`
-is `pending`. The command invalidates the previous credential and prints
-the new one once in `setupCredential`. As an organisation owner, pass the
-pending member ID as the second argument to replace that member's setup.
-A session file belongs to the exact API origin that issued it.
-
-`org` manages organisations and pending first-owner setup. `member
---organisation UUID` manages organisation members and lists setup audit
-records. Add `--project UUID` for project membership operations. `project`
-and `key` manage resources in their respective parent scopes. A project
-key starts with an empty allowlist unless `key create --project-read` is used.
-`show` returns the version for edits and deletions. Pass it to
-`update --version` or `delete --version`. Use `--limit` and `--cursor` on
-list commands to page through results.
-
-| Exit code | Meaning |
-| --- | --- |
-| 0 | Success |
-| 2 | Invalid input, configuration or local file error |
-| 3 | Authentication or access denied |
-| 4 | Resource absent or cursor expired |
-| 5 | Conflict or failed version precondition |
-| 6 | Rate limited |
-| 7 | Network or server failure |
+Use the [Canaveral CLI](../canaveral-cli/README.md) to redeem the setup
+credential and manage resources through the API.
 
 ## Configure the daemon
 
@@ -61,7 +30,6 @@ Use `serve --config PATH` or `CANAVERAL_CORE_CONFIG` to select the file.
 | `origin` | `--origin` | `ORIGIN` |
 | `tls_cert` | `--tls-cert` | `TLS_CERT` |
 | `tls_key` | `--tls-key` | `TLS_KEY` |
-| `dashboard` | `--dashboard` | `DASHBOARD` |
 | `state_dir` | `--state-dir` | `STATE_DIR` |
 | `runtime_dir` | `--runtime-dir` | `RUNTIME_DIR` |
 | `control` | `--control true\|false` | `CONTROL` |
@@ -82,11 +50,7 @@ host runs without a local control store or tenant API listener.
 
 The default listener is `http://127.0.0.1:8080`. Set both PEM paths for TLS.
 A non-loopback listener requires TLS. Set `--origin` to the exact address
-browsers use, including scheme and any non-default port. For HTTPS the CLI
-uses an explicit PEM trust anchor from `--ca-cert` or
-`CANAVERAL_CORE_CA_CERT`. The CLI's `--api` or `CANAVERAL_CORE_API` takes the
-origin without the `/api/v1` path. To reach a loopback listener remotely, use
-an SSH port forward.
+browsers use, including scheme and any non-default port.
 
 The defaults allow up to 512 concurrent connections, 64 per IPv4 /24 or
 IPv6 /64 (loopback is exempt from the prefix limit), 128 authenticated
@@ -107,29 +71,20 @@ per minute. After 50 failed verifications across prefixes, the daemon
 paces subsequent verifications for that account at one every 1.2 seconds.
 Setup checks the credential before using its separate password hashing pool.
 
-## Dashboard and installer builds
+## Dashboard deployment
 
-Build the dashboard first, then embed its files in the release binary.
+Deploy the dashboard as a separate web application. To use the API's
+existing browser session cookies, serve the dashboard and proxy `/api/v1`
+through a single HTTPS origin. Forward the original Host and Origin headers
+and support WebSocket upgrades. Use TLS from the gateway to the daemon as
+well as from the browser to the gateway. Set the daemon's `--origin` to the
+exact public HTTPS origin. A TLS-terminating gateway with a plaintext daemon
+upstream cannot carry browser cookie sessions.
 
-```sh
-cargo build -p canaverald --release --locked --features embedded-dashboard
-```
+Remove the `dashboard` key from any existing daemon JSON configuration.
+The daemon reports `dashboard_config_removed` in JSON error output.
 
-The feature is off by default. When enabled it reads `dashboard/foundation/dist`
-from the repository root, or the directory named by `CANAVERAL_DASHBOARD_DIST`.
-Relative values are resolved from this crate. The build requires `index.html`
-and precompresses text with gzip when that saves space. The daemon needs
-only the resulting binary. `canaverald --version --verbose` reports the
-embedded dashboard's SHA-256 digest when available.
-
-Point `serve --dashboard DIR` at a trusted build directory to override the
-embedded files. With neither source the daemon serves a small page linking
-to the API. Extensionless navigation with `Accept: text/html` can fall back
-to `index.html`. HTML is revalidated and fingerprinted assets are cached
-as immutable. The API namespace uses `no-store`. The dashboard CSP permits
-scripts, fonts, images and connections from its configured origin,
-including the WebSocket. It permits inline style elements for the dashboard's
-dialog scroll locking and disallows inline style attributes.
+## Installer builds
 
 ## Install and remove the system service
 
@@ -218,7 +173,7 @@ the daemon is running and that read is available.
 
 ## Tests
 
-`cargo test -p canaverald --locked` exercises the HTTP API, WebSocket and CLI
+`cargo test -p canaverald -p canaveral-cli --locked` exercises the HTTP API, WebSocket and CLI
 against ephemeral loopback listeners. HTTP contract tests use the memory store.
 The binary test covers acknowledged CLI writes across SIGKILL and restart
 against SQLite.
@@ -260,9 +215,9 @@ or `enrolment_advertise` in the config file) when members reach a different
 address. A wildcard listener needs an explicit advertised address. A standalone
 daemon advertises its bound enrolment address without provisioning a replica. A
 provisioned daemon reuses its recorded enrolment address on restart.
-The operator can inspect `canaverald join-token material` before running
-`canaverald join-token create`. The API returns `enrolment_unavailable` if
-it has no advertised address to give to joining nodes. Use `node usage NODE_ID` for current bucket totals. The join offer contains
+The operator can inspect `canaveral join-token material` before running
+`canaveral join-token create`. The API returns `enrolment_unavailable` if
+it has no advertised address to give to joining nodes. The output contains
 metadata and the complete join string. Protect that string like a setup
 credential. The list returns metadata without the secret.
 
@@ -388,7 +343,7 @@ has been offline since before growth. Conflicting or unavailable evidence
 leaves the persisted pins in place. If no pinned signer can be reached or the
 anchor is older than retained evidence, the member remains on its current
 pins. On its next report the member confirms the position it persisted.
-`canaverald node control-set` lists hosts still awaiting confirmation and
+`canaveral node control-set` lists hosts still awaiting confirmation and
 the last set each confirmed. The response also reports any pending
 membership intent visible at the read position.
 
@@ -413,7 +368,7 @@ editing its candidate in a way that would disqualify it. Change a voter's or
 trusted learner's control authority through membership, which removes the
 domain role and CA in the same commit when that authority leaves the bundle.
 
-`canaverald --operation-id ID node membership REQUEST.json` submits one phase.
+`canaveral --operation-id ID node membership REQUEST.json` submits one phase.
 Use `{"action":"prepare","expectedRevision":REVISION,"change":CHANGE}` to
 prepare, `{"action":"apply","expectedRevision":REVISION}` to apply and
 `{"action":"withdraw","intentPosition":POSITION}` to withdraw. Reuse

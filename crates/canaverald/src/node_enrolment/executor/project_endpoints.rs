@@ -115,7 +115,9 @@ impl Lapse {
 fn in_transit(error: &Failure) -> bool {
     matches!(
         error,
-        Failure::Network | Failure::ControlLeader(_) | Failure::Api(ErrorCode::Unavailable)
+        Failure::Network
+            | Failure::Api(ErrorCode::ControlLeaderRequired)
+            | Failure::Api(ErrorCode::Unavailable)
     )
 }
 
@@ -199,8 +201,11 @@ impl Evidence {
             && !matches!(
                 error,
                 Failure::Network
-                    | Failure::ControlLeader(_)
-                    | Failure::Api(ErrorCode::Unavailable | ErrorCode::RateLimited)
+                    | Failure::Api(
+                        ErrorCode::ControlLeaderRequired
+                            | ErrorCode::Unavailable
+                            | ErrorCode::RateLimited
+                    )
             )
         {
             self.sent = Some(sent);
@@ -572,7 +577,7 @@ mod tests {
         evidence.set(shared(11, 2, true), time(700), time(701));
         let failures = [
             Failure::Network,
-            Failure::ControlLeader(std::net::SocketAddr::from(([127, 0, 0, 1], 1))),
+            Failure::Api(ErrorCode::ControlLeaderRequired),
             Failure::Api(ErrorCode::Unavailable),
         ];
         for (index, sent) in (1400..60_000).step_by(700).enumerate() {
