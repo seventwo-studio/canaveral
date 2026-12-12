@@ -256,6 +256,10 @@
       "foundation",
       "capability"
     ],
+    "core/foundation-embedded": [
+      "foundation",
+      "capability"
+    ],
     "core/linux-capabilities": [
       "core",
       "linux-capabilities",
