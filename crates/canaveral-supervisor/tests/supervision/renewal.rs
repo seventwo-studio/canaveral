@@ -1181,7 +1181,7 @@ fn bootstrap_roster_renews_with_a_signed_nonzero_term() {
     runner
         .apply_renewal_configuration(Some(control.configuration()))
         .unwrap();
-    let initial_due = runner.report().armed.unwrap().due;
+    let initial_due = runner.report().armed().unwrap().due;
     vm.advance(SECOND);
     let request = runner.renewal_client().record_request(None).unwrap();
     assert_eq!(request.policy.roster, control.roster.id);
@@ -1191,12 +1191,12 @@ fn bootstrap_roster_renews_with_a_signed_nonzero_term() {
     );
     let renewed = runner.dispatch(Event::Renewal(&control.grant(request, 1)));
     assert_eq!(
-        renewed.report.armed.unwrap().due,
+        renewed.report.armed().unwrap().due,
         Instant(initial_due.0 + SECOND)
     );
     vm.advance(initial_due.0 - SECOND);
     assert_eq!(
-        runner.dispatch(Event::Tick).report.inventory.state,
+        runner.dispatch(Event::Tick).report.inventory.state(),
         VmState::Running
     );
 }
