@@ -20,6 +20,10 @@ use std::collections::BTreeSet;
 const SEED: u64 = 9077;
 const HELD_FRAME: Duration = Duration::from_secs(31);
 
+// Each fixture runs three real stores with wall-clock election and request
+// deadlines. Avoid competing with two more clusters on the same runner.
+static CLUSTER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Default)]
 struct FollowerDelay {
     entered: tokio::sync::Notify,
@@ -611,6 +615,7 @@ async fn assert_follower_refuses(
 
 #[tokio::test]
 async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
+    let _cluster = CLUSTER.lock().await;
     let (mut voters, stores, network, heartbeat) = three_fixed_voters().await;
     let old = elected(&voters, &stores, None).await;
     let checkpoint = control_proof::current(&stores[old]).await.unwrap();
@@ -772,6 +777,7 @@ async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
 
 #[tokio::test]
 async fn disabled_voter_applies_renewal_and_refuses_heartbeat_authority() {
+    let _cluster = CLUSTER.lock().await;
     let (mut voters, mut stores, network, heartbeat) = three_fixed_voters().await;
     let leader = elected(&voters, &stores, None).await;
     let disabled = (leader + 1) % voters.len();
@@ -846,6 +852,7 @@ async fn disabled_voter_applies_renewal_and_refuses_heartbeat_authority() {
 #[tokio::test]
 async fn delayed_quorum_does_not_drop_mtls_renewals_or_release_the_active_writer() {
     const HOST_BUDGET: Duration = Duration::from_millis(1583);
+    let _cluster = CLUSTER.lock().await;
     let delay = Arc::new(FollowerDelay::default());
     let (mut voters, stores, network, _, operator) =
         three_fixed_voters_with_clock(delay.clone()).await;
@@ -973,7 +980,12 @@ async fn delayed_quorum_does_not_drop_mtls_renewals_or_release_the_active_writer
     }
     assert_eq!(answered, 16);
     let mut next = connect_heartbeat(endpoint, certificate, (&next_key, &next_issued)).await;
+    let started = tokio::time::Instant::now();
     let granted = tokio::time::timeout(HOST_BUDGET, async {
+        // A refusal can reach its caller while the store still owns the
+        // writer. Observe its release inside the same recovery deadline.
+        lane.drain().await;
+        assert_eq!(lane.available(), 64, "seed 9077: renewal slots still held");
         send_heartbeat(
             &mut next,
             next_request,
@@ -988,6 +1000,11 @@ async fn delayed_quorum_does_not_drop_mtls_renewals_or_release_the_active_writer
     })
     .await
     .expect("seed 9077: renewal did not resume after the delayed writer");
+    if let Reply::RenewalRefused { reason, .. } = &granted {
+        let elapsed = started.elapsed();
+        let current = store.leader_command_authority().await.map(|a| a.term);
+        panic!("seed {SEED}: {reason:?} after {elapsed:?}, sent term {term}, now {current:?}");
+    }
     assert_eq!(verified_grant(granted, &checkpoint).heartbeat, next_request);
     stop.send(()).unwrap();
     server.await.unwrap();
