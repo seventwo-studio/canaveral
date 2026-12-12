@@ -381,7 +381,11 @@ impl Worker {
             },
             &container_floors(),
         )
-        .map_err(|_| local("host_executor_containerd_unavailable"))?;
+        .map_err(|_error| {
+            #[cfg(all(test, feature = "native-host-fixture"))]
+            eprintln!("fixture runtime open failed: {_error:?}");
+            local("host_executor_containerd_unavailable")
+        })?;
         let engine = network::Linux::new(network::LinuxConfig {
             ip: settings.ip.network()?,
             nsenter: settings.nsenter.network()?,

@@ -294,6 +294,22 @@ fn assert_restart_contains_before_opening_containerd(
     ca: Vec<u8>,
 ) {
     let local = config.parent().unwrap();
+    // Unlike a process exit, stopping the in-process worker can leave an
+    // endpoint reader holding the runtime until its next publication check.
+    // Prove the journal is free before starting the separate crash fixture.
+    {
+        let journal = std::fs::File::open(local.join("runtime/.lock")).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            match journal.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("previous worker did not release its journal: {error}"),
+            }
+        }
+    }
     let module = module_path!().split_once("::").unwrap().1;
     let case = format!("{module}::enrolled_container_stops_when_its_control_grants_end");
     let mut exited_worker = FixtureProcess(
