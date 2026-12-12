@@ -296,23 +296,32 @@ async fn admit_with_permit(
         voter_keys_digest: heartbeat.policy.voter_keys_digest,
     };
     let authority = store.leader_command_authority().await.unwrap();
-    assert_eq!(
-        store
-            .propose_leader_command(
-                authority,
-                Command::V2(CommandV2 {
-                    actor: Actor::Internal,
-                    at: 0,
-                    operation: None,
-                    if_match: None,
-                    mutation: Mutation::AdmitProtectedExecution { admission }
-                })
-            )
-            .await
-            .unwrap()
-            .outcome,
-        Outcome::V1(Applied::Empty)
-    );
+    let command = Command::V2(CommandV2 {
+        actor: Actor::Internal,
+        at: 0,
+        operation: None,
+        if_match: None,
+        mutation: Mutation::AdmitProtectedExecution { admission },
+    });
+    // Fixture setup can lose a quorum reply. An identical active admission
+    // is idempotent. Keep both the original authority and admission position.
+    let receipt = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match store
+                .propose_leader_command(authority, command.clone())
+                .await
+            {
+                Err(canaveral_domain::StoreError::Unavailable) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                result => break result,
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("fixture admission for permit {permit_id} did not settle"))
+    .unwrap();
+    assert_eq!(receipt.outcome, Outcome::V1(Applied::Empty));
 }
 
 pub(super) fn verified_grant(reply: Reply, checkpoint: &Checkpoint) -> RenewalGrant {
