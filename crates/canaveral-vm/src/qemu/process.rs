@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 pub(super) const PROCESS_TOKEN_ENV: &str = "CANAVERAL_QEMU_PROCESS";
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Identity {
     pub(super) pid: i32,
     start_ticks: u64,
@@ -292,6 +292,15 @@ pub(super) fn configure_namespace_init(command: &mut Command) {
 
 fn configure_contained_child(command: &mut Command, parent: Option<Pid>) {
     command.process_group(0);
+    configure_parent_death(command, parent);
+}
+
+pub(super) fn configure_group_member(command: &mut Command, group: i32) {
+    command.process_group(group);
+    configure_parent_death(command, Some(process::getpid()));
+}
+
+fn configure_parent_death(command: &mut Command, parent: Option<Pid>) {
     // SAFETY: this child runs only raw process syscalls before exec. Recheck
     // PPID after setting PDEATHSIG to close the exit-before-prctl race.
     unsafe {

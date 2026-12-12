@@ -54,7 +54,7 @@ pub(super) fn start(host: &Host) -> Result<Option<Task>, Failure> {
                     &host.queue.root,
                     subject,
                     Some(Arc::new(platform)),
-                    |controller| std::future::ready(mesh::runtime_grant(&runtime_dir, &host.state_dir, controller)),
+                    |controller| std::future::ready(mesh::runtime_grant(&runtime_dir, &host.state_dir, subject, controller)),
                     |request| async {
                         let state = host.member()?;
                         let (identity, key) = state.local_identity()?;

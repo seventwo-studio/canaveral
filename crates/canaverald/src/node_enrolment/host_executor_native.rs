@@ -3,7 +3,6 @@ use crate::{
     node_enrolment::{executor, member::contact_placement, placement::Executor},
     registry_fixture::{reply, request, Registry},
 };
-use clap::Parser;
 use std::{collections::BTreeMap, path::PathBuf};
 
 const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -25,9 +24,9 @@ const DNS_WATCH_MAX_GAP: Duration = DNS_WATCH_PERIOD.saturating_mul(2);
 
 /// A resolver of one name, run from a member's network namespace with
 /// nsenter, that prints every lookup with its time, outcome and response
-/// code, to the log or to `output`. Task output is not collected, so this is
-/// how a run shows when and how project DNS stopped answering. It is killed
-/// on drop, before the namespace has to go.
+/// code, to the log or to `output`. The time series records when and how
+/// project DNS stopped answering. The watcher is killed on drop, before
+/// the namespace has to go.
 struct DnsWatch(std::process::Child);
 
 impl DnsWatch {
@@ -294,6 +293,22 @@ fn assert_restart_contains_before_opening_containerd(
     ca: Vec<u8>,
 ) {
     let local = config.parent().unwrap();
+    // Unlike a process exit, stopping the in-process worker can leave an
+    // endpoint reader holding the runtime until its next publication check.
+    // Prove the journal is free before starting the separate crash fixture.
+    {
+        let journal = std::fs::File::open(local.join("runtime/.lock")).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            match journal.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("previous worker did not release its journal: {error}"),
+            }
+        }
+    }
     let module = module_path!().split_once("::").unwrap().1;
     let case = format!("{module}::enrolled_container_stops_when_its_control_grants_end");
     let mut exited_worker = FixtureProcess(
@@ -440,31 +455,50 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     let fixture = RenewalFixture::start().await;
     let endpoint = fixture.listener.local_addr().unwrap();
     let controller = fixture.subject.actor();
-    let trusted = [fixture.authority.certificate.clone()];
-    let mut listener = Listener {
-        socket: Some(fixture.listener),
-        ..Listener::new(None)
-    };
-    listener.set_replicated();
-    listener
-        .enable_ordinary_renewal(&fixture.store)
-        .await
-        .unwrap();
-    let (stop, receiver) = tokio::sync::watch::channel(());
-    let control_store = fixture.store.clone();
-    let control_state = fixture.directory.path().to_owned();
-    let server = tokio::spawn(async move {
-        listen(
-            listener,
-            control_store,
-            &control_state,
-            true,
-            600,
-            None,
-            receiver,
-        )
-        .await;
+    // The host fixture exercises real cgroups and containerd. The dedicated
+    // mesh wire fixture qualifies the worker that supplies this evidence.
+    let (probe, mut probes) = mesh::probe_channel();
+    let _admission = tokio::spawn(async move {
+        while let Some((node, reply)) = probes.recv().await {
+            assert_eq!(node, controller.node_id);
+            let _ = reply.send(Some(15_000));
+        }
     });
+    let output_relay = Arc::new(canaverald::container_output::Relay::default());
+    let serve = |socket| {
+        let output = Arc::clone(&output_relay);
+        let control_store = fixture.store.clone();
+        let control_state = fixture.directory.path().to_owned();
+        let local_probe = probe.clone();
+        async move {
+            let mut listener = Listener {
+                output,
+                socket: Some(socket),
+                ..Listener::new(None)
+            };
+            listener.set_replicated();
+            listener
+                .enable_ordinary_renewal(&control_store)
+                .await
+                .unwrap();
+            listener.set_local_placement_probe(local_probe);
+            let (stop, receiver) = tokio::sync::watch::channel(());
+            let server = tokio::spawn(async move {
+                listen(
+                    listener,
+                    control_store,
+                    &control_state,
+                    true,
+                    600,
+                    None,
+                    receiver,
+                )
+                .await;
+            });
+            (stop, server)
+        }
+    };
+    let (stop, server) = serve(fixture.listener).await;
     let executor_root = root.join("host-executor");
     private_file::private_state_dir(&executor_root).unwrap();
     let local = tempfile::Builder::new()
@@ -476,55 +510,38 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     private_file::private_state_dir(local.path()).unwrap();
     let queue_path = local.path().join("queue");
     let daemon = local.path().join("daemon");
-    let offer_file = local.path().join("offer");
-    let token = CredentialKind::Join.generate().unwrap();
+    private_file::private_state_dir(&daemon).unwrap();
+    let mesh_key = mesh::LocalKey::generate().unwrap();
+    let mesh_public_key = STANDARD
+        .decode(mesh_key.public_string())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    mesh::IdentityFile::open_or_create(&daemon, fixture.subject, Some(mesh_key)).unwrap();
+    let state = MemberState::bootstrap(
+        &daemon,
+        fixture.subject,
+        &STANDARD.encode(fixture.key.serialize_der()),
+        fixture.checkpoint.clone(),
+    )
+    .await
+    .unwrap();
+    let (subject, key) = state.local_identity().unwrap();
+    assert_eq!(subject, fixture.subject);
+    assert_eq!(state.verified_checkpoint().unwrap(), &fixture.checkpoint);
     propose(
         fixture.store.as_ref(),
         None,
-        fixture.operator,
-        Mutation::CreateJoinToken {
-            id: Uuid::new_v4(),
-            verifier: CredentialKind::Join.verifier(&token).unwrap(),
-            ttl_seconds: None,
-            name: None,
-            roles: Some(NodeRoles {
-                control: false,
-                host: [HostRole::Container].into(),
-            }),
+        Actor::Node(controller),
+        Mutation::ReportInventory {
+            node_id: subject.node_id,
+            incarnation: subject.incarnation,
+            inventory: canaverald::inventory(&daemon, true).await.unwrap(),
         },
-        Some(Operation {
-            id: Uuid::new_v4(),
-            fingerprint: Fingerprint::of(b"native host join"),
-        }),
+        None,
     )
     .await
     .unwrap();
-    let offer = Offer {
-        installation_id: fixture.subject.installation_id,
-        endpoints: vec![endpoint],
-        authorities: trusted.to_vec(),
-        token,
-    };
-    private_file::write_durable(&offer_file, offer.encode().unwrap().as_bytes(), false).unwrap();
-    crate::cli::run(
-        crate::cli::Args::try_parse_from([
-            "canaverald",
-            "join",
-            "--state-dir",
-            daemon.to_str().unwrap(),
-            "--offer-file",
-            offer_file.to_str().unwrap(),
-        ])
-        .unwrap(),
-    )
-    .await
-    .unwrap();
-    let state = MemberState::read(&daemon).unwrap().unwrap();
-    let (subject, key) = state.local_identity().unwrap();
-    assert_eq!(
-        state.verified_checkpoint().unwrap(),
-        &control_proof::current(&fixture.store).await.unwrap()
-    );
     let project = ProjectScope {
         organisation_id: Uuid::from_u128(1),
         project_id: Uuid::new_v4(),
@@ -574,7 +591,10 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
             Mutation::ConfigureNode {
                 node: subject.actor(),
                 name: None,
-                roles: None,
+                roles: Some(NodeRoles {
+                    control: true,
+                    host: [HostRole::Container].into(),
+                }),
                 budgets: Some(NodeBudgets {
                     permanent: Resources {
                         cpu_millicores: resources.cpu_millicores * 4,
@@ -655,26 +675,12 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
             "{result:?}"
         );
     }
-    let current = cluster_for(&fixture.store, true).await.unwrap();
-    let enrolled = current
-        .nodes
-        .iter()
-        .find(|node| node.id == subject.node_id)
-        .unwrap();
-    let public_key = STANDARD
-        .decode(&enrolled.cluster.identity.mesh_public_key)
-        .unwrap()
-        .try_into()
-        .unwrap();
-    publish_mesh(
-        &fixture.store,
-        true,
-        None,
-        current,
-        subject,
-        &mesh::Request {
+    member::contact_mesh(
+        &state,
+        &key,
+        mesh::Request {
             nonce: Uuid::new_v4(),
-            public_key,
+            public_key: mesh_public_key,
             endpoint: "192.0.2.33:51820".parse().unwrap(),
             publish_new_key: true,
             previous_public: None,
@@ -707,12 +713,6 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     let mut imports =
         crate::remote_placement::ImportCatalogue::open(&catalogue, local.path()).unwrap();
     imports.fixture_ca = Some(ca.clone());
-    let (probe, mut probes) = mesh::probe_channel();
-    let _admission = tokio::spawn(async move {
-        while let Some((_, reply)) = probes.recv().await {
-            let _ = reply.send(Some(15_000));
-        }
-    });
     let poll = || placement::Request::Poll {
         nonce: Uuid::new_v4(),
         after: None,
@@ -737,6 +737,47 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     })
     .await
     .expect("committed container dispatch did not arrive");
+    let running_slot = canaverald::container_output::Slot {
+        object,
+        generation: dispatch.work.generation(),
+        reservation_revision: dispatch.work.permit.reservation_revision.unwrap(),
+        replica: 0,
+    };
+    // Two queued reads differ only in the intended certificate incarnation.
+    // The real TLS connection may only claim the matching job.
+    {
+        use canaverald::container_output::{Read, Tail};
+        let stale = NodeActor {
+            incarnation: subject.incarnation + 1,
+            ..subject.actor()
+        };
+        let request = Read {
+            slot: running_slot,
+            prefer_exit: false,
+        };
+        let mut other = Box::pin(output_relay.read(stale, vec![request]));
+        assert!(futures_util::poll!(other.as_mut()).is_pending());
+        let old_reservation = canaverald::container_output::Slot {
+            reservation_revision: running_slot.reservation_revision + 1,
+            ..running_slot
+        };
+        let (current, fetched) = tokio::join!(
+            output_relay.read(subject.actor(), vec![request]),
+            member::poll_output(
+                &daemon,
+                subject,
+                vec![running_slot, old_reservation],
+                |read| {
+                    assert_eq!(read.slot, running_slot);
+                    Tail::TailGone
+                },
+                |expired| assert_eq!(expired, vec![old_reservation]),
+            ),
+        );
+        assert!(fetched.is_ok());
+        assert!(matches!(current.unwrap().as_slice(), [Tail::TailGone]));
+        assert!(futures_util::poll!(other.as_mut()).is_pending());
+    }
     let roster = roster_from_verified_checkpoint(state.verified_checkpoint().unwrap()).unwrap();
     let premature = crate::node_enrolment::first_placement::Claim {
         nonce: Uuid::new_v4(),
@@ -900,6 +941,33 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     })
     .await;
     ready.expect("the server never reported its actual probe into committed readiness");
+    // Readiness and the shim's stdout drain progress independently.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let capture = output_relay
+                .read(
+                    subject.actor(),
+                    vec![canaverald::container_output::Read {
+                        slot: running_slot,
+                        prefer_exit: false,
+                    }],
+                )
+                .await
+                .unwrap();
+            if let [canaverald::container_output::Tail::Running { members }] = capture.as_slice() {
+                if members
+                    .first()
+                    .is_some_and(|member| member.stdout.text == "fixture: running output\n")
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(750)).await;
+        }
+    })
+    .await
+    .expect("running output did not arrive through the authenticated host");
+
     let intent = queue.intent(&dispatch).unwrap().unwrap();
     let namespace_pin = local
         .path()
@@ -1261,6 +1329,43 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     );
     println!("server remained attached beyond its first certified horizon");
 
+    let cgroup = server_cgroup(&root);
+    let populated = || {
+        std::fs::read_to_string(cgroup.join("cgroup.events"))
+            .unwrap()
+            .lines()
+            .any(|line| line == "populated 1")
+    };
+    let renewals = || control.extended_leases.lock().unwrap()[&server_permit];
+    let before_restart = renewals();
+    drop(stop);
+    server.await.unwrap();
+    assert!(
+        populated(),
+        "stopping the control listener killed the workload"
+    );
+    let (stop, server) = serve(TcpListener::bind(endpoint).await.unwrap()).await;
+    let reopened = MemberState::read(&daemon)
+        .unwrap()
+        .unwrap()
+        .local_identity()
+        .unwrap();
+    assert_eq!(reopened.0, subject);
+    assert_eq!(public_key(&reopened.1), public_key(&key));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while renewals() == before_restart {
+            assert!(
+                populated(),
+                "the original cgroup emptied during control restart"
+            );
+            let _ = host_member.pass(&probe, Some(&queue), &mut exchange).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .expect("running container did not renew after the control listener restarted");
+    assert!(populated());
+
     // Qualify live deletion separately so the first server can still prove
     // watchdog containment after control is disconnected.
     let deleting_object = Object {
@@ -1371,6 +1476,150 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         "deletion stopped the unrelated server"
     );
 
+    // Qualify a natural nonzero exit and the separate node-local output read.
+    {
+        use crate::node_enrolment::output::confirmed_natural_exit_slot;
+        use canaverald::container_output::{Read, Tail};
+        let failed_object = Object {
+            id: Uuid::new_v4(),
+            ..object
+        };
+        let mut spec = dispatch.spec.clone();
+        spec.name = "stderr-exit".into();
+        let PermanentConfig::Service(service) = &mut spec.workload else {
+            panic!("expected server spec");
+        };
+        service.containers[0].command = Some(vec!["/hello".into()]);
+        service.containers[0].args = Some(vec!["fail-with-output".into()]);
+        service.containers[0].health_check = None;
+        // Last-exit output belongs to the reserved slot. Never releases it
+        // during cleanup, while OnFailure keeps it through restart backoff.
+        service.containers[0].restart_policy = RestartPolicy::OnFailure;
+        let created = mutate(
+            Mutation::CreatePermanent {
+                object: failed_object,
+                manager: PermanentManager::Direct,
+                spec: Box::new(spec),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(created, Outcome::V1(Applied::Resource(_))));
+        let committed = std::cell::Cell::new(None);
+        let mut exit_exchange = |request, probe| {
+            let (state, key, committed) = (&state, &key, &committed);
+            async move {
+                let reply = contact_placement(state, key, request, probe).await?;
+                if let placement::Reply::Reported { progress, .. } = &reply {
+                    if progress.work.object == failed_object
+                        && matches!(
+                            progress.result,
+                            RemoteResult::Exited { .. }
+                                | RemoteResult::Absent
+                                | RemoteResult::Refused { .. }
+                        )
+                    {
+                        committed.set(Some(*progress));
+                    }
+                }
+                Ok(reply)
+            }
+        };
+        let slot = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                planner
+                    .step(&fixture.store, true, Some(&imports), None)
+                    .await
+                    .unwrap();
+                let passed = host_member
+                    .pass(&probe, Some(&queue), &mut exit_exchange)
+                    .await
+                    .is_ok();
+                if let Some(progress) = committed.get() {
+                    let work = progress.work;
+                    assert_eq!(work.node(), subject.actor());
+                    assert_eq!(work.replica, 0);
+                    assert_eq!(
+                        progress.result,
+                        RemoteResult::Exited {
+                            container: 0,
+                            exit_status: 42
+                        }
+                    );
+                    let view = fixture
+                        .store
+                        .read(Query {
+                            actor: Actor::Node(controller),
+                            at: 0,
+                            kind: QueryKind::PermanentExecution {
+                                object: failed_object,
+                                replica: work.replica,
+                            },
+                        })
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let View::PermanentExecution(execution) = view.value else {
+                        panic!("expected failure execution");
+                    };
+                    // The exit code is in the accepted reply. Reconciliation
+                    // projects the corresponding cleaned execution as absent.
+                    if let Some(slot) =
+                        confirmed_natural_exit_slot(work, &execution.resource.observed)
+                            .filter(|_| execution.permit.is_none())
+                    {
+                        assert!(
+                            execution.restart_blocked && execution.restart_reserved,
+                            "restart backoff must retain the failed replica's slot"
+                        );
+                        assert_eq!(
+                            execution.reservation,
+                            Some(PermanentReservation {
+                                object: work.object,
+                                replica: work.replica,
+                                generation: work.generation(),
+                                node: work.node(),
+                            })
+                        );
+                        assert_eq!(
+                            execution.reservation_revision,
+                            work.permit.reservation_revision
+                        );
+                        assert!(!serde_json::to_string(&execution.resource)
+                            .unwrap()
+                            .contains("fixture: known container stderr"));
+                        break slot;
+                    }
+                }
+                tokio::time::sleep(host_member.next_pause(passed)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "fixture did not reconcile the confirmed failure exit; last terminal reply: {:?}",
+                committed.get()
+            )
+        });
+        let mut tails = output_relay
+            .read(
+                subject.actor(),
+                vec![Read {
+                    slot,
+                    prefer_exit: true,
+                }],
+            )
+            .await
+            .expect("host did not answer the output read");
+        let Some(Tail::Exited { members }) = tails.pop() else {
+            panic!("expected a retained exit tail");
+        };
+        assert_eq!(members.len(), 1);
+        assert!(members[0].stdout.text.is_empty());
+        assert_eq!(members[0].stderr.text, "fixture: known container stderr\n");
+    }
+
     let cgroup = server_cgroup(&root);
     control.park.store(true, Ordering::Release);
     tokio::time::timeout(Duration::from_secs(8), async {
@@ -1380,12 +1629,24 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
     })
     .await
     .expect("server worker did not park");
+    assert!(populated(), "workload was absent before control loss");
+    let cut: serde_json::Value = load(&queue_path.join(format!("{server_permit}-execution.json")))
+        .unwrap()
+        .unwrap();
+    let due = cut["armed_deadline"]["due"].as_u64().unwrap();
+    let (boot, observed) = queue.sample().unwrap();
+    assert_eq!(cut["armed_deadline"]["boot"], serde_json::json!(boot));
+    assert!(observed.0 < due, "the running workload had no live lease");
     drop(stop);
     server.await.unwrap();
     clock_worker.abort();
     tokio::time::timeout(Duration::from_secs(100), async {
         loop {
             let events = std::fs::read_to_string(cgroup.join("cgroup.events")).unwrap();
+            assert!(
+                queue.sample().unwrap().1 .0 <= due + 3_000_000_000,
+                "watchdog did not complete containment by the lease deadline plus observation margin"
+            );
             if events.lines().any(|line| line == "frozen 1")
                 && events.lines().any(|line| line == "populated 0")
             {

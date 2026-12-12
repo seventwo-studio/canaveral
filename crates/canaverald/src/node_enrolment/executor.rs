@@ -852,6 +852,8 @@ mod fence_floor;
 #[cfg(any(target_os = "linux", test))]
 mod liveness;
 #[cfg(any(target_os = "linux", test))]
+mod output;
+#[cfg(any(target_os = "linux", test))]
 mod probes;
 #[cfg(any(target_os = "linux", test))]
 mod project_endpoints;

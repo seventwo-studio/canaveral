@@ -44,8 +44,12 @@ export async function publishLeaseAuthorization(leases: LeaseSupervisorTransport
     saveJson(file, value); return value;
   } finally { lock.close(); }
 }
-/** Fences an existing authorization without needing the host's lease clock. */
+/** Fences an existing authorization without needing the host's lease clock. Storage that is
+ * gone holds no authorization to fence. A caller can act on what it read before lease cleanup
+ * removed the storage, and the lock below would otherwise create the directory again, which
+ * cleanup must then treat as storage that reappeared. */
 export function fenceLeaseAuthorization(storage: string): void {
+  if (!fs.existsSync(storage)) return;
   const lock = new StateLock(path.join(storage, "lease-authorization.sqlite"));
   try { const file = path.join(storage, "lease-authorization.json"), previous = readJson(file); if (previous && previous.fenced !== true) saveJson(file, { ...previous, fenced: true }); }
   finally { lock.close(); }

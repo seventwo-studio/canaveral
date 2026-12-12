@@ -77,8 +77,8 @@ Use `serve --config PATH` or `CANAVERAL_CORE_CONFIG` to select the file.
 
 Both roles default to enabled. The host collects inventory without starting
 workloads and reports it using the local node identity. The control role
-serves the API. With the control role disabled there is no listener. This
-phase provides local role supervision on a single node.
+serves the API. A host-only daemon must enrol before starting. An enrolled
+host runs without a local control store or tenant API listener.
 
 The default listener is `http://127.0.0.1:8080`. Set both PEM paths for TLS.
 A non-loopback listener requires TLS. Set `--origin` to the exact address
@@ -131,12 +131,42 @@ scripts, fonts, images and connections from its configured origin,
 including the WebSocket. It permits inline style elements for the dashboard's
 dialog scroll locking and disallows inline style attributes.
 
-The integration build with the `installer` feature exposes
-`install [--allow-state-format-change]` and
-`uninstall [--purge | --purge-all-state-without-confirmation]`.
-Uninstall keeps state by default. `--purge` prompts for the installation
-name. Installation reports the location of the protected setup credential
-file when one is pending.
+## Install and remove the system service
+
+The default build includes the installer. On Apple silicon macOS or Linux
+with systemd, run the verified release executable from a directory outside
+the service installation.
+
+```sh
+sudo ./canaverald install
+```
+
+The installer creates the service account, starts the service on
+`127.0.0.1:8080` and reports the protected setup file's path when it is
+pending. Run the same command to verify or repair the installed version.
+To upgrade, run `sudo ./canaverald-next install` with the newer release.
+The installer checks the state formats and restores the previous binary and
+service definition if activation fails. Use `--allow-state-format-change`
+for a deliberate format change. The installer then copies the stopped state
+first and restores the copy if the upgrade rolls back.
+
+Choose one removal mode and run it from the external release executable.
+
+```sh
+sudo ./canaverald uninstall
+sudo ./canaverald uninstall --purge
+sudo ./canaverald uninstall --purge-all-state-without-confirmation
+```
+
+Ordinary uninstall keeps state and the service account. Interactive purge
+requires the current installation name from a healthy, installed daemon.
+The last command purges without prompting.
+
+The fixture tests generate both service definitions, run the installed daemon
+on ephemeral loopback ports, and verify health, restart and removal against a
+fake system root. Native account provisioning, launchd and systemd behavior,
+permissions under the dedicated account, and cold-boot recovery require the
+[hardware trial](../canaveral-install/TRIAL.md).
 
 ## Paths
 
@@ -171,8 +201,9 @@ is removed durably once the credential is redeemed or expires. The state
 owner can explicitly read a pending credential with `setup-credential`.
 Pass `--state-dir` when the daemon uses a custom directory.
 
-`canaverald --state-format-version` prints the state's format version
-without accessing state or configuration.
+`canaverald --state-format-version` prints the state's SQLite schema, Raft
+log format and snapshot format as `schema=N raft=N snapshot=TAG`, without
+accessing state or configuration.
 
 `status` gets installation, node and local control diagnostics through the API.
 `status --local` uses filesystem permissions and works without a session or
@@ -199,7 +230,26 @@ Apache-2.0).
 To measure sequential read and write round trips on a warm connection, run
 `cargo test -p canaverald --release --test durable durable_request_latency -- --ignored --nocapture`.
 
+## Start a one-voter control replica
+
+A fresh control daemon uses a standalone store and advances the logical
+clock by default. To provision a one-voter replica, set
+`serve --replication-bind ADDRESS:PORT` (or `replication_bind` in the
+configuration file) on a fresh state directory. Use a specific IP address
+and a nonzero port. The daemon writes its replication identity and keys
+before creating the store and seals provisioning before serving.
+
+The bind is fixed at creation. On restart, omit it or repeat the saved
+address. Startup refuses missing replica provisioning, a missing provisioned
+database, and requests to open a standalone store with a replication bind.
+
+Replicated mode freezes the logical clock until same-term leader commands
+land ([#206](https://github.com/seventwo-studio/canaveral/issues/206)).
+Credentials, leases and holds do not expire, and clock-driven ephemeral
+maintenance pauses.
+
 ## Enrol an inventory-only member
+
 
 Start the control daemon with `serve --enrolment-bind ADDRESS:PORT` to
 enable the dedicated TLS listener. The tenant API still uses its own
@@ -207,11 +257,12 @@ listener and authentication. Choose an address the member can reach. The
 daemon advertises a concrete bound address at first boot. Set
 `--enrolment-advertise ADDRESS:PORT` (or `CANAVERAL_CORE_ENROLMENT_ADVERTISE`,
 or `enrolment_advertise` in the config file) when members reach a different
-address. A wildcard listener needs an explicit advertised address. A
+address. A wildcard listener needs an explicit advertised address. A standalone
+daemon advertises its bound enrolment address without provisioning a replica. A
 provisioned daemon reuses its recorded enrolment address on restart.
 The operator can inspect `canaverald join-token material` before running
 `canaverald join-token create`. The API returns `enrolment_unavailable` if
-it has no advertised address to give to joining nodes. The output contains
+it has no advertised address to give to joining nodes. Use `node usage NODE_ID` for current bucket totals. The join offer contains
 metadata and the complete join string. Protect that string like a setup
 credential. The list returns metadata without the secret.
 
@@ -220,7 +271,9 @@ The joining machine reads the string from standard input or
 user-only. Run `canaverald serve --state-dir PATH` on that machine after join
 succeeds. It reads the saved node identity and reports inventory over mTLS.
 It runs without a tenant API or replica. Join can resume an incomplete
-attempt with the original join string. To enrol a removed ID with a fresh
+attempt with the original join string, also after the token has expired
+once the token has bound this node's key: the resumed request proves
+possession of that key. A new claim needs an unexpired token. To enrol a removed ID with a fresh
 token, use `join --node-id UUID --previous-incarnation N` in a fresh state
 directory. The recovery path for previous workloads and data is separate.
 
@@ -261,13 +314,16 @@ Set the renewal window below the configured lifetime for normal operation.
 Keep clocks synchronised within 60 seconds. A certificate outside its
 validity interval produces a clock-synchronisation diagnostic.
 
-The logical clock driver requires a standalone Raft voter. With multiple
-voters the clock stands still until the store can prove the issuing node
+The logical clock driver requires a standalone Raft voter. On a replicated store, even with one voter,
+the clock stands still until the store can prove the issuing node
 led the term that committed the tick. Leases, sessions, setup credentials,
 join tokens, preemption holds and notices do not expire while it stands
-still. Refusal windows do not reopen. The daemon refuses ephemeral
+still. Refusal windows do not reopen. The daemon refuses new ephemeral
 submissions, renewals and placement explanations with
-`ephemeral_clock_unavailable` (503) when the store cannot advance time.
+`ephemeral_clock_unavailable` (503) when the store cannot advance time. A
+retried submission or renewal whose operation already committed still
+returns its recorded outcome: the receipt is looked up before the clock
+check.
 
 The listener permits up to 32 simultaneous TLS handshakes, four per IPv4
 /24 or IPv6 /64, with a two-second deadline. It then allows up to six
@@ -303,17 +359,17 @@ no copy of the token. Only one daemon or join operation can own the state
 directory at a time. The daemon checks the state directory and its parents
 for trusted ownership and refuses symlink traversal through the data tree.
 Whole-directory backups include private keys. Exclude `control-ca.json`,
-`node-enrolment.json`, `replica-bootstrap.json` and any protected join offer or bootstrap credential
+`node-enrolment.json` and any protected join offer or bootstrap credential
 files from backups intended to contain cluster state only.
 
-A fresh control daemon provisions a one-voter replica. It writes the
+A fresh daemon uses a standalone store unless `--replication-bind`
+provisions a one-voter replica. It writes the
 local key and installation/node marker before creating the SQLite store.
 After committing bootstrap and publishing its CA, it seals the local
 provision before opening the API. On restart a sealed provision requires
 the original database and identity marker. A missing database or a
 missing provision on a replicated store makes startup fail closed.
-`--replication-bind` sets the address at provisioning. By default the first
-start allocates a loopback port, and later starts reuse it. Choose a stable
+`--replication-bind` sets the address at provisioning. First provisioning requires a concrete nonzero port; later starts reuse it. Choose a stable
 reachable address when provisioning nodes on different machines.
 
 Replication can read the current installation ID, node records and
@@ -336,9 +392,8 @@ pins. On its next report the member confirms the position it persisted.
 the last set each confirmed. The response also reports any pending
 membership intent visible at the read position.
 
-Earlier enrolment state without a checkpoint continues to use its original
-overlapping-authority rule until it first receives a checkpoint matching
-its existing pins.
+Earlier enrolment state without a checkpoint keeps its authorities and endpoints
+unchanged until it receives a checkpoint matching its existing pins.
 
 To admit a control learner, first enrol the node and grant it control in
 the node's roles. On that node, stop the host daemon and run

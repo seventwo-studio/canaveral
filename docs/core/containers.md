@@ -14,7 +14,7 @@ authorization belongs to the caller.
 | Destroy | Remove owned records and active snapshots after confirmed stop. Keep the durable execution tombstone. |
 | Observe | Report member states, or a degraded replica when members disagree. A replica exit requires evidence from every member. Readiness is an independent sample. |
 | Record attested exclusion | Finish a pending destroy after the engine confirms absence. If the socket is unreachable, verify the supervisor's signed stop proof for the exact pending destroy. Keep the evidence identity with the tombstone. |
-| Prune cached image | Journal an explicit prune of an owned digest after all journal and engine references are gone. |
+| Prune cached image | Journal an explicit prune of an owned digest when no live journal entry references it. A confirmed engine reference resolves the attempt as `PruneFailed(ImageReferenced)`. |
 | Seal | Retire an acknowledged prefix of operation IDs after the reconciler commits it independently. A prefix with unresolved dispatch refuses to seal. |
 
 The reconciler allocates IDs monotonically and replays the same ID with the
@@ -130,8 +130,11 @@ reason once per changed reason and tries again after 30 s. A removal logs
 
 The controller publishes the start stamp on each container before task
 effects. If a replay finds every previously owned object still on the
-preceding stamp, it can re-dispatch the same operation. A terminal start
-preparation failure can resolve as `Failed` after removal of all staged
+preceding stamp, it can re-dispatch the same operation. A start attempt can
+reuse an existing replica cgroup only when it opens as a directory directly
+under the delegated parent without following symlinks and reports
+`populated 0`. Transient predecessor lookups keep the operation held.
+A terminal start preparation failure can resolve as `Failed` after removal of all staged
 tasks and restoration of the preceding stamp. Stop and destroy can supersede
 a held operation using its existing stamp and its durable predecessor.
 Observation issues no engine mutations. It can complete a pending stop when the right stamp and
@@ -169,6 +172,10 @@ Keep the enclosing host cache and socket directories private. Active replica
 snapshots carry a containerd GC root label from preparation until explicit
 owned removal. Restarting a create during an in-flight image prune returns a
 retryable refusal and leaves the operation ID available.
+If containerd confirms a reference after journal admission, prune preserves
+the image and engine objects and releases the in-flight reservation. This
+includes stale container records left after a supervisor-attested destroy.
+Reconcile those objects before submitting another prune with a fresh ID.
 
 The OCI root is mounted read-only. The process runs as UID and GID 65534,
 regardless of the image's configured user. There is no user namespace, so
@@ -393,6 +400,20 @@ other hosts. Traffic crosses the existing WireGuard mesh within that project.
 A host using only the local adapter serves its local replicas. See
 [project network deployment](workload-networks.md#routed-linux-hosts).
 
+### Registry resolution during placement
+
+The controller scans placement and cleanup while registry lookups run in
+background tasks. Each controller keeps at most four service lookups in
+flight, one per service, with an eight-second timeout for all images in
+one lookup. A full pool defers new lookups to later scans. Placement of
+already pinned services, scale-down and deletion continue.
+
+A failed lookup retries after 4, 8, 16, 32, then at most 60 seconds,
+rounded up to the next service scan. A committed pin or a spec edit
+resets that service's backoff. The backoff is local to the controller
+process. Control commits a lookup's result only if the service is still
+desired at that generation.
+
 ### Placement status
 
 A single service read (`GET` on the service, `cnv permanent ... service show`) carries
@@ -417,7 +438,7 @@ vocabulary:
 | `reason` | Cause |
 | --- | --- |
 | `image_source_not_allowed` | Project policy does not allow registry images. |
-| `images_unresolved` | The current generation has no image pin and control has committed `registry_resolution_unconfirmed` after a failed or refused resolution. A new generation clears the failure. Project policy that disallows registry images uses `image_source_not_allowed`. |
+| `images_unresolved` | The current generation has no image pin and control has committed `registry_resolution_unconfirmed` after a failed or refused resolution. A first lookup leaves placement pending. A committed failure remains visible while control retries, until a pin commits or a new generation clears it. Project policy that disallows registry images uses `image_source_not_allowed`. |
 | `volume_unavailable` | An attached volume is not ready or is held by another writer. |
 | `no_eligible_host` | No host dedicated to the organisation, and no shared container host, exists. |
 | `tenancy_not_dedicated` | A container host is shared, not dedicated to the organisation. |
@@ -490,12 +511,12 @@ container admission binding. Shared nodes need a separate organisation
 runtime VM.
 
 Run the supervisor as a separate service, outside both the daemon's lifetime
-and the workload cgroup. On node 2, enrol the host and run both `serve` and
-`host-executor` as root. The enrolment identity and the queue must have
-the same owner as both processes. Keep state and queue directories
-root-owned with mode 0700 and their files with mode 0600. For a host
-enrolled as another user, follow the re-enrolment procedure with a fresh
-root-owned state directory and the prior node ID and incarnation.
+and the workload cgroup. Run both `serve` and `host-executor` as root
+on the container host. The enrolment identity and queue must have the same
+owner as both processes. Keep state and queue directories root-owned with
+mode 0700 and their files with mode 0600. For a joined host enrolled as
+another user, follow the re-enrolment procedure with a fresh root-owned
+state directory and the prior node ID and incarnation.
 Running `serve` as root gives the network-facing daemon full root. It
 parses control replies and mesh traffic and holds the enrolment key, so a
 flaw there is no longer contained by an unprivileged account. It needs root
@@ -506,18 +527,75 @@ queue directory with mode 2770 and files with mode 0660, shared with an
 unprivileged daemon through a dedicated group. That is not built. Both
 processes currently require owner equality and mode 0600 on every queue and
 identity file, and the change would need its own review.
-The control bootstrap node uses a separate identity and cannot use its
-control state to start this executor. Set `CANAVERAL_HOST_EXECUTOR_QUEUE` on the enrolled
-daemon and the supervisor to the same absolute private directory. The daemon
-durably queues the exact accepted dispatch. An observation reads receipts and
-never pulls or launches. Run the supervisor with the same enrolled state
-directory and its own private configuration file.
+Set `CANAVERAL_HOST_EXECUTOR_QUEUE` on the daemon and pass the same absolute
+private directory to the supervisor. The daemon durably queues the exact
+accepted dispatch. An observation reads receipts and never pulls or launches.
+Run the supervisor with the daemon's enrolled state directory and its own
+private configuration file.
 
 ```sh
 canaverald host-executor --state-dir /var/lib/canaveral/node \
   --queue /var/lib/canaveral/host-executor \
   --config /etc/canaveral/host-executor.json
 ```
+
+### Use the first control node as the container host
+
+A dedicated control node may run tenant containers (D43). They share the host
+kernel with the cluster CA key and the control database. A kernel or
+container runtime escape can expose the key and every organisation's state
+in that database, including organisations that have no containers on the
+node. If you host more than one organisation, keep control nodes free of
+tenant containers. See [the architecture decision](../architecture.md#decision-log).
+
+1. Use the existing first Linux voter's root-owned state directory. Keep its
+   API, TLS and replication settings. The committed enrolment endpoint must
+   be reachable at an IP directly bound on this machine. For a new
+   installation, set `--enrolment-bind` to that concrete address on the
+   first boot. If the address comes from DHCP, reserve it so a lease renewal
+   cannot change the committed address. The same-node check expects the TLS
+   connection to use that address locally.
+2. Keep the mesh worker running for this node's existing ID, or prepare and
+   start it if needed. Create the private queue as root with
+   `install -d -m 0700 "$QUEUE"`. Stop the existing `serve` process before
+   starting it with the host settings. This briefly takes the only voter
+   and its control API offline. Start `serve` with
+   `--control true --host true --ordinary-renewal true`,
+   its mesh configuration and `CANAVERAL_HOST_EXECUTOR_QUEUE` pointing to
+   the private queue. Wait for `node-enrolment.json` in the daemon's state
+   directory and use `canaverald status --local --state-dir "$STATE"
+   --runtime-dir "$RUNTIME"` to confirm that the mesh gate is open. The
+   daemon proves possession of the existing voter key through TLS reanchor
+   and saves the member identity for the same node and incarnation.
+3. The first node starts with `{"control":true,"host":["vm"]}`, shared
+   tenancy and a zero permanent budget. Configure its roles as
+   `{"control":true,"host":["container"]}`
+   (include `"vm"` if used), set the dedicated tenancy and permanent budget,
+   and prepare containerd, the image cache and the workload cgroup as in the
+   runbook below. Choose a project network range unique to this host and
+   compute the pinned tool digests from its installed binaries, including
+   `nft`. Start the separate supervisor with the same state and
+   queue. When following the joined-host examples below, use the first
+   node's ID and paths for the executor setup.
+
+The controller authenticates the placement challenge on the local TLS
+connection and reads the mesh worker's live kernel gate before committing
+or reusing an admission. The node still needs fresh admissions and
+container leases. Restarting `serve` reuses the enrolled identity.
+If control remains down, the independent supervisor and cgroup watchdog
+contain the workloads by their existing deadlines.
+
+The daemon retries transient enrolment failures and logs
+`bootstrap_host_enrolment_retry`. If it logs
+`bootstrap_host_enrolment_stopped` or `bootstrap_host_role_stopped`,
+control continues serving and local placement stops. Correct the reported
+host problem before restarting the daemon.
+
+The host logs `control_endpoint_unreachable` when TCP cannot reach any
+configured control endpoint, and `control_authentication_failed` when
+a reachable endpoint rejects or fails certificate authentication.
+`placement_poll_failed` and `placement_poll_recovered` mark the
+start and end of placement poll failures.
 
 | Configuration | Requirement | Condition |
 | --- | --- | --- |
@@ -1118,6 +1196,82 @@ observed replica stays `stopped` and the host's permanent budget is free.
 Only a new generation places it again. The generation changes only when
 the spec changes, so submitting the identical spec again does not restart
 the replica.
+
+### Container output
+
+`cnv permanent --organisation ORG --project PROJECT service show SERVICE`
+requests `?output=last_exit` on the single-service read. A plain GET omits
+`replicaOutput` and skips the host relay. When the caller requests output,
+each desired replica slot has its ordinal and one of the following states.
+
+| State | Meaning |
+| --- | --- |
+| `running` | Output captured from the current execution |
+| `exited` | Output retained after a confirmed natural exit and full replica cleanup |
+| `tail_gone` | The replica has never started, its reservation was released, or its tail is otherwise unavailable |
+| `host_unreachable` | Control could not get a reply from the assigned host within the read budget |
+| `output_busy` | The control node reached its poll or read capacity. Retry later |
+
+Control can retrieve exit output only while the host retains the replica's
+reservation. A failed replica with `on_failure` keeps its reservation during
+restart backoff. After any exit with `never` or a successful exit with
+`on_failure`, cleanup releases the reservation and the read returns
+`tail_gone`, even before the host discards the bytes.
+
+For each available replica, `members` lists captured members by name with
+`stdout` and `stderr`. Each stream has `text` and a `truncated` marker.
+`service show` prefers the last exit tail. The `service logs SERVICE` CLI
+command requests the same service with `?output=running` to prefer the
+current execution and prints the output array. If no execution is running, the
+host can return its retained exit tail. This is a snapshot read. Treat the
+output of both commands as sensitive because it can contain tenant secrets.
+
+Each capture holds the last 4 KiB per stream. It discards the oldest bytes
+as new bytes arrive, drops incomplete leading and trailing UTF-8 fragments
+and replaces invalid UTF-8. Control escapes terminal controls and invisible
+formatting characters. It escapes literal backslashes to distinguish them from
+control escapes. If escaping expands the text beyond 4 KiB, it drops older
+characters at escape boundaries and sets `truncated`. Each replica
+has up to eight members, for 64 KiB of text before JSON encoding. The 32-slot
+limit bounds a single response to 2 MiB of text.
+
+The Linux executor drains private FIFOs on a dedicated I/O worker. Capture
+uses at most 64 member pairs of 4 KiB rings and an 8 KiB read buffer per stream
+per pair. A host running more than 64 members can exhaust capture slots
+even below the 32-replica limit. The OS bounds queued FIFO bytes. A writer can wait on a full pipe.
+If capture setup fails or all capture slots are in use, the executor reports
+`host_executor_output_capture_unavailable` and gives the shim writable
+`/dev/null` destinations for both streams. Confirmed stop releases the rings before
+destroy. If the asynchronous read fails, the worker switches to nonblocking
+discard. It tracks up to 32 running replica slots per host. A 33rd untracked
+slot without a retained exit tail reports `tail_gone` and the worker reports
+`host_executor_output_replica_limit`. No output bytes are written to files.
+The executor stages up to 32 exit snapshots pending cleanup and retains the
+most recent exit per slot and reservation revision for up to 32 slots (2 MiB
+of retained stream text).
+On overflow, it evicts the earliest completed exit. Every 30 seconds it
+checks retained slots against committed ownership, generation, replica count
+and service state, then drops departed slots. Failed checks are retried.
+A worker restart loses all tails.
+
+Output may include tenant secrets (D44). The ordinary service read
+authorization applies before any relay and is checked again before returning
+bytes. Control requests only the slot on its committed host incarnation.
+The executor answers over the existing authenticated enrolment connection.
+Control caps each host frame at 512 KiB, waits at most five seconds for each
+host and admits four concurrent API reads and up to four queued jobs per host.
+It admits 64 concurrent output polls and eight polls per node per five-second
+window. Each polling host occupies one slot during a long poll. With more
+than 64 hosts on one controller, polls can be refused and reads can return
+`output_busy` until a slot opens. Tails are delivered only on the
+authorized single-resource API response. They are never cached, logged,
+included in errors or written to control state, watches, snapshots or backups.
+
+The host keeps polling its configured control node, with one connection every
+three seconds when idle. Output travels through that control node. In an
+installation with several control nodes, an API read served elsewhere reports
+the host as unavailable. Cross-control routing and idle poll overhead are
+part of the multi-control design.
 
 ### Exit and restart for a remote replica
 

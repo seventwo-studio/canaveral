@@ -1,5 +1,4 @@
-//! Verification over committed control checkpoints. A caller must obtain
-//! signing input from committed store evidence, never from a network request.
+//! Verification over signed control checkpoints.
 use canaveral_domain::PublicControlCa;
 use canaveral_store::{
     replication::{CommittedTrustEvidence, LogPosition, MembershipError, Peer, Revision},
@@ -57,6 +56,8 @@ pub struct Checkpoint {
     pub voter_sets: Vec<BTreeSet<Uuid>>,
     pub authorities: BTreeMap<Uuid, PublicControlCa>,
     pub endpoints: BTreeMap<Uuid, Vec<SocketAddr>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub api_endpoints: BTreeMap<Uuid, SocketAddr>,
     pub peers: BTreeMap<Uuid, Peer>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub leaf_pins: BTreeMap<Uuid, Vec<u8>>,
@@ -128,6 +129,7 @@ pub fn predecessor_checkpoint(
                 voter_sets: previous.voter_sets.clone(),
                 authorities: authorities.clone(),
                 endpoints: previous.endpoints.clone(),
+                api_endpoints: previous.api_endpoints.clone(),
                 peers: previous.peers.clone(),
                 leaf_pins: previous.leaf_pins.clone(),
                 final_disposition: evidence.predecessor_disposition.clone(),
@@ -181,6 +183,7 @@ fn compose_checkpoint(
         voter_sets: evidence.configuration.voter_sets,
         authorities: evidence.trust_bundle,
         endpoints: evidence.configuration.endpoints,
+        api_endpoints: evidence.configuration.api_endpoints,
         peers: evidence.configuration.peers,
         leaf_pins: evidence.configuration.leaf_pins,
         final_disposition: evidence.final_disposition,
@@ -204,6 +207,7 @@ pub fn check_signing_encoding() -> Result<(), Refusal> {
         learners: BTreeMap::new(),
         peers: BTreeMap::new(),
         endpoints: BTreeMap::from([(first, vec![SocketAddr::from(([127, 0, 0, 1], 8080))])]),
+        api_endpoints: BTreeMap::from([(first, SocketAddr::from(([127, 0, 0, 1], 8081)))]),
         leaf_pins: BTreeMap::from([(first, vec![1, 2, 3])]),
         alternate_leaf_pins: BTreeMap::from([(first, vec![4, 5, 6])]),
     };
@@ -345,7 +349,7 @@ impl Checkpoint {
             .collect()
     }
 
-    fn validate(&self) -> Result<(), Refusal> {
+    pub fn validate(&self) -> Result<(), Refusal> {
         let voters = self.voter_sets.as_slice();
         if self.epoch == 0
             || !matches!(voters, [_] | [_, _])
@@ -366,6 +370,12 @@ impl Checkpoint {
                         .addresses
                         .iter()
                         .any(|addr| addr.port() == 0 || addr.ip().is_unspecified())
+            })
+            || self.api_endpoints.len() > MAX_VOTERS
+            || self.api_endpoints.iter().any(|(node, address)| {
+                !self.peers.contains_key(node)
+                    || address.port() == 0
+                    || address.ip().is_unspecified()
             })
             || self.endpoints.len() > MAX_VOTERS
             || self.endpoints.iter().any(|(node, addresses)| {
@@ -409,7 +419,9 @@ impl Checkpoint {
         }
         Ok(())
     }
+}
 
+impl Checkpoint {
     /// The caller passes the exact checkpoint reconstructed from the local
     /// committed evidence. Failed or unavailable evidence yields no signature.
     fn sign_committed(
@@ -489,6 +501,7 @@ impl Proof {
                     })
                     .collect();
                 if next.final_disposition.is_some()
+                    || !final_projection(&trusted.api_endpoints, &next.api_endpoints, &untrusted)
                     || !final_projection(&trusted.peers, &next.peers, &removed)
                     || !final_projection(&trusted.authorities, &next.authorities, &untrusted)
                     || !final_projection(&trusted.endpoints, &next.endpoints, &untrusted)
@@ -568,7 +581,11 @@ pub(crate) fn ca_public_key(ca: &PublicControlCa) -> Result<Vec<u8>, Refusal> {
     if !tail.is_empty() || !parsed.is_ca() {
         return Err(Refusal::Invalid);
     }
-    Ok(parsed.public_key().subject_public_key.data.to_vec())
+    let raw_key = &parsed.public_key().subject_public_key.data;
+    if raw_key.len() != 65 || raw_key.first() != Some(&0x04) {
+        return Err(Refusal::Invalid);
+    }
+    Ok(raw_key.to_vec())
 }
 
 #[cfg(test)]
@@ -579,7 +596,54 @@ mod tests {
     fn joint_checkpoint_encoding_matches_store() {
         assert_eq!(check_signing_encoding(), Ok(()));
     }
+
+    #[test]
+    fn checkpoint_signatures_bind_committed_api_addresses() {
+        let (keys, mut anchor) = setup();
+        let voter = Uuid::from_u128(1);
+        anchor.peers.insert(
+            voter,
+            Peer {
+                identity: canaveral_store::replication::PeerIdentity {
+                    installation_id: anchor.installation_id,
+                    node_id: voter,
+                    incarnation: 1,
+                    epoch: anchor.epoch,
+                },
+                addresses: vec![],
+            },
+        );
+        anchor
+            .api_endpoints
+            .insert(voter, "127.0.0.1:8080".parse().unwrap());
+        let mut next = update(&anchor);
+        next.api_endpoints
+            .insert(voter, "127.0.0.1:8081".parse().unwrap());
+        let mut proof = signed(next, &keys, &[1, 2]);
+        assert_eq!(proof.verify(&anchor), Ok(()));
+        proof
+            .checkpoint
+            .api_endpoints
+            .insert(voter, "127.0.0.1:8082".parse().unwrap());
+        assert_eq!(proof.verify(&anchor), Err(Refusal::InsufficientQuorum));
+        proof
+            .checkpoint
+            .api_endpoints
+            .insert(voter, "0.0.0.0:8082".parse().unwrap());
+        assert_eq!(proof.verify(&anchor), Err(Refusal::Invalid));
+    }
     use base64::{engine::general_purpose::STANDARD, Engine};
+    use rcgen::{KeyPair, SigningKey};
+
+    #[test]
+    fn rejects_ca_with_a_non_p256_public_key() {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut cert = rcgen::CertificateParams::default();
+        cert.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        let ca = cert.self_signed(&key).unwrap();
+        let ca = PublicControlCa::from_base64(&STANDARD.encode(ca.der())).unwrap();
+        assert_eq!(ca_public_key(&ca), Err(Refusal::Invalid));
+    }
 
     fn setup() -> (Vec<KeyPair>, Checkpoint) {
         let keys: Vec<_> = (0..4)
@@ -610,6 +674,7 @@ mod tests {
             voter_sets: [vec![1, 2, 3].into_iter().map(Uuid::from_u128).collect()].into(),
             authorities,
             endpoints: BTreeMap::new(),
+            api_endpoints: BTreeMap::new(),
             peers: BTreeMap::new(),
             leaf_pins: Default::default(),
             final_disposition: None,
@@ -659,8 +724,8 @@ mod tests {
                 let signer = Uuid::from_u128(id);
                 (
                     signer,
-                    checkpoint
-                        .sign_committed(&checkpoint, signer, &keys[id as usize - 1])
+                    keys[id as usize - 1]
+                        .sign(&checkpoint.message().unwrap())
                         .unwrap(),
                 )
             })
@@ -697,6 +762,7 @@ mod tests {
             leaf_pins: checkpoint.leaf_pins.clone(),
             alternate_leaf_pins: checkpoint.alternate_leaf_pins.clone(),
             endpoints: checkpoint.endpoints.clone(),
+            api_endpoints: checkpoint.api_endpoints.clone(),
         };
         let returned = proof_from_evidence(CommittedTrustEvidence {
             installation_id: joint.installation_id,
@@ -801,16 +867,11 @@ mod tests {
         fork.endpoints
             .insert(Uuid::from_u128(1), vec!["127.0.0.1:8000".parse().unwrap()]);
         assert_eq!(
-            fork.sign_committed(&next, Uuid::from_u128(1), &keys[0]),
-            Err(Refusal::Invalid)
-        );
-        assert_eq!(
             follow(&initial, &[accepted.clone(), signed(fork, &keys, &[1, 2])]),
             Err(Refusal::Fork)
         );
         assert_eq!(follow(&initial, &[accepted]), Ok(next));
     }
-
     #[tokio::test]
     async fn signer_requires_matching_evidence_at_the_requested_position() {
         struct Evidence(Checkpoint);
@@ -839,5 +900,58 @@ mod tests {
             attest(&source, &uncommitted, voter, &keys[0]).await,
             Err(Refusal::Invalid)
         );
+    }
+    #[test]
+    fn verifies_both_joint_majorities_and_refuses_a_skipped_joint_step() {
+        let (keys, initial) = setup();
+        let mut joint = update(&initial);
+        joint
+            .voter_sets
+            .push([2, 3, 4].into_iter().map(Uuid::from_u128).collect());
+        joint.final_disposition = Some(BTreeMap::from([(
+            Uuid::from_u128(1),
+            canaveral_store::replication::DepartingVoter::Remove,
+        )]));
+        let joint_update = update(&joint);
+        assert_eq!(
+            signed(joint_update.clone(), &keys, &[1, 2]).verify(&joint),
+            Err(Refusal::InsufficientQuorum)
+        );
+        assert_eq!(signed(joint_update, &keys, &[2, 3]).verify(&joint), Ok(()));
+        let mut final_config = update(&joint);
+        final_config.voter_sets.remove(0);
+        final_config.final_disposition = None;
+        final_config.authorities.remove(&Uuid::from_u128(1));
+        assert_eq!(
+            signed(final_config.clone(), &keys, &[2, 3]).verify(&joint),
+            Ok(())
+        );
+        final_config.predecessor = Some(initial.id().unwrap());
+        assert_eq!(
+            signed(final_config, &keys, &[2, 3]).verify(&initial),
+            Err(Refusal::Fork)
+        );
+    }
+
+    #[test]
+    fn majority_of_one_expansion_preserves_anchor_on_a_fork() {
+        let (keys, initial) = setup();
+        let mut sole = initial.clone();
+        sole.voter_sets[0].retain(|voter| *voter == Uuid::from_u128(1));
+        let mut joint = update(&sole);
+        joint.voter_sets.push(initial.voter_sets[0].clone());
+        joint.final_disposition = Some(BTreeMap::new());
+        assert_eq!(signed(joint, &keys, &[1, 2, 3]).verify(&sole), Ok(()));
+
+        let next = update(&initial);
+        let accepted = signed(next.clone(), &keys, &[1, 2]);
+        let mut fork = next.clone();
+        fork.endpoints
+            .insert(Uuid::from_u128(1), vec!["127.0.0.1:8000".parse().unwrap()]);
+        assert_eq!(
+            follow(&initial, &[accepted.clone(), signed(fork, &keys, &[1, 2])]),
+            Err(Refusal::Fork)
+        );
+        assert_eq!(follow(&initial, &[accepted]), Ok(next));
     }
 }

@@ -1,5 +1,6 @@
 use canaveral_supervisor::*;
 use canaveral_vm::{testing::MemoryDriver, *};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -22,6 +23,8 @@ pub const PLACEMENT: Placement = Placement {
 };
 
 type Block = (mpsc::Sender<()>, mpsc::Receiver<()>);
+/// Each driver call with the durable record it found.
+pub type DispatchLog = Arc<Mutex<Vec<(&'static str, Option<Record>)>>>;
 type SaveWait = Box<dyn FnMut(&mpsc::Receiver<()>, Duration) -> bool + Send>;
 
 #[derive(Default)]
@@ -86,17 +89,30 @@ impl DriverWaitClock for ManualWait {
 #[derive(Clone)]
 pub struct TestVm {
     pub memory: MemoryDriver,
+    /// The instance carries the fixture token's verifier.
+    pub protected: bool,
     pub handle: InstanceHandle,
     /// Helper is gone while the framework's VM service keeps running.
     pub helper_gone: Arc<AtomicBool>,
     /// Model a main actor stuck in a driver whose timer shares the actor.
     pub timer_blocked: Arc<AtomicBool>,
     pub observe_busy: Arc<AtomicBool>,
+    pub observations: Arc<Mutex<VecDeque<Observation>>>,
     pub pause_delay: Arc<AtomicU64>,
     pub clock_loss: Arc<AtomicU64>,
     pub watchdog_pad: Arc<AtomicU64>,
     pub block_observe: Arc<Mutex<Option<Block>>>,
     pub block_start: Arc<Mutex<Option<Block>>>,
+    pub block_stop: Arc<Mutex<Option<Block>>>,
+    /// Every force stop the driver received.
+    pub stops: Arc<AtomicU64>,
+    /// Start the run, then lose the reply.
+    pub start_reply_lost: Arc<AtomicBool>,
+    pub stop_fails: Arc<AtomicBool>,
+    /// The store's latest durable record, shared through `MemoryStore::mirror`.
+    pub durable: Arc<Mutex<Option<Record>>>,
+    /// The durable record each start, arm and resume found when it ran.
+    pub durable_at_dispatch: DispatchLog,
     pub stop_signal: Arc<Mutex<Option<mpsc::Sender<Instant>>>>,
 }
 
@@ -105,10 +121,13 @@ impl TestVm {
         Self::with_memory(MemoryDriver::new(INSTALLATION), TARGET.workload)
     }
 
-    pub fn ordinary() -> Self {
+    /// An instance prepared through an ordinary handle, as before ownership
+    /// enforcement: it has no verifier and accepts no token.
+    pub fn legacy() -> Self {
         Self::prepare(MemoryDriver::new(INSTALLATION), TARGET.workload, false)
     }
 
+    /// A protected instance prepared with the fixture's supervisor token.
     pub fn with_memory(memory: MemoryDriver, workload: Uuid) -> Self {
         Self::prepare(memory, workload, true)
     }
@@ -137,24 +156,46 @@ impl TestVm {
         .instance;
         Self {
             memory,
+            protected,
             handle,
             helper_gone: Arc::new(false.into()),
             timer_blocked: Arc::new(false.into()),
             observe_busy: Arc::new(false.into()),
+            observations: Arc::default(),
             pause_delay: Arc::new(0.into()),
             clock_loss: Arc::new(0.into()),
             watchdog_pad: Arc::new(PAD.into()),
             block_observe: Arc::default(),
             block_start: Arc::default(),
+            block_stop: Arc::default(),
+            stops: Arc::default(),
+            start_reply_lost: Arc::default(),
+            stop_fails: Arc::default(),
+            durable: Arc::default(),
+            durable_at_dispatch: Arc::default(),
             stop_signal: Arc::default(),
         }
     }
 
-    pub fn physical(&self) -> Observation {
-        self.memory
-            .scoped(&fixture_owner())
-            .observe(&self.handle)
+    fn dispatched(&self, call: &'static str) {
+        let durable = self.durable.lock().unwrap().clone();
+        self.durable_at_dispatch
+            .lock()
             .unwrap()
+            .push((call, durable));
+    }
+
+    /// The test's own control of the instance, outside the supervisor.
+    pub fn control(&self) -> MemoryDriver {
+        if self.protected {
+            self.memory.scoped(&fixture_owner())
+        } else {
+            self.memory.clone()
+        }
+    }
+
+    pub fn physical(&self) -> Observation {
+        self.control().observe(&self.handle).unwrap()
     }
 
     pub fn advance(&self, ns: u64) {
@@ -176,8 +217,7 @@ impl TestVm {
     pub fn interlock_before_wake(&self) {
         let physical = self.physical();
         if physical.state == VmState::Running {
-            self.memory
-                .scoped(&fixture_owner())
+            self.control()
                 .pause(&RunRef {
                     instance: self.handle.clone(),
                     generation: physical.generation.unwrap(),
@@ -189,9 +229,9 @@ impl TestVm {
 
 impl Driver for TestVm {
     fn for_supervisor(&self, owner: &SupervisorToken) -> Box<dyn Driver + '_> {
-        let mut fixture = self.clone();
-        fixture.memory = fixture.memory.scoped(owner);
-        Box::new(fixture)
+        let mut scoped = self.clone();
+        scoped.memory = scoped.memory.scoped(owner);
+        Box::new(scoped)
     }
     fn probe(&self) -> canaveral_vm::Result<Probe> {
         self.memory.probe()
@@ -211,7 +251,12 @@ impl Driver for TestVm {
             let _ = entered.send(());
             let _ = release.recv();
         }
-        self.memory.start_paused(instance)
+        self.dispatched("start");
+        let run = self.memory.start_paused(instance)?;
+        if self.start_reply_lost.swap(false, Relaxed) {
+            return Err(DriverError::OutcomeUnknown(ErrorCode::ScriptedFailure));
+        }
+        Ok(run)
     }
     fn continuous_now(&self) -> canaveral_vm::Result<ContinuousInstant> {
         self.memory.continuous_now().map(|now| {
@@ -227,6 +272,7 @@ impl Driver for TestVm {
         due: ContinuousInstant,
         epoch: u64,
     ) -> canaveral_vm::Result<()> {
+        self.dispatched("arm");
         // Model worst-case watchdog completion, separately from supervisor
         // checks. The stalled timer fault delays it outside the test horizon.
         let delay = if self.timer_blocked.load(Relaxed) {
@@ -245,9 +291,19 @@ impl Driver for TestVm {
         self.memory.pause(run)
     }
     fn resume(&self, run: &RunRef) -> canaveral_vm::Result<()> {
+        self.dispatched("resume");
         self.memory.resume(run)
     }
     fn force_stop(&self, run: &RunRef) -> canaveral_vm::Result<StopOutcome> {
+        self.stops.fetch_add(1, Relaxed);
+        let block = self.block_stop.lock().unwrap().take();
+        if let Some((entered, release)) = block {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+        if self.stop_fails.swap(false, Relaxed) {
+            return Err(DriverError::OutcomeUnknown(ErrorCode::ScriptedFailure));
+        }
         if self.helper_gone.load(Relaxed) {
             return Ok(StopOutcome::ExitedUnverified);
         }
@@ -267,6 +323,9 @@ impl Driver for TestVm {
             return Err(DriverError::OutcomeUnknown(
                 ErrorCode::InstanceLockUnavailable,
             ));
+        }
+        if let Some(observation) = self.observations.lock().unwrap().pop_front() {
+            return Ok(observation);
         }
         let observation = self.memory.observe(instance)?;
         if self.helper_gone.load(Relaxed) {
@@ -294,6 +353,8 @@ pub struct MemoryStore {
     pub crash_on_request: Option<Request>,
     pub fail: bool,
     pub fail_next: Arc<AtomicBool>,
+    /// Receives every committed record, for drivers that inspect durability.
+    pub mirror: Option<Arc<Mutex<Option<Record>>>>,
     pub expiries: Vec<ProtectedLeaseExpired>,
     pub fail_expiry: Arc<AtomicBool>,
     pub block_save: Arc<Mutex<Option<Block>>>,
@@ -301,7 +362,7 @@ pub struct MemoryStore {
 
 impl Store for MemoryStore {
     fn load(&self) -> std::result::Result<Record, RecordError> {
-        self.record.ok_or(RecordError::Malformed)
+        self.record.clone().ok_or(RecordError::Malformed)
     }
 
     fn save(&mut self, record: &Record) -> std::result::Result<(), RecordError> {
@@ -313,7 +374,10 @@ impl Store for MemoryStore {
         if self.fail || self.fail_next.swap(false, Relaxed) {
             return Err(RecordError::Malformed);
         }
-        self.record = Some(*record);
+        self.record = Some(record.clone());
+        if let Some(mirror) = &self.mirror {
+            *mirror.lock().unwrap() = Some(record.clone());
+        }
         assert!(
             self.crash_on_request.is_none() || self.crash_on_request != record.request,
             "power cut after store commit"
@@ -376,6 +440,7 @@ pub enum Recovery<'a> {
     Unavailable,
 }
 
+/// The token the fixture's protected instances were prepared with.
 pub fn fixture_owner() -> SupervisorToken {
     static OWNER: std::sync::OnceLock<SupervisorToken> = std::sync::OnceLock::new();
     *OWNER.get_or_init(SupervisorToken::issue)
@@ -407,7 +472,7 @@ pub fn binding<'a>(
 ) -> DriverBinding<'a, TestVm, MemoryStore> {
     store.record = match recovery {
         Recovery::Provision => Some(initial_record(TARGET, PLACEMENT)),
-        Recovery::Restored(record) => Some(*record),
+        Recovery::Restored(record) => Some(record.clone()),
         Recovery::Unavailable => None,
     };
     open(
@@ -480,8 +545,8 @@ pub fn envelope(
     )
 }
 
-pub fn mint(
-    binding: &mut DriverBinding<'_, TestVm, impl Store>,
+pub fn mint<S: Store>(
+    binding: &mut DriverBinding<'_, TestVm, S>,
     place: Placement,
     ns: u64,
 ) -> PlacementAuthority {
@@ -495,12 +560,12 @@ pub fn mint(
     )
 }
 
-pub fn launch(
-    binding: &mut DriverBinding<'_, TestVm, impl Store>,
+pub fn launch<S: Store>(
+    binding: &mut DriverBinding<'_, TestVm, S>,
     duration: u64,
 ) -> PlacementAuthority {
     assert_eq!(
-        binding.dispatch(Event::Tick).report.inventory.state,
+        binding.dispatch(Event::Tick).report.inventory.state(),
         VmState::Stopped
     );
     let grant = mint(binding, PLACEMENT, duration);
@@ -509,7 +574,7 @@ pub fn launch(
         Some(Outcome::Accepted(_))
     ));
     assert_eq!(
-        binding.dispatch(Event::Start).report.inventory.state,
+        binding.dispatch(Event::Start).report.inventory.state(),
         VmState::Running
     );
     grant
@@ -537,4 +602,23 @@ pub fn open_manual<'a>(
         Duration::from_millis(300),
         clock,
     )
+}
+
+/// The confirmed arm of a report's current run.
+pub trait ArmedRun {
+    fn armed(&self) -> Option<Deadline>;
+    fn armed_generation(&self) -> Option<uuid::Uuid>;
+    fn armed_request(&self) -> Option<Request>;
+}
+
+impl ArmedRun for Report {
+    fn armed(&self) -> Option<Deadline> {
+        self.inventory.armed().map(|arm| arm.deadline)
+    }
+    fn armed_generation(&self) -> Option<uuid::Uuid> {
+        self.inventory.armed().and(self.inventory.generation())
+    }
+    fn armed_request(&self) -> Option<Request> {
+        self.inventory.armed().and_then(|arm| arm.request)
+    }
 }

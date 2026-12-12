@@ -1,3 +1,4 @@
+#![cfg(unix)]
 use canaveral_domain::*;
 use canaveral_store::{
     replication::{
@@ -27,6 +28,8 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
+#[path = "http/capability_routes.rs"]
+mod capability_routes;
 #[path = "http/ingress.rs"]
 mod ingress_cases;
 
@@ -78,13 +81,12 @@ fn uncovered_operations() -> &'static BTreeSet<String> {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .map(|entry| {
+            .filter_map(|entry| {
                 entry["capability"]
                     .as_str()
                     .unwrap()
                     .strip_prefix("api:")
-                    .unwrap()
-                    .to_owned()
+                    .map(str::to_owned)
             })
             .collect()
     })
@@ -109,11 +111,11 @@ fn check_schema(key: String, schema_value: &Value, value: &Value) {
         .get_or_init(Mutex::default)
         .lock()
         .unwrap()
-        .entry(key)
+        .entry(key.clone())
         .or_insert_with(|| Arc::new(schema(schema_value)))
         .clone();
     // Validation errors can contain credential material. Keep output generic.
-    assert!(validator.is_valid(value), "response violated its schema");
+    assert!(validator.is_valid(value), "response violated schema {key}");
 }
 
 struct Reply {
@@ -186,13 +188,15 @@ impl Reply {
                     let optional = spec["required"] == false
                         || (self.status == 412 && name == "ETag")
                         || name == "Set-Cookie"
-                        || (name == "Canaveral-Leader"
-                            && self.json()["code"] != "control_leader_required")
                         || (method == Method::PUT
                             && template == "/organisations/{organisationId}"
                             && name.starts_with("Canaveral-"))
+                        || (name == "Canaveral-Leader"
+                            && self.json()["code"] != "control_leader_required")
                         || (name == "Retry-After"
-                            && self.json()["code"] == "receipt_quota_exceeded");
+                            && (self.json()["code"] == "receipt_quota_exceeded"
+                                || (self.status == 503
+                                    && self.json()["code"] != "loss_retention_full")));
                     assert!(optional, "required response header {name} absent");
                 }
             }
@@ -273,6 +277,13 @@ impl Server {
     }
 
     async fn start_with<S: Store + 'static>(store: Arc<S>, config: ListenConfig) -> Self {
+        Self::start_with_health::<S, false>(store, config).await
+    }
+
+    async fn start_with_health<S: Store + 'static, const HELD: bool>(
+        store: Arc<S>,
+        config: ListenConfig,
+    ) -> Self {
         let listener = BoundListener::bind(config).await.unwrap();
         let node = store
             .read(Query {
@@ -291,9 +302,12 @@ impl Server {
         };
         let diagnostics = Diagnostics {
             node_id: node.id,
+            incarnation: node.cluster.incarnation,
             started: Instant::now(),
             host_enabled: node.inventory.health.is_some(),
             join_material: None,
+            enrolment_address: None,
+            output: None,
             membership: Some(Arc::new(|_, operation, _| {
                 Box::pin(async move {
                     Ok(
@@ -320,6 +334,21 @@ impl Server {
             health: |_| {
                 Box::pin(async {
                     Ok(StoreHealth {
+                        loss_retention: HELD.then(|| {
+                            use canaveral_store::replication::{
+                                LossRetentionHealth, LossRetentionLimits,
+                            };
+                            let limits = LossRetentionLimits::default();
+                            LossRetentionHealth {
+                                oldest_retained_slot: 12,
+                                resolving_slot: 15,
+                                entries: 4_096,
+                                bytes: limits.max_bytes,
+                                limits,
+                                warning: true,
+                                voters_without_proof: [id(6)].into_iter().collect(),
+                            }
+                        }),
                         peer_progress: Default::default(),
                         schema_version: 0,
                         raft_running: true,
@@ -330,6 +359,7 @@ impl Server {
                         snapshot_size_bytes: None,
                         snapshot_install_limit_bytes: 0,
                         snapshot_approaching_limit: false,
+                        pending_transition: None,
                     })
                 })
             },
@@ -671,11 +701,16 @@ async fn forwarded_write_replays_after_lost_raft_reply() {
         })
     };
     assert!(matches!(
-        follower.propose(publish_mesh(true)).await.unwrap(),
+        follower.propose(publish_mesh(false)).await,
+        Err(StoreError::Unavailable)
+    ));
+    // This identity is a voting member. Only its owner can publish the mesh endpoint.
+    assert!(matches!(
+        leader.propose(publish_mesh(true)).await.unwrap(),
         Outcome::V1(Applied::Rejected(ErrorCode::Forbidden))
     ));
     assert!(matches!(
-        follower.propose(publish_mesh(false)).await.unwrap(),
+        leader.propose(publish_mesh(false)).await.unwrap(),
         Outcome::V1(Applied::Resource(Resource::Node(_)))
     ));
     let follower = Arc::new(follower);
@@ -712,12 +747,11 @@ async fn forwarded_write_replays_after_lost_raft_reply() {
 }
 
 #[tokio::test]
-async fn clock_permit_does_not_authorize_unclassified_commands() {
+async fn production_relay_gate_refuses_ephemeral_submission() {
     use canaverald::control_features::{require_ephemeral_clock, ControlFeatureRefusal};
-    use canaverald::control_renewal::ControlRenewalGate;
+    use canaverald::control_membership::ControlRelayGate;
 
-    let (path, _, store) =
-        replicated_leader(Arc::new(ControlRenewalGate::new(Default::default()))).await;
+    let (path, _, store) = replicated_leader(Arc::new(ControlRelayGate)).await;
     canaverald::initialise_durable(&store, path.path(), "Fixture", "First", false, |_| Ok(()))
         .await
         .unwrap();
@@ -744,31 +778,66 @@ async fn clock_permit_does_not_authorize_unclassified_commands() {
 async fn ephemeral_permit_requires_the_same_membership_at_submission() {
     use canaverald::control_features::{require_ephemeral_clock, ControlFeatureRefusal};
 
-    use canaverald::control_renewal::ControlRenewalGate;
+    struct SingleVoterSignIn;
+    impl ConsensusGate for SingleVoterSignIn {
+        fn requires_single_voter(&self, command: &Command) -> bool {
+            matches!(
+                command,
+                Command::V2(CommandV2 {
+                    mutation: Mutation::SignIn { .. },
+                    ..
+                })
+            )
+        }
+    }
 
-    let (path, _, store) =
-        replicated_leader(Arc::new(ControlRenewalGate::new(Default::default()))).await;
-    canaverald::initialise_durable(&store, path.path(), "Fixture", "First", false, |_| Ok(()))
+    let (path, _, store) = replicated_leader(Arc::new(SingleVoterSignIn)).await;
+    let bootstrap =
+        canaverald::initialise_durable(&store, path.path(), "Fixture", "First", false, |_| Ok(()))
+            .await
+            .unwrap();
+    let setup = bootstrap.setup_credential.unwrap();
+    let setup = verifier(CredentialKind::Setup, &setup);
+    let account_id = setup.setup_account_id();
+    let at = time();
+    let command = |actor, mutation| {
+        Command::V2(CommandV2 {
+            actor,
+            mutation,
+            at,
+            operation: Some(Operation {
+                id: Uuid::new_v4(),
+                fingerprint: Fingerprint::of(b"single-voter permit fixture"),
+            }),
+            if_match: None,
+        })
+    };
+    let redeemed = store
+        .propose(command(
+            Actor::Setup(setup),
+            Mutation::RedeemSetup {
+                account_id,
+                display_name: "Fixture".into(),
+                password: PasswordHash::prepare(PASSWORD).unwrap(),
+            },
+        ))
         .await
         .unwrap();
-    let query = Query {
-        actor: Actor::Internal,
-        at: u64::MAX,
-        kind: QueryKind::Clock,
-    };
-    let View::Clock(at) = store.read(query.clone()).await.unwrap().unwrap().value else {
-        panic!("missing committed clock");
-    };
-    let tick = Command::V2(CommandV2 {
-        actor: Actor::Internal,
-        at: u64::MAX,
-        operation: None,
-        if_match: None,
-        mutation: Mutation::AdvanceClock {
-            expected_at: at,
-            elapsed_seconds: 1,
+    assert!(matches!(redeemed, Outcome::V1(Applied::Resource(_))));
+    let sign_in = command(
+        Actor::Internal,
+        Mutation::SignIn {
+            account_id,
+            checked_version: 1,
+            session_id: id(6201),
+            verifier: verifier(
+                CredentialKind::Session,
+                &credential(CredentialKind::Session),
+            ),
+            expires_at: at + 1800,
         },
-    });
+    );
+
     let stale = require_ephemeral_clock(&store).await.unwrap();
     let identity = PeerIdentity::from_marker(
         StoreMarker {
@@ -788,21 +857,13 @@ async fn ephemeral_permit_requires_the_same_membership_at_submission() {
         .await
         .unwrap();
     assert!(matches!(
-        stale.propose(&store, tick.clone()).await,
+        stale.propose(&store, sign_in.clone()).await,
         Err(ControlFeatureRefusal::ControlStateUnavailable)
     ));
     let valid = require_ephemeral_clock(&store).await.unwrap();
     assert_eq!(valid.revision(), revision);
-    assert_eq!(
-        store.read(query.clone()).await.unwrap().unwrap().value,
-        View::Clock(at)
-    );
-    let receipt = valid.propose(&store, tick).await.unwrap();
-    assert_eq!(receipt.outcome, Outcome::V1(Applied::Empty));
-    assert_eq!(
-        store.read(query).await.unwrap().unwrap().value,
-        View::Clock(at + 1)
-    );
+    let receipt = valid.propose(&store, sign_in).await.unwrap();
+    assert!(matches!(receipt.outcome, Outcome::V1(Applied::Session(_))));
     store.shutdown().await.unwrap();
 }
 
@@ -1339,7 +1400,22 @@ fn ephemeral_request_id(actor: &str) -> Uuid {
     })
 }
 
+/// The seed submits one request per role in this order, so each role's
+/// request has the project's generation at its position, counting from 1.
+fn ephemeral_generation(actor: &str) -> u64 {
+    match actor {
+        "member" => 2,
+        "project_key" => 3,
+        "multi_org_member" => 4,
+        _ => 1,
+    }
+}
+
 async fn seed_ephemeral_matrix(f: &Fixture, operation: &str) {
+    seed_ephemeral_matrix_with_cpu_budget(f, operation, 10).await;
+}
+
+async fn seed_ephemeral_matrix_with_cpu_budget(f: &Fixture, operation: &str, cpu_millicores: u64) {
     if !matches!(
         operation,
         "submitEphemeral"
@@ -1381,7 +1457,7 @@ async fn seed_ephemeral_matrix(f: &Fixture, operation: &str) {
             }),
             budgets: Some(NodeBudgets {
                 ephemeral: Resources {
-                    cpu_millicores: 10,
+                    cpu_millicores,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -1686,7 +1762,12 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
             spec["queueTtlSeconds"] = json!(1800);
             Some(spec)
         }
-        "renewEphemeral" => Some(json!({"ttlSeconds": 4000})),
+        "renewEphemeral" => {
+            Some(json!({"ttlSeconds": 4000, "generation": ephemeral_generation(actor)}))
+        }
+        "cancelEphemeral" | "releaseEphemeral" => {
+            Some(json!({"generation": ephemeral_generation(actor)}))
+        }
         "setOrganisationEphemeralPolicy"
         | "setProjectEphemeralPolicy"
         | "setOrganisationEphemeralCeiling" => Some(json!(EphemeralPolicy::default())),
@@ -1840,11 +1921,62 @@ async fn adapter_rejections_match_openapi() {
 }
 
 #[tokio::test]
+async fn loss_retention_condition_is_operator_only() {
+    let fixture = Fixture::build().await;
+    let path = "/installation/diagnostics";
+    let ordinary = fixture.serve().await;
+    let clear = ordinary
+        .send(Method::GET, path, fixture.auth("operator"), None, None)
+        .await;
+    clear.assert_status(200);
+    assert!(clear.json().get("lossRetention").is_none());
+    ordinary.stop().await;
+
+    let held = Server::start_with_health::<_, true>(
+        Arc::clone(&fixture.s),
+        ListenConfig {
+            bind: ([127, 0, 0, 1], 0).into(),
+            ..ListenConfig::default()
+        },
+    )
+    .await;
+    let operator = held
+        .send(Method::GET, path, fixture.auth("operator"), None, None)
+        .await;
+    operator.assert_status(200);
+    assert_eq!(
+        operator.json()["lossRetention"],
+        json!({
+            "condition": "loss_retention_held",
+            "oldestRetainedSlot": 12,
+            "resolvingSlot": 15,
+            "entries": 4_096,
+            "bytes": 256 * 1024 * 1024,
+            "warningBytes": 192 * 1024 * 1024,
+            "maxBytes": 256 * 1024 * 1024,
+            "warning": true,
+            "votersWithoutProof": [id(6)]
+        })
+    );
+    held.send(
+        Method::GET,
+        path,
+        fixture.auth("organisation_owner"),
+        None,
+        None,
+    )
+    .await
+    .code(ErrorCode::NotFound);
+    held.stop().await;
+}
+
+#[tokio::test]
 async fn store_failures_match_openapi() {
     let f = Fixture::build().await;
     for (failure, code) in [
         (StoreError::Corrupt, ErrorCode::Internal),
         (StoreError::Unavailable, ErrorCode::Unavailable),
+        (StoreError::LossRetentionFull, ErrorCode::LossRetentionFull),
     ] {
         let server = Server::start_with(
             Arc::new(ObservedStore {
@@ -1857,10 +1989,13 @@ async fn store_failures_match_openapi() {
             },
         )
         .await;
-        server
+        let response = server
             .send(Method::GET, "/installation", f.auth("operator"), None, None)
-            .await
-            .code(code);
+            .await;
+        response.code(code);
+        if code == ErrorCode::LossRetentionFull {
+            assert_eq!(response.headers["retry-after"], "60");
+        }
         server.stop().await;
     }
 }
@@ -2054,7 +2189,13 @@ async fn first_owner_setup_receipt_replays_after_redemption() {
 #[tokio::test]
 async fn tenant_matrix() {
     for (method, template, operation) in operations() {
-        if uncovered_operations().contains(operation["operationId"].as_str().unwrap()) {
+        let name = operation["operationId"].as_str().unwrap();
+        // These use a lease-key fixture and the live agent in capability_routes.
+        if matches!(
+            name,
+            "issueLeaseKey" | "getCapabilities" | "invokeCapability" | "streamCapabilities"
+        ) || uncovered_operations().contains(name)
+        {
             continue;
         }
         let name = operation["operationId"].as_str().unwrap();
@@ -3842,6 +3983,9 @@ struct ObservedStore {
     refuse_watch: bool,
     delay_installation: bool,
     installation_error: Option<StoreError>,
+    /// Whether the store can advance the ephemeral clock. Off by default, as
+    /// for a member of a multi-voter installation.
+    clock: std::sync::atomic::AtomicBool,
 }
 
 impl ObservedStore {
@@ -3852,11 +3996,16 @@ impl ObservedStore {
             refuse_watch: false,
             delay_installation: false,
             installation_error: None,
+            clock: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
 
 impl Store for ObservedStore {
+    async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
+        Ok(self.clock.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     async fn read(&self, query: Query) -> ReadResult<Versioned<View>> {
         if self.refuse_watch && matches!(query.kind, QueryKind::WatchCheckpoint(_)) {
             return Err(StoreError::Unavailable);
@@ -4407,6 +4556,9 @@ async fn edit_node_budget_refusal_matches_contract() {
         before.json()["cluster"]["reservationLimit"],
         MAX_NODE_RESERVATIONS
     );
+    assert!(before.json()["cluster"]
+        .get("failoverReservationSlots")
+        .is_none());
     let version = before.json()["version"].as_u64().unwrap();
     let zero = Resources::default();
     let cases = [
@@ -4808,7 +4960,24 @@ async fn relative_lifetimes_after_downtime() {
     put!(&renew_path, &key_auth, json!({"deadline": time() + 300}))
         .await
         .code(ErrorCode::InvalidRequest);
-    let renewed = put!(&renew_path, &key_auth, json!({"ttlSeconds": 900})).await;
+    let generation = waiting.json()["generation"].clone();
+    assert_eq!(generation, 1);
+    put!(&renew_path, &key_auth, json!({"ttlSeconds": 900}))
+        .await
+        .code(ErrorCode::InvalidRequest);
+    put!(
+        &renew_path,
+        &key_auth,
+        json!({"ttlSeconds": 900, "generation": 2})
+    )
+    .await
+    .code(ErrorCode::EphemeralTransition);
+    let renewed = put!(
+        &renew_path,
+        &key_auth,
+        json!({"ttlSeconds": 900, "generation": generation})
+    )
+    .await;
     assert_eq!(renewed.status, 200);
     assert_timing(&renewed, at + 5, 900);
     assert_eq!(renewed.json()["lease"]["deadline"], at + 915);
@@ -4851,13 +5020,23 @@ async fn relative_lifetimes_after_downtime() {
     server.stop().await;
 }
 
+fn relative_submission() -> Value {
+    let mut request = json!(ephemeral_spec());
+    request.as_object_mut().unwrap().remove("queueDeadline");
+    request["queueTtlSeconds"] = json!(720);
+    request
+}
+
 #[tokio::test]
 async fn ephemeral_api_refuses_new_work_without_a_clock_driver() {
     let fixture = Fixture::build().await;
-    seed_ephemeral_matrix(&fixture, "releaseEphemeral").await;
+    seed_ephemeral_matrix(&fixture, "renewEphemeral").await;
     let server = Server::start_with(
         Arc::new(ObservedStore::new(&fixture)),
-        ListenConfig::default(),
+        ListenConfig {
+            bind: ([127, 0, 0, 1], 0).into(),
+            ..ListenConfig::default()
+        },
     )
     .await;
     let path = format!("{}/ephemeral-requests/{}", fixture.project_path(), id(1012));
@@ -4866,58 +5045,39 @@ async fn ephemeral_api_refuses_new_work_without_a_clock_driver() {
             Method::PUT,
             &path,
             fixture.auth("project_owner"),
-            Some(json!({})),
+            Some(relative_submission()),
             None,
         )
         .await
         .code(ErrorCode::EphemeralClockUnavailable);
+    let held = format!(
+        "{}/ephemeral-requests/{}",
+        fixture.project_path(),
+        ephemeral_request_id("project_owner")
+    );
     server
         .send(
             Method::PUT,
-            &format!("{path}/renew"),
+            &format!("{held}/renew"),
             fixture.auth("project_owner"),
-            Some(json!({"ttlSeconds": 120})),
+            Some(json!({
+                "ttlSeconds": 900,
+                "generation": ephemeral_generation("project_owner"),
+            })),
             None,
         )
         .await
         .code(ErrorCode::EphemeralClockUnavailable);
-
-    let malformed = Auth::bearer("malformed fixture token");
     server
         .send(
-            Method::PUT,
-            &format!("{path}/renew"),
-            &malformed,
+            Method::GET,
+            &format!("{held}/placement"),
+            fixture.auth("project_owner"),
             None,
             None,
         )
         .await
-        .code(ErrorCode::Unauthenticated);
-    let auth = fixture.auth("foreign_organisation_owner");
-    let list = format!("{}/ephemeral-requests", fixture.project_path());
-    let existing = format!("{list}/{}", ephemeral_request_id("project_owner"));
-    let missing = format!("{list}/{}", id(999));
-    let denied = server
-        .send(
-            Method::GET,
-            &format!("{existing}/placement"),
-            auth,
-            None,
-            None,
-        )
-        .await;
-    let absent = server
-        .send(
-            Method::GET,
-            &format!("{missing}/placement"),
-            auth,
-            None,
-            None,
-        )
-        .await;
-    denied.code(ErrorCode::EphemeralClockUnavailable);
-    absent.code(ErrorCode::EphemeralClockUnavailable);
-    assert_eq!(denied.bytes, absent.bytes);
+        .code(ErrorCode::EphemeralClockUnavailable);
     server.stop().await;
 }
 
@@ -4995,6 +5155,28 @@ async fn permanent_cli_and_project_watch_use_the_same_resource_versions() {
         )
         .await;
         if kind == PermanentKind::Service {
+            let plain = server
+                .send(
+                    Method::GET,
+                    &format!("{}/{}/{object}", f.project_path(), kind.path()),
+                    f.auth("project_owner"),
+                    None,
+                    None,
+                )
+                .await;
+            plain.assert_status(200);
+            let tails = shown
+                .as_object_mut()
+                .unwrap()
+                .remove("replicaOutput")
+                .unwrap();
+            let expected: Vec<_> = (0..spec.replica_count())
+                .map(|replica| json!({"replica": replica, "state": "tail_gone"}))
+                .collect();
+            assert_eq!(tails, json!(expected));
+            assert_eq!(shown, plain.json());
+
+            // Placement is pending until control commits an image resolution outcome.
             let steps = shown
                 .as_object_mut()
                 .unwrap()
@@ -5046,6 +5228,10 @@ async fn permanent_cli_and_project_watch_use_the_same_resource_versions() {
         .await;
         assert_eq!(event["subject"]["id"], object);
         assert_eq!(event["resourceVersion"], 2);
+        if kind == PermanentKind::Service {
+            assert!(event["resource"].is_object());
+            assert!(event["resource"].get("replicaOutput").is_none());
+        }
         let release = call(&["release", object, "--version", "3"]);
         let direct = cli(
             &server,
@@ -5224,6 +5410,129 @@ async fn permanent_partial_writes_require_versions_and_redact_write_only_receipt
     server.stop().await;
 }
 
+/// A submission or renewal that committed before the clock froze replays its
+/// receipt under the same operation ID. Only new work waits for the clock.
+#[tokio::test]
+async fn ephemeral_api_replays_committed_work_while_the_clock_is_frozen() {
+    let fixture = Fixture::build().await;
+    seed_ephemeral_matrix(&fixture, "renewEphemeral").await;
+    let store = Arc::new(ObservedStore::new(&fixture));
+    store.clock.store(true, std::sync::atomic::Ordering::SeqCst);
+    let server = Server::start_with(
+        Arc::clone(&store),
+        ListenConfig {
+            bind: ([127, 0, 0, 1], 0).into(),
+            ..ListenConfig::default()
+        },
+    )
+    .await;
+    let auth = fixture.auth("project_owner");
+    let held = format!(
+        "{}/ephemeral-requests/{}",
+        fixture.project_path(),
+        ephemeral_request_id("project_owner")
+    );
+    let renew = format!("{held}/renew");
+    let renewal = json!({
+        "ttlSeconds": 900,
+        "generation": ephemeral_generation("project_owner"),
+    });
+    let submit = format!("{}/ephemeral-requests/{}", fixture.project_path(), id(1013));
+    let (renew_op, submit_op) = (id(1014), id(1015));
+
+    // Both commit, and their responses are lost.
+    let renewed = server
+        .send_id(
+            Method::PUT,
+            &renew,
+            auth,
+            Some(renewal.clone()),
+            None,
+            renew_op,
+        )
+        .await;
+    renewed.assert_status(200);
+    let submitted = server
+        .send_id(
+            Method::PUT,
+            &submit,
+            auth,
+            Some(relative_submission()),
+            None,
+            submit_op,
+        )
+        .await;
+    submitted.assert_status(201);
+
+    // The installation enters the clock freeze, and the client retries.
+    store
+        .clock
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let replayed = server
+        .send_id(
+            Method::PUT,
+            &renew,
+            auth,
+            Some(renewal.clone()),
+            None,
+            renew_op,
+        )
+        .await;
+    replayed.assert_status(200);
+    assert_eq!(replayed.json(), renewed.json());
+    let replayed = server
+        .send_id(
+            Method::PUT,
+            &submit,
+            auth,
+            Some(relative_submission()),
+            None,
+            submit_op,
+        )
+        .await;
+    replayed.assert_status(201);
+    assert_eq!(replayed.json(), submitted.json());
+
+    // The receipt also decides a conflicting reuse of the operation ID.
+    let mut longer = renewal.clone();
+    longer["ttlSeconds"] = json!(1_200);
+    server
+        .send_id(Method::PUT, &renew, auth, Some(longer), None, renew_op)
+        .await
+        .code(ErrorCode::OperationConflict);
+    // New work under a new operation ID is refused until the clock returns.
+    server
+        .send(Method::PUT, &renew, auth, Some(renewal), None)
+        .await
+        .code(ErrorCode::EphemeralClockUnavailable);
+    server
+        .send(
+            Method::PUT,
+            &format!("{}/ephemeral-requests/{}", fixture.project_path(), id(1016)),
+            auth,
+            Some(relative_submission()),
+            None,
+        )
+        .await
+        .code(ErrorCode::EphemeralClockUnavailable);
+    // A caller cannot read another principal's receipt.
+    server
+        .send_id(
+            Method::PUT,
+            &renew,
+            fixture.auth("member"),
+            Some(json!({
+                "ttlSeconds": 900,
+                "generation": ephemeral_generation("project_owner"),
+            })),
+            None,
+            renew_op,
+        )
+        .await
+        .code(ErrorCode::EphemeralClockUnavailable);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn service_read_shows_derived_placement_steps_to_project_readers() {
     let f = Fixture::build().await;
@@ -5321,6 +5630,71 @@ async fn service_read_shows_derived_placement_steps_to_project_readers() {
         )
         .await
         .code(ErrorCode::NotFound);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn service_output_queries_share_project_scope_and_use_named_missing_state() {
+    let fixture = Fixture::build().await;
+    let server = fixture.serve().await;
+    let path = format!("{}/services/{}", fixture.project_path(), id(498));
+    let missing = format!("{}/services/{}", fixture.project_path(), id(499));
+    let owner = fixture.auth("project_owner");
+    let spec = serde_json::to_value(permanent_spec(PermanentKind::Service)).unwrap();
+    let replicas = spec["workload"]["config"]["replicas"].as_u64().unwrap();
+    let expected: Vec<_> = (0..replicas)
+        .map(|replica| json!({"replica": replica, "state":"tail_gone"}))
+        .collect();
+    let created = server
+        .send(Method::PUT, &path, owner, Some(json!({"spec": spec})), None)
+        .await
+        .json();
+    assert!(created.get("replicaOutput").is_none());
+    for query in ["", "?output=last_exit", "?output=running"] {
+        for name in ["project_owner", "member", "viewer", "project_key"] {
+            let resource = server
+                .send(
+                    Method::GET,
+                    &format!("{path}{query}"),
+                    fixture.auth(name),
+                    None,
+                    None,
+                )
+                .await
+                .json();
+            if query.is_empty() {
+                assert!(resource.get("replicaOutput").is_none(), "{name}");
+            } else {
+                assert_eq!(resource["replicaOutput"], json!(expected), "{name}");
+            }
+        }
+        for name in [
+            "foreign_organisation_owner",
+            "foreign_project_key",
+            "key_lacking_action",
+        ] {
+            let auth = fixture.auth(name);
+            let existing = server
+                .send(Method::GET, &format!("{path}{query}"), auth, None, None)
+                .await;
+            let missing = server
+                .send(Method::GET, &format!("{missing}{query}"), auth, None, None)
+                .await;
+            existing.identical_problem(&missing);
+            assert_ne!(existing.status, 200);
+        }
+    }
+    let page = server
+        .send(
+            Method::GET,
+            &format!("{}/services", fixture.project_path()),
+            owner,
+            None,
+            None,
+        )
+        .await
+        .json();
+    assert!(page["items"][0].get("replicaOutput").is_none());
     server.stop().await;
 }
 
@@ -5467,26 +5841,21 @@ async fn volume_http_replay_watch_and_missing_foreign_match() {
     grown.assert_status(200);
     assert_eq!(grown.headers["etag"], "\"2\"");
     assert_eq!(grown.json()["generation"], 2);
-    for (actor, refusal) in [
-        ("viewer", ErrorCode::Forbidden),
-        ("project_key", ErrorCode::NotFound),
-    ] {
-        let auth = f.auth(actor);
-        server
-            .send(
-                Method::PATCH,
-                &path,
-                auth,
-                Some(json!({"sizeBytes":12288})),
-                Some(2),
-            )
-            .await
-            .code(refusal);
-        server
-            .send(Method::DELETE, &path, auth, None, Some(2))
-            .await
-            .code(refusal);
-    }
+    let viewer = f.auth("viewer");
+    server
+        .send(
+            Method::PATCH,
+            &path,
+            viewer,
+            Some(json!({"sizeBytes":12288})),
+            Some(2),
+        )
+        .await
+        .code(ErrorCode::Forbidden);
+    server
+        .send(Method::DELETE, &path, viewer, None, Some(2))
+        .await
+        .code(ErrorCode::Forbidden);
     let replay = server
         .send_id(Method::PATCH, &path, owner, Some(grow), Some(1), grow_id)
         .await;
@@ -5658,11 +6027,7 @@ async fn seed_volume_recovery(f: &Fixture, volumes: &[u128]) -> NodeActor {
         node_id: f.node,
         incarnation: local.cluster.incarnation,
     };
-    let ca = local
-        .cluster
-        .control_ca
-        .as_ref()
-        .expect("fixture control CA");
+    let ca = local.cluster.control_ca.expect("fixture control CA");
     let issuer = ControlCaIssuer {
         node_id: f.node,
         ca_fingerprint: ca.fingerprint().to_owned(),

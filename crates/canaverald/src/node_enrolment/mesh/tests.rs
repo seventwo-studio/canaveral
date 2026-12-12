@@ -100,7 +100,7 @@ impl<'a> Machine<'a> {
             InterfaceConfig {
                 scope,
                 node: subject.node_id,
-                private_key: [6; 32],
+                private_key: canaveral_mesh::PrivateKey::new([6; 32]),
                 overlay_addresses: [overlay_address(subject.installation_id, subject.node_id)]
                     .into(),
                 listen: "0.0.0.0:51820".parse().unwrap(),
@@ -865,8 +865,15 @@ fn installed_prefixes_need_a_fresh_report_with_an_open_gate() {
         .unwrap();
     };
     let read = || installed_project_prefixes_at(runtime.path(), state.path(), Some(clock));
-    let grant =
-        |node: u128| runtime_grant_at(runtime.path(), state.path(), Uuid::from_u128(node), &clock);
+    let grant = |node: u128| {
+        runtime_grant_at(
+            runtime.path(),
+            state.path(),
+            subject(),
+            Uuid::from_u128(node),
+            &clock,
+        )
+    };
     let fresh = Some((boot, time.get() + REPORT_FRESHNESS));
     let expected = BTreeSet::from([(
         NodeActor {
@@ -878,6 +885,7 @@ fn installed_prefixes_need_a_fresh_report_with_an_open_gate() {
 
     write(GateState::Open, fresh);
     assert_eq!(read(), expected, "only verified direct paths count");
+    assert_eq!(grant(2), Some(20_000), "a local controller has no peer");
     assert_eq!(
         grant(3),
         Some(20_000),
@@ -893,6 +901,7 @@ fn installed_prefixes_need_a_fresh_report_with_an_open_gate() {
     time.set(Duration::from_secs(100) + REPORT_FRESHNESS);
     assert!(read().is_empty());
     assert_eq!(grant(3), None);
+    assert_eq!(grant(2), None);
     let fresh = Some((boot, time.get() + REPORT_FRESHNESS));
     write(GateState::Open, fresh);
     assert_eq!(read(), expected);
@@ -900,22 +909,26 @@ fn installed_prefixes_need_a_fresh_report_with_an_open_gate() {
     write(GateState::Closed, fresh);
     assert!(read().is_empty());
     assert_eq!(grant(3), None);
+    assert_eq!(grant(2), None);
     // Reports from before the freshness bound, or another boot, never count.
     write(GateState::Open, None);
     assert!(read().is_empty());
     assert_eq!(grant(3), None);
+    assert_eq!(grant(2), None);
     write(
         GateState::Open,
         Some((Uuid::from_u128(5), time.get() + REPORT_FRESHNESS)),
     );
     assert!(read().is_empty());
     assert_eq!(grant(3), None);
+    assert_eq!(grant(2), None);
     // The kernel deadline still bounds a fresh report.
     time.set(Duration::from_secs(120));
     write(GateState::Open, Some((boot, time.get() + REPORT_FRESHNESS)));
     assert!(read().is_empty());
-    // Ingress refuses a grant below its activation margin.
-    assert_eq!(grant(3), Some(0));
+    // The kernel deadline is exclusive for both local and remote controllers.
+    assert_eq!(grant(3), None);
+    assert_eq!(grant(2), None);
 }
 
 /// A refused plan names its reason, including the adapter's own cause,

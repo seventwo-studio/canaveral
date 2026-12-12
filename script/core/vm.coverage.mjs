@@ -46,6 +46,7 @@ export function derive(add, rustMembers, read) {
   for (const [kind, name, key] of [
     ['state', 'VmState', 'vm_states'],
     ['state', 'StopOutcome', 'stop_outcomes'],
+    ['state', 'WindowsPhase', 'windows_phases'],
     ['error', 'ErrorCode', 'error_codes'],
   ]) {
     const variants = rustMembers(source, `pub enum ${name}`, /^    ([A-Z]\w*),/gm);

@@ -34,7 +34,7 @@ fn projected(
 fn ingress_projection_pins_named_ready_backends_and_waits_for_share_expiry() {
     let (mut tx, service, owner) = status_fixture(&[HOST, SECOND], 2);
     let project = service.collection.project().unwrap();
-    let mut resource = shown(&tx, owner, service);
+    let mut resource = permanent::row(&tx, service).ok().unwrap();
     let PermanentConfig::Service(spec) = &mut resource.spec.workload else {
         panic!("service fixture")
     };
@@ -55,11 +55,22 @@ fn ingress_projection_pins_named_ready_backends_and_waits_for_share_expiry() {
         success_threshold: 1,
         failure_threshold: 1,
     });
-    tx.put(
-        RecordKey::Subject(Subject::Object(service)),
-        Record::Resource(Resource::Permanent(Box::new(resource))),
-    )
-    .unwrap();
+    for index in [
+        service,
+        obj(
+            Collection::PermanentLive {
+                project,
+                resource_kind: PermanentKind::Service,
+            },
+            service.id,
+        ),
+    ] {
+        put_resource(
+            &mut tx,
+            Subject::Object(index),
+            Resource::Permanent(Box::new(resource.clone())),
+        );
+    }
     let mut backends = Vec::new();
     for replica in 0..2 {
         let node = place_replica(&mut tx, service, replica);
@@ -502,7 +513,7 @@ fn committed_clock_releases_fenced_ingress_claims_only_after_each_grant() {
                     },
                 )
             ),
-            Applied::Resource(Resource::Node(_))
+            Applied::Recorded { version: _ }
         ));
     };
     let tick = |tx: &mut MemoryTransaction| {

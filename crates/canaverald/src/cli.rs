@@ -16,6 +16,8 @@ use uuid::Uuid;
 
 mod cluster;
 mod ingress_client;
+#[path = "mcp/mod.rs"]
+mod mcp;
 mod permanent;
 mod resources;
 mod volume;
@@ -77,6 +79,8 @@ impl Args {
 #[derive(Subcommand)]
 enum Operation {
     Serve(Box<Serve>),
+    #[command(about = "Serve project-scoped MCP tools over stdio")]
+    Mcp(mcp::Options),
     Join(crate::node_enrolment::Join),
     /// Create a public learner request using this enrolled node's local keys.
     ControlRequest {
@@ -102,9 +106,8 @@ enum Operation {
         command: cluster::Token,
     },
     #[cfg(feature = "installer")]
-    Install(crate::install_cli::Install),
-    #[cfg(feature = "installer")]
-    Uninstall(crate::install_cli::Uninstall),
+    #[command(flatten)]
+    Installer(crate::install_cli::ServiceCommand),
     Setup {
         #[arg(long)]
         credential_file: Option<PathBuf>,
@@ -215,8 +218,8 @@ enum Operation {
 #[derive(Debug)]
 pub enum Failure {
     Api(ErrorCode),
-    ControlLeader(std::net::SocketAddr),
     CurrentVersion { code: ErrorCode, version: u64 },
+    ControlLeader(std::net::SocketAddr),
     Local(&'static str),
     Startup(String),
     Network,
@@ -241,13 +244,13 @@ impl Failure {
     pub fn json(&self) -> Value {
         match self {
             Self::Api(code) => json!(canaveral_domain::Problem::from(*code)),
-            Self::ControlLeader(address) => {
-                json!({"code": "control_leader_required", "leader": address})
-            }
             Self::CurrentVersion { code, version } => {
                 let mut problem = json!(canaveral_domain::Problem::from(*code));
                 problem["etag"] = json!(format!("\"{version}\""));
                 problem
+            }
+            Self::ControlLeader(address) => {
+                json!({"code": "control_leader_required", "leader": address})
             }
             Self::Network => json!({"code": "network_error", "title": self.to_string()}),
             _ => json!({"code": "local_error", "title": self.to_string()}),
@@ -259,15 +262,15 @@ impl fmt::Display for Failure {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Api(code) => write!(out, "{} ({})", code.title(), code.code()),
-            Self::ControlLeader(address) => write!(
-                out,
-                "Retry on control leader {address} (control_leader_required)"
-            ),
             Self::CurrentVersion { code, version } => write!(
                 out,
                 "{} ({}). Current ETag: \"{version}\"",
                 code.title(),
                 code.code()
+            ),
+            Self::ControlLeader(address) => write!(
+                out,
+                "Retry on control leader {address} (control_leader_required)"
             ),
             Self::Local(message) => out.write_str(message),
             Self::Startup(message) => out.write_str(message),
@@ -398,27 +401,27 @@ impl Api {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix('"')?.strip_suffix('"')?.parse::<u64>().ok());
         if !res.status().is_success() {
+            let conflict = res.status() == reqwest::StatusCode::PRECONDITION_FAILED;
             let leader = res
                 .headers()
                 .get("canaveral-leader")
                 .and_then(|value| value.to_str().ok())
                 .and_then(|address| address.parse().ok());
-            let conflict = res.status() == reqwest::StatusCode::PRECONDITION_FAILED;
             #[derive(Deserialize)]
             struct Code {
                 code: ErrorCode,
             }
             let problem = res.json::<Code>().await.map_err(|_| Failure::Network)?;
-            if let Some(address) =
-                leader.filter(|_| problem.code == ErrorCode::ControlLeaderRequired)
-            {
-                return Err(Failure::ControlLeader(address));
-            }
             if let (true, Some(version)) = (conflict, version) {
                 return Err(Failure::CurrentVersion {
                     code: problem.code,
                     version,
                 });
+            }
+            if let Some(address) =
+                leader.filter(|_| problem.code == ErrorCode::ControlLeaderRequired)
+            {
+                return Err(Failure::ControlLeader(address));
             }
             return Err(Failure::Api(problem.code));
         }
@@ -488,10 +491,10 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
         .map(Some);
     }
     #[cfg(feature = "installer")]
-    match &command {
-        Operation::Install(options) => return crate::install_cli::install(options),
-        Operation::Uninstall(options) => return crate::install_cli::uninstall(options),
-        _ => {}
+    if let Operation::Installer(command) = &command {
+        return command
+            .run()
+            .map_err(|error| Failure::Startup(error.to_string()));
     }
     if let Operation::Serve(serve) = command {
         Box::pin(serve.run(args.output)).await?;
@@ -510,6 +513,11 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
     if let Operation::SetupCredential { state_dir, system } = command {
         let token = config::setup_credential(state_dir, system)?;
         return Ok(Some(json!({"setupCredential": token})));
+    }
+    if let Operation::Mcp(options) = command {
+        let api = Api::open(args.api, PathBuf::new(), None, args.ca_cert.as_deref())?;
+        mcp::run(api, options).await?;
+        return Ok(None);
     }
     if let Operation::MeshWorker(worker) = command {
         worker.run().await?;
@@ -537,6 +545,7 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
         | Operation::HostExecutor(_)
         | Operation::HostExecutorClearNamespace(_)
         | Operation::Join(_)
+        | Operation::Mcp(_)
         | Operation::MeshWorker(_)
         | Operation::MeshRotateLocal { .. }
         | Operation::SetupCredential { .. }
@@ -547,7 +556,7 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
         Operation::NodeDefaults { command } => command.run(&api).await?,
         Operation::JoinToken { command } => command.run(&api).await?,
         #[cfg(feature = "installer")]
-        Operation::Install(_) | Operation::Uninstall(_) => unreachable!(),
+        Operation::Installer(_) => unreachable!(),
         Operation::Setup {
             credential_file,
             password_file,
@@ -678,5 +687,26 @@ mod tests {
         let mut paths = Vec::new();
         collect(&command, "", &mut paths);
         println!("CORE_CLI_SUBCOMMANDS={}", serde_json::json!(paths));
+        let flags: Vec<_> = command
+            .get_arguments()
+            .filter_map(|arg| {
+                arg.get_long()
+                    .filter(|name| *name == "state-format-version")
+            })
+            .map(|name| format!("--{name}"))
+            .chain(
+                ["install", "uninstall"]
+                    .into_iter()
+                    .filter_map(|name| command.find_subcommand(name))
+                    .flat_map(|subcommand| {
+                        subcommand
+                            .get_arguments()
+                            .filter(|arg| !arg.is_global_set())
+                            .filter_map(|arg| arg.get_long())
+                            .map(|flag| format!("{} --{flag}", subcommand.get_name()))
+                    }),
+            )
+            .collect();
+        println!("CORE_INSTALLER_CLI_FLAGS={}", serde_json::json!(flags));
     }
 }

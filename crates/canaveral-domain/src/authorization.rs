@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Principal {
     Anonymous,
+    LeaseKey,
     RevokedSession,
     Node,
     Internal,
@@ -40,6 +41,7 @@ pub enum Action {
     ConfigureIngress,
     ManagePermanent,
     UseEphemeral,
+    InvokeCapability,
     ManageOrganisationEphemeral,
     ManageProjectEphemeral,
     EditMe,
@@ -99,6 +101,14 @@ pub fn authorise(
 ) -> Result<(), ErrorCode> {
     use Action::*;
     use Principal::*;
+
+    if action == InvokeCapability || principal == LeaseKey {
+        return if principal == LeaseKey && action == InvokeCapability {
+            Ok(())
+        } else {
+            Err(ErrorCode::NotFound)
+        };
+    }
 
     if matches!(
         action,

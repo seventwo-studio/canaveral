@@ -10,7 +10,7 @@ It was written from an interview with the project owner after a survey of the
 repository. Four kinds of statement appear and are kept apart:
 
 - **Decided**: an answer the owner gave. Listed in the [decision log](#decision-log)
-  and cited where it is used.
+  with a D-number and cited where it is used.
 - **Derived**: a consequence that follows from the decisions. Stated as plain
   design text. A derived point can be challenged without reopening a decision.
 - **Default**: a recommendation of this document, adopted as the working
@@ -133,6 +133,12 @@ A single machine runs both roles and is a full installation. A larger
 installation may add host-only nodes and control-only nodes. A control-only
 node is cheap, which makes it the natural tiebreaker for a two-machine
 installation (see [clustering](#clustering-and-failover)).
+
+A control node dedicated to one organisation may run tenant containers
+(D43). The containers share the host kernel with the cluster CA key and the
+control database. A kernel or container runtime escape can expose the key
+and every organisation's state in that database. Operators who host more
+than one organisation should keep control nodes free of tenant containers.
 
 ### Control role
 
@@ -306,17 +312,44 @@ cases, each of which a review raised:
 [lease model](../models/lease/README.md) checks the following under its stated
 finite bounds. D30 and D31 remain the timing and cut-off decisions.
 
+- **Only a leader with a current majority renews.** Design requirement:
+  a control node that loses its majority stops renewing leases. It signs
+  a grant only for a renewal entry it appended in its own term, that a
+  majority stored and that it committed and applied, and only with
+  contact to a majority confirmed after the renewal's heartbeat arrived
+  and within a freshness bound. Checked on bounded schedules: the leader
+  never signs an inherited grant entry (signing one breaks the check),
+  and it signs only when a majority acknowledged a round sent at its
+  current clock reading, so a leader whose contact predates that reading
+  sends no grant and removing the guard sends one. The model sends a
+  grant only on applying a committed entry whose stamp is a heartbeat
+  the leader received; that ordering is part of the model's structure,
+  not a separate mutation check. The ordinary-renewal model checks the
+  own-term rule exhaustively within its bounds, with commit and apply as
+  inputs. **Not checked:** freshness finer than one clock reading (a cut
+  within that reading is not distinguished, and a witness shows the
+  isolated leader signing), the freshness bound itself, discarding
+  acknowledgements after an observed loss of contact, and freshness in
+  the ordinary-renewal model. The signing contract makes these
+  implementation requirements with tests. The guarantee is shown not to
+  rest on freshness in two checked cases only: the stale-contact
+  schedule with the guard removed, where the isolated grant is
+  delivered, and the same-reading cut, where the guard passes despite
+  isolation. In both, deadlines run from the heartbeat's send time.
+- **Armed only where it matters.** Self-stop applies only to
+  failover-protected workloads in an installation with at least one other
+  node. A single machine never stops its workloads because its daemon restarted.
 - **Pending Raft refinement.** Renewal and loss are immutable log entries.
   A renewal binds a heartbeat the leader has already received. The host
   uses the original send time and rejects authority for a previous
   incarnation or epoch. An inherited entry applies with the committed log
-  prefix.
+  prefix; an inherited grant records its cut-off but is never signed.
 - **No majority, no stopping (D31).** A voter without fresh proof of
   majority contact can promise to a host. Half the voters in one list
   must answer the same challenge for that host to continue an already
   running workload. One promise suffices with two voters and is
-  insufficient with three. A promise cannot start a stopped workload
-  (A11). Before replying, the voter durably reserves the host through the
+  insufficient with three. A promise cannot start a stopped workload.
+  Before replying, the voter durably reserves the host through the
   promised deadline and forced-stop tail. It cannot store a loss for
   that host while the reservation is live.
 - **Durable pins.** A voter storing a loss pins its log index and the host
@@ -362,6 +395,26 @@ finite bounds. D30 and D31 remain the timing and cut-off decisions.
   schedule and still needs a refinement for actual Raft admission.
   Native storage exclusion, mesh enforcement and wake behaviour still
   need acceptance on real machines.
+
+In practice, subject to the model and native acceptance gates:
+
+- **One control node.** If it goes down unexpectedly, hosts cannot distinguish
+  its failure from their own isolation. They stop protected workloads about
+  90 seconds after their last renewal and can start them again when the
+  control node returns. An installation that protects workloads should run
+  three control nodes.
+- **Two control nodes.** If they lose contact or one goes down, a host can
+  keep an already-running protected workload running with a valid promise
+  from either voter. A host that reaches neither stops at its deadline.
+  The pending-loss case follows the durable-pin rule above.
+- **Three or more control nodes.** Hosts that can renew through the majority
+  carry on. A host on an isolated minority side stops its protected workloads
+  when it can obtain neither a renewal nor the required set of promises.
+  The majority can replace them after the loss and fencing requirements are met.
+
+A host that reaches no control node follows its own lease deadline. The
+alternative of relying on what peer hosts can see is deferred until after
+the phase 1 proofs (A11).
 
 ### Recovery by approval
 
@@ -621,7 +674,9 @@ memory.
   pools. The operator may let permanent workloads that are failing over take
   a stated part of a node's ephemeral budget, which is what preemptible
   environments make room for. Without a reserve, a failover needs free
-  permanent budget on the target node.
+  permanent budget on the target node. Only preemptible environments may
+  occupy the reserve, so a failover is never blocked until a non-preemptible
+  environment's deadline.
 
 CPU architecture is a hard placement constraint: a workload runs only on a
 node whose architecture matches its image. GPU and unified memory are
@@ -1020,7 +1075,7 @@ O15 became D24 to D32, and the rest became A1 to A11 as listed above.
 Decisions from the owner interviews of 5 December 2026. D1 to D23 come from
 the first interview, D24 to D32 from the second, which settled the four
 decisions that blocked the cluster phase, and D33 from the third. The owner
-settled D34, D35, D36 and D37 on 6 December 2026 and D38 to D42 on
+settled D34, D35, D36 and D37 on 6 December 2026 and D38 to D42 and D44 on
 9 December 2026. Quoted text is the owner's own wording where
 it differed from the offered options.
 
@@ -1066,12 +1121,14 @@ it differed from the offered options.
 | D38 | Cross-host project networking (9 December 2026) | Control commits nonoverlapping per-project, per-host prefixes bound to the project and node incarnation. Hosts route them directly over the existing WireGuard mesh. Mesh authority and member policy both gate forwarding. Route and filter intents are journaled. Release an empty host slice after exact local cleanup or confirmed fencing. |
 | D39 | Service answer order (9 December 2026) | Put replicas on the querying host first, followed by replicas on other hosts. Rotate both groups on each lookup with state scoped to the resolver, querying attachment and name. |
 | D40 | Full replica answers (9 December 2026) | Provide bounded DNS over TCP fallback for answers with up to 32 ready replicas. Bound connections per network and per querier, request time and message size. |
-| D41 | Cross-host networking formats (9 December 2026) | Advance SQLite schema and state to 32, Raft format to 29, snapshot magic to `CNVSNP24`, frame magic to `CNVM`, TLS ALPN to `canaveral-store/22` and the network checkpoint to `CNVNET04`. Refuse incompatible formats in both directions. Add an authenticated versioned mesh prefix projection and extend the placement protocol with a separate request and reply. |
+| D41 | Cross-host networking formats (9 December 2026) | On integration use SQLite schema and state 48, Raft format 45, snapshot magic `CNVSNP40`, frame magic `CNVT`, TLS ALPN `canaveral-store/28` and the network checkpoint to `CNVNET04`. Refuse incompatible formats in both directions. Add an authenticated versioned mesh prefix projection and extend the placement protocol with a separate request and reply. |
 | D42 | Project endpoint read authority and budget (9 December 2026) | Read from a dedicated single-voter committed snapshot with no leader barrier. Keep the generic read contract. Admit eight active projects per node and one read per project per 700 ms, for at most 64 admitted reads per node per five seconds. Report a placement refusal at the project limit and log endpoint rate limiting at warn level. |
+| D43 | Tenant containers on a dedicated control node (2026-12-09) | A control node dedicated to one organisation may run tenant containers regardless of how many organisations the installation hosts. Document the shared-kernel risk. A kernel or runtime escape there can expose the cluster CA key and every organisation's state in the control database. Operators who host more than one organisation should keep control nodes free of tenant containers. |
+| D44 | Container output custody (9 December 2026) | The executor keeps a node-local tail of stdout and stderr. It retains the bounded last exit output while the same host holds the replica slot. Control authenticates the project reader, then relays a bounded read to that host over the enrolled TLS channel. Output can contain tenant secrets. It never enters replicated state, control logs, snapshots or backups. The service read names a missing tail or unreachable host. |
 | D45 | TCP ingress scope (9 December 2026) | Publish public TCP service ports first. Add hostname routing, TLS and certificates in a separate slice. Keep connection matching separate from backend selection. Existing route records remain inert until explicitly published. |
 | D46 | Publication authority (9 December 2026) | The operator delegates port ranges to projects and configures exact allowed bind addresses on each ingress node. Project owners grant and revoke publication permission per member. It is independent of ordinary permanent-resource writes. A project claims a port exclusively across the installation and chooses explicit addresses from the node allowlists. Refuse wildcard, loopback, mesh and project-network addresses. |
 | D47 | Ingress backend access (9 December 2026) | Control reserves an attachment on a committed routed project slice for the ingress node. It counts against the node's eight-project limit. Expiring authority allows access to the published service's exact replica permits and named backend port. |
 | D48 | Ingress balancing and withdrawal (9 December 2026) | Rotate new connections over ready, reachable replicas and close each withdrawn replica's existing connections. Stop at the ingress node's lease deadline independently of daemon progress and apply missed revocations before resuming. Release claims after exact acknowledgement bound to node incarnation and claim generation once the listener and connections are closed, or after confirmed fencing and the listener deadline. API deletion or expiry alone releases no claim. |
 | D49 | Ingress budgets (9 December 2026) | By default allow 16 published routes and 1,024 concurrent connections per project, 64 listeners and 8,192 concurrent connections per ingress node, and bound projection refreshes. The operator can adjust these limits. Refusals name the exhausted limit. The lead interprets the project cap as installation-wide. Commit equal shares across each project’s ingress nodes, and give the lowest node ID the remainder. During changes, retained nodes continue at the smaller of the old and new shares. New nodes wait for incompatible grants to expire. A reduced project cap takes effect after outstanding grants fit the new split. |
-| D51 | Ingress formats (9 December 2026) | Advance SQLite schema and state to 33, Raft format to 30, snapshot magic to `CNVSNP25`, frame magic to `CNVN` and TLS ALPN to `canaveral-store/23`. Refuse incompatible formats in both directions. Version and authenticate the ingress projection separately. Advance the network checkpoint only if its persisted intents change. |
+| D51 | Ingress formats (9 December 2026) | On integration use SQLite schema and state 49, Raft format 46, snapshot magic `CNVSNP41`, frame magic `CNVU` and TLS ALPN `canaveral-store/29`. Refuse incompatible formats in both directions. Version and authenticate the ingress projection separately. Advance the network checkpoint only if its persisted intents change. |
 | D52 | TCP ingress lifetimes (9 December 2026) | Admit new connections for up to three seconds after a fresh projection. Existing connections can continue to the earlier of the node lease or grant deadline less the 11-second margin. Withdrawn backends stop immediately. Require at least four refreshes per node per five seconds. The operator sets a connection idle timeout of 1 through 86,400 seconds, with a default of 60 seconds. Per-route idle timeout control remains an open owner decision. |

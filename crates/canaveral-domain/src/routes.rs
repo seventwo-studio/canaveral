@@ -381,22 +381,6 @@ route!(
     [ReadInstallationDiagnostics]
 );
 route!(
-    GET_CONTROL_SET,
-    "GET",
-    "/installation/control-set",
-    "getControlSet",
-    "NodeLocal::ControlSetConfirmations",
-    [ReadInstallationDiagnostics]
-);
-route!(
-    CONTROL_MEMBERSHIP,
-    "PUT",
-    "/installation/control-membership",
-    "manageControlMembership",
-    "NodeLocal::ControlMembership",
-    [ManageCluster]
-);
-route!(
     LIST_EPHEMERAL,
     "GET",
     "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests",
@@ -443,6 +427,38 @@ route!(
     "releaseEphemeral",
     "Mutation::ReleaseEphemeral",
     [UseEphemeral]
+);
+route!(
+    ISSUE_LEASE_KEY,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/key",
+    "issueLeaseKey",
+    "Mutation::IssueLeaseKey",
+    [UseEphemeral]
+);
+route!(
+    GET_CAPABILITIES,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities",
+    "getCapabilities",
+    "QueryKind::LeaseTarget",
+    [InvokeCapability]
+);
+route!(
+    INVOKE_CAPABILITY,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities/{capabilityOperation}",
+    "invokeCapability",
+    "CapabilityHop::invoke",
+    [InvokeCapability]
+);
+route!(
+    STREAM_CAPABILITIES,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capability-stream",
+    "streamCapabilities",
+    "CapabilityHop::invoke",
+    [InvokeCapability]
 );
 route!(
     EXPLAIN_EPHEMERAL,
@@ -719,6 +735,22 @@ route!(
 );
 
 route!(
+    GET_CONTROL_SET,
+    "GET",
+    "/installation/control-set",
+    "getControlSet",
+    "NodeLocal::ControlSetConfirmations",
+    [ReadInstallationDiagnostics]
+);
+route!(
+    CONTROL_MEMBERSHIP,
+    "PUT",
+    "/installation/control-membership",
+    "manageControlMembership",
+    "NodeLocal::ControlMembership",
+    [ManageCluster]
+);
+route!(
     GET_INGRESS_LIMITS,
     "GET",
     "/installation/ingress-limits",
@@ -806,6 +838,7 @@ pub const HTTP_ROUTES: &[HttpRoute] = &[
     PUBLISH_INGRESS,
     WITHDRAW_INGRESS,
     CONTROL_MEMBERSHIP,
+    GET_CONTROL_SET,
     GET_VOLUME_RECOVERY,
     CLEAR_VOLUME_HOLD,
     DISCARD_VOLUME_COPY,
@@ -840,6 +873,10 @@ pub const HTTP_ROUTES: &[HttpRoute] = &[
     CANCEL_EPHEMERAL,
     RENEW_EPHEMERAL,
     RELEASE_EPHEMERAL,
+    ISSUE_LEASE_KEY,
+    GET_CAPABILITIES,
+    INVOKE_CAPABILITY,
+    STREAM_CAPABILITIES,
     EXPLAIN_EPHEMERAL,
     GET_ORG_EPHEMERAL_POLICY,
     SET_ORG_EPHEMERAL_POLICY,
@@ -856,7 +893,6 @@ pub const HTTP_ROUTES: &[HttpRoute] = &[
     REVOKE_JOIN_TOKEN,
     LIST_GRANT_CANDIDATES,
     GET_INSTALLATION_DIAGNOSTICS,
-    GET_CONTROL_SET,
     GET_INSTALLATION,
     EDIT_INSTALLATION,
     LIST_NODES,

@@ -314,6 +314,7 @@ mod tests {
             voter_sets: vec![BTreeSet::from([issuer.node_id])],
             authorities: BTreeMap::from([(issuer.node_id, public)]),
             endpoints: Default::default(),
+            api_endpoints: Default::default(),
             peers: Default::default(),
             leaf_pins: Default::default(),
             final_disposition: None,

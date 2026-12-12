@@ -73,7 +73,11 @@ input!(ProjectMemberPut {
     organisation_member_id: Uuid,
     role: ProjectRole
 });
-input!(EphemeralRenew { ttl_seconds: u32 });
+input!(EphemeralRenew {
+    ttl_seconds: u32,
+    generation: u64
+});
+input!(EphemeralGeneration { generation: u64 });
 input!(EphemeralSubmit {
     kind: EphemeralKind,
     image: String,
@@ -379,18 +383,24 @@ pub(super) async fn mutation(
         (CancelEphemeral, &Method::PUT) => Mutation::CancelEphemeral {
             project: ids.project()?,
             request_id: required(ids.request_id)?,
+            generation: body::<EphemeralGeneration>(request).await?.generation,
         },
-        (RenewEphemeral, &Method::PUT) => timed(
-            Some(body::<EphemeralRenew>(request).await?.ttl_seconds),
-            Mutation::RenewEphemeral {
-                project: ids.project()?,
-                request_id: required(ids.request_id)?,
-                deadline: 0,
-            },
-        ),
+        (RenewEphemeral, &Method::PUT) => {
+            let input: EphemeralRenew = body(request).await?;
+            timed(
+                Some(input.ttl_seconds),
+                Mutation::RenewEphemeral {
+                    project: ids.project()?,
+                    request_id: required(ids.request_id)?,
+                    generation: input.generation,
+                    deadline: 0,
+                },
+            )
+        }
         (ReleaseEphemeral, &Method::PUT) => Mutation::ReleaseEphemeral {
             project: ids.project()?,
             request_id: required(ids.request_id)?,
+            generation: body::<EphemeralGeneration>(request).await?.generation,
         },
         (OrganisationEphemeralCeiling, &Method::PUT) => Mutation::SetEphemeralCeiling {
             organisation_id: ids.organisation()?,
@@ -429,21 +439,21 @@ pub(super) async fn mutation(
         (Node, &Method::PATCH) => {
             let patch: NodePatch = body(request).await?;
             let node = node_actor()?;
-            let name = patch.name.map(name).transpose()?;
-            match (name, patch.roles, patch.budgets, patch.tenancy) {
-                (Some(name), None, None, None) => Mutation::EditNode {
+            let new_name = patch.name.map(name).transpose()?;
+            if patch.roles.is_none() && patch.budgets.is_none() && patch.tenancy.is_none() {
+                Mutation::EditNode {
                     node_id: node.node_id,
                     incarnation: node.incarnation,
-                    name,
-                },
-                (None, None, None, None) => return Err(ErrorCode::InvalidRequest.into()),
-                (name, roles, budgets, tenancy) => Mutation::ConfigureNode {
+                    name: new_name.ok_or(ErrorCode::InvalidRequest)?,
+                }
+            } else {
+                Mutation::ConfigureNode {
                     node,
-                    name,
-                    roles,
-                    budgets,
-                    tenancy,
-                },
+                    name: new_name,
+                    roles: patch.roles,
+                    budgets: patch.budgets,
+                    tenancy: patch.tenancy,
+                }
             }
         }
         (NodeDefaults, &Method::PATCH) => {

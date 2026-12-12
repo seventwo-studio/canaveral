@@ -191,6 +191,7 @@ pub(super) struct Member {
     journal: Journal,
     file: std::path::PathBuf,
     after: Option<Uuid>,
+    poll_failed: bool,
     observations: std::path::PathBuf,
     observation_after: u64,
     /// Dispatches this member has seen executing, with the progress control
@@ -241,6 +242,7 @@ impl Member {
             journal,
             file,
             after: None,
+            poll_failed: false,
             observations: directory.to_path_buf(),
             observation_after: 0,
             executing: BTreeMap::new(),
@@ -410,15 +412,49 @@ impl Member {
             }
         }
         let nonce = Uuid::new_v4();
-        let reply = match exchange(
-            Request::Poll {
-                nonce,
-                after: self.after,
-            },
-            probe.clone(),
-        )
-        .await
-        {
+        let polled = async {
+            let reply = exchange(
+                Request::Poll {
+                    nonce,
+                    after: self.after,
+                },
+                probe.clone(),
+            )
+            .await?;
+            let Reply::Dispatch {
+                nonce: echoed,
+                controller,
+                recipient,
+                epoch,
+                revision,
+                dispatch,
+                next_after,
+            } = reply
+            else {
+                return Err(crypto_error());
+            };
+            if recipient != subject
+                || echoed != nonce
+                || epoch != EPOCH
+                || revision < self.journal.revision
+            {
+                return Err(local("stale or foreign placement reply"));
+            }
+            if dispatch.as_ref().is_some_and(|dispatch| {
+                let work = dispatch.work;
+                work.node() != subject.actor()
+                    || work.permit.reservation_revision.is_none()
+                    || dispatch.assignment_id != permanent_assignment(work.object, work.replica)
+                    || dispatch
+                        .progress
+                        .is_some_and(|progress| progress.work != work)
+            }) {
+                return Err(local("dispatch belongs to a different execution"));
+            }
+            Ok((controller, revision, dispatch, next_after))
+        }
+        .await;
+        let (controller, revision, dispatch, next_after) = match polled {
             Ok(reply) => reply,
             Err(Failure::Local(reason)) if reason == POLL_WITHHELD => {
                 if !self.withheld {
@@ -433,28 +469,22 @@ impl Member {
                 return self.report_executing(executor).await;
             }
             Err(error) => {
-                tracing::debug!(request = "poll", path = "placement_v1/poll", %error, "dispatch poll failed");
+                if !std::mem::replace(&mut self.poll_failed, true) {
+                    tracing::warn!(
+                        condition = "placement_poll_failed",
+                        control_condition = super::member::control_contact_condition(&error),
+                        %error,
+                        "dispatch poll failed",
+                    );
+                }
                 return Err(error);
             }
         };
-        let Reply::Dispatch {
-            nonce: echoed,
-            controller,
-            recipient,
-            epoch,
-            revision,
-            dispatch,
-            next_after,
-        } = reply
-        else {
-            return Err(crypto_error());
-        };
-        if recipient != subject
-            || echoed != nonce
-            || epoch != EPOCH
-            || revision < self.journal.revision
-        {
-            return Err(local("stale or foreign placement reply"));
+        if std::mem::take(&mut self.poll_failed) {
+            tracing::warn!(
+                condition = "placement_poll_recovered",
+                "dispatch poll recovered"
+            );
         }
         self.withheld = false;
         self.sweep = None;
@@ -481,15 +511,6 @@ impl Member {
             return Ok(());
         };
         let work = dispatch.work;
-        if work.node() != subject.actor()
-            || work.permit.reservation_revision.is_none()
-            || dispatch.assignment_id != permanent_assignment(work.object, work.replica)
-            || dispatch
-                .progress
-                .is_some_and(|progress| progress.work != work)
-        {
-            return Err(local("dispatch belongs to a different execution"));
-        }
         self.scanned.insert(work.permit.id);
         let progress = dispatch.progress;
         if matches!(
@@ -910,6 +931,39 @@ mod tests {
             node_id: Uuid::from_u128(2),
             incarnation: 1,
         }
+    }
+
+    #[tokio::test]
+    async fn poll_status_recovers_only_after_a_current_dispatch_reply() {
+        let directory = tempfile::tempdir().unwrap();
+        let subject = subject();
+        let mut member = Member::open(directory.path(), subject).unwrap();
+        let (probe, _unused) = mesh::probe_channel();
+        let mut refused = |_, _| ready(Err(Failure::Api(ErrorCode::Unavailable)));
+        for _ in 0..2 {
+            assert!(member.pass(&probe, None, &mut refused).await.is_err());
+            assert!(member.poll_failed);
+        }
+        let reply = |nonce| Reply::Dispatch {
+            nonce,
+            controller: subject.actor(),
+            recipient: subject,
+            epoch: EPOCH,
+            revision: 1,
+            dispatch: None,
+            next_after: None,
+        };
+        let mut stale = |_, _| ready(Ok(reply(Uuid::nil())));
+        assert!(member.pass(&probe, None, &mut stale).await.is_err());
+        assert!(member.poll_failed);
+        let mut current = |request, _| {
+            let Request::Poll { nonce, .. } = request else {
+                panic!("expected poll");
+            };
+            ready(Ok(reply(nonce)))
+        };
+        member.pass(&probe, None, &mut current).await.unwrap();
+        assert!(!member.poll_failed);
     }
 
     #[tokio::test]

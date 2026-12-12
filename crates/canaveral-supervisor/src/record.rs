@@ -1,6 +1,7 @@
 use crate::renewal::{ConfigurationInput, Journal, RenewalPolicy};
 use crate::{
-    AppliedPlacement, Deadline, Placement, ProtectedLeaseExpired, Report, Request, Target,
+    AppliedPlacement, Deadline, EmergencyStopResult, Placement, ProtectedLeaseExpired, Report,
+    Request, Target,
 };
 use canaveral_vm::SupervisorToken;
 use serde::{Deserialize, Serialize};
@@ -12,13 +13,15 @@ use std::{
 };
 
 const MAGIC: &[u8; 4] = b"CNVS";
-const VERSION: u8 = 3;
-const LEGACY_VERSION: u8 = 2;
+// Version 4 stores displaced runs as a set and derives execution bounds from halt proof.
+// Version 5 adds the supervisor token that scopes every driver mutation.
+// Version 6 retains monotonic renewal floors across interrupted record publication.
+const VERSION: u8 = 6;
 const HEADER: usize = MAGIC.len() + 1 + 32;
-const MAX_SIZE: usize = 32768;
+const MAX_SIZE: usize = 1024 * 1024;
+pub const EXPIRY_BATCH: usize = 32;
 const DIGEST_SIZE: usize = 32;
 const TRANSITION_MAGIC: &[u8; 4] = b"CNVT";
-pub const EXPIRY_BATCH: usize = 32;
 
 pub(crate) fn expiry_order(expiry: ProtectedLeaseExpired) -> (u64, crate::Instant, uuid::Uuid) {
     (expiry.origin.supervisor, expiry.due, expiry.execution)
@@ -56,6 +59,7 @@ impl From<&Record> for Floor {
             renewal_disabled: record.renewal_disabled,
             last_expiry: record
                 .last_report
+                .as_ref()
                 .and_then(|report| report.protected_lease_expired),
             pending_expiry: record.pending_expiry,
         }
@@ -136,10 +140,11 @@ impl TransitionReceipt {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Record {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supervisor_token: Option<SupervisorToken>,
+    /// Secret capability for this workload's protected VM instance. It is
+    /// issued at first placement and carried unchanged by every update.
+    pub supervisor_token: SupervisorToken,
     pub target: Target,
     pub placement: Placement,
     pub admitted: bool,
@@ -189,47 +194,90 @@ fn is_false(value: &bool) -> bool {
 
 impl Record {
     pub fn encode(&self) -> Result<Vec<u8>, RecordError> {
+        if !self.valid() {
+            return Err(RecordError::Malformed);
+        }
         let payload = serde_json::to_vec(self).map_err(|_| RecordError::Malformed)?;
+        if payload.len() > MAX_SIZE - HEADER {
+            return Err(RecordError::Malformed);
+        }
         let mut bytes = Vec::with_capacity(HEADER + payload.len());
         bytes.extend_from_slice(MAGIC);
-        bytes.push(if self.supervisor_token.is_some() {
-            VERSION
-        } else {
-            LEGACY_VERSION
-        });
+        bytes.push(VERSION);
         bytes.extend_from_slice(&Sha256::digest(&payload));
         bytes.extend_from_slice(&payload);
         Ok(bytes)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
+        let record: Self = serde_json::from_slice(Self::checksummed(bytes)?)
+            .map_err(|_| RecordError::Malformed)?;
+        if !record.valid() {
+            return Err(RecordError::Malformed);
+        }
+        Ok(record)
+    }
+
+    /// Read only the target and token of a current-version record whose
+    /// checksum matches, without any evidence or rollback check.
+    pub fn containment(bytes: &[u8]) -> Result<Containment, RecordError> {
+        serde_json::from_slice(Self::checksummed(bytes)?).map_err(|_| RecordError::Malformed)
+    }
+
+    fn checksummed(bytes: &[u8]) -> Result<&[u8], RecordError> {
         if bytes.len() < HEADER || bytes.len() > MAX_SIZE || !bytes.starts_with(MAGIC) {
             return Err(RecordError::Malformed);
         }
         let version = bytes[MAGIC.len()];
-        if !matches!(version, VERSION | LEGACY_VERSION) {
+        if version != VERSION {
             return Err(RecordError::UnsupportedVersion(version));
         }
         let (header, payload) = bytes.split_at(HEADER);
         if Sha256::digest(payload)[..] != header[MAGIC.len() + 1..] {
             return Err(RecordError::Checksum);
         }
-        let record: Self = serde_json::from_slice(payload).map_err(|_| RecordError::Malformed)?;
-        if (version == VERSION) != record.supervisor_token.is_some()
-            || record
-                .last_report
-                .is_some_and(|report| report.target != record.target)
-            || record.deadline.is_some_and(|deadline| {
-                record
-                    .request
-                    .is_none_or(|request| request.sent != deadline.sent)
-                    || deadline.duration_ns != record.duration_ns
-            })
-        {
-            return Err(RecordError::Malformed);
-        }
-        Ok(record)
+        Ok(payload)
     }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.last_report.as_ref().is_none_or(|report| {
+            let mut generations = std::collections::HashSet::new();
+            report.target == self.target
+                && report.origin.supervisor <= self.process_counter
+                && (report.emergency_stop.is_some() || report.emergency_generation.is_none())
+                && (report.emergency_stop
+                    != Some(EmergencyStopResult::Driver(
+                        canaveral_vm::StopOutcome::Stopped,
+                    ))
+                    || report.emergency_generation.is_some())
+                && report.inventory.valid()
+                && report.inventory.clock_floor() <= Some(report.clock_floor)
+                && report.authority.is_none_or(|deadline| deadline.valid())
+                && report.superseded.iter().all(|run| {
+                    run.valid()
+                        && run.clock_floor() <= Some(report.clock_floor)
+                        && run.state() == canaveral_vm::VmState::Unknown
+                        && run.generation().is_some_and(|generation| {
+                            Some(generation) != report.inventory.generation()
+                                && generations.insert(generation)
+                        })
+                })
+        }) && self.deadline.is_none_or(|deadline| {
+            deadline.valid()
+                && self
+                    .request
+                    .is_some_and(|request| request.sent == deadline.sent)
+                && deadline.duration_ns == self.duration_ns
+        })
+    }
+}
+
+/// The part of a record the binding may use to contain a surviving run when
+/// `Store::load` refuses the record.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+pub struct Containment {
+    pub target: Target,
+    pub supervisor_token: SupervisorToken,
 }
 
 /// A successful save means the new record is durable, including its name.
@@ -237,6 +285,17 @@ impl Record {
 pub trait Store {
     fn load(&self) -> Result<Record, RecordError>;
     fn save(&mut self, record: &Record) -> Result<(), RecordError>;
+    /// Read the target and token of the current record without the rollback
+    /// and evidence checks of `load`; the format version and checksum still
+    /// apply. The token never changes after provisioning, so the binding may
+    /// use it to observe, pause and stop a surviving run when `load` refuses
+    /// the record. It never grants authority from it.
+    fn containment(&self) -> Result<Containment, RecordError> {
+        self.load().map(|record| Containment {
+            target: record.target,
+            supervisor_token: record.supervisor_token,
+        })
+    }
     /// Idempotently persist an occurrence keyed by execution, independently
     /// of the replaceable authority record.
     fn save_expiry(&mut self, expiry: ProtectedLeaseExpired) -> Result<(), RecordError>;
@@ -248,6 +307,8 @@ pub trait Store {
 
 /// One-use capability issued by the placement path for a newly placed workload.
 /// Recreating it for an existing placement requires operator reprovisioning.
+/// The placement path issues the token, provisions this record, and only then
+/// prepares the VM through `Driver::for_supervisor` with the same token.
 pub struct FirstPlacement {
     placement: AppliedPlacement,
     owner: SupervisorToken,
@@ -287,7 +348,7 @@ impl FirstPlacement {
 
     pub fn initial_record(self) -> Record {
         Record {
-            supervisor_token: Some(self.owner),
+            supervisor_token: self.owner,
             target: self.placement.target,
             placement: self.placement.placement,
             admitted: true,
@@ -408,7 +469,19 @@ impl FileStore {
         File::open(directory)?.sync_all()?;
         Ok(())
     }
+}
 
+impl FileStore {
+    fn read(&self) -> Result<Vec<u8>, RecordError> {
+        let mut bytes = Vec::new();
+        File::open(&self.path)?
+            .take((MAX_SIZE + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+impl FileStore {
     fn read_committed(&self) -> Result<(Record, [u8; DIGEST_SIZE]), RecordError> {
         let mut bytes = Vec::new();
         File::open(&self.path)?
@@ -437,6 +510,10 @@ impl FileStore {
 }
 
 impl Store for FileStore {
+    fn containment(&self) -> Result<Containment, RecordError> {
+        Record::containment(&self.read()?)
+    }
+
     fn load(&self) -> Result<Record, RecordError> {
         self.read_committed().map(|(record, _)| record)
     }
@@ -554,7 +631,7 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn renewal_crash_cuts_keep_the_term_floor_without_restoring_an_arm() {
+    fn renewal_crash_cuts_fail_closed_and_the_term_floor_never_falls() {
         let target = Target {
             installation: Uuid::from_u128(1),
             host: Uuid::from_u128(2),
@@ -580,6 +657,16 @@ mod tests {
             })
             .unwrap(),
         };
+        let policy = RenewalPolicy {
+            roster: crate::renewal::LogId {
+                term: 1,
+                index: 1,
+                leader: Uuid::from_u128(5),
+            },
+            duration: crate::renewal::LeaseDuration(10),
+            voter_keys_digest: [1; 32],
+        };
+        // A save publishes the receipt digest, then the record.
         for (write, cut) in (0..3).flat_map(|write| (0..4).map(move |cut| (write, cut))) {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("authority");
@@ -593,6 +680,7 @@ mod tests {
             let mut previous = store.load().unwrap();
             previous.process_counter = 1;
             previous.renewal_term = 2;
+            previous.renewal_policy = Some(policy);
             previous.request = Some(Request {
                 origin: ClockOrigin {
                     boot: config.boot,
@@ -605,7 +693,34 @@ mod tests {
             previous.deadline = config.timing.deadline(Instant(1), 10);
             store.save(&previous).unwrap();
             let old_bytes = std::fs::read(&path).unwrap();
-            let mut next = previous;
+
+            // Within the epoch the term, disablement and pin cannot roll back.
+            let mut lower = previous.clone();
+            lower.renewal_term = 1;
+            assert!(matches!(
+                store.save(&lower),
+                Err(RecordError::ReceiptMismatch)
+            ));
+            let mut repinned = previous.clone();
+            repinned.renewal_policy = Some(RenewalPolicy {
+                voter_keys_digest: [2; 32],
+                ..policy
+            });
+            assert!(matches!(
+                store.save(&repinned),
+                Err(RecordError::ReceiptMismatch)
+            ));
+            let mut disabled = previous.clone();
+            disabled.renewal_disabled = true;
+            store.save(&disabled).unwrap();
+            assert!(matches!(
+                store.save(&previous),
+                Err(RecordError::ReceiptMismatch)
+            ));
+            let previous = store.load().unwrap();
+            assert!(previous.renewal_disabled);
+
+            let mut next = previous.clone();
             next.renewal_term = 9;
             next.request = previous.request.map(|old| Request {
                 challenge: 2,
@@ -637,30 +752,30 @@ mod tests {
             // An unsynced rename can also be lost, represented by cut 1.
             let publications = write + usize::from(cut >= 2);
             let recovered = store.load().unwrap();
+            assert!(recovered.renewal_disabled);
             assert_eq!(
                 recovered.renewal_term,
                 if publications == 0 { 2 } else { 9 }
             );
-            assert_eq!(
-                recovered.deadline,
-                match publications {
-                    0 => previous.deadline,
-                    1 => None,
-                    _ => next.deadline,
-                }
-            );
+            if publications == 1 {
+                assert_eq!(recovered.deadline, None);
+                assert_eq!(recovered.request, None);
+                assert_eq!(recovered.outstanding, None);
+            } else {
+                assert_eq!(
+                    &recovered,
+                    if publications == 0 { &previous } else { &next }
+                );
+            }
             let mut machine = Machine::recover(config, Instant(5), Some(&recovered));
             machine.startup_committed();
             assert_eq!(
                 machine.step(Instant(5), Event::Start).outcome,
                 Some(Outcome::StartRefused)
             );
-            std::fs::write(&path, old_bytes).unwrap();
-            if publications == 3 {
-                assert!(matches!(store.load(), Err(RecordError::ReceiptMismatch)));
-            } else {
-                assert_eq!(store.load().unwrap().renewal_term, recovered.renewal_term);
-            }
+            // Restoring the older record alone never lowers the floor.
+            std::fs::write(&path, &old_bytes).unwrap();
+            assert!(matches!(store.load(), Err(RecordError::ReceiptMismatch)));
         }
     }
 
@@ -730,5 +845,115 @@ mod tests {
         reopened.save_expiry(last).unwrap();
         assert!(!old_sidecar.exists());
         assert_eq!(reopened.load_expiries().unwrap(), evidence[EXPIRY_BATCH..]);
+    }
+    #[test]
+    fn renewal_crash_cuts_keep_the_term_floor_without_restoring_an_arm() {
+        let target = Target {
+            installation: Uuid::from_u128(1),
+            host: Uuid::from_u128(2),
+            workload: Uuid::from_u128(3),
+        };
+        let placement = Placement {
+            epoch: 2,
+            incarnation: 2,
+            generation: 2,
+        };
+        let config = Config {
+            target,
+            boot: Uuid::from_u128(4),
+            protected: true,
+            has_other_node: true,
+            timing: Timing::new(TimingLimits {
+                fast_rate_ppm: 1_000_000,
+                max_duration_ns: 20,
+                initiation_real_ns: 2,
+                completion_host_ns: 2,
+                lost_host_ns: 0,
+                timer_quantum_ns: 1,
+            })
+            .unwrap(),
+        };
+        for (write, cut) in (0..3).flat_map(|write| (0..4).map(move |cut| (write, cut))) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("authority");
+            let mut store = FileStore::new(path.clone());
+            store
+                .provision(FirstPlacement::from_verified_new_placement(
+                    AppliedPlacement { target, placement },
+                    SupervisorToken::issue(),
+                ))
+                .unwrap();
+            let mut previous = store.load().unwrap();
+            previous.process_counter = 1;
+            previous.renewal_term = 2;
+            previous.request = Some(Request {
+                origin: ClockOrigin {
+                    boot: config.boot,
+                    supervisor: 1,
+                },
+                challenge: 1,
+                sent: Instant(1),
+            });
+            previous.duration_ns = 10;
+            previous.deadline = config.timing.deadline(Instant(1), 10);
+            store.save(&previous).unwrap();
+            let old_bytes = std::fs::read(&path).unwrap();
+            let mut next = previous.clone();
+            next.renewal_term = 9;
+            next.request = previous.request.map(|old| Request {
+                challenge: 2,
+                sent: Instant(4),
+                ..old
+            });
+            next.deadline = config.timing.deadline(Instant(4), 10);
+
+            let mut index = 0;
+            let result = store.save_with(&next, |name, bytes| {
+                if index < write {
+                    index += 1;
+                    return store.write(name, bytes, true);
+                }
+                let mut temp = tempfile::NamedTempFile::new_in(dir.path())?;
+                temp.write_all(bytes)?;
+                if cut >= 1 {
+                    temp.as_file().sync_all()?;
+                }
+                if cut >= 2 {
+                    temp.persist(name).map_err(|error| error.error)?;
+                }
+                if cut == 3 {
+                    File::open(dir.path())?.sync_all()?;
+                }
+                Err(io::Error::from(io::ErrorKind::Interrupted).into())
+            });
+            assert!(result.is_err());
+            // An unsynced rename can also be lost, represented by cut 1.
+            let publications = write + usize::from(cut >= 2);
+            let recovered = store.load().unwrap();
+            assert_eq!(
+                recovered.renewal_term,
+                if publications == 0 { 2 } else { 9 }
+            );
+            assert_eq!(
+                recovered.deadline,
+                match publications {
+                    0 => previous.deadline,
+                    1 => None,
+                    _ => next.deadline,
+                }
+            );
+            let mut machine = Machine::recover(config, Instant(5), Some(&recovered));
+            machine.startup_committed();
+            assert_eq!(
+                machine.step(Instant(5), Event::Start).outcome,
+                Some(Outcome::StartRefused)
+            );
+            std::fs::write(&path, old_bytes).unwrap();
+            if publications == 3 {
+                assert!(matches!(store.load(), Err(RecordError::ReceiptMismatch)));
+            } else {
+                assert_eq!(store.load().unwrap().renewal_term, recovered.renewal_term);
+            }
+        }
     }
 }

@@ -116,26 +116,30 @@ impl Settings {
         }
     }
 
-    fn container_runtime(&self) -> Result<containers::Runtime, Failure> {
+    fn container_config(&self) -> Result<containers::ContainerdConfig, Failure> {
         let organisation =
             containers::Id::try_from(self.organisation).map_err(engine_unavailable)?;
+        Ok(containers::ContainerdConfig {
+            organisation,
+            supervisor_key: None,
+            cgroups: self.cgroups(),
+            image_disk: containers::ImageDiskBudget {
+                root: self.image_root.clone(),
+                max_cache_bytes: self.image_cache_bytes,
+                max_image_bytes: self.image_bytes,
+            },
+            socket: self.containerd_socket.clone(),
+            version: self.containerd_version.clone(),
+            ctr: self.ctr.container()?,
+            shim: self.shim.container()?,
+            runc: self.runc.container()?,
+        })
+    }
+
+    fn container_runtime(&self) -> Result<containers::Runtime, Failure> {
         containers::Runtime::open(
             &self.runtime_root,
-            containers::ContainerdConfig {
-                organisation,
-                supervisor_key: None,
-                cgroups: self.cgroups(),
-                image_disk: containers::ImageDiskBudget {
-                    root: self.image_root.clone(),
-                    max_cache_bytes: self.image_cache_bytes,
-                    max_image_bytes: self.image_bytes,
-                },
-                socket: self.containerd_socket.clone(),
-                version: self.containerd_version.clone(),
-                ctr: self.ctr.container()?,
-                shim: self.shim.container()?,
-                runc: self.runc.container()?,
-            },
+            self.container_config()?,
             &container_floors(),
         )
         .map_err(|_| local("host_executor_containerd_unavailable"))
@@ -236,6 +240,7 @@ struct Host {
     state_dir: PathBuf,
     queue: Queue,
     runtime: Arc<Mutex<containers::Runtime>>,
+    output: Arc<super::output::HostOutput>,
     restart_cutoffs: Arc<containers::ExitCutoffs>,
     restart_contained_at: Option<(Uuid, Instant)>,
     network: Arc<Mutex<Networks>>,
@@ -574,7 +579,23 @@ impl Worker {
         ] {
             private_file::private_state_dir(dir).map_err(engine_unavailable)?;
         }
-        let runtime = settings.container_runtime()?;
+        let (runtime, output_reader) = containers::Runtime::open_with_output(
+            &settings.runtime_root,
+            settings.container_config()?,
+            &container_floors(),
+            |execution| {
+                tracing::warn!(
+                    condition = "host_executor_output_capture_unavailable",
+                    permit = %Uuid::from(execution.permit),
+                    "container output capture unavailable"
+                );
+            },
+        )
+        .map_err(|_error| {
+            #[cfg(all(test, feature = "native-host-fixture"))]
+            eprintln!("fixture runtime open failed: {_error:?}");
+            local("host_executor_containerd_unavailable")
+        })?;
         if !disjoint_workload_range(settings.range.base, settings.range.prefix) {
             return Err(local("host_executor_project_network_range_conflict"));
         }
@@ -625,6 +646,7 @@ impl Worker {
             settings: Arc::new(settings),
             io: Arc::new(threads::io_runtime().map_err(engine_unavailable)?),
             runtime: Arc::new(Mutex::new(runtime)),
+            output: Arc::new(super::output::HostOutput::new(output_reader)),
             restart_cutoffs: Arc::new(restart_cutoffs),
             restart_contained_at,
             dns: network.dns_server(),
@@ -655,6 +677,14 @@ struct Reaper {
     namespace: NamespaceRetirement,
 }
 
+struct OutputPoll(tokio::task::JoinHandle<()>);
+
+impl Drop for OutputPoll {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl Host {
     fn run_loop(&self, finished: impl Fn() -> bool) -> Result<(), Failure> {
         let mut ingress = ingress::Supervisor::default();
@@ -667,6 +697,33 @@ impl Host {
             self.queue.subject.actor(),
         )?;
         let mut prefixes = routed::prefix_refresh(self)?;
+        let output = Arc::clone(&self.output);
+        let state_dir = self.state_dir.clone();
+        let subject = self.queue.subject;
+        let _poll = OutputPoll(self.io.spawn(async move {
+            let mut sweep = super::output::Sweep::default();
+            loop {
+                let retained =
+                    sweep.retained(tokio::time::Instant::now(), || output.retained_slots());
+                let result = tokio::time::timeout(
+                    DEADLINE,
+                    member::poll_output(
+                        &state_dir,
+                        subject,
+                        retained,
+                        |read| output.read(read),
+                        |expired| output.expire(expired),
+                    ),
+                )
+                .await;
+                let delay = if matches!(result, Ok(Ok(()))) {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_secs(2)
+                };
+                tokio::time::sleep(delay).await;
+            }
+        }));
         let mut jobs = BTreeMap::new();
         let mut next_scan = std::time::Instant::now();
         let mut reaper = Reaper::default();
@@ -1361,6 +1418,13 @@ impl Host {
             }
             launch.reached("authorized");
 
+            if !self.output.register(work, execution) {
+                tracing::warn!(
+                    condition = "host_executor_output_replica_limit",
+                    permit = work.permit.id,
+                    "container output unavailable"
+                );
+            }
             let started = self.prepare_and_run(
                 &intent,
                 scope,
@@ -1573,14 +1637,14 @@ impl Host {
                 Ok(binding.dispatch(ss::Event::Start))
             },
         )?;
-        if started.report.inventory.state != VmState::Running {
+        if started.report.inventory.state() != VmState::Running {
             return Err(local("host_executor_start_unconfirmed"));
         }
         launch.reached("task_started");
         cut.start_confirmed = true;
-        cut.armed_deadline = started.report.armed.map(|armed| ArmedDeadline {
+        cut.armed_deadline = started.report.inventory.armed().map(|armed| ArmedDeadline {
             boot: started.report.origin.boot,
-            due: armed.due,
+            due: armed.deadline.due,
         });
         save(cut_file, cut, true)?;
         self.publications()?.insert(
@@ -1638,13 +1702,13 @@ impl Host {
             let report = tick.report;
             let detail = (
                 tick.outcome,
-                report.inventory.state,
+                report.inventory.state(),
                 last_renewal,
                 installed.millis.get(),
             );
             let due = match liveness::after_observation(
-                report.armed.map(|armed| armed.due),
-                report.inventory.state == VmState::Running,
+                report.inventory.armed().map(|armed| armed.deadline.due),
+                report.inventory.state() == VmState::Running,
                 report
                     .protected_lease_expired
                     .is_some_and(|expiry| expiry.execution == intent.generation),
@@ -1658,7 +1722,7 @@ impl Host {
                     return Ok(());
                 }
             };
-            let observed = liveness::observation_anchor(report.observed_at, before);
+            let observed = liveness::observation_anchor(report.inventory.observed_at(), before);
             lease = Some((report.origin.boot, due, observed));
             let certified = attachment_deadline(report.origin.boot, due)?;
             if certified.millis > installed.millis {
@@ -1866,10 +1930,11 @@ impl Host {
                 next = std::time::Instant::now() + Duration::from_secs(4);
                 if let Some(response) = response.as_ref() {
                     let renewed = binding.dispatch(ss::Event::Renewal(response));
-                    let armed_deadline = renewed.report.armed.map(|armed| ArmedDeadline {
-                        boot: renewed.report.origin.boot,
-                        due: armed.due,
-                    });
+                    let armed_deadline =
+                        renewed.report.inventory.armed().map(|armed| ArmedDeadline {
+                            boot: renewed.report.origin.boot,
+                            due: armed.deadline.due,
+                        });
                     if cut.armed_deadline != armed_deadline {
                         cut.armed_deadline = armed_deadline;
                         save(cut_file, cut, true)?;
@@ -1877,8 +1942,12 @@ impl Host {
                     // Dispatch checks inventory before applying a grant.
                     // A workload can exit while the reply is in flight.
                     if let liveness::TickVerdict::Ended(loss) = liveness::after_observation(
-                        renewed.report.armed.map(|armed| armed.due),
-                        renewed.report.inventory.state == VmState::Running,
+                        renewed
+                            .report
+                            .inventory
+                            .armed()
+                            .map(|armed| armed.deadline.due),
+                        renewed.report.inventory.state() == VmState::Running,
                         renewed
                             .report
                             .protected_lease_expired
@@ -1889,7 +1958,7 @@ impl Host {
                             self.queue.record_authority_loss(
                                 intent,
                                 loss,
-                                &(renewed.outcome, renewed.report.inventory.state),
+                                &(renewed.outcome, renewed.report.inventory.state()),
                             )?;
                         }
                         return Ok(());
@@ -1911,7 +1980,7 @@ impl Host {
                         permit = work.permit.id,
                         challenge = heartbeat.request.challenge,
                         lease_due_before_ns = due.0,
-                        lease_due_after_ns = renewed.report.armed.map(|lease| lease.due.0),
+                        lease_due_after_ns = renewed.report.inventory.armed().map(|lease| lease.deadline.due.0),
                         outcome = ?renewed.outcome,
                         "supervisor processed lease renewal"
                     );
@@ -2125,7 +2194,10 @@ impl Host {
             assignment,
             private,
             cut_file,
+            retain_output: cut.natural_exit.is_some(),
         })?;
+        self.output
+            .cleanup(intent.dispatch.work, execution, cut.natural_exit.is_some());
         if let Some((result, reported_as_exit)) = cut.end_class() {
             tracing::info!(
                 condition = EXIT_CLASSIFIED,
@@ -2192,6 +2264,7 @@ struct Cleanup<'a> {
     assignment: network::AssignmentId,
     private: &'a Path,
     cut_file: &'a Path,
+    retain_output: bool,
 }
 
 impl Cleanup<'_> {
@@ -2257,6 +2330,11 @@ impl recovery::Cleanup<network::AttachmentHandle> for Cleanup<'_> {
             .map_err(engine_unavailable)?;
         match stopped {
             containers::Outcome::Applied(containers::Effect::Stop) => {
+                self.host.output.stop(
+                    self.intent.dispatch.work,
+                    self.execution,
+                    self.retain_output,
+                );
                 let removed = runtime
                     .destroy(request(4), &container_floors())
                     .map_err(engine_unavailable)?;

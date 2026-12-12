@@ -26,6 +26,7 @@ mod first_placement;
 mod ingress;
 mod member;
 pub(crate) mod mesh;
+mod output;
 pub(crate) mod placement;
 mod renewal;
 pub(crate) use control::replica::BootstrapReplica;
@@ -33,6 +34,18 @@ pub(crate) use control::{listen, run_local_mesh, Listener};
 #[cfg(test)]
 use member::recover_fixture;
 pub(crate) use member::{join, lock_state, run_member, Join, MemberState};
+
+#[derive(Debug)]
+pub(crate) enum HostEnrolmentFailure {
+    Retry(Failure),
+    Stop(Failure),
+}
+
+impl From<Failure> for HostEnrolmentFailure {
+    fn from(error: Failure) -> Self {
+        Self::Stop(error)
+    }
+}
 
 const FILE: &str = "node-enrolment.json";
 const SERVER_NAME: &str = "canaveral-enrolment";
@@ -220,6 +233,9 @@ enum Request {
     PlacementV1 {
         request: placement::Request,
     },
+    OutputPollV1 {
+        retained: Vec<canaverald::container_output::Slot>,
+    },
 }
 
 impl Request {
@@ -231,7 +247,8 @@ impl Request {
             | Self::Heartbeat { .. }
             | Self::MeshV1 { .. }
             | Self::IngressV1 { .. }
-            | Self::PlacementV1 { .. } => Err(crypto_error()),
+            | Self::PlacementV1 { .. }
+            | Self::OutputPollV1 { .. } => Err(crypto_error()),
         }
     }
 
@@ -293,6 +310,10 @@ enum Reply {
     },
     PlacementV1 {
         reply: placement::Reply,
+    },
+    OutputOfferV1 {
+        reads: Vec<canaverald::container_output::Read>,
+        expired: Vec<canaverald::container_output::Slot>,
     },
 }
 

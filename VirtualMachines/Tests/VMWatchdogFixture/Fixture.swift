@@ -25,14 +25,12 @@ import Foundation
             // reported readiness.
             guard readLine() == "exit" else { _exit(3) }
         case ["watch-parent"]:
-            let fence = FenceWatch(notice: {}, hardExit: {
-                emit("parent fallback")
-                _exit(1)
-            })
-            guard let source = fence.observeParent(getppid(), token: UUID(), onExit: { emit("parent exit") })
-            else { _exit(2) }
+            guard let source = FenceWatch.observeParent(getppid(), onExit: {
+                emit("parent exit")
+                _exit(0)
+            }) else { _exit(2) }
             emit("ready")
-            withExtendedLifetime((fence, source)) { blockActor() }
+            withExtendedLifetime(source) { blockActor() }
         case let args where args.count == 4 && args[0] == "relay":
             let mode = args[1], directory = args[2], generation = args[3]
             let child = Process()
@@ -43,8 +41,9 @@ import Foundation
             try child.run()
             guard readLine() == "exit" else { _exit(3) }
         case let args where args.count == 4 && args[0] == "watch-relay":
-            let mode = args[1], directory = args[2], generation = args[3]
-            try await watchRelay(mode, directory: URL(fileURLWithPath: directory), generation: UUID(uuidString: generation)!)
+            let mode = args[1], directory = args[2]
+            guard let generation = UUID(uuidString: args[3]) else { _exit(2) }
+            try await watchRelay(mode, directory: URL(fileURLWithPath: directory), generation: generation)
         default:
             _exit(2)
         }
@@ -58,7 +57,7 @@ import Foundation
               fcntl(guest[0], F_SETFL, O_NONBLOCK) == 0 else { _exit(2) }
         let frameworkDescriptor = dup(guest[0])
         guard frameworkDescriptor >= 0 else { _exit(2) }
-            let drained = DispatchSemaphore(value: 0)
+        let drained = DispatchSemaphore(value: 0)
         let pump = RelayPump(local: local[0], peer: guest[0]) { drained.signal() }
         let model = RelayGuest(pump: pump, frameworkDescriptor: frameworkDescriptor)
         let supervisor = Supervisor(guest: model, supervised: false)
@@ -76,14 +75,14 @@ import Foundation
         let (parent, parentEvent) = AsyncStream<Void>.makeStream()
         let (deadline, deadlineEvent) = AsyncStream<Void>.makeStream()
         let fence = FenceWatch(notice: { deadlineEvent.yield() })
-        guard let source = fence.observeParent(getppid(), token: UUID(), onExit: { parentEvent.yield() })
+        guard let source = FenceWatch.observeParent(getppid(), onExit: { parentEvent.yield() })
         else { _exit(2) }
         emit("ready")
         var parentIterator = parent.makeAsyncIterator()
         _ = await parentIterator.next()
         emit("parent exit")
         if mode == "closed-before-deadline" { close(local[1]) }
-            guard await supervisor.detach(), supervisor.state == .paused else { _exit(6) }
+        guard await supervisor.detach(), supervisor.state == .paused else { _exit(6) }
         let due = continuousNanoseconds()
         try fence.arm(instant: due, epoch: 1) { try supervisor.arm(instant: due, epoch: 1) }
         var deadlineIterator = deadline.makeAsyncIterator()
@@ -95,7 +94,7 @@ import Foundation
             }
         }
         guard finished else { _exit(6) }
-        try persistFrameworkStopProof(generation, in: directory)
+        try persistVMReceipt(generation, named: "relay-stopped.json", in: directory)
         emit("proof")
         withExtendedLifetime((fence, source)) {}
         _exit(0)
