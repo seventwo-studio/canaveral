@@ -1818,21 +1818,25 @@ async fn commit_joint_and_stop_the_leader(
         group.node(0).transition(vec![target.clone()], revision),
         stored
     );
-    let joint = group
+    let leader = group
         .await_view(0, |view| {
             view.committed.revision.map(|revision| revision.index) == Some(next)
         })
-        .await
-        .committed
-        .revision
-        .unwrap();
+        .await;
+    let joint = leader.committed.revision.unwrap();
+    // Dropped replies can outlast the confirmation deadline even after
+    // every follower has stored the joint entry. In that case the leader
+    // stops at confirmation (InProgress), before the blocked final append.
     assert!(
-        matches!(
-            result,
-            Err(MembershipError::Interrupted(interrupted)) if interrupted == joint
-        ),
+        result == Err(MembershipError::Interrupted(joint))
+            || result == Err(MembershipError::InProgress),
         "seed {seed}: {result:?}"
     );
+    assert_eq!(leader.effective.revision, Some(joint), "seed {seed}");
+    let pending = leader.pending.expect("leader must retain the joint change");
+    assert_eq!(pending.revision, joint, "seed {seed}");
+    assert_eq!(&pending.target, target, "seed {seed}");
+    assert!(pending.joint_committed, "seed {seed}");
     for index in followers.clone() {
         let view = group.node(index).view().await.unwrap();
         assert_eq!(view.effective.revision, Some(joint), "seed {seed}");
