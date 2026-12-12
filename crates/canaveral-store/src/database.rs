@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 40;
-pub(crate) const RAFT_FORMAT: u32 = 37;
+pub(crate) const SCHEMA_VERSION: u32 = 41;
+pub(crate) const RAFT_FORMAT: u32 = 38;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -815,7 +815,7 @@ fn migrate(
         .map_err(open_sql)?;
     // Schema IDs 10 through 37 belong to other drafts.
     // Existing stores must pass the format check before this initializer runs.
-    for next in (version + 1..=9).chain([38, 39, SCHEMA_VERSION]) {
+    for next in (version + 1..=9).chain([38, 39, 40, SCHEMA_VERSION]) {
         match next {
             1 => {
                 tx.execute_batch(include_str!("schema_v1.sql"))
@@ -877,6 +877,12 @@ fn migrate(
                     .map_err(open_sql)?;
             }
             // Format 40 adds control membership intents, effects, receipts and evidence.
+            40 => {
+                tx.execute("UPDATE identity SET raft_format = 37", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 41 adds service replica health, retiring spans and restart
+            // streaks, and the service probe, readiness and scale-down commands.
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;

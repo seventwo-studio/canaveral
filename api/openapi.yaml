@@ -4149,7 +4149,8 @@ components:
                     enum: [internal]
     Problem503:
       description: >-
-        The store, ephemeral clock, or capability session is unavailable, a
+        The store, the clock required for ephemeral leases or service
+        endpoints, or a capability session is unavailable, a
         lease claim should be retried, or the node holds no voter's authority
         for the write (`voter_required`). Retry with backoff; for
         `voter_required`, send the request to a control voter.
@@ -4167,7 +4168,7 @@ components:
                   status:
                     const: 503
                   code:
-                    enum: [unavailable, ephemeral_clock_unavailable, capability_unavailable, capability_remote, capability_channel_lost, capability_publish_uncertain, lease_key_claim_raced, voter_required]
+                    enum: [unavailable, ephemeral_clock_unavailable, service_clock_unavailable, capability_unavailable, capability_remote, capability_channel_lost, capability_publish_uncertain, lease_key_claim_raced, voter_required]
     Problem502:
       description: Target capability I/O failed
       content:
@@ -4508,6 +4509,7 @@ components:
         intervalSeconds: { type: integer, minimum: 1, maximum: 3600 }
         timeoutSeconds: { type: integer, minimum: 1, maximum: 3600 }
         failureThreshold: { type: integer, minimum: 1, maximum: 20 }
+        successThreshold: { type: integer, minimum: 1, maximum: 20, default: 2 }
     PermanentServicePort:
       type: object
       required: [ name, port ]
@@ -4553,7 +4555,11 @@ components:
           items: { $ref: "#/components/schemas/PermanentContainer" }
           minItems: 1
           maxItems: 8
-        replicas: { type: integer, minimum: 1, maximum: 32 }
+        replicas:
+          type: integer
+          minimum: 1
+          maximum: 32
+          description: Desired count. Scale-down retires highest ordinals first and retains reservations pending proof. A service with writable volumes is limited to one replica.
     PermanentRouteConfig:
       type: object
       required: [ listener, backend, audience ]
@@ -4708,7 +4714,8 @@ components:
           not_ready,
           host_uncertain,
           management_drift,
-          deletion_pending
+          deletion_pending,
+          scaling_down
         ]
     PermanentCondition:
       type: object
@@ -5505,6 +5512,7 @@ components:
         - ephemeral_transition
         - ephemeral_quota
         - ephemeral_clock_unavailable
+        - service_clock_unavailable
         - ephemeral_policy_denied
         - ephemeral_unsatisfiable
         - ephemeral_admission_changed

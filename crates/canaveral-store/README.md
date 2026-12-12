@@ -25,7 +25,9 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 The SQLite application ID identifies Canaveral. Open requires SQLite schema
-and state format 40 and Raft format 37 before replay. These markers add control
+and state format 41 and Raft format 38 before replay. These markers add service
+replica health, retiring replica spans, restart streaks and the service probe,
+readiness and scale-down commands to format 40 and Raft 37, which added control
 membership intents, effects, receipts and trust evidence to format 39 and
 Raft 36, which added volume resources, copy charges, attachment epochs and
 engine floors. Schema 38 and Raft 35 introduced the standalone or replicated
@@ -62,6 +64,9 @@ lease-key records bound to the request generation and one-time claim
 receipts. Raft format 34 adds permanent reconcile records to that format.
 Raft format 35 carries those records forward for control replication.
 Raft format 36 adds durable volume accounting and operation records.
+Raft format 37 adds control membership intents, effects, receipts and trust
+evidence. Raft format 38 adds service replica health, retiring replica spans,
+restart streaks and the service probe, readiness and scale-down commands.
 Voter data carries the node ID and an optional address list.
 
 Exact record lookups and pruning use the complete encoded key. Collection
@@ -74,8 +79,10 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-Snapshot install requires the exact marker `CNVSNP32` and Raft format 37.
-The header includes committed control membership state. `CNVSNP31` added
+Snapshot install requires the exact marker `CNVSNP33` and Raft format 38.
+The header includes committed control membership state. `CNVSNP33` adds
+service replica health, retiring replica spans and restart streaks to
+`CNVSNP32`, which added control membership state. `CNVSNP31` added
 volume records to `CNVSNP30`, which carried permanent reconcile records
 forward for control replication. `CNVSNP29` added those reconcile records,
 including execution runs and restart deadlines. That format builds on the lease-key
@@ -263,9 +270,9 @@ encoding; forwarded entries wrap it with the member's identity.
 | `AdmitEphemeral`, `ExpireEphemeral`, `NoticeEphemeralPreemption`, `CancelEphemeralPreemption`, `FinishEphemeralPreemption` | A voter acting as its own node, as the ephemeral scheduler | The member is a voter; the domain checks its active control role | Nothing: refused, because the lease may be on any node |
 | `ReadyEphemeral`, `FailEphemeral`, `DestroyEphemeral` | The member's own node, as the lease's host | The node and incarnation are the member's own; the domain binds the command to the lease assigned to that node | Act on a lease assigned to its own node |
 | `CreatePermanent`, `EditPermanent`, `DeletePermanent`, `ManagePermanent` | A voter carrying the caller's credential | The member is a voter; the domain checks the credential and project authority | Nothing: refused |
-| `SetPermanentProtection`, `PermitPermanentReport`, `FencePermanentExecution`, `ConfirmPermanentRemoval` | A voter acting as its own node | The member is a voter; the domain checks its active control role | Nothing: refused |
+| `SetPermanentProtection`, `PermitPermanentReport`, `FencePermanentExecution`, `FinishServiceScaleDown`, `ConfirmPermanentRemoval` | A voter acting as its own node | The member is a voter; the domain checks its active control role | Nothing: refused |
 | `ReportPermanent` | The member's own node, as the replica's host | The node and incarnation are the member's own; the domain checks the report permit | Report through a permit issued to its own node and incarnation |
-| `UpdatePermanentRun` | The member's own node, as the execution's host | The work names the member's node and incarnation; the domain checks the grant | Update a run on its own node and incarnation |
+| `UpdatePermanentRun`, `ReportServiceProbe`, `RefreshServiceReadiness` | The member's own node, as the execution's host | The work names the member's node and incarnation; the domain checks the grant | Update a run, or report its service probes and readiness, on its own node and incarnation |
 | `PublishControlCa` | A voter, for its own node | The member is a voter; the domain checks its control role | Nothing: refused, because a CA is a trust anchor for every node |
 | `Initialise` | A member, internal, for its own installation and node | The installation and node are the member's own | Initialise only an empty store as itself |
 | `SignIn` | A voter, internal | The member is a voter; the domain checks the account version the voter verified the password against | Nothing: refused |
