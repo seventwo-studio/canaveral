@@ -238,25 +238,39 @@ impl Daemon {
     }
 
     async fn cli(&self, work: &WorkingDirectory, args: &[&str]) -> Value {
-        let output = timeout(
-            TIMEOUT,
-            Command::new(BIN)
-                .args([
-                    "--output",
-                    "json",
-                    "--api",
-                    &self.origin(),
-                    "--session-file",
-                ])
-                .arg(&work.session)
-                .args(args)
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .output(),
-        )
+        let output = timeout(TIMEOUT, async {
+            loop {
+                let output = Command::new(BIN)
+                    .args([
+                        "--output",
+                        "json",
+                        "--api",
+                        &self.origin(),
+                        "--session-file",
+                    ])
+                    .arg(&work.session)
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .kill_on_drop(true)
+                    .output()
+                    .await
+                    .unwrap();
+                // A concurrent apply between the two control snapshots
+                // returns 503. Poll only that read, never a membership write.
+                if args == ["node", "control-set"]
+                    && output.status.code() == Some(7)
+                    && serde_json::from_slice::<Value>(&output.stderr).is_ok_and(|problem| {
+                        problem["status"] == 503 && problem["code"] == "unavailable"
+                    })
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    continue;
+                }
+                break output;
+            }
+        })
         .await
-        .unwrap()
-        .unwrap();
+        .unwrap_or_else(|_| panic!("CLI command {} did not settle", args[0]));
         assert!(
             output.status.success(),
             "CLI command {} failed with {}\nstderr: {}",
