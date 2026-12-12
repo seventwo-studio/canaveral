@@ -4,7 +4,8 @@ use canaveral_domain::{
 };
 use canaveral_store::{
     replication::{
-        LeaderCommandAuthority, LeaderCommandError, RenewalCommitEvidence, RenewalError, Revision,
+        Configuration, LeaderCommandAuthority, LeaderCommandError, MembershipView,
+        RenewalCommitEvidence, RenewalError, Revision,
     },
     SqliteStore,
 };
@@ -39,7 +40,201 @@ pub(super) enum Refused {
     Unavailable,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StartupRefusal {
+    RequiresSingleVoter,
+    RosterUnsettled,
+    MembershipChanged,
+    ClockUnavailable,
+}
+
+impl StartupRefusal {
+    pub(super) fn condition(&self) -> &'static str {
+        match self {
+            Self::RequiresSingleVoter => "ordinary_renewal_requires_single_voter",
+            Self::RosterUnsettled => "ordinary_renewal_roster_unsettled",
+            Self::MembershipChanged => "ordinary_renewal_membership_changed",
+            Self::ClockUnavailable => "ordinary_renewal_clock_unavailable",
+        }
+    }
+}
+
+fn single_voter(view: &MembershipView, local: Uuid) -> Result<Revision, StartupRefusal> {
+    if view.epoch != LEASE_EPOCH
+        || !matches!(&view.committed.voter_sets[..], [sole] if sole.len() == 1 && sole.contains(&local))
+        || !view.committed.learners.is_empty()
+    {
+        return Err(StartupRefusal::RequiresSingleVoter);
+    }
+    if view.pending.is_some() || view.pending_intent.is_some() || view.committed != view.effective {
+        return Err(StartupRefusal::RosterUnsettled);
+    }
+    view.committed
+        .revision
+        .ok_or(StartupRefusal::RosterUnsettled)
+}
+
+#[test]
+fn ordinary_renewal_refuses_unsupported_rosters_and_latches_membership_changes() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let local = Uuid::from_u128(1);
+    let other = Uuid::from_u128(2);
+    let revision = Revision {
+        term: 1,
+        index: 1,
+        leader: local,
+    };
+    let roster = Configuration {
+        revision: Some(revision),
+        voter_sets: vec![BTreeSet::from([local])],
+        learners: BTreeMap::new(),
+        peers: BTreeMap::new(),
+        leaf_pins: BTreeMap::new(),
+        alternate_leaf_pins: BTreeMap::new(),
+        endpoints: BTreeMap::new(),
+        api_endpoints: BTreeMap::new(),
+    };
+    let original = MembershipView {
+        epoch: LEASE_EPOCH,
+        committed: roster.clone(),
+        effective: roster.clone(),
+        progress: BTreeMap::new(),
+        pending: None,
+        pending_intent: None,
+        checkpoint_blocker: None,
+    };
+    assert_eq!(single_voter(&original, local), Ok(revision));
+    assert_eq!(
+        single_voter(&original, other),
+        Err(StartupRefusal::RequiresSingleVoter)
+    );
+    let mut joint = original.clone();
+    joint
+        .committed
+        .voter_sets
+        .push(BTreeSet::from([local, other]));
+    joint.effective = joint.committed.clone();
+    assert_eq!(
+        single_voter(&joint, local),
+        Err(StartupRefusal::RequiresSingleVoter)
+    );
+    let mut combined = original.clone();
+    combined.committed.voter_sets[0].insert(other);
+    combined.effective = combined.committed.clone();
+    assert_eq!(
+        single_voter(&combined, local),
+        Err(StartupRefusal::RequiresSingleVoter)
+    );
+    let mut unsettled = original.clone();
+    unsettled.effective = combined.effective;
+    assert_eq!(
+        single_voter(&unsettled, local),
+        Err(StartupRefusal::RosterUnsettled)
+    );
+    let mut learner = original.clone();
+    learner.committed.learners.insert(
+        other,
+        canaveral_store::replication::Peer {
+            identity: canaveral_store::replication::PeerIdentity {
+                installation_id: other,
+                node_id: other,
+                epoch: 1,
+                incarnation: 1,
+            },
+            addresses: Vec::new(),
+        },
+    );
+    learner.effective = learner.committed.clone();
+    assert_eq!(
+        single_voter(&learner, local),
+        Err(StartupRefusal::RequiresSingleVoter)
+    );
+
+    let fixed = FixedRoster {
+        configuration: roster,
+        changed: Default::default(),
+    };
+    assert_eq!(fixed.check(&original, local), Ok(()));
+    assert_eq!(fixed.check_revision(revision), Ok(()));
+    let moved = FixedRoster {
+        configuration: fixed.configuration.clone(),
+        changed: Default::default(),
+    };
+    assert_eq!(
+        moved.check_revision(Revision {
+            index: 2,
+            ..revision
+        }),
+        Err(Refused::RenewalMembershipChanged)
+    );
+    // The change latches: the original revision is refused afterwards too.
+    assert_eq!(
+        moved.check_revision(revision),
+        Err(Refused::RenewalMembershipChanged)
+    );
+    let with_learner = FixedRoster {
+        configuration: fixed.configuration.clone(),
+        changed: Default::default(),
+    };
+    assert_eq!(
+        with_learner.check(&learner, local),
+        Err(Refused::RenewalMembershipChanged)
+    );
+    assert_eq!(
+        fixed.check(&unsettled, local),
+        Err(Refused::RenewalMembershipChanged)
+    );
+    assert_eq!(
+        fixed.check(&original, local),
+        Err(Refused::RenewalMembershipChanged)
+    );
+}
+
+struct FixedRoster {
+    configuration: Configuration,
+    changed: std::sync::atomic::AtomicBool,
+}
+
+impl FixedRoster {
+    fn mark_changed(&self) -> Refused {
+        use std::sync::atomic::Ordering;
+        if !self.changed.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                condition = "ordinary_renewal_membership_changed",
+                "fixed renewal roster no longer agrees with control membership"
+            );
+        }
+        Refused::RenewalMembershipChanged
+    }
+
+    fn unchanged(&self) -> Result<(), Refused> {
+        if self.changed.load(std::sync::atomic::Ordering::Acquire) {
+            Err(Refused::RenewalMembershipChanged)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check(&self, view: &MembershipView, local: Uuid) -> Result<(), Refused> {
+        if single_voter(view, local).is_err() || view.committed != self.configuration {
+            return Err(self.mark_changed());
+        }
+        self.unchanged()
+    }
+
+    /// A renewal committed under another membership revision latches the
+    /// change, like a changed roster.
+    fn check_revision(&self, membership: Revision) -> Result<(), Refused> {
+        if self.configuration.revision != Some(membership) {
+            return Err(self.mark_changed());
+        }
+        self.unchanged()
+    }
+}
+
 pub(super) struct Lane {
+    fixed_roster: Option<FixedRoster>,
     capacity: Arc<tokio::sync::Semaphore>,
     serial: Arc<tokio::sync::Mutex<Option<Revision>>>,
     clock: Option<canaveral_supervisor::BootClock>,
@@ -66,6 +261,7 @@ impl Lane {
 
     pub(super) fn new(feature: OrdinaryRenewal) -> Self {
         Self {
+            fixed_roster: None,
             capacity: Arc::new(tokio::sync::Semaphore::new(64)),
             serial: Arc::new(tokio::sync::Mutex::new(None)),
             clock: feature
@@ -78,6 +274,46 @@ impl Lane {
             test_clock: None,
             #[cfg(test)]
             before_write: None,
+        }
+    }
+
+    pub(super) async fn for_single_voter(store: &SqliteStore) -> Result<Self, StartupRefusal> {
+        let view = store
+            .view()
+            .await
+            .map_err(|_| StartupRefusal::RosterUnsettled)?;
+        let revision = single_voter(&view, store.identity().node_id)?;
+        let mut lane = Self::new(OrdinaryRenewal::FixedEpoch);
+        lane.sample()
+            .map_err(|_| StartupRefusal::ClockUnavailable)?;
+        store
+            .pin_renewal_roster(revision)
+            .await
+            .map_err(|error| match error {
+                RenewalError::RenewalMembershipChanged => StartupRefusal::MembershipChanged,
+                _ => StartupRefusal::RosterUnsettled,
+            })?;
+        lane.serial = Arc::new(tokio::sync::Mutex::new(Some(revision)));
+        lane.fixed_roster = Some(FixedRoster {
+            configuration: view.committed,
+            changed: Default::default(),
+        });
+        Ok(lane)
+    }
+
+    pub(super) async fn check_membership(&self, store: &SqliteStore) -> Result<(), Refused> {
+        let Some(fixed) = &self.fixed_roster else {
+            return Ok(());
+        };
+        fixed.unchanged()?;
+        let view = store.view().await.map_err(|_| Refused::Unavailable)?;
+        fixed.check(&view, store.identity().node_id)
+    }
+
+    pub(super) fn check_position(&self, membership: Revision) -> Result<(), Refused> {
+        match &self.fixed_roster {
+            Some(fixed) => fixed.check_revision(membership),
+            None => Ok(()),
         }
     }
 
@@ -238,7 +474,7 @@ fn log_id(id: LeasePosition) -> LogId {
     }
 }
 
-fn execution(heartbeat: Heartbeat) -> ProtectedExecution {
+pub(super) fn execution(heartbeat: Heartbeat) -> ProtectedExecution {
     let Execution {
         target,
         placement,
@@ -380,6 +616,9 @@ pub(super) async fn answer(
     if !feature.enabled() {
         return Refused::Disabled.reply();
     }
+    if let Err(reason) = lane.check_membership(store).await {
+        return reason.reply();
+    }
     let request = match decode(envelope, subject) {
         Ok(request) => request,
         Err(reason) => return reason.reply(),
@@ -413,10 +652,13 @@ pub(super) async fn answer(
         None => store
             .leader_command_authority()
             .await
-            .map(|authority| Reply::RenewalReady {
-                term: authority.term,
-            })
-            .map_err(|_| Refused::Unavailable),
+            .map_err(|_| Refused::Unavailable)
+            .and_then(|authority| {
+                lane.check_position(authority.membership)?;
+                Ok(Reply::RenewalReady {
+                    term: authority.term,
+                })
+            }),
     };
     result.unwrap_or_else(Refused::reply)
 }
@@ -433,12 +675,18 @@ pub(super) async fn grant(
         .try_acquire_owned()
         .map_err(|_| Refused::Busy)?;
     let mut pinned = Arc::clone(&lane.serial).lock_owned().await;
+    lane.check_membership(store).await?;
     let roster =
         roster_from_verified_checkpoint(checkpoint).ok_or(Refused::RenewalMembershipChanged)?;
-    let authority = store
-        .leader_command_authority()
-        .await
-        .map_err(|_| Refused::Unavailable)?;
+    let authority = store.leader_command_authority().await.map_err(|error| {
+        tracing::debug!(
+            operation = "leader_command_authority",
+            ?error,
+            "renewal store operation failed"
+        );
+        Refused::Unavailable
+    })?;
+    lane.check_position(authority.membership)?;
     if attempt.term != authority.term {
         return Err(Refused::Unavailable);
     }
@@ -451,7 +699,14 @@ pub(super) async fn grant(
             },
         })
         .await
-        .map_err(|_| Refused::Unavailable)?
+        .map_err(|error| {
+            tracing::debug!(
+                operation = "read_lease_admission",
+                ?error,
+                "renewal store operation failed"
+            );
+            Refused::Unavailable
+        })?
         .map_err(|_| Refused::NotAdmitted)?;
     let View::LeaseAdmission(Some(admission)) = stored.value else {
         return Err(Refused::NotAdmitted);
@@ -473,7 +728,14 @@ pub(super) async fn grant(
         store
             .pin_renewal_roster(authority.membership)
             .await
-            .map_err(signing_error)?;
+            .map_err(|error| {
+                tracing::debug!(
+                    operation = "pin_renewal_roster",
+                    ?error,
+                    "renewal store operation failed"
+                );
+                signing_error(error)
+            })?;
         *pinned = Some(authority.membership);
     }
     // The writer reuses a retained exact confirmation in this term. On a
@@ -497,7 +759,14 @@ pub(super) async fn grant(
                 leader: None,
             });
         }
-        Err(LeaderCommandError::Unavailable) => return Err(Refused::Unavailable),
+        Err(error @ LeaderCommandError::Unavailable) => {
+            tracing::debug!(
+                operation = "propose_renewal",
+                ?error,
+                "renewal store operation failed"
+            );
+            return Err(Refused::Unavailable);
+        }
     };
     if let Outcome::V1(Applied::Rejected(code)) = receipt.outcome {
         return Err(match code {
@@ -534,7 +803,14 @@ pub(super) async fn grant(
             },
         )
         .await
-        .map_err(signing_error)?
+        .map_err(|error| {
+            tracing::warn!(
+                operation = "sign_renewal",
+                ?error,
+                "renewal store operation failed"
+            );
+            signing_error(error)
+        })?
 }
 
 fn signing_error(error: RenewalError) -> Refused {

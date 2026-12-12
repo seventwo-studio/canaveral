@@ -480,6 +480,7 @@ dependencies = [
 name = "canaveral-container"
 version = "0.1.0"
 dependencies = [
+ "canaveral-domain",
  "flate2",
  "http-body-util",
  "hyper",
@@ -749,8 +750,10 @@ dependencies = [
  "canaveral-domain",
  "canaveral-install",
  "canaveral-mesh",
+ "canaveral-network",
  "canaveral-store",
  "canaveral-supervisor",
+ "canaveral-vm",
  "clap",
  "curve25519-dalek 5.1.0",
  "flate2",

@@ -7811,13 +7811,24 @@ async fn renewal_signing_uses_durable_same_term_prefix_and_receiver_clock() {
     group.gates[0]
         .renewal_clock_step
         .store(1, Ordering::Release);
-    let evidence = source
-        .sign_renewal(&receipt, move |proof, applied| {
+    // A concurrent leader-proven write owns the shared operation lane
+    // between our committed confirmation and its signing.
+    let lane = source.replication.as_ref().unwrap();
+    let writer = lane.leader_command_operation.lock().await;
+    assert_eq!(
+        source.sign_renewal(&receipt, |_, _| unreachable!()).await,
+        Err::<(), _>(RenewalError::SigningLaneTimeout)
+    );
+    let evidence = {
+        let signing = source.sign_renewal(&receipt, move |proof, applied| {
             assert_eq!(applied, &command);
             proof
-        })
-        .await
-        .unwrap();
+        });
+        tokio::pin!(signing);
+        assert!(futures_util::poll!(&mut signing).is_pending());
+        drop(writer);
+        signing.await.unwrap()
+    };
     group.gates[0]
         .renewal_clock_step
         .store(0, Ordering::Release);

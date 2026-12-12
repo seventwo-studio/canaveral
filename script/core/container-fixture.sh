@@ -20,29 +20,47 @@ cleanup_container_fixture() {
   local result=$?
   trap - EXIT
   if [[ -n "$engine" ]]; then
-    # In failure cases only, clean tasks from this throwaway engine.
-    if (( result != 0 )); then
-      # Collect the shim and runc logs before removing failed tasks.
+    if (( result != 0 )) || [[ ${CNV_CONTAINER_FIXTURE_LOGS:-0} == 1 ]]; then
+      # Keep the shim files that remain. Containerd also forwards live shim logs.
+      printf '%s\n' '--- shim and runc diagnostics ---' >&2
       sudo find "$fixture/state" -type f \( -name log.json -o -name log \) \
         -print -exec tail -c 8192 -- {} \; >&2 || true
       sudo tail -c 8192 -- "$fixture/runc.stderr" >&2 || true
+    fi
+    if (( result != 0 )); then
       local task
       while IFS= read -r task; do
         [[ -n "$task" ]] || continue
         fixture_ctr tasks kill --signal SIGKILL --all -- "$task" || true
         fixture_ctr tasks delete --force -- "$task" || true
       done < <(fixture_ctr tasks list --quiet || true)
+    fi
+    sudo -n kill -TERM "$engine" 2>/dev/null || true
+    wait "$engine" 2>/dev/null || true
+    if (( result != 0 )) || [[ ${CNV_CONTAINER_FIXTURE_LOGS:-0} == 1 ]]; then
+      printf '%s\n' '--- containerd and forwarded shim logs ---' >&2
       cat "$downloads/engine.log" >&2
+    fi
+    if (( result != 0 )); then
       sudo tail -c 4096 -- "$fixture/runc.stderr" 2>/dev/null |
         awk 'NF && $0 != "fixture rejected runc create before execution" { line=$0 }
              END { if (line != "") print "Final runc/workload stderr: " line }' >&2 || true
     fi
-    sudo -n kill -TERM "$engine" 2>/dev/null || true
-    wait "$engine" 2>/dev/null || true
   fi
+  # A panic can leave namespace pins mounted even after the engine exits.
+  # Limit unmounts to worker queues created by the native executor fixture.
+  sudo -n bash -c '
+    result=0
+    for pin in "$1"/host-executor/run-*/{,unaccepted/}queue/*/netns; do
+      if mountpoint -q -- "$pin"; then
+        umount -- "$pin" || result=1
+      fi
+    done
+    exit "$result"
+  ' fixture-cleanup "$fixture" || result=1
   sudo umount -- "$fixture/root" 2>/dev/null || true
   sudo find "$cgroup" -depth -type d -exec rmdir -- {} + 2>/dev/null || true
-  sudo rm -rf -- "$fixture"
+  sudo rm -rf -- "$fixture" || result=1
   rm -rf -- "$downloads"
   exit "$result"
 }

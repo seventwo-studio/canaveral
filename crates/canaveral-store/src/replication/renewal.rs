@@ -50,6 +50,7 @@ pub struct RenewalCommitEvidence {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RenewalError {
     Unavailable,
+    SigningLaneTimeout,
     RenewalMembershipChanged,
     ClockUnavailable,
     ConfirmationUnavailable,
@@ -843,10 +844,14 @@ impl SqliteStore {
     ) -> Result<T, RenewalError> {
         let lane = self.replication.as_ref().ok_or(RenewalError::Unavailable)?;
         let authority = receipt.authority;
-        let _operation = lane
-            .leader_command_operation
-            .try_lock()
-            .map_err(unavailable)?;
+        // Confirmation releases the writer lane before signing can enter it.
+        // Another leader-proven write may already own the lane. Wait within
+        // the store budget, then perform every fresh signing check in the lane.
+        let _operation = super::timeout(lane, async {
+            Ok(lane.leader_command_operation.lock().await)
+        })
+        .await
+        .map_err(|_| RenewalError::SigningLaneTimeout)?;
         let intent = receipt.intent;
         let confirmation = receipt.applied;
         let node = lane.node().map_err(unavailable)?;

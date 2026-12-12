@@ -229,22 +229,26 @@ pub struct ReplicaSpec {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn absolute_guest_path(value: &str) -> bool {
-    value.len() <= 256
-        && value.strip_prefix('/').is_some_and(|segments| {
-            segments.split('/').all(|segment| {
-                !segment.is_empty() && segment != "." && segment != ".." && !segment.contains('\0')
-            })
-        })
-}
+use canaveral_domain::absolute_guest_path;
 
-#[cfg(any(target_os = "linux", test))]
 fn env_key(key: &str) -> bool {
     !key.is_empty()
         && key.len() <= 128
         && key.bytes().enumerate().all(|(index, ch)| {
             ch.is_ascii_alphabetic() || ch == b'_' || (index > 0 && ch.is_ascii_digit())
         })
+}
+
+/// The control API checks declared commands with this same rule.
+pub(crate) fn command_valid(command: &[String]) -> bool {
+    canaveral_domain::process_arguments_valid(command)
+}
+
+pub(crate) fn environment_valid(environment: &BTreeMap<String, String>) -> bool {
+    environment.len() <= 64
+        && environment
+            .iter()
+            .all(|(key, value)| env_key(key) && value.len() <= 4096 && !value.contains('\0'))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -255,19 +259,8 @@ impl ReplicaSpec {
             && self.containers.iter().all(|spec| {
                 let limits = spec.limits;
                 names.insert(&spec.name)
-                    && spec
-                        .command
-                        .first()
-                        .is_some_and(|executable| absolute_guest_path(executable))
-                    && spec.command.len() <= 64
-                    && spec
-                        .command
-                        .iter()
-                        .all(|arg| arg.len() <= 4096 && !arg.contains('\0'))
-                    && spec.environment.len() <= 64
-                    && spec.environment.iter().all(|(key, value)| {
-                        env_key(key) && value.len() <= 4096 && !value.contains('\0')
-                    })
+                    && command_valid(&spec.command)
+                    && environment_valid(&spec.environment)
                     && limits.valid()
                     && spec.ports.len() <= 64
                     && spec.ports.iter().all(|port| port.number != 0)

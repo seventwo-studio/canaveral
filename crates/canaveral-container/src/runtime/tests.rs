@@ -3,6 +3,38 @@ use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 
+#[test]
+fn retained_exit_survives_missing_task_without_faking_stop_proof() {
+    use EngineMember::*;
+    assert_eq!(retain_member_exit(Unknown, Some(0), true), Exited(0));
+    assert_eq!(retain_member_exit(Stopped, Some(17), true), Exited(17));
+    assert_eq!(retain_member_exit(Unknown, None, true), Unknown);
+    assert_eq!(retain_member_exit(Unknown, Some(0), false), Unknown);
+    assert_eq!(retain_member_exit(Running, Some(0), true), Running);
+    assert_eq!(retain_member_exit(Foreign, Some(0), true), Foreign);
+    assert_eq!(retain_member_exit(Exited(42), Some(0), true), Exited(42));
+}
+
+#[test]
+fn containment_exit_is_excluded_by_membership_and_not_by_status_code() {
+    let execution = req(1).execution;
+    let members = replica().containers;
+    let live = BTreeSet::from([execution.object(&members[1].name)]);
+    let exited = |first, second| vec![EngineMember::Exited(first), EngineMember::Exited(second)];
+    assert_eq!(
+        natural_exits_at_cutoff(execution, &members, exited(0, 137), &live),
+        vec![(0, 0)],
+    );
+    assert_eq!(
+        natural_exits_at_cutoff(execution, &members, exited(137, 137), &live),
+        vec![(0, 137)],
+    );
+    assert_eq!(
+        natural_exits_at_cutoff(execution, &members, exited(0, 17), &BTreeSet::new()),
+        vec![(0, 0), (1, 17)],
+    );
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Object {
     root: Uuid,
@@ -16,6 +48,7 @@ struct Object {
 struct Fixture {
     objects: BTreeMap<String, Object>,
     calls: Vec<Effect>,
+    networks: Vec<Option<AttachedNetwork>>,
     stop_after: Option<usize>,
     lose_reply: bool,
     removed: BTreeSet<String>,
@@ -26,15 +59,28 @@ struct Fixture {
     start_preflight_unavailable: bool,
     interrupt_start_after_prepare: bool,
     replica_groups: BTreeSet<Execution>,
+    contained: bool,
     require_registry: bool,
+    preparer: bool,
+    prepared: Vec<(Uuid, Execution, Execution, usize)>,
 }
 
 #[derive(Clone, Default)]
 struct Fake(Arc<Mutex<Fixture>>);
 
 impl Engine for Fake {
+    fn image_preparer(&self) -> Option<Arc<dyn PrepareImages>> {
+        self.0
+            .lock()
+            .unwrap()
+            .preparer
+            .then(|| Arc::new(self.clone()) as Arc<dyn PrepareImages>)
+    }
     fn needs_registry_images(&self) -> bool {
         self.0.lock().unwrap().require_registry
+    }
+    fn containment_confirmed(&self, _: &Target<'_>) -> Result<bool, Error> {
+        Ok(self.0.lock().unwrap().contained)
     }
     fn probe(&mut self, target: &Target<'_>) -> Result<Probe, Error> {
         let fixture = self.0.lock().unwrap();
@@ -161,6 +207,7 @@ impl Engine for Fake {
         effect: Effect,
     ) -> Result<(), Error> {
         let mut fixture = self.0.lock().unwrap();
+        fixture.networks.push(target.network.cloned());
         if fixture.unavailable {
             return Err(Error::EngineUnavailable);
         }
@@ -328,6 +375,112 @@ fn run(driver: &mut Runtime, effect: Effect, request: Request) -> Result<Outcome
 }
 
 const EFFECTS: [Effect; 4] = [Effect::Create, Effect::Start, Effect::Stop, Effect::Destroy];
+
+#[test]
+fn unreleased_proof_requires_prepared_inventory_and_containment() {
+    let (dir, fake, mut runtime) = fixture();
+    let floors = AuthorityFloors::empty();
+    let execution = req(1).execution;
+    assert_eq!(
+        runtime.create(req(1), replica(), &floors).unwrap(),
+        Outcome::Applied(Effect::Create)
+    );
+    assert!(!runtime.prove_unreleased(execution).unwrap());
+    fake.0.lock().unwrap().contained = true;
+    assert!(runtime.prove_unreleased(execution).unwrap());
+    fake.0.lock().unwrap().unavailable = true;
+    assert!(matches!(
+        runtime.prove_unreleased(execution),
+        Err(Error::EngineUnavailable)
+    ));
+    fake.0.lock().unwrap().unavailable = false;
+    fake.0.lock().unwrap().stop_after = Some(1);
+    assert_eq!(runtime.start(req(2), &floors).unwrap(), Outcome::Held);
+    drop(runtime);
+    let mut runtime = reopen(&dir, &fake);
+    assert!(!runtime.prove_unreleased(execution).unwrap());
+    assert_eq!(
+        runtime.stop(req(3), &floors).unwrap(),
+        Outcome::Applied(Effect::Stop)
+    );
+    assert!(!runtime.prove_unreleased(execution).unwrap());
+    assert_eq!(
+        runtime.destroy(req(4), &floors).unwrap(),
+        Outcome::Applied(Effect::Destroy)
+    );
+}
+
+#[test]
+fn create_replay_binds_exact_network_and_restart_retains_it() {
+    let (dir, fake, mut runtime) = fixture();
+    let floors = AuthorityFloors::empty();
+    let uid = |id| Id::try_from(Uuid::from_u128(id)).unwrap();
+    let scope = RegistryProject {
+        organisation: req(1).execution.organisation,
+        project: uid(4),
+    };
+    let pins =
+        |inode| crate::attached_network::fixture_network(scope.project, req(1).execution, inode);
+    let network = pins(5);
+    let create = |runtime: &mut Runtime, network| {
+        runtime.create_with_registry_images_and_network(
+            scope,
+            req(1),
+            replica(),
+            Vec::new(),
+            network,
+            &floors,
+        )
+    };
+    assert_eq!(
+        create(&mut runtime, network.clone()).unwrap(),
+        Outcome::Applied(Effect::Create)
+    );
+    drop(runtime);
+    let mut runtime = reopen(&dir, &fake);
+    assert_eq!(
+        create(&mut runtime, pins(6)).unwrap(),
+        Outcome::Refused(Refusal::OperationConflict)
+    );
+    assert_eq!(
+        runtime.create(req(1), replica(), &floors).unwrap(),
+        Outcome::Refused(Refusal::OperationConflict)
+    );
+    assert_eq!(
+        create(
+            &mut runtime,
+            crate::attached_network::fixture_network(uid(9), req(1).execution, 5)
+        )
+        .unwrap(),
+        Outcome::Refused(Refusal::Ownership)
+    );
+    assert_eq!(
+        create(&mut runtime, network.clone()).unwrap(),
+        Outcome::Applied(Effect::Create)
+    );
+    assert_eq!(
+        runtime.start(req(2), &floors).unwrap(),
+        Outcome::Applied(Effect::Start)
+    );
+    let fixture = fake.0.lock().unwrap();
+    assert_eq!(fixture.calls, [Effect::Create, Effect::Start]);
+    assert_eq!(
+        fixture.networks,
+        [Some(network.clone()), Some(network.clone())]
+    );
+
+    let (crash_dir, crash_engine, mut crashed) = self::fixture();
+    crashed.journal.cut = Some(5);
+    assert!(matches!(
+        create(&mut crashed, network.clone()),
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted
+    ));
+    assert_eq!(crashed.journal.trace.last(), Some(&Boundary::Dispatch));
+    drop(crashed);
+    let reopened = reopen(&crash_dir, &crash_engine);
+    assert_eq!(reopened.state.replicas[0].network.as_ref(), Some(&network));
+    assert!(crash_engine.0.lock().unwrap().calls.is_empty());
+}
 
 fn advance(driver: &mut Runtime, count: usize) {
     for (index, effect) in EFFECTS.into_iter().take(count).enumerate() {
@@ -884,6 +1037,24 @@ fn reviewed_exited_member_does_not_report_replica_exit() {
     fake.0.lock().unwrap().objects.get_mut(&id).unwrap().state = EngineMember::Exited(11);
     let observed = observe(&mut driver, 3, Readiness::Ready);
     assert_eq!(observed.replica, Lifecycle::Degraded);
+}
+
+#[test]
+fn replica_exit_status_is_the_maximum_in_either_member_order() {
+    for statuses in [[17, 23], [23, 17]] {
+        let (_dir, fake, mut driver) = fixture();
+        advance(&mut driver, 2);
+        for (member, status) in replica().containers.iter().zip(statuses) {
+            let id = req(1).execution.object(&member.name);
+            fake.0.lock().unwrap().objects.get_mut(&id).unwrap().state =
+                EngineMember::Exited(status);
+        }
+        let observed = observe(&mut driver, 3, Readiness::Unknown);
+        assert!(matches!(
+            observed.replica,
+            Lifecycle::Exited { status: 23, .. }
+        ));
+    }
 }
 
 #[test]
@@ -1634,4 +1805,62 @@ fn verified_project_images_are_required_and_effect_follows_durable_intent() {
         );
         assert!(fake.0.lock().unwrap().calls.len() <= 1, "cut {cut}");
     }
+}
+
+impl PrepareImages for Fake {
+    fn prepare(
+        &self,
+        root: Uuid,
+        owner: Execution,
+        execution: Execution,
+        images: &[PulledImage],
+    ) -> Result<(), Error> {
+        self.0
+            .lock()
+            .unwrap()
+            .prepared
+            .push((root, owner, execution, images.len()));
+        Ok(())
+    }
+}
+
+/// Images unpack before create without the runtime, so another execution
+/// waiting on the runtime to observe its task is never held behind an
+/// unpack. A preparer is offered only into the namespace this runtime owns
+/// for the organisation; before that, the first create unpacks itself.
+#[test]
+fn images_unpack_outside_the_runtime_only_into_its_owned_namespace() {
+    let (_dir, fake, runtime) = fixture();
+    let floors = AuthorityFloors::empty();
+    let first = req(1).execution;
+    let runtime = Mutex::new(runtime);
+    assert!(runtime.lock().unwrap().image_preparer(first).is_none());
+    fake.0.lock().unwrap().preparer = true;
+    assert!(runtime.lock().unwrap().image_preparer(first).is_none());
+    assert_eq!(
+        runtime
+            .lock()
+            .unwrap()
+            .create(req(1), replica(), &floors)
+            .unwrap(),
+        Outcome::Applied(Effect::Create)
+    );
+    let second = Execution {
+        slot: 1,
+        permit: Id::try_from(Uuid::from_u128(4)).unwrap(),
+        ..first
+    };
+    let preparer = runtime.lock().unwrap().image_preparer(second).unwrap();
+    let root = runtime.lock().unwrap().root;
+    {
+        // Another execution holds the runtime throughout.
+        let _held = runtime.lock().unwrap();
+        preparer.prepare(&[]).unwrap();
+    }
+    assert_eq!(fake.0.lock().unwrap().prepared, [(root, first, second, 0)]);
+    let foreign = Execution {
+        organisation: Id::try_from(Uuid::from_u128(9)).unwrap(),
+        ..second
+    };
+    assert!(runtime.lock().unwrap().image_preparer(foreign).is_none());
 }

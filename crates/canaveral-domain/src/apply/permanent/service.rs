@@ -30,8 +30,14 @@ fn save(plan: &mut Plan, permit: ReportPermit, health: Health) {
     );
 }
 
+/// Probe results travel on the same per-execution report channel as running
+/// samples, so missing probe evidence cannot be detected faster than missing
+/// running evidence. A shorter lifetime would only let a healthy replica
+/// with a short interval lapse between reports. Failed probes still withdraw
+/// readiness as soon as they reach the failure threshold.
 fn probe_lifetime(check: &HealthCheck) -> Timestamp {
-    3 * Timestamp::from(check.interval_seconds) + Timestamp::from(check.timeout_seconds)
+    (3 * Timestamp::from(check.interval_seconds) + Timestamp::from(check.timeout_seconds))
+        .max(SERVICE_OBSERVATION_STALE_SECONDS)
 }
 
 fn observation_deadline(at: Timestamp) -> Option<Timestamp> {
@@ -221,6 +227,11 @@ pub(super) fn report(
             .min(check.failure_threshold);
         probe.ready &= probe.failures < check.failure_threshold;
     }
+    // A host sends a probe result in place of a running sample, only while
+    // its running receipt for this exact execution is current. The result
+    // therefore also refreshes the running observation. It cannot revive a
+    // lapsed one: that was refused above and needs a running sample first.
+    state.observed_at = now;
     let after = ready(service, &state, now);
     save(plan, work.permit, state);
     project_ready(plan, value, work, after, before != after)
@@ -303,7 +314,7 @@ pub(in crate::apply) fn endpoints(
     if node.cluster.state != NodeState::Active {
         return Err(ErrorCode::Forbidden.into());
     }
-    if !node.cluster.roles.control {
+    if !node.cluster.roles.control || consumer.is_some() {
         let work = consumer
             .filter(|work| {
                 work.node() == actor && work.object.collection.project() == Some(project)

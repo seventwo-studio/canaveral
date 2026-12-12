@@ -9,6 +9,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TOOL_BUDGET: Duration = Duration::from_secs(2);
@@ -178,6 +179,13 @@ pub struct LinuxConfig {
 pub struct Linux {
     config: LinuxConfig,
     boot: Uuid,
+    sockets: Arc<Mutex<Sockets>>,
+}
+
+/// Resolver listeners and forwarded queries. The engine binds and drops
+/// listeners; the resolver serves them without the controller.
+#[derive(Default)]
+struct Sockets {
     resolvers: BTreeMap<Network, Listener>,
     forwarder: crate::forwarder::Forwarder<DnsClient, UdpSocket>,
 }
@@ -307,8 +315,7 @@ impl Linux {
         Ok(Self {
             config,
             boot,
-            resolvers: BTreeMap::new(),
-            forwarder: Default::default(),
+            sockets: Arc::default(),
         })
     }
 
@@ -522,9 +529,16 @@ impl Linux {
         Ok(verified)
     }
 
+    fn drop_resolver(&self, network: Network) {
+        if let Ok(mut sockets) = self.sockets.lock() {
+            sockets.resolvers.remove(&network);
+        }
+    }
+
     fn bind_resolver(&mut self, inventory: &Inventory) -> Result<(), Error> {
+        let mut sockets = self.sockets.lock().map_err(|_| Error::Engine)?;
         if let std::collections::btree_map::Entry::Vacant(slot) =
-            self.resolvers.entry(inventory.network)
+            sockets.resolvers.entry(inventory.network)
         {
             let socket = UdpSocket::bind(SocketAddrV4::new(
                 inventory.subnet.gateway(),
@@ -650,6 +664,9 @@ impl Linux {
         self.ip(&["link", "set", "dev", &peer, "netns", &target.proc_path()])?;
         let address = format!("{}/{}", endpoint.address, after.subnet.prefix);
         self.guest(target, &["-4", "addr", "add", &address, "dev", &peer])?;
+        // Local delivery to the attachment address, including TCP health
+        // checks from within this namespace, uses its loopback device.
+        self.guest(target, &["link", "set", "dev", "lo", "up"])?;
         // The guest needs an up interface for its connected route. The
         // host port stays down until the filtering transaction is installed.
         self.guest(target, &["link", "set", "dev", &peer, "up"])?;
@@ -830,14 +847,7 @@ impl Engine for Linux {
     }
 
     fn now(&self) -> Result<Deadline, Error> {
-        let now = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
-        let millis = (now.tv_sec as u64)
-            .saturating_mul(1000)
-            .saturating_add(now.tv_nsec as u64 / 1_000_000);
-        Ok(Deadline {
-            clock: self.boot,
-            millis: NonZeroU64::new(millis.max(1)).ok_or(Error::Engine)?,
-        })
+        boottime(self.boot)
     }
 
     fn admit(&self, spec: &AttachmentSpec, target: &NetNamespace) -> Result<(), Refusal> {
@@ -898,6 +908,25 @@ impl Engine for Linux {
                     })?;
             }
             Effect::Ready(..) => {}
+            Effect::RenewDeadline(endpoint, previous) => {
+                let now = self.now()?;
+                if !previous.valid_at(now)
+                    || previous.millis.get() - now.millis.get() < 4_000
+                    || !self.verified(
+                        &names,
+                        before.ok_or(Error::Engine)?,
+                        PortReadBack::Require(endpoint.handle),
+                    )?
+                {
+                    return Ok(Confirmation::Unknown);
+                }
+                // Compare again immediately before the bounded nft dispatch.
+                let now = self.now()?;
+                if !previous.valid_at(now) || previous.millis.get() - now.millis.get() < 4_000 {
+                    return Ok(Confirmation::Unknown);
+                }
+                self.rules(&names, after)?;
+            }
             Effect::Fence(..) => {
                 let links = self.links()?;
                 // An Ensure interrupted before setting the alias cannot have
@@ -979,7 +1008,7 @@ impl Engine for Linux {
                 return Ok(Confirmation::Unknown);
             }
             self.drain_flows(after.subnet)?;
-            self.resolvers.remove(&after.network);
+            self.drop_resolver(after.network);
             return Ok(Confirmation::Confirmed);
         }
         if let Effect::Detach(endpoint) = effect {
@@ -1001,7 +1030,7 @@ impl Engine for Linux {
             Effect::Ready(..) => {
                 self.bridge_ready(&names, &self.links()?)? && self.rules_match(&names, after)?
             }
-            Effect::Attach(endpoint, ..) => {
+            Effect::Attach(endpoint, ..) | Effect::RenewDeadline(endpoint, _) => {
                 self.verified(&names, after, PortReadBack::Require(endpoint.handle))?
             }
             _ => self.verified(&names, after, PortReadBack::All)?,
@@ -1031,7 +1060,7 @@ impl Engine for Linux {
         match effect {
             Effect::Ensure(..) => {
                 self.remove_bridge(&names, true)?;
-                self.resolvers.remove(&after.network);
+                self.drop_resolver(after.network);
                 self.apply(root, effect, before, after, None)
             }
             Effect::Attach(endpoint, ..) => {
@@ -1054,6 +1083,16 @@ impl Engine for Linux {
                 self.rules(&names, before)?;
                 if self.verified(&names, before, PortReadBack::AllowAbsent)? {
                     self.bind_resolver(before)?;
+                    Ok(Confirmation::Absent)
+                } else {
+                    Ok(Confirmation::Unknown)
+                }
+            }
+            // Confirm an already installed certified deadline by read-back.
+            // A restart never dispatches an unresolved deadline extension.
+            Effect::RenewDeadline(..) => {
+                let before = before.ok_or(Error::Engine)?;
+                if self.verified(&names, before, PortReadBack::All)? {
                     Ok(Confirmation::Absent)
                 } else {
                     Ok(Confirmation::Unknown)
@@ -1144,36 +1183,95 @@ impl Engine for Linux {
     }
 }
 
+fn boottime(boot: Uuid) -> Result<Deadline, Error> {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    let millis = (now.tv_sec as u64)
+        .saturating_mul(1000)
+        .saturating_add(now.tv_nsec as u64 / 1_000_000);
+    Ok(Deadline {
+        clock: boot,
+        millis: NonZeroU64::new(millis.max(1)).ok_or(Error::Engine)?,
+    })
+}
+
 impl ProjectNetworks<Linux> {
     pub fn clock(&self) -> Result<Deadline, Error> {
         self.engine.now()
     }
 
-    /// Service at most one DNS datagram per bound project. A host worker
-    /// should call this regularly. Kernel fencing does not depend on it.
+    /// A resolver for this controller's projects. It answers from the view
+    /// the controller last published, so it never waits for a network
+    /// operation, and it shares the controller's listeners.
+    pub fn dns_server(&self) -> DnsServer {
+        DnsServer {
+            boot: self.engine.boot,
+            upstream: self.engine.config.upstream,
+            sockets: self.engine.sockets.clone(),
+            snapshot: self.dns(),
+        }
+    }
+
+    /// Refresh the floors and service at most one DNS datagram per bound
+    /// project. Kernel fencing does not depend on it.
     pub fn poll_dns(&mut self, floors: &AuthorityFloors) -> Result<usize, Error> {
         self.refresh(floors)?;
-        let now = self.engine.now()?;
-        let networks: Vec<_> = self.engine.resolvers.keys().copied().collect();
-        let replies = self.engine.forwarder.poll(Instant::now());
+        self.dns_server()
+            .poll_using(|view, network, name, now| Some(view.ready(network, name, now)))
+    }
+}
+
+/// The project resolver: listeners shared with the engine and the view the
+/// controller publishes. Its owner polls it on a thread of its own.
+#[derive(Clone)]
+pub struct DnsServer {
+    boot: Uuid,
+    upstream: Option<SocketAddrV4>,
+    sockets: Arc<Mutex<Sockets>>,
+    snapshot: DnsSnapshot,
+}
+
+impl DnsServer {
+    /// The view this resolver answers from, and its fenced set.
+    pub fn snapshot(&self) -> &DnsSnapshot {
+        &self.snapshot
+    }
+
+    /// Serve only current endpoints selected by the trusted committed
+    /// projection. None means unavailable evidence and returns SERVFAIL.
+    pub fn poll_committed(
+        &self,
+        mut published: impl FnMut(Network, &EndpointName, Deadline) -> Option<Vec<AttachmentHandle>>,
+    ) -> Result<usize, Error> {
+        self.poll_using(|view, network, name, now| {
+            view.committed(network, name, now, &published(network, name, now)?)
+        })
+    }
+
+    fn poll_using(
+        &self,
+        mut lookup: impl FnMut(&DnsView, Network, &EndpointName, Deadline) -> Option<Vec<Ipv4Addr>>,
+    ) -> Result<usize, Error> {
+        let mut sockets = self.sockets.lock().map_err(|_| Error::Engine)?;
+        let Sockets {
+            resolvers,
+            forwarder,
+        } = &mut *sockets;
+        let view = self.snapshot.view();
+        let now = boottime(self.boot)?;
         let mut served = 0;
-        for (client, reply) in replies {
-            if self.accepts_forwarded_reply(client.handle, *client.address.ip(), self.engine.now()?)
-                && self
-                    .engine
-                    .resolvers
-                    .get(&client.handle.network)
-                    .is_some_and(|listener| listener.socket.send_to(&reply, client.address).is_ok())
+        for (client, reply) in forwarder.poll(Instant::now()) {
+            if view.accepts_forwarded_reply(
+                client.handle,
+                *client.address.ip(),
+                boottime(self.boot)?,
+            ) && resolvers
+                .get(&client.handle.network)
+                .is_some_and(|listener| listener.socket.send_to(&reply, client.address).is_ok())
             {
                 served += 1;
             }
         }
-        for network in networks {
-            let listener = self
-                .engine
-                .resolvers
-                .get_mut(&network)
-                .ok_or(Error::Engine)?;
+        for (network, listener) in resolvers.iter_mut() {
             let mut query = [0; 513];
             let (length, source) = match listener.socket.recv_from(&mut query) {
                 Ok(value) => value,
@@ -1191,41 +1289,33 @@ impl ProjectNetworks<Linux> {
                 continue;
             }
             listener.queries += 1;
-            let socket = listener.socket.try_clone()?;
-            let Some(endpoint) = self.dns_endpoint(network, *source.ip(), now) else {
-                continue;
-            };
-            let handle = endpoint.handle;
-            let deadline = endpoint.spec.deadline;
-            let outbound =
-                endpoint.spec.egress == Egress::Outbound && self.engine.config.upstream.is_some();
             let query = &query[..length];
-            let reply = match resolve(query, outbound, |name| self.lookup(network, name, now)) {
-                DnsAction::Reply(reply) => Some(reply),
-                DnsAction::Forward => {
-                    if let Some(upstream) = self.engine.config.upstream {
+            match view.serve(
+                *network,
+                *source.ip(),
+                query,
+                now,
+                self.upstream.is_some(),
+                &mut lookup,
+            ) {
+                DnsServe::Reply(reply, deadline) => {
+                    if deadline.is_none_or(|deadline| {
+                        boottime(self.boot).is_ok_and(|clock| deadline.valid_at(clock))
+                    }) {
+                        listener.socket.send_to(&reply, source)?;
+                        served += 1;
+                    }
+                }
+                DnsServe::Forward(handle) => {
+                    if let Some(upstream) = self.upstream {
                         let client = DnsClient {
                             handle,
                             address: source,
                         };
-                        let _ =
-                            self.engine
-                                .forwarder
-                                .start(upstream, query, client, Instant::now());
+                        let _ = forwarder.start(upstream, query, client, Instant::now());
                     }
-                    None
                 }
-                DnsAction::Drop => None,
-            };
-            if let Some(reply) = reply {
-                if deadline.is_none_or(|deadline| {
-                    self.engine
-                        .now()
-                        .is_ok_and(|clock| deadline.valid_at(clock))
-                }) {
-                    socket.send_to(&reply, source)?;
-                    served += 1;
-                }
+                DnsServe::Drop => {}
             }
         }
         Ok(served)

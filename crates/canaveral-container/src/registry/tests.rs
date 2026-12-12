@@ -221,6 +221,181 @@ fn explicit_reference_grammar_and_bounds() {
 }
 
 #[test]
+fn pull_exposes_process_defaults_from_pinned_config() {
+    run(async {
+        let mut image = Image::new(b"first", false);
+        let mut config: Value = serde_json::from_slice(&image.config).unwrap();
+        config["config"] = json!({
+            "Entrypoint": ["/bin/app", "serve"],
+            "Cmd": ["--port", "8080"],
+            "Env": ["FLAG=", "LINE=a=b"],
+            "WorkingDir": "/",
+            "User": "0",
+            "ExposedPorts": {"8081/tcp": {}},
+            "ArgsEscaped": true,
+        });
+        image.config = serde_json::to_vec(&config).unwrap();
+        image.leaf["config"] = descriptor(CONFIG, &image.config);
+        let registry = serve(image.routes());
+        let dir = stage();
+        let client = client(1, &dir, PullLimits::default());
+        let pin = client.resolve(&reference(&registry)).await.unwrap();
+        let image = client.pull(&pin).await.unwrap();
+        assert_eq!(image.image_digest(), &pin.image_digest().unwrap());
+        let process = image.process().unwrap();
+        assert_eq!(process.entrypoint, ["/bin/app", "serve"]);
+        assert_eq!(process.cmd, ["--port", "8080"]);
+        assert_eq!(
+            process.command().unwrap(),
+            ["/bin/app", "serve", "--port", "8080"]
+        );
+        assert_eq!(
+            process.environment,
+            BTreeMap::from([("FLAG".into(), "".into()), ("LINE".into(), "a=b".into())])
+        );
+    });
+}
+
+#[test]
+fn process_projection_refuses_ambiguous_or_unsupported_defaults() {
+    let cmd_only = br#"{"os":"linux","config":{"Entrypoint":null,"Cmd":["/bin/app",""]}}"#;
+    assert_eq!(
+        document::image_process(cmd_only)
+            .unwrap()
+            .command()
+            .unwrap(),
+        ["/bin/app", ""]
+    );
+    // These defaults project, but the image's own process is not launchable.
+    // A declared command can still replace the entrypoint.
+    for fields in [
+        json!({}),
+        json!({"Cmd":["app"]}),
+        json!({"Cmd":["/foo/../app"]}),
+        json!({"Entrypoint":["nginx"],"Cmd":["-g"]}),
+        json!({"Cmd":vec!["x".repeat(4096); 4]}),
+    ] {
+        let bytes = serde_json::to_vec(&json!({"os":"linux","config":fields})).unwrap();
+        let process = document::image_process(&bytes).unwrap();
+        assert!(process.command().is_none(), "{fields}");
+    }
+    for fields in [
+        json!({"Cmd":["/bin/app","nul\0arg"]}),
+        json!({"Entrypoint":["/bin/app","nul\0arg"]}),
+        json!({"Cmd":["/bin/app", "x".repeat(4097)]}),
+        json!({"Entrypoint":vec!["/bin/app"; 65]}),
+        json!({"Cmd":["/bin/app"],"WorkingDir":"/app"}),
+        json!({"Cmd":["/bin/app"],"ArgsEscaped":"true"}),
+        json!({"Cmd":["/bin/app"],"Env":["A=B","A=C"]}),
+        json!({"Cmd":["/bin/app"],"Env":["A"]}),
+        json!({"Cmd":["/bin/app"],"Env":["1KEY=bad"]}),
+        json!({"Cmd":["/bin/app"],"Env":["A=nul\0value"]}),
+        json!({"Cmd":["/bin/app"],"Env":[format!("A={}", "x".repeat(4097))]}),
+        json!({"Cmd":vec!["/bin/app"; 65]}),
+        json!({"Cmd":["/bin/app"],"cmd":["/bin/other"]}),
+    ] {
+        let bytes = serde_json::to_vec(&json!({"os":"linux","config":fields})).unwrap();
+        assert!(document::image_process(&bytes).is_err());
+    }
+    for bytes in [
+        br#"{"os":"linux","config":{"Cmd":["/bin/a"],"Cmd":["/bin/b"]}}"#.as_slice(),
+        br#"{"os":"linux","config":null,"config":{"Cmd":["/bin/b"]}}"#,
+        br#"{"os":"linux","Config":{"Cmd":["/bin/a"]}}"#,
+    ] {
+        assert!(document::image_process(bytes).is_err());
+    }
+}
+
+#[test]
+fn nginx_unprivileged_linux_config_preserves_the_exact_argument_vector() {
+    // Process fields from Docker Hub config
+    // sha256:cdccc05ccd31521e39450b201be8f452d5688a98cd5527c4a01d710052f11c69.
+    let bytes = include_bytes!("../../tests/fixtures/nginx-unprivileged-arm64-config.json");
+    let expected = document::image_process(bytes).unwrap();
+    assert_eq!(expected.entrypoint, ["/docker-entrypoint.sh"]);
+    assert_eq!(expected.cmd, ["nginx", "-g", "daemon off;"]);
+    assert_eq!(
+        expected.command().unwrap(),
+        ["/docker-entrypoint.sh", "nginx", "-g", "daemon off;"]
+    );
+    // Under the Kubernetes override rule, declared args replace only Cmd
+    // and keep the image entrypoint script, and a declared command replaces
+    // the entrypoint and drops Cmd.
+    let service = |command: Option<&[&str]>, args: Option<&[&str]>| {
+        let owned = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
+        canaveral_domain::ServiceContainer {
+            command: command.map(owned),
+            args: args.map(owned),
+            ..serde_json::from_value(json!({
+                "name": "web", "image": {"id": "00000000-0000-0000-0000-000000000001"},
+                "resources": {"cpuMillicores": 1, "memoryBytes": 1, "diskBytes": 0, "gpuMemoryBytes": 0},
+                "ports": [], "healthCheck": null, "restartPolicy": "never",
+                "volumes": [], "secrets": []
+            }))
+            .unwrap()
+        }
+        .launch_arguments(&expected.entrypoint, &expected.cmd)
+    };
+    assert_eq!(
+        service(None, Some(&["nginx", "-T"])),
+        ["/docker-entrypoint.sh", "nginx", "-T"]
+    );
+    assert_eq!(
+        service(Some(&["/usr/sbin/nginx"]), None),
+        ["/usr/sbin/nginx"]
+    );
+    assert!(canaveral_domain::process_arguments_valid(&service(
+        None, None
+    )));
+    assert_eq!(
+        expected.environment,
+        BTreeMap::from([
+            (
+                "PATH".into(),
+                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()
+            ),
+            ("NGINX_VERSION".into(), "1.30.6".into()),
+            ("PKG_RELEASE".into(), "1".into()),
+            ("DYNPKG_RELEASE".into(), "1".into()),
+            ("NJS_VERSION".into(), "1.0.2".into()),
+            ("NJS_RELEASE".into(), "1".into()),
+        ])
+    );
+    let mut image: Value = serde_json::from_slice(bytes).unwrap();
+    image["config"]["OnBuild"] = json!(["RUN false"]);
+    image["config"]["Shell"] = json!(["/bin/false"]);
+    image["config"]["Volumes"] = json!({});
+    image["config"]["Healthcheck"] = json!({"Test":["NONE"]});
+    let process = |image: &Value| document::image_process(&serde_json::to_vec(image).unwrap());
+    assert_eq!(process(&image), Ok(expected));
+    for (field, value, refusal) in [
+        (
+            "WorkingDir",
+            json!("/var/lib/nginx"),
+            ImageProcessRefusal::WorkingDirectory,
+        ),
+        ("Volumes", json!({"/data":{}}), ImageProcessRefusal::Volumes),
+        (
+            "Healthcheck",
+            json!({"Test":["CMD","/check"]}),
+            ImageProcessRefusal::Healthcheck,
+        ),
+        (
+            "Healthcheck",
+            json!({"test":["CMD","/check"]}),
+            ImageProcessRefusal::Healthcheck,
+        ),
+    ] {
+        let mut modified = image.clone();
+        modified["config"][field] = value;
+        assert_eq!(process(&modified), Err(refusal));
+        assert_eq!(refusal.field(), field);
+    }
+    image["os"] = json!("windows");
+    assert_eq!(process(&image), Err(ImageProcessRefusal::Platform));
+}
+
+#[test]
 fn moved_tag_and_index_remain_pinned_to_native_linux_bytes() {
     run(async {
         for docker in [false, true] {

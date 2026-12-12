@@ -514,7 +514,9 @@ impl Machine {
             .armed()
             .is_none_or(|arm| arm.deadline.duration_ns != policy.duration.0)
             || now.0.checked_add(policy.duration.0).is_none()
-            || policy.roster.term == 0
+            // The authenticated bootstrap roster is at Raft (term 0, index 0).
+            // A signed renewal must still come from a nonzero committing term.
+            || (policy.roster.term == 0 && policy.roster.index != 0)
             || self.timing.deadline(now, policy.duration.0).is_none()
         {
             return Err(Outcome::WrongRenewalPolicy);

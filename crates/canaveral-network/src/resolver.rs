@@ -101,6 +101,14 @@ pub fn resolve(
     outbound: bool,
     lookup: impl FnOnce(&EndpointName) -> Vec<Ipv4Addr>,
 ) -> DnsAction {
+    resolve_checked(query, outbound, |name| Some(lookup(name)))
+}
+
+pub(crate) fn resolve_checked(
+    query: &[u8],
+    outbound: bool,
+    lookup: impl FnOnce(&EndpointName) -> Option<Vec<Ipv4Addr>>,
+) -> DnsAction {
     let Some(question) = DnsQuestion::parse(query) else {
         if query.len() < HEADER || query[2] & 0x80 != 0 {
             return DnsAction::Drop;
@@ -114,10 +122,15 @@ pub fn resolve(
     if !question.project_zone && outbound && matches!(question.r#type, 1 | 28) {
         return DnsAction::Forward;
     }
-    let addresses = question.name.as_ref().map(lookup).unwrap_or_default();
+    let addresses = question
+        .name
+        .as_ref()
+        .map_or_else(|| Some(Vec::new()), lookup);
     let code = if !question.project_zone {
         5
-    } else if addresses.is_empty() {
+    } else if addresses.is_none() {
+        2
+    } else if addresses.as_ref().is_some_and(Vec::is_empty) {
         3
     } else {
         0
@@ -128,7 +141,11 @@ pub fn resolve(
     answer[11] = 0;
     let mut count = 0u16;
     if question.r#type == 1 {
-        for address in addresses.into_iter().take((MAX_QUERY - answer.len()) / 16) {
+        for address in addresses
+            .into_iter()
+            .flatten()
+            .take((MAX_QUERY - answer.len()) / 16)
+        {
             answer.extend([0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4]);
             answer.extend(address.octets());
             count += 1;
@@ -193,6 +210,20 @@ mod tests {
             panic!("expected REFUSED")
         };
         assert_eq!(denied[3], 5);
+    }
+
+    #[test]
+    fn unavailable_project_evidence_is_distinct_from_an_empty_answer() {
+        let request = query(&["web", "cnv"], 1);
+        let DnsAction::Reply(stale) = resolve_checked(&request, false, |_| None) else {
+            panic!("expected SERVFAIL");
+        };
+        let DnsAction::Reply(empty) = resolve_checked(&request, false, |_| Some(Vec::new())) else {
+            panic!("expected NXDOMAIN");
+        };
+        assert_eq!((stale[3], empty[3]), (2, 3));
+        assert_eq!(&stale[6..8], [0, 0]);
+        assert_eq!(&empty[6..8], [0, 0]);
     }
 
     #[test]

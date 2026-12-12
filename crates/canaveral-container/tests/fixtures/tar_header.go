@@ -58,6 +58,12 @@ func writePAX() error {
 		return err
 	}
 	writer := tar.NewWriter(os.Stdout)
+	if err := writer.WriteHeader(&tar.Header{Name: "etc/", Typeflag: tar.TypeDir, Mode: 0755, Format: tar.FormatUSTAR}); err != nil {
+		return err
+	}
+	if err := writer.WriteHeader(&tar.Header{Name: "etc/resolv.conf", Typeflag: tar.TypeReg, Mode: 0644, Format: tar.FormatUSTAR}); err != nil {
+		return err
+	}
 	err = writer.WriteHeader(&tar.Header{
 		Name:     "hello",
 		Typeflag: tar.TypeReg,

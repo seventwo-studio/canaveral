@@ -1547,6 +1547,8 @@ fn permanent_spec(kind: PermanentKind) -> PermanentSpec {
                 restart_policy: RestartPolicy::Never,
                 volumes: vec![],
                 secrets: vec![],
+                command: None,
+                args: None,
             }],
         }),
         PermanentKind::Route => PermanentConfig::Route(RouteSpec {
@@ -5122,15 +5124,28 @@ async fn permanent_cli_and_project_watch_use_the_same_resource_versions() {
         assert_eq!(list["items"][0], created);
         let cursor = list["watchCursor"].as_str().unwrap();
         let show = call(&["show", object]);
-        assert_eq!(
-            cli(
-                &server,
-                &session,
-                &show.iter().map(String::as_str).collect::<Vec<_>>()
-            )
-            .await,
-            created
-        );
+        let mut shown = cli(
+            &server,
+            &session,
+            &show.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        if kind == PermanentKind::Service {
+            let steps = shown
+                .as_object_mut()
+                .unwrap()
+                .remove("replicaSteps")
+                .unwrap();
+            let steps = steps.as_array().unwrap();
+            assert_eq!(steps.len(), usize::from(spec.replica_count()));
+            for (replica, step) in steps.iter().enumerate() {
+                assert_eq!(
+                    step,
+                    &json!({"replica":replica,"remotePlacement":{"state":"pending"}})
+                );
+            }
+        }
+        assert_eq!(shown, created);
         let stack = id(999).to_string();
         let adopt = call(&["adopt", object, "--version", "1", "--stack", &stack]);
         let managed = cli(
@@ -5291,7 +5306,20 @@ async fn permanent_partial_writes_require_versions_and_redact_write_only_receipt
         current["spec"]["workload"]["config"]["containers"][0]["name"],
         "web"
     );
-    assert_eq!(current["conditions"][0]["type"], "reference_unresolved");
+    let conditions = current["conditions"].as_array().unwrap();
+    assert!(!conditions
+        .iter()
+        .any(|condition| condition["type"] == "reference_unresolved"));
+    assert!(!conditions
+        .iter()
+        .any(|condition| condition["type"] == "placement_blocked"));
+    assert_eq!(
+        current["replicaSteps"],
+        json!([
+            {"replica":0,"remotePlacement":{"state":"pending"}},
+            {"replica":1,"remotePlacement":{"state":"pending"}}
+        ])
+    );
     let conflict = server.send(Method::DELETE, &path, key, None, Some(1)).await;
     conflict.code(ErrorCode::VersionConflict);
     assert_eq!(conflict.headers["etag"], "\"2\"");
@@ -5452,6 +5480,184 @@ async fn ephemeral_api_replays_committed_work_while_the_clock_is_frozen() {
         )
         .await
         .code(ErrorCode::EphemeralClockUnavailable);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn service_read_shows_derived_placement_steps_to_project_readers() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
+    let owner = f.auth("project_owner");
+    let object_id = id(498);
+    let path = format!("{}/services/{object_id}", f.project_path());
+    let spec = permanent_spec(PermanentKind::Service);
+    let replicas = spec.replica_count();
+    server
+        .send(Method::PUT, &path, owner, Some(json!({"spec":spec})), None)
+        .await
+        .assert_status(201);
+    let blocked_condition = json!({
+        "type":"placement_blocked","reason":"images_unresolved","message":"Replica 0"
+    });
+    let pending = json!({"state":"pending"});
+    let blocked = json!({"state":"blocked","reason":"images_unresolved"});
+    for step in [&pending, &blocked] {
+        if step == &blocked {
+            // Commit the resolver's failure through the same command used
+            // by the reconciler, then check the read projection.
+            assert!(matches!(
+                proposal(
+                    &f.s,
+                    Actor::Internal,
+                    Mutation::RemotePlacement {
+                        controller: NodeActor {
+                            node_id: f.node,
+                            incarnation: 1
+                        },
+                        time: PlacementTime {
+                            boot: id(499),
+                            elapsed_nanos: 1
+                        },
+                        action: Box::new(RemotePlacement::ResolveImages {
+                            object: Object {
+                                collection: Collection::Permanent {
+                                    project: f.project,
+                                    resource_kind: PermanentKind::Service,
+                                },
+                                id: object_id,
+                            },
+                            generation: 1,
+                            images: None,
+                        }),
+                    },
+                    None,
+                    time(),
+                )
+                .await,
+                Applied::Resource(Resource::Permanent(_))
+            ));
+        }
+        let expected: Vec<_> = (0..replicas)
+            .map(|replica| json!({"replica":replica,"remotePlacement":step}))
+            .collect();
+        for actor in ["project_owner", "member", "viewer", "project_key"] {
+            let shown = server
+                .send(Method::GET, &path, f.auth(actor), None, None)
+                .await
+                .json();
+            assert_eq!(shown["replicaSteps"], json!(expected), "{actor}");
+            let conditions = shown["conditions"].as_array().unwrap();
+            assert_eq!(conditions.contains(&blocked_condition), step == &blocked);
+            assert!(!conditions
+                .iter()
+                .any(|condition| condition["reason"] == "resolver_pending"));
+        }
+    }
+    // Pages carry the stored record, without the derived steps.
+    let page = server
+        .send(
+            Method::GET,
+            &format!("{}/services", f.project_path()),
+            owner,
+            None,
+            None,
+        )
+        .await
+        .json();
+    assert!(page["items"][0].get("replicaSteps").is_none());
+    assert!(!page["items"][0]["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|condition| condition["type"] == "placement_blocked"));
+    server
+        .send(
+            Method::GET,
+            &path,
+            f.auth("foreign_organisation_owner"),
+            None,
+            None,
+        )
+        .await
+        .code(ErrorCode::NotFound);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn service_command_and_arguments_are_bounded_and_merge_patched() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
+    let owner = f.auth("project_owner");
+    let path = format!("{}/services/{}", f.project_path(), id(497));
+    let mut spec = serde_json::to_value(permanent_spec(PermanentKind::Service)).unwrap();
+    let container = "/workload/config/containers/0";
+    for (command, args) in [
+        (json!(["wget"]), json!([])),
+        (json!([]), json!(["/bin/wget"])),
+        (json!(["/bin/../wget"]), json!([])),
+        (json!(["/bin/wget"]), json!(["nul\u{0}"])),
+        (json!(["/bin/wget"]), json!(vec!["a"; 64])),
+        (json!(["/bin/wget"]), json!(["x".repeat(4097)])),
+        (json!(null), json!([])),
+    ] {
+        let mut refused = spec.clone();
+        let target = refused.pointer_mut(container).unwrap();
+        target["command"] = command;
+        target["args"] = args;
+        server
+            .send(
+                Method::PUT,
+                &path,
+                owner,
+                Some(json!({"spec":refused})),
+                None,
+            )
+            .await
+            .code(ErrorCode::InvalidRequest);
+    }
+    let target = spec.pointer_mut(container).unwrap();
+    target["command"] = json!(["/bin/wget"]);
+    target["args"] = json!(["-q", "-O-", "http://svc.cnv:8080/"]);
+    let created = server
+        .send(Method::PUT, &path, owner, Some(json!({"spec":spec})), None)
+        .await;
+    created.assert_status(201);
+    let shown = server
+        .send(Method::GET, &path, owner, None, None)
+        .await
+        .json();
+    let shown_container = shown["spec"].pointer(container).unwrap().clone();
+    assert_eq!(shown_container["command"], json!(["/bin/wget"]));
+    assert_eq!(shown["generation"], 1);
+    // Containers is an array, so a merge patch replaces it whole and a null
+    // inside it is not a removal.
+    let patch = |container| json!({"spec":{"workload":{"config":{"containers":[container]}}}});
+    let mut without = shown_container;
+    without["command"] = json!(null);
+    without["args"] = json!([]);
+    server
+        .send(
+            Method::PATCH,
+            &path,
+            owner,
+            Some(patch(without.clone())),
+            Some(1),
+        )
+        .await
+        .code(ErrorCode::InvalidRequest);
+    without.as_object_mut().unwrap().remove("command");
+    let edited = server
+        .send(Method::PATCH, &path, owner, Some(patch(without)), Some(1))
+        .await;
+    edited.assert_status(200);
+    let current = server
+        .send(Method::GET, &path, owner, None, None)
+        .await
+        .json();
+    let current_container = current["spec"].pointer(container).unwrap();
+    assert!(current_container.get("command").is_none());
+    assert_eq!(current_container["args"], json!([]));
+    assert_eq!(current["generation"], 2);
     server.stop().await;
 }
 

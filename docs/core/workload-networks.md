@@ -10,6 +10,7 @@ placement and cross-node forwarding require separate wiring.
 | Ensure | Install the project generation on a subnet selected deterministically from the configured private range. Probe other subnets in a deterministic order when a live project already holds the first choice. |
 | Attach | Reserve an address and return a handle bound to the project, assignment and attachment. The Linux consumer supplies an open descriptor for a network namespace that contains only loopback. Outbound attachments need an uplink and timed attachments need at least four seconds remaining at admission. |
 | Ready | Add or withdraw the service and replica name from the project's `cnv` DNS zone. |
+| Renew deadline | Replace a live attachment's cutoff with a strictly later certified deadline in the same boot. The exact handle and previously installed cutoff bind the change. |
 | Fence | Withdraw all endpoints of the assignment and block their traffic. An optional deadline also fences the endpoints in the kernel. |
 | Detach | Require retirement proof for the exact handle, withdraw its rules and verify its veth and tracked flows are absent before releasing the address. The workload namespace may already be gone. |
 | Remove | Remove an empty network, verify its subnet has no tracked flows and retain the retired generation. |
@@ -111,7 +112,72 @@ OPT record. It ignores query AD and CD flags and returns FORMERR on invalid
 queries with a readable header. It admits up to 32 queries per project per
 one-second window. With configured outbound access, A and AAAA
 questions outside the project zone can go to one configured public upstream.
-The resolver worker calls `poll_dns` to service local and upstream queries.
+The resolver answers from a view the network controller publishes at every
+journal write and authority refresh, never from the controller itself, so a
+network operation in flight does not delay a lookup. `lookup` answers from
+the same members as the view.
+
+What takes a member out of DNS is scoped to what it changes. A member that
+is out of DNS is neither named in an answer nor answered as a querier.
+
+| Scope | Cause | Why |
+| --- | --- | --- |
+| Host | Journal unhealthy, another boot's clock, a floor that retires a network generation, or a floor the controller cannot take | Nothing the controller holds can be trusted |
+| Project | Project removed or held (installed inventory unconfirmed), or a pending Ensure or Remove | These change the bridge and subnet every member uses |
+| Member | A pending Attach, Ready or Detach; a fence pending on the project network; a floor that retires its attachment or fences its assignment, in the controller or ahead of it in the resolver | Each rewrites only that member's port, rule entry or readiness, and every other member's committed state stays installed |
+| None | A pending deadline renewal | The committed deadline it replaces stays installed until the renewal commits, and every lookup checks it against the boot clock |
+
+A member-level floor still holds every non-recovery network operation on
+the host until the member is fenced locally; only DNS narrows. An Ensure or
+Remove cannot be pending while a member is live: Ensure needs an absent or
+removed project, and Remove needs an empty one. A member's own endpoint also
+leaves DNS when its committed deadline passes. A caller floor reaches the
+resolver before the controller refreshes with it. Each executor thread adds or
+removes only its own assignments in the resolver's copy, never replacing it,
+so one thread's commit cannot drop another's fence that has not reached the
+controller. An assignment leaves the copy once the controller's floor holds
+it, or when its execution is reaped; a failed commit leaves it fenced until
+then. The enrolled executor polls a
+`DnsServer` every 20 ms on a thread of its own, which takes neither the
+controller lock nor the runtime lock, and supplies a separate live projection
+of committed endpoint handles. A lookup is answered within one poll period
+while a renewal, an attachment, a pull or an unpack before the runtime lock
+runs. A create holds the container runtime lock, and the execution loop
+needs that lock to observe its task. A long create can therefore outlast the
+loop's local DNS bound, which ends 3 s after the last running sample. That
+happens when the first replica of an organisation on a host unpacks inside
+create, or when the import falls back to create after the preparer failed.
+After that, the other replicas' names answer SERVFAIL, not their addresses,
+until their loops observe their tasks again.
+`poll_dns` refreshes the floors and then serves the same way.
+For a name of a service the host runs, the answer is its current addresses
+or SERVFAIL. It is never NXDOMAIN: clients treat NXDOMAIN as final, stop
+retrying and may cache it, while an unready replica, lapsed evidence, a
+fenced attachment or an unavailable projection can recover within seconds.
+`poll_dns` without the committed projection keeps answering NXDOMAIN for an
+empty local result. A valid cached answer still requires the live attachment
+in the project's local journal and expires on the host boot clock. The
+executor reads each replica's own rows with that replica's current consumer
+permit, in one request: its cursor starts after the previous replica and one
+64-row page holds every port of a service. Control admits up to 64 endpoint reads from an enrolled node in a
+five-second window on a budget separate from placement.
+
+A continuously healthy replica resolves continuously, and an answer never
+outlives control's own withdrawal. Each replica's endpoint row is read every
+700 ms on a thread of its own, independent of the supervision loop's renewals,
+fence reads and runtime waits. The resolver serves a read until the earliest
+of three bounds, all counted from the read's send time on the boot clock:
+three seconds; one tick cap (five seconds) after the last read that saw the
+committed clock advance; and `validUntil - clock` less the consumer margin
+of eleven seconds. The supervision loop separately keeps a local bound of
+three seconds after its last running sample, or its probes' lifetime, and
+the resolver answers only while both hold. A read lost in transit keeps the
+previous bound; a refusal withdraws at once. Hence a committed probe failure,
+fence or retirement stops answers within three seconds, a stopped committed
+clock within six, and a supervision loop that ends with its lease within
+three, before the kernel's attachment deadline.
+See [service readiness](containers.md#service-readiness-timing) for the
+report cadence that keeps `validUntil` ahead of these bounds.
 Upstream sockets are nonblocking. Up to 64 requests are in flight across
 projects for up to 300 ms each. A reply is delivered only while its exact
 client attachment still has outbound authority.
@@ -129,12 +195,16 @@ controller idle.
 
 - The container integration needs to supply an owned, empty Linux network
   namespace descriptor before releasing tasks and retain the returned
-  attachment handle. The current containerd adapter creates an isolated OCI
-  network namespace per member and exposes a network placeholder. Wiring must
-  bind the namespace descriptor and attachment handle to the member and exact
-  execution in its organisation-scoped runtime. Configure the workload resolver
-  with `nameserver <gateway>` and `search cnv`, and the engine with DNS port
-  53 for ordinary stub resolvers. The local zone resolves only qualified
+  attachment handle. For containerd, the executor supplies the private
+  bind-mounted namespace and resolver source through `AttachedNetwork`.
+  The runtime journals these pins for the exact project and execution when
+  it prepares the container records. After preparation, install the
+  attachment, persist the exact handle and then request Start. The runtime
+  checks prepared tasks' namespace and resolver inodes before releasing
+  them. Keep the sources visible to the
+  private containerd and runc until stop and detach finish. Configure the
+  resolver source with `nameserver <gateway>` and `search cnv` and the
+  network engine with DNS port 53. The local zone resolves only qualified
   `name.cnv` names. Supply each controller's committed
   authority floors independently, use explicit readiness for DNS, and
   prove retirement of the exact handle before detach. A `Degraded` replica

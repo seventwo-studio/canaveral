@@ -2,6 +2,7 @@ use crate::{Error, Execution, Limits};
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -10,16 +11,150 @@ use uuid::Uuid;
 
 const CGROUP2: u32 = 0x6367_7270;
 const UNIFIED: &str = "/sys/fs/cgroup";
-const DIRECTORY: OFlags = OFlags::RDONLY
+pub(super) const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::CLOEXEC)
     .union(OFlags::NOFOLLOW);
+
+/// Members that could still have been killed by a particular containment
+/// request. A missing replica entry supplies no natural-exit evidence.
+#[derive(Default)]
+pub struct ExitCutoffs(BTreeMap<String, BTreeSet<String>>);
+
+impl ExitCutoffs {
+    pub(super) fn record(&mut self, replica: String, live: Option<BTreeSet<String>>) {
+        if let Some(live) = live {
+            self.0.insert(replica, live);
+        }
+    }
+
+    pub(crate) fn live_members(
+        &self,
+        root: Uuid,
+        execution: Execution,
+    ) -> Option<&BTreeSet<String>> {
+        self.0.get(&Cgroups::replica(root, execution))
+    }
+}
 
 /// An empty, separately delegated cgroup outside the engine and daemon's
 /// own service cgroups. The adapter applies the aggregate workload budget.
 pub struct CgroupBudget {
     pub parent: PathBuf,
     pub limits: Limits,
+}
+
+impl CgroupBudget {
+    /// Contain surviving workloads in this executor's exclusively delegated
+    /// subtree before contacting the engine or replaying its journal.
+    pub fn contain_on_restart(&self) -> Result<ExitCutoffs, Error> {
+        let groups = Cgroups::open(self)?;
+        let mut failed = false;
+        let mut replicas = Vec::new();
+        let mut cutoffs = ExitCutoffs::default();
+        for entry in fs::Dir::read_from(&groups.parent)? {
+            let Ok(entry) = entry else {
+                failed = true;
+                continue;
+            };
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            let Some(digest) = name.strip_prefix("r-") else {
+                continue;
+            };
+            if digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                continue;
+            }
+            match open(&groups.parent, name) {
+                Ok(Some(group)) => {
+                    // Apply both writes even if freeze reports an error.
+                    // Continue across groups so one failure cannot leave
+                    // another replica running.
+                    let (result, live) = contain_with_exit_cutoff(&group);
+                    failed |= result.is_err();
+                    cutoffs.record(name.to_owned(), live);
+                    replicas.push(name.to_owned());
+                }
+                Ok(None) => {}
+                Err(_) => failed = true,
+            }
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            // Keep only paths between passes. Opening all cgroups at once
+            // could exhaust descriptors and leave subsequent replicas running.
+            replicas.retain(|name| match open(&groups.parent, name) {
+                Ok(Some(group)) if matches!(frozen_and_empty(&group), Ok(true)) => false,
+                Ok(Some(group)) => {
+                    let _ = write(&group, "cgroup.kill", "1");
+                    true
+                }
+                Ok(None) => false,
+                Err(_) => true,
+            });
+            if replicas.is_empty() || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if failed || !replicas.is_empty() {
+            return Err(Error::EngineUnavailable);
+        }
+        Ok(cutoffs)
+    }
+}
+
+pub(super) fn frozen_and_empty(group: &File) -> Result<bool, Error> {
+    let events = read(group, "cgroup.events")?;
+    Ok(events.lines().any(|line| line == "frozen 1")
+        && events.lines().any(|line| line == "populated 0"))
+}
+
+fn request_containment(group: &File) -> Result<(), Error> {
+    let frozen = write(group, "cgroup.freeze", "1");
+    let killed = write(group, "cgroup.kill", "1");
+    frozen.and(killed)
+}
+
+/// Request containment regardless of whether an exit cutoff can be sampled.
+pub(super) fn contain_with_exit_cutoff(
+    group: &File,
+) -> (Result<(), Error>, Option<BTreeSet<String>>) {
+    let first = read(group, "cgroup.freeze").is_ok_and(|value| value.trim() == "0");
+    let frozen = write(group, "cgroup.freeze", "1");
+    let live = if first && frozen.is_ok() {
+        live_members(group).ok()
+    } else {
+        None
+    };
+    let killed = write(group, "cgroup.kill", "1");
+    (frozen.and(killed), live)
+}
+
+fn live_members(group: &File) -> Result<BTreeSet<String>, Error> {
+    let mut live = BTreeSet::new();
+    for entry in fs::Dir::read_from(group)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .to_str()
+            .map_err(|_| Error::EngineUnavailable)?;
+        if !name.starts_with("cnv-") {
+            continue;
+        }
+        if let Some(member) = open(group, name)? {
+            if !empty(&member)? {
+                live.insert(name.to_owned());
+            }
+        }
+    }
+    Ok(live)
 }
 
 pub(super) struct Cgroups {
@@ -119,18 +254,19 @@ impl Cgroups {
         }
     }
 
-    fn replica(root: Uuid, execution: Execution) -> String {
+    pub(super) fn replica(root: Uuid, execution: Execution) -> String {
         let mut hash = Sha256::new();
         hash.update(root.as_bytes());
         hash.update(execution.owner());
         format!("r-{:x}", hash.finalize())
     }
 
-    pub(super) fn prepare(&self, root: Uuid, execution: Execution) -> Result<(), Error> {
+    pub(super) fn prepare(&self, root: Uuid, execution: Execution) -> Result<File, Error> {
         self.verify()?;
         let name = Self::replica(root, execution);
         let replica = open_for_prepare(&self.parent, &name)?;
-        enable(&replica)
+        enable(&replica)?;
+        Ok(replica)
     }
 
     pub(super) fn remove(&self, root: Uuid, execution: Execution) -> Result<(), Error> {
@@ -170,6 +306,51 @@ impl Cgroups {
     pub(super) fn replica_empty(&self, root: Uuid, execution: Execution) -> Result<bool, Error> {
         self.verify()?;
         open(&self.parent, &Self::replica(root, execution))?.map_or(Ok(true), |group| empty(&group))
+    }
+
+    pub(super) fn containment_confirmed(
+        &self,
+        root: Uuid,
+        execution: Execution,
+    ) -> Result<bool, Error> {
+        self.verify()?;
+        let Some(group) = open(&self.parent, &Self::replica(root, execution))? else {
+            return Ok(true);
+        };
+        // The kernel applies freeze asynchronously. Let it settle before
+        // cleanup consumes the prepared task inventory.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if frozen_and_empty(&group)? {
+                return Ok(true);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    pub(super) fn owns_replica(
+        &self,
+        root: Uuid,
+        execution: Execution,
+        group: &File,
+    ) -> Result<bool, Error> {
+        self.verify()?;
+        let Some(named) = open(&self.parent, &Self::replica(root, execution))? else {
+            return Ok(false);
+        };
+        let (actual, expected) = (named.metadata()?, group.metadata()?);
+        Ok((actual.dev(), actual.ino()) == (expected.dev(), expected.ino()))
+    }
+
+    pub(super) fn fence_replica(&self, root: Uuid, execution: Execution) -> Result<(), Error> {
+        self.verify()?;
+        if let Some(group) = open(&self.parent, &Self::replica(root, execution))? {
+            request_containment(&group)?;
+        }
+        Ok(())
     }
 }
 
@@ -250,6 +431,33 @@ fn prepare_reuses_only_an_empty_replica_directory() {
     assert!(open_for_prepare(&parent, "file").is_err());
 }
 
+#[test]
+fn containment_requests_kill_even_when_freeze_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let group = File::open(directory.path()).unwrap();
+    let kill = directory.path().join("cgroup.kill");
+    std::fs::write(&kill, "0").unwrap();
+    assert!(request_containment(&group).is_err());
+    assert_eq!(std::fs::read_to_string(kill).unwrap(), "1");
+
+    std::fs::write(directory.path().join("cgroup.freeze"), "0").unwrap();
+    for (name, value) in [
+        ("cnv-natural", "populated 0"),
+        ("cnv-killed", "populated 1"),
+    ] {
+        let member = directory.path().join(name);
+        std::fs::create_dir(&member).unwrap();
+        std::fs::write(member.join("cgroup.events"), value).unwrap();
+    }
+    let (result, live) = contain_with_exit_cutoff(&group);
+    result.unwrap();
+    assert_eq!(live.unwrap(), BTreeSet::from(["cnv-killed".to_owned()]));
+    // Replaying the fence cannot classify already killed members as natural.
+    let (result, live) = contain_with_exit_cutoff(&group);
+    result.unwrap();
+    assert!(live.is_none());
+}
+
 fn open(parent: &File, name: &str) -> Result<Option<File>, Error> {
     match fs::openat(parent, name, DIRECTORY, Mode::empty()) {
         Ok(file) => Ok(Some(File::from(file))),
@@ -271,7 +479,7 @@ fn enable(parent: &File) -> Result<(), Error> {
     }
 }
 
-fn read(directory: &File, path: &str) -> Result<String, Error> {
+pub(super) fn read(directory: &File, path: &str) -> Result<String, Error> {
     let file = File::from(fs::openat(
         directory,
         path,
@@ -283,7 +491,7 @@ fn read(directory: &File, path: &str) -> Result<String, Error> {
     Ok(value)
 }
 
-fn write(directory: &File, path: &str, value: &str) -> Result<(), Error> {
+pub(super) fn write(directory: &File, path: &str, value: &str) -> Result<(), Error> {
     let mut file = File::from(fs::openat(
         directory,
         path,

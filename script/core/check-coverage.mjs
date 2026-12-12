@@ -107,7 +107,7 @@ export function rustMembers(path, declaration, memberPattern) {
 
 export function configLimits() {
   return [
-    ...rustMembers(`${daemon}/config.rs`, 'pub struct Settings', /^    pub ((?:max_|watch_|snapshot_|node_certificate_|node_renew_|mesh_)\w+|enrolment_advertise|api_advertise|registry_imports):/gm),
+    ...rustMembers(`${daemon}/config.rs`, 'pub struct Settings', /^    pub ((?:max_|watch_|snapshot_|node_certificate_|node_renew_|mesh_)\w+|enrolment_advertise|api_advertise|registry_imports|ordinary_renewal):/gm),
     ...rustMembers(`${store}/lib.rs`, 'pub struct CompactionOptions', /^    pub (\w+):/gm)
       .map(name => `compaction.${name}`),
   ];

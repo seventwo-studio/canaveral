@@ -1543,6 +1543,10 @@ export interface components {
             restartPolicy: components["schemas"]["PermanentRestartPolicy"];
             volumes: components["schemas"]["VolumeRef"][];
             secrets: components["schemas"]["SecretRef"][];
+            /** @description Replaces the image's Entrypoint and drops its Cmd, so only args follow it. Omit it to keep the image's Entrypoint. The first item is the absolute, normalized executable path of at most 256 bytes. Together with args, at most 64 items, each at most 4096 bytes without NUL, and at most 16384 bytes in total. */
+            command?: string[];
+            /** @description Replaces the image's Cmd. With command, these are the only arguments. Without command, args alone keep the image's Entrypoint; omit it to keep the image's Cmd, and an empty list removes it. The process is the resulting entrypoint followed by its arguments, and the host refuses it unless its first item is an absolute executable within the same bounds. */
+            args?: string[];
         };
         /** @description Tenant quota counts declared resources. Isolated placements provisionally add 100 millicores and 128 MiB per replica to the node ledger. */
         PermanentServiceConfig: {
@@ -1580,6 +1584,28 @@ export interface components {
         PermanentState: "desired" | "deleting";
         /** @enum {unknown} */
         PermanentReplicaState: "starting" | "ready" | "not_ready" | "stopped" | "uncertain";
+        /**
+         * @description Why no host can take a service replica. See docs/core/containers.md.
+         * @enum {unknown}
+         */
+        PlacementBlockReason: "no_eligible_host" | "tenancy_not_dedicated" | "platform_unsupported" | "role_missing" | "host_joining" | "host_removed" | "host_fenced" | "host_draining" | "host_not_enrolled" | "mesh_admission_missing" | "volume_host_mismatch" | "capacity_held" | "architecture_mismatch" | "insufficient_budget" | "image_source_not_allowed" | "images_unresolved" | "volume_unavailable";
+        /** @description Derived from committed state when the service is read. */
+        RemotePlacementStep: {
+            /** @constant */
+            state: "pending";
+        } | {
+            /** @constant */
+            state: "placed";
+            nodeId: components["schemas"]["Id"];
+        } | {
+            /** @constant */
+            state: "blocked";
+            reason: components["schemas"]["PlacementBlockReason"];
+        };
+        ServiceReplicaSteps: {
+            replica: number;
+            remotePlacement: components["schemas"]["RemotePlacementStep"];
+        };
         VolumeBytes: number;
         VolumePlacement: {
             /** @constant */
@@ -1638,7 +1664,7 @@ export interface components {
             watchCursor: components["schemas"]["Cursor"] | null;
         };
         /** @enum {unknown} */
-        PermanentConditionType: "reference_unresolved" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "publication_pending" | "readiness_pending" | "not_ready" | "host_uncertain" | "management_drift" | "deletion_pending" | "scaling_down";
+        PermanentConditionType: "reference_unresolved" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "publication_pending" | "readiness_pending" | "not_ready" | "host_uncertain" | "management_drift" | "deletion_pending" | "scaling_down" | "placement_blocked";
         PermanentCondition: {
             type: components["schemas"]["PermanentConditionType"];
             reason: string;
@@ -1722,6 +1748,8 @@ export interface components {
             drift: components["schemas"]["PermanentManager"] | null;
             observed: components["schemas"]["PermanentReplicaReport"][];
             conditions: components["schemas"]["PermanentCondition"][];
+            /** @description Present on a single service read while the service is desired. Absent from pages, watch events and write responses. */
+            replicaSteps?: components["schemas"]["ServiceReplicaSteps"][];
         };
         ServicePage: {
             items: components["schemas"]["ServiceResource"][];

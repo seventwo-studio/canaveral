@@ -5,6 +5,7 @@ edition.workspace = true
 license = "MIT"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+canaveral-domain = { path = "../canaveral-domain" }
 flate2 = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots"] }
 ring = "0.17"
@@ -22,7 +23,8 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 prost = "=0.14.4"
-tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "time"] }
+rustix = { version = "1.1", features = ["time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "time"] }
 
 [[test]]
 name = "containerd_native"
@@ -40,4 +42,4 @@ native-fixture = []
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
+tokio = { version = "1", features = ["macros", "test-util"] }

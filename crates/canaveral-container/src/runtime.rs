@@ -25,6 +25,40 @@ pub(crate) enum EngineMember {
     Foreign,
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn retain_member_exit(
+    inventory: EngineMember,
+    waited: Option<u32>,
+    empty: bool,
+) -> EngineMember {
+    match (inventory, waited, empty) {
+        (EngineMember::Unknown | EngineMember::Stopped, Some(status), true) => {
+            EngineMember::Exited(status)
+        }
+        _ => inventory,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn natural_exits_at_cutoff(
+    execution: Execution,
+    members: &[ContainerSpec],
+    states: Vec<EngineMember>,
+    live: &BTreeSet<String>,
+) -> Vec<(u16, u32)> {
+    members
+        .iter()
+        .zip(states)
+        .enumerate()
+        .filter_map(|(ordinal, (member, state))| match state {
+            EngineMember::Exited(status) if !live.contains(&execution.object(&member.name)) => {
+                Some((u16::try_from(ordinal).ok()?, status))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 pub(crate) struct Probe {
     pub(crate) states: Vec<EngineMember>,
     pub(crate) other: Vec<String>,
@@ -47,13 +81,62 @@ pub(crate) struct Target<'a> {
     pub(crate) execution: Execution,
     pub(crate) namespace_owner: Option<Execution>,
     pub(crate) spec: &'a ReplicaSpec,
+    pub(crate) network: Option<&'a AttachedNetwork>,
     pub(crate) stamp: Uuid,
     pub(crate) images: Option<&'a [PulledImage]>,
+    #[cfg(target_os = "linux")]
+    pub(crate) watchdog: Option<&'a StopWatchdog>,
+}
+
+/// The engine side of [`ImagePreparer`].
+pub(crate) trait PrepareImages: Send + Sync {
+    fn prepare(
+        &self,
+        root: Uuid,
+        owner: Execution,
+        execution: Execution,
+        images: &[PulledImage],
+    ) -> Result<(), Error>;
+}
+
+/// Unpacks a replica's verified images into the engine before create,
+/// without holding the runtime. A create that finds an image registered
+/// here and unpacked does not import it again, so the runtime is never
+/// held across an unpack that a preparer already did. Best effort: when
+/// preparing fails, create imports as before.
+pub struct ImagePreparer {
+    engine: std::sync::Arc<dyn PrepareImages>,
+    root: Uuid,
+    owner: Execution,
+    execution: Execution,
+}
+
+impl ImagePreparer {
+    pub fn prepare(&self, images: &[PulledImage]) -> Result<(), Error> {
+        self.engine
+            .prepare(self.root, self.owner, self.execution, images)
+    }
 }
 
 pub(crate) trait Engine: Send {
     fn needs_registry_images(&self) -> bool {
         true
+    }
+    /// Unpacks verified images without the runtime, or `None` when this
+    /// engine only imports inside create.
+    fn image_preparer(&self) -> Option<std::sync::Arc<dyn PrepareImages>> {
+        None
+    }
+    #[cfg(target_os = "linux")]
+    fn arm_stop_watchdog(&mut self, _: &Target<'_>, _: u64) -> Result<StopWatchdog, Error> {
+        Err(Error::EngineUnavailable)
+    }
+    #[cfg(target_os = "linux")]
+    fn fence_execution(&mut self, _: &Target<'_>) -> Result<(), Error> {
+        Err(Error::EngineUnavailable)
+    }
+    fn containment_confirmed(&self, _: &Target<'_>) -> Result<bool, Error> {
+        Ok(false)
     }
     fn probe(&mut self, target: &Target<'_>) -> Result<Probe, Error>;
     fn exclusion_inventory(&mut self, target: &Target<'_>) -> Result<ExclusionInventory, Error>;
@@ -99,6 +182,8 @@ struct Pending {
 struct Entry {
     execution: Execution,
     spec: ReplicaSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    network: Option<AttachedNetwork>,
     phase: Phase,
     stamp: Uuid,
     pending: Option<Pending>,
@@ -120,8 +205,11 @@ impl Entry {
             execution: self.execution,
             namespace_owner,
             spec: &self.spec,
+            network: self.network.as_ref(),
             stamp: self.pending.map_or(self.stamp, |pending| pending.stamp),
             images: None,
+            #[cfg(target_os = "linux")]
+            watchdog: None,
         }
     }
 
@@ -174,6 +262,8 @@ pub struct Runtime {
     execution_floors: BTreeMap<Execution, OperationId>,
     supervisor_key: Option<[u8; 32]>,
     prepared_images: Option<Vec<PulledImage>>,
+    #[cfg(target_os = "linux")]
+    watchdog: Option<std::sync::Arc<StopWatchdog>>,
 }
 
 impl Runtime {
@@ -207,6 +297,8 @@ impl Runtime {
             execution_floors: BTreeMap::new(),
             supervisor_key,
             prepared_images: None,
+            #[cfg(target_os = "linux")]
+            watchdog: None,
         };
         runtime.refresh_floors(floors)?;
         Ok(runtime)
@@ -222,15 +314,180 @@ impl Runtime {
         images: Vec<PulledImage>,
         floors: &AuthorityFloors,
     ) -> Result<Outcome, Error> {
+        self.create_registry(project, request, spec, images, None, floors)
+    }
+
+    /// Prepare an entire replica to use one pinned project namespace.
+    /// Journal the exact pins along with the runtime spec before any effect.
+    pub fn create_with_registry_images_and_network(
+        &mut self,
+        project: RegistryProject,
+        request: Request,
+        spec: ReplicaSpec,
+        images: Vec<PulledImage>,
+        network: AttachedNetwork,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error> {
+        if !network.matches(project, request.execution) {
+            return Ok(Outcome::Refused(Refusal::Ownership));
+        }
+        self.create_registry(project, request, spec, images, Some(network), floors)
+    }
+
+    fn create_registry(
+        &mut self,
+        project: RegistryProject,
+        request: Request,
+        spec: ReplicaSpec,
+        images: Vec<PulledImage>,
+        network: Option<AttachedNetwork>,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error> {
         if project.organisation != request.execution.organisation
             || images.iter().any(|image| image.project() != project)
         {
             return Ok(Outcome::Refused(Refusal::ImageNotPrepared));
         }
         self.prepared_images = Some(images);
-        let result = self.create(request, spec, floors);
+        let result = self.create_inner(request, spec, network, floors);
         self.prepared_images = None;
         result
+    }
+
+    /// Arm forced stop for an owned, prepared project-network replica. This
+    /// creates the exact cgroup before any task can enter it.
+    #[cfg(target_os = "linux")]
+    pub fn arm_stop_watchdog(
+        &mut self,
+        execution: Execution,
+        stop_at_boottime_ns: u64,
+        floors: &AuthorityFloors,
+    ) -> Result<StopWatchdog, Error> {
+        self.journal.healthy()?;
+        self.refresh_floors(floors)?;
+        if self.reject_destroyed(execution, floors)? {
+            return Err(Error::NoEffect);
+        }
+        let index = self.find(execution).ok_or(Error::NoEffect)?;
+        let entry = &self.state.replicas[index];
+        if entry.phase != Phase::Created || entry.pending.is_some() || entry.network.is_none() {
+            return Err(Error::NoEffect);
+        }
+        let target = entry.target(self.root, self.namespace_owner(execution));
+        self.engine.arm_stop_watchdog(&target, stop_at_boottime_ns)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn start_guarded(
+        &mut self,
+        request: Request,
+        watchdog: &std::sync::Arc<StopWatchdog>,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error> {
+        self.watchdog = Some(std::sync::Arc::clone(watchdog));
+        let result = self.start(request, floors);
+        self.watchdog = None;
+        result
+    }
+
+    /// Irreversibly inhibit an owned project execution through its local
+    /// cgroup, independently of containerd reachability. This issues a
+    /// containment request and supplies no definitive stop proof.
+    #[cfg(target_os = "linux")]
+    pub fn fence_execution(&mut self, execution: Execution) -> Result<(), Error> {
+        self.journal.healthy()?;
+        let index = self.find(execution).ok_or(Error::NoEffect)?;
+        let entry = &self.state.replicas[index];
+        if entry.network.is_none() {
+            return Err(Error::NoEffect);
+        }
+        let target = entry.target(self.root, self.namespace_owner(execution));
+        self.engine.fence_execution(&target)
+    }
+
+    /// After fencing, prove this exact replica never passed a start effect.
+    /// A stopped inventory alone cannot distinguish an interrupted launch
+    /// from a task that was previously released.
+    pub fn prove_unreleased(&mut self, execution: Execution) -> Result<bool, Error> {
+        self.journal.healthy()?;
+        let Some(index) = self.find(execution) else {
+            return Ok(false);
+        };
+        let entry = &self.state.replicas[index];
+        if entry.phase != Phase::Created || entry.pending.is_some() {
+            return Ok(false);
+        }
+        let target = entry.target(self.root, self.namespace_owner(execution));
+        if !self.engine.containment_confirmed(&target)? {
+            return Ok(false);
+        }
+        let probe = self.engine.probe(&target)?;
+        Ok(probe.states.len() == entry.spec.containers.len()
+            && probe
+                .states
+                .iter()
+                .all(|member| *member == EngineMember::Prepared))
+    }
+
+    /// Sample fresh owned inventory without allocating an operation receipt.
+    /// Reconcile pending effects and persist new observation sequences.
+    pub fn observe_current(
+        &mut self,
+        execution: Execution,
+        floors: &AuthorityFloors,
+    ) -> Result<Observation, Error> {
+        self.journal.healthy()?;
+        self.refresh_floors(floors)?;
+        let observation = self.inspect(execution, Readiness::Unknown)?;
+        self.journal.store(&self.state)?;
+        Ok(observation)
+    }
+
+    /// Sample owned tasks after containment but before their records are
+    /// removed. A task that was live at the cutoff cannot supply a natural
+    /// exit code, even when the engine now reports it as exited.
+    #[cfg(target_os = "linux")]
+    pub fn exits_before_fence(
+        &mut self,
+        execution: Execution,
+        cutoffs: &ExitCutoffs,
+    ) -> Result<Vec<(u16, u32)>, Error> {
+        let Some(live) = cutoffs.live_members(self.root, execution) else {
+            return Ok(Vec::new());
+        };
+        self.journal.healthy()?;
+        let index = self.find(execution).ok_or(Error::NoEffect)?;
+        let entry = &self.state.replicas[index];
+        // An in-flight Start could still put a task into a group after the
+        // snapshot. An exit from that task cannot be attributed to the cut.
+        if entry.phase != Phase::Started || entry.pending.is_some() {
+            return Ok(Vec::new());
+        }
+        let target = entry.target(self.root, self.namespace_owner(execution));
+        let probe = self.engine.probe(&target)?;
+        if !self.untracked(execution, probe.other).is_empty()
+            || probe.states.contains(&EngineMember::Foreign)
+        {
+            return Ok(Vec::new());
+        }
+        Ok(natural_exits_at_cutoff(
+            execution,
+            &entry.spec.containers,
+            probe.states,
+            live,
+        ))
+    }
+
+    /// A preparer for `execution`'s images, once its organisation's engine
+    /// namespace is owned by this runtime and only when the engine has one.
+    pub fn image_preparer(&self, execution: Execution) -> Option<ImagePreparer> {
+        let owner = self.namespace_owner(execution)?;
+        Some(ImagePreparer {
+            engine: self.engine.image_preparer()?,
+            root: self.root,
+            owner,
+            execution,
+        })
     }
 
     fn namespace_owner(&self, execution: Execution) -> Option<Execution> {
@@ -399,6 +656,10 @@ impl Runtime {
         let mut target = entry.target(self.root, namespace_owner);
         if effect == Effect::Create {
             target.images = self.prepared_images.as_deref();
+        }
+        #[cfg(target_os = "linux")]
+        if effect == Effect::Start {
+            target.watchdog = self.watchdog.as_deref();
         }
         match if pending.converging {
             self.engine.converge(&target, entry.stamp, effect)
@@ -603,8 +864,11 @@ impl Runtime {
                 execution,
                 namespace_owner: self.namespace_owner(execution),
                 spec: &empty,
+                network: None,
                 stamp: Uuid::nil(),
                 images: None,
+                #[cfg(target_os = "linux")]
+                watchdog: None,
             };
             let foreign = self.engine.probe(&target).map_or_else(
                 |_| Vec::new(),
@@ -687,10 +951,11 @@ impl Runtime {
         {
             let status = members
                 .iter()
-                .find_map(|member| match member.lifecycle {
+                .filter_map(|member| match member.lifecycle {
                     Lifecycle::Exited { status, .. } if status != 0 => Some(status),
                     _ => None,
                 })
+                .max()
                 .unwrap_or(0);
             Lifecycle::Exited {
                 status,
@@ -790,15 +1055,20 @@ fn assign_sequence(
     Ok(*previous)
 }
 
-impl ContainerRuntime for Runtime {
-    fn create(
+impl Runtime {
+    fn create_inner(
         &mut self,
         request: Request,
         spec: ReplicaSpec,
+        network: Option<AttachedNetwork>,
         floors: &AuthorityFloors,
     ) -> Result<Outcome, Error> {
         use sha2::{Digest, Sha256};
-        let spec_bytes = serde_json::to_vec(&spec).map_err(|_| Error::Journal)?;
+        let spec_bytes = match &network {
+            Some(network) => serde_json::to_vec(&(&spec, network)),
+            None => serde_json::to_vec(&spec),
+        }
+        .map_err(|_| Error::Journal)?;
         let operation = Operation::Create(Sha256::digest(&spec_bytes).into());
         if let Some(outcome) = self.reply(request, &operation, floors)? {
             return Ok(outcome);
@@ -852,6 +1122,7 @@ impl ContainerRuntime for Runtime {
             replica_evidence: Lifecycle::Unknown,
             exclusion: None,
             spec,
+            network,
             phase: Phase::Creating,
             stamp: Uuid::nil(),
             pending: None,
@@ -883,6 +1154,17 @@ impl ContainerRuntime for Runtime {
         self.state.namespace_owner.get_or_insert(request.execution);
         self.state.replicas.push(candidate);
         self.dispatch(index, request, operation, Effect::Create, false)
+    }
+}
+
+impl ContainerRuntime for Runtime {
+    fn create(
+        &mut self,
+        request: Request,
+        spec: ReplicaSpec,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error> {
+        self.create_inner(request, spec, None, floors)
     }
 
     fn start(&mut self, request: Request, floors: &AuthorityFloors) -> Result<Outcome, Error> {

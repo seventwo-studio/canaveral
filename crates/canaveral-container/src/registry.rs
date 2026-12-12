@@ -319,6 +319,7 @@ impl ResolvedImage {
 pub struct PulledImage {
     project: RegistryProject,
     image: ImageDigest,
+    process: Result<ImageProcess, ImageProcessRefusal>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) archive: File,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -335,6 +336,53 @@ pub struct PulledImage {
     _staged: StageLease,
 }
 
+/// Launch defaults derived from the verified config of the selected manifest.
+/// `Entrypoint` and `Cmd` stay separate so a declared command or argument
+/// list can replace them under the Kubernetes override rule.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImageProcess {
+    pub entrypoint: Vec<String>,
+    pub cmd: Vec<String>,
+    pub environment: std::collections::BTreeMap<String, String>,
+}
+
+impl ImageProcess {
+    /// The image's own process, `Entrypoint` followed by `Cmd`, if it is
+    /// launchable under the shared argument rule.
+    pub fn command(&self) -> Option<Vec<String>> {
+        let command = [self.entrypoint.as_slice(), &self.cmd].concat();
+        crate::spec::command_valid(&command).then_some(command)
+    }
+}
+
+/// Why an image's launch defaults are not representable. `Command` means
+/// an `Entrypoint` or `Cmd` item breaks the shared argument rule; the merged
+/// process, including any declared override, is checked at launch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImageProcessRefusal {
+    Config,
+    Platform,
+    Command,
+    Environment,
+    WorkingDirectory,
+    Volumes,
+    Healthcheck,
+}
+
+impl ImageProcessRefusal {
+    pub fn field(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::Platform => "os",
+            Self::Command => "Entrypoint/Cmd",
+            Self::Environment => "Env",
+            Self::WorkingDirectory => "WorkingDir",
+            Self::Volumes => "Volumes",
+            Self::Healthcheck => "Healthcheck",
+        }
+    }
+}
+
 impl PulledImage {
     pub fn image_digest(&self) -> &ImageDigest {
         &self.image
@@ -342,6 +390,17 @@ impl PulledImage {
 
     pub fn project(&self) -> RegistryProject {
         self.project
+    }
+
+    /// Returns None if this image's launch defaults are not representable
+    /// by the runtime's fixed working directory, bounded arguments and
+    /// environment. The executable is checked on the final process.
+    pub fn process(&self) -> Option<&ImageProcess> {
+        self.checked_process().ok()
+    }
+
+    pub fn checked_process(&self) -> Result<&ImageProcess, ImageProcessRefusal> {
+        self.process.as_ref().map_err(|refusal| *refusal)
     }
 }
 
@@ -648,6 +707,7 @@ impl RegistryClient {
         Ok(PulledImage {
             project: self.project,
             image,
+            process: document::image_process(&config_bytes),
             archive,
             archive_bytes,
             compressed,
@@ -782,6 +842,7 @@ pub(crate) fn fixture_image(project: RegistryProject, image: ImageDigest) -> Pul
     PulledImage {
         project,
         image,
+        process: Err(ImageProcessRefusal::Config),
         archive: tempfile::tempfile().unwrap(),
         archive_bytes: 0,
         compressed: 0,

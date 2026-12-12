@@ -1,7 +1,9 @@
 //! Committed admission for an already placed, lease-protected execution.
 use crate::{
-    Collection, ErrorCode, Fingerprint, HostRole, NodeActor, NodeState, Object, Reader, Record,
-    RecordKey, Resource, StorageResult, StoreError, Subject, Version,
+    permanent_assignment, Collection, Command, ErrorCode, Fingerprint, HostRole, Mutation,
+    NodeActor, NodeState, Object, PermanentKind, PermanentProtection, PermanentState,
+    PermanentWork, Reader, Record, RecordKey, RemotePlacement, RemoteResult, Resource,
+    StorageResult, StoreError, Subject, Version,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -44,11 +46,24 @@ pub struct ProtectedExecution {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LeaseAdmission {
     pub execution: ProtectedExecution,
+    pub binding: LeaseBinding,
     pub permit_id: Version,
     pub admission: LeasePosition,
     pub required_revocation: u64,
     pub roster: LeasePosition,
     pub voter_keys_digest: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LeaseBinding {
+    Vm,
+    /// `launch` is [`crate::container_launch_digest`] of the committed spec
+    /// and pinned images at the permit's generation.
+    Container {
+        work: PermanentWork,
+        launch: Fingerprint,
+    },
 }
 
 /// All fields of the canonical v1 request, with the applied authority
@@ -125,6 +140,7 @@ pub enum LeaseRefusal {
     ExecutionMismatch,
     RosterMismatch,
     InvalidRequest,
+    SharedContainerHost,
 }
 
 pub fn lease_admission(
@@ -141,10 +157,105 @@ pub(crate) fn lease_ledger(
     execution_generation: Uuid,
 ) -> StorageResult<Option<LeaseLedger>> {
     match reader.get(&RecordKey::LeaseAdmission(execution_generation))? {
-        Some(Record::LeaseLedger(ledger)) => Ok(Some(ledger)),
+        Some(Record::LeaseLedger(ledger)) => Ok(Some(*ledger)),
         None => Ok(None),
         _ => Err(StoreError::Corrupt),
     }
+}
+
+/// Find a terminal remote report's exact protected execution. The caller
+/// must apply the authenticated, ordered report before using this mapping.
+pub fn terminal_remote_work(Command::V2(command): &Command) -> Option<PermanentWork> {
+    let Mutation::RemotePlacement { action, .. } = &command.mutation else {
+        return None;
+    };
+    match &**action {
+        RemotePlacement::Report { progress, .. }
+            if matches!(
+                progress.result,
+                RemoteResult::Exited { .. } | RemoteResult::Refused { .. } | RemoteResult::Absent
+            ) =>
+        {
+            Some(progress.work)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn container_admission(
+    reader: &dyn Reader,
+    work: PermanentWork,
+) -> StorageResult<Option<LeaseLedger>> {
+    match reader.get(&RecordKey::LeasePermit(work.permit.id))? {
+        Some(Record::LeaseExecution(id)) => Ok(lease_ledger(reader, id)?
+            .filter(|ledger| {
+                matches!(ledger.admission.binding, LeaseBinding::Container { work: bound, .. } if bound == work)
+            })),
+        None => Ok(None),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+/// The local signing confirmation can be dropped only after the domain
+/// retired this precise admission in the same apply transaction.
+pub fn retired_container_execution(
+    reader: &dyn Reader,
+    work: PermanentWork,
+) -> StorageResult<Option<Uuid>> {
+    Ok(container_admission(reader, work)?
+        .filter(|ledger| ledger.retired)
+        .map(|ledger| ledger.admission.execution.execution_generation))
+}
+
+pub(crate) fn container_fence_floor(
+    reader: &dyn Reader,
+    node: NodeActor,
+    executions: &[Uuid],
+) -> StorageResult<Vec<Uuid>> {
+    let node_floor = match reader.get(&RecordKey::PermanentFence(node))? {
+        Some(Record::ExecutionRevision(revision)) => revision,
+        None => 0,
+        _ => return Err(StoreError::Corrupt),
+    };
+    let drain_floor = match reader.get(&RecordKey::PermanentDrain(node))? {
+        Some(Record::ExecutionRevision(revision)) => revision,
+        None => 0,
+        _ => return Err(StoreError::Corrupt),
+    };
+    let mut fenced = Vec::new();
+    for &id in executions {
+        let Some(ledger) = lease_ledger(reader, id)? else {
+            continue;
+        };
+        let LeaseBinding::Container { work, .. } = ledger.admission.binding else {
+            continue;
+        };
+        if work.node() != node {
+            continue;
+        }
+        let replaced = match reader.get(&RecordKey::Subject(Subject::Object(work.object)))? {
+            Some(Record::Resource(Resource::Permanent(value))) => {
+                value.state == PermanentState::Deleting
+                    || value.generation != work.generation()
+                    || work.replica >= value.spec.replica_count()
+            }
+            Some(Record::Pruned) | None => true,
+            _ => return Err(StoreError::Corrupt),
+        };
+        if ledger.retired
+            || replaced
+            || drain_floor >= work.permit.id
+            || node_floor >= work.permit.id
+            || reader
+                .get(&RecordKey::PermanentExecutionFence(work.permit.id))?
+                .is_some()
+        {
+            fenced.push(id);
+        }
+    }
+    fenced.sort_unstable();
+    fenced.dedup();
+    Ok(fenced)
 }
 
 pub(crate) fn check_admission(
@@ -173,19 +284,51 @@ pub(crate) fn check_admission(
         reader.get(&RecordKey::Subject(Subject::Installation))?,
         Some(Record::Resource(Resource::Installation(installation)))
             if installation.id == execution.installation_id
-    ) || !matches!(
-        reader.get(&RecordKey::Subject(Subject::Object(Object {
-            collection: Collection::Nodes,
-            id: execution.node.node_id,
-        })))?,
-        Some(Record::Resource(Resource::Node(node)))
-            if node.cluster.state == NodeState::Active
-                && node.cluster.roles.host.contains(&HostRole::Vm)
-                && node.cluster.incarnation == execution.node.incarnation
     ) {
         return Ok(Err(LeaseRefusal::NotAdmitted));
     }
-    Ok(Ok(()))
+    let node = match reader.get(&RecordKey::Subject(Subject::Object(Object {
+        collection: Collection::Nodes,
+        id: execution.node.node_id,
+    })))? {
+        Some(Record::Resource(Resource::Node(node)))
+            if node.cluster.state == NodeState::Active
+                && node.cluster.incarnation == execution.node.incarnation =>
+        {
+            node
+        }
+        _ => return Ok(Err(LeaseRefusal::NotAdmitted)),
+    };
+    match admission.binding {
+        LeaseBinding::Vm if node.cluster.roles.host.contains(&HostRole::Vm) => Ok(Ok(())),
+        LeaseBinding::Vm => Ok(Err(LeaseRefusal::NotAdmitted)),
+        LeaseBinding::Container { work, launch } => {
+            let Collection::Permanent {
+                project,
+                resource_kind: PermanentKind::Service,
+            } = work.object.collection
+            else {
+                return Ok(Err(LeaseRefusal::ExecutionMismatch));
+            };
+            if permanent_assignment(work.object, work.replica) != execution.workload_id
+                || work.node() != execution.node
+                || work.generation() != execution.generation
+                || work.permit.id != admission.permit_id
+                || work.permit.protection != PermanentProtection::Local
+                || work.permit.reservation_revision.is_none()
+            {
+                return Ok(Err(LeaseRefusal::ExecutionMismatch));
+            }
+            if node.cluster.tenancy == crate::NodeTenancy::Shared {
+                return Ok(Err(LeaseRefusal::SharedContainerHost));
+            }
+            if crate::apply::committed_container_work(&reader, &node, project, work, launch)? {
+                Ok(Ok(()))
+            } else {
+                Ok(Err(LeaseRefusal::NotAdmitted))
+            }
+        }
+    }
 }
 
 /// Validate solely against rows from one applied transaction or snapshot.

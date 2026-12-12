@@ -12,6 +12,9 @@ mod local_status;
 mod node_enrolment;
 #[cfg(unix)]
 mod private_file;
+#[cfg(all(test, target_os = "linux", feature = "native-host-fixture"))]
+#[path = "../../canaveral-container/tests/support/registry.rs"]
+mod registry_fixture;
 #[cfg(unix)]
 mod remote_placement;
 

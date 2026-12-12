@@ -956,6 +956,7 @@ fn format_version_is_checked_independently_of_checksum() {
         b"CNVSNP35",
         b"CNVSNP36",
         b"CNVSNP37",
+        b"CNVSNP38",
         b"CNVSNP06",
         b"CNVSNP07",
         b"CNVSNP08",
@@ -1262,6 +1263,7 @@ async fn install_refuses_an_image_in_the_earlier_format() {
         b"CNVSNP35",
         b"CNVSNP36",
         b"CNVSNP37",
+        b"CNVSNP38",
     ] {
         let earlier = reframe(&mut built.snapshot, magic);
         let error = install(&receiver.database, built.meta.clone(), earlier)
@@ -2118,7 +2120,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
     let mut magic = [0; 8];
     image.snapshot.rewind().unwrap();
     image.snapshot.read_exact(&mut magic).unwrap();
-    assert_eq!(&magic, b"CNVSNP38");
+    assert_eq!(&magic, b"CNVSNP39");
     let limits = crate::SnapshotLimits::default();
     let (header, bytes) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
     assert_eq!(header.raft_format, crate::database::RAFT_FORMAT);

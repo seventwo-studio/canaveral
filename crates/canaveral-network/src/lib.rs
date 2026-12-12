@@ -12,7 +12,7 @@ mod link;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{Linux, LinuxConfig, NetNamespace, Tool};
+pub use linux::{DnsServer, Linux, LinuxConfig, NetNamespace, Tool};
 #[cfg(any(target_os = "linux", test))]
 #[path = "linux/policy.rs"]
 mod policy;
@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::num::NonZeroU64;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 macro_rules! identity {
@@ -316,6 +317,7 @@ pub enum Effect {
     Ensure(Network, Subnet),
     Attach(Endpoint, Subnet, TargetIdentity),
     Ready(Endpoint, bool),
+    RenewDeadline(Endpoint, Deadline),
     Detach(Endpoint),
     Remove(Network, Subnet),
     Fence(Network, AssignmentId, Vec<Endpoint>),
@@ -471,7 +473,7 @@ impl Project {
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Pending {
-    id: OperationId,
+    id: Option<OperationId>,
     effect: Effect,
     committed: Project,
     success: Outcome,
@@ -509,6 +511,9 @@ pub struct ProjectNetworks<E> {
     state: State,
     floors: AuthorityFloors,
     authority_held: bool,
+    /// The host-level part of `authority_held`: DNS answers nothing.
+    dns_held: bool,
+    dns: DnsSnapshot,
 }
 
 impl<E: Engine> ProjectNetworks<E> {
@@ -549,6 +554,8 @@ impl<E: Engine> ProjectNetworks<E> {
             state,
             floors: floors.clone(),
             authority_held: false,
+            dns_held: false,
+            dns: DnsSnapshot::default(),
         };
         controller.refresh(floors)?;
         controller.check_range()?;
@@ -566,6 +573,7 @@ impl<E: Engine> ProjectNetworks<E> {
                 Ok(Confirmation::Confirmed)
             );
         }
+        controller.publish();
         Ok(controller)
     }
 
@@ -633,7 +641,7 @@ impl<E: Engine> ProjectNetworks<E> {
                     .state
                     .pending
                     .values()
-                    .any(|pending| pending.id <= through)
+                    .any(|pending| pending.id.is_some_and(|id| id <= through))
                 || self.state.fences.keys().any(|id| *id <= through)
             {
                 return if self.state.receipts.len() >= MAX_RECEIPTS + RESERVED_REFUSALS {
@@ -739,14 +747,14 @@ impl<E: Engine> ProjectNetworks<E> {
         self.state.pending.insert(
             project_id,
             Pending {
-                id,
+                id: Some(id),
                 effect: effect.clone(),
                 committed,
                 success,
             },
         );
         self.record(id, fingerprint, Outcome::Refused(Refusal::Held))?;
-        self.journal.dispatch()?;
+        self.dispatch()?;
         if !matches!(
             self.engine
                 .apply(self.state.root, &effect, before.as_ref(), &after, target),
@@ -755,6 +763,99 @@ impl<E: Engine> ProjectNetworks<E> {
             return Ok(Outcome::Refused(Refusal::Held));
         }
         self.complete(project_id)
+    }
+
+    /// Read the installed subnet for a reusable, unheld project generation.
+    pub fn active_subnet(
+        &mut self,
+        network: Network,
+        floors: &AuthorityFloors,
+    ) -> Result<Option<Subnet>, Error> {
+        self.refresh(floors)?;
+        let now = self.engine.now()?;
+        Ok(self
+            .active_project(network, now)
+            .map(|project| project.subnet))
+    }
+
+    /// Replace the cutoff of one exact, still-live attachment. The trusted
+    /// caller supplies a new certified deadline. The prior cutoff is the CAS
+    /// token and no old renewal can revive the attachment on a replay.
+    pub fn renew_deadline(
+        &mut self,
+        handle: AttachmentHandle,
+        previous: Deadline,
+        deadline: Deadline,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error> {
+        self.journal.healthy()?;
+        self.refresh(floors)?;
+        let now = self.engine.now()?;
+        let id = handle.network.project;
+        let Some(mut project) = self.active_project(handle.network, now).cloned() else {
+            return Ok(Outcome::Refused(Refusal::Held));
+        };
+        let endpoint = match find_endpoint(&mut project, handle) {
+            Ok(endpoint) => endpoint,
+            Err(refusal) => return Ok(Outcome::Refused(refusal)),
+        };
+        if endpoint.state == EndpointState::Fenced
+            || !previous.valid_at(now)
+            || deadline.clock != previous.clock
+            || deadline.millis <= previous.millis
+        {
+            return Ok(Outcome::Refused(Refusal::Expired));
+        }
+        if endpoint.spec.deadline == Some(deadline) {
+            return Ok(Outcome::Updated);
+        }
+        if endpoint.spec.deadline != Some(previous) {
+            return Ok(Outcome::Refused(Refusal::Stale));
+        }
+        // The old authority must cover the four-second preflight/dispatch window.
+        if previous.millis.get() - now.millis.get() < 4_000 {
+            return Ok(Outcome::Refused(Refusal::Expired));
+        }
+        endpoint.spec.deadline = Some(deadline);
+        let effect = Effect::RenewDeadline(endpoint.clone(), previous);
+        let before = self.before(id);
+        let after = project.installed();
+        self.state.pending.insert(
+            id,
+            Pending {
+                id: None,
+                effect: effect.clone(),
+                committed: project,
+                success: Outcome::Updated,
+            },
+        );
+        self.save()?;
+        self.dispatch()?;
+        if !matches!(
+            self.engine
+                .apply(self.state.root, &effect, before.as_ref(), &after, None),
+            Ok(Confirmation::Confirmed)
+        ) {
+            return Ok(Outcome::Refused(Refusal::Held));
+        }
+        self.complete(id)
+    }
+
+    fn active_project(&self, network: Network, now: Deadline) -> Option<&Project> {
+        let project = self.state.projects.get(&network.project)?;
+        (self.journal.healthy().is_ok()
+            && !self.authority_held
+            && self.state.boot == now.clock
+            && project.network == network
+            && !project.removed
+            && !project.held
+            && !self.state.pending.contains_key(&network.project)
+            && !self
+                .state
+                .fences
+                .values()
+                .any(|(subject, _)| *subject == network))
+        .then_some(project)
     }
 
     fn attachment_is_live(&self, handle: AttachmentHandle) -> bool {
@@ -778,97 +879,154 @@ impl<E: Engine> ProjectNetworks<E> {
     }
 
     /// Scoped, ready addresses for the local resolver. Expiry is evaluated at
-    /// lookup even when the caller has not performed recovery.
+    /// lookup even when the caller has not performed recovery. It answers
+    /// from the same members as the published resolver view.
     pub fn lookup(&self, network: Network, name: &EndpointName, now: Deadline) -> Vec<Ipv4Addr> {
-        let Some(project) = self.state.projects.get(&network.project) else {
-            return Vec::new();
-        };
-        if self.journal.healthy().is_err()
-            || self.authority_held
-            || self.state.boot != now.clock
-            || project.network != network
-            || project.removed
-            || project.held
-            || self.state.pending.contains_key(&network.project)
-            || self
-                .state
-                .fences
-                .values()
-                .any(|(subject, _)| *subject == network)
-        {
+        if !self.dns_serving() || self.state.boot != now.clock {
             return Vec::new();
         }
-        project
-            .endpoints
-            .values()
-            .filter(|endpoint| {
-                endpoint.state == EndpointState::Ready
-                    && (&endpoint.spec.service == name || &endpoint.spec.replica == name)
-                    && endpoint
-                        .spec
-                        .deadline
-                        .is_none_or(|deadline| deadline.valid_at(now))
-            })
-            .map(|endpoint| endpoint.address)
-            .collect()
+        self.state
+            .projects
+            .get(&network.project)
+            .filter(|project| project.network == network)
+            .and_then(|project| self.answerable(&network.project, project))
+            .map_or_else(Vec::new, |project| ready_addresses(&project, name, now))
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    /// Whether DNS may answer on this host at all. This is the authority hold
+    /// without its member-level part, which removes only the members it
+    /// names (see [`Self::answerable`]).
+    fn dns_serving(&self) -> bool {
+        self.journal.healthy().is_ok() && !self.dns_held
+    }
+
+    /// The members of `project` DNS may name and answer, or None when the
+    /// project itself has no authority.
+    ///
+    /// Project-level: removal, a held project (its installed inventory could
+    /// not be confirmed) and a pending Ensure or Remove, which change the
+    /// bridge and subnet every member uses. Member-level: a pending Attach,
+    /// Ready or Detach removes the member it names, a fence pending on the
+    /// project network removes the members of its assignment, and a floor
+    /// that retires an attachment or fences an assignment removes those
+    /// members. Each of these rewrites only the named member's port, rules
+    /// entry or readiness; every other member's committed state stays
+    /// installed. A pending deadline renewal removes nothing: the committed
+    /// deadline it replaces stays installed and every lookup checks it.
+    fn answerable(&self, id: &ProjectId, project: &Project) -> Option<Project> {
+        if project.removed || project.held {
+            return None;
+        }
+        let pending = match self.state.pending.get(id).map(|pending| &pending.effect) {
+            None | Some(Effect::RenewDeadline(..)) => None,
+            Some(
+                Effect::Attach(endpoint, ..)
+                | Effect::Ready(endpoint, _)
+                | Effect::Detach(endpoint),
+            ) => Some(endpoint.spec.attachment),
+            Some(Effect::Ensure(..) | Effect::Remove(..) | Effect::Fence(..)) => return None,
+        };
+        let fenced: BTreeSet<_> = self
+            .state
+            .fences
+            .values()
+            .filter(|(subject, _)| *subject == project.network)
+            .map(|(_, assignment)| *assignment)
+            .collect();
+        let mut project = project.clone();
+        project.endpoints.retain(|_, endpoint| {
+            Some(endpoint.spec.attachment) != pending
+                && !fenced.contains(&endpoint.spec.assignment)
+                && !self.member_stale(endpoint)
+        });
+        Some(project)
+    }
+
+    /// The resolver's view of this controller. It is published at every
+    /// journal write and authority refresh, so a resolver that reads it
+    /// never waits for an operation in flight.
+    pub fn dns(&self) -> DnsSnapshot {
+        self.dns.clone()
+    }
+
+    /// Take a changed caller floor now instead of at the next operation, and
+    /// republish the resolver view with it.
+    pub fn refresh_floors(&mut self, floors: &AuthorityFloors) -> Result<(), Error> {
+        self.refresh(floors)
+    }
+
+    #[cfg(test)]
     fn accepts_forwarded_reply(
         &self,
         handle: AttachmentHandle,
         address: Ipv4Addr,
         now: Deadline,
     ) -> bool {
-        self.dns_endpoint(handle.network, address, now)
-            .is_some_and(|endpoint| {
-                endpoint.handle == handle && endpoint.spec.egress == Egress::Outbound
-            })
+        self.dns
+            .view()
+            .accepts_forwarded_reply(handle, address, now)
     }
 
-    #[cfg(any(target_os = "linux", test))]
-    fn dns_endpoint(
-        &self,
-        network: Network,
-        address: Ipv4Addr,
-        now: Deadline,
-    ) -> Option<&Endpoint> {
-        if self.authority_held
-            || self.state.boot != now.clock
-            || self.journal.healthy().is_err()
-            || self.state.pending.contains_key(&network.project)
-            || self
-                .state
-                .fences
-                .values()
-                .any(|(subject, _)| *subject == network)
-        {
-            return None;
-        }
-        let project = self.state.projects.get(&network.project)?;
-        if project.network != network || project.removed || project.held {
-            return None;
-        }
-        project.endpoints.values().find(|endpoint| {
-            endpoint.address == address
-                && matches!(
-                    endpoint.state,
-                    EndpointState::Ready | EndpointState::Attached
-                )
-                && endpoint
-                    .spec
-                    .deadline
-                    .is_none_or(|deadline| deadline.valid_at(now))
-        })
+    fn save(&mut self) -> Result<(), Error> {
+        let result = self.journal.save(&self.state);
+        self.publish();
+        result
+    }
+
+    fn dispatch(&mut self) -> Result<(), Error> {
+        let result = self.journal.dispatch();
+        self.publish();
+        result
+    }
+
+    /// Publish what DNS may answer: the members [`Self::answerable`] keeps,
+    /// while the host serves at all.
+    fn publish(&self) {
+        let serving = self.dns_serving();
+        let projects = self
+            .state
+            .projects
+            .iter()
+            .filter(|_| serving)
+            .filter_map(|(id, project)| Some((*id, self.answerable(id, project)?)))
+            .collect();
+        let assignments = self
+            .state
+            .projects
+            .values()
+            .chain(
+                self.state
+                    .pending
+                    .values()
+                    .map(|pending| &pending.committed),
+            )
+            .filter(|project| !project.removed)
+            .flat_map(|project| project.endpoints.values())
+            .filter(|endpoint| endpoint.state != EndpointState::Fenced)
+            .map(|endpoint| endpoint.spec.assignment)
+            .collect();
+        self.dns.publish(DnsView {
+            boot: self.state.boot,
+            serving,
+            projects,
+            assignments,
+        });
     }
 
     fn refresh(&mut self, incoming: &AuthorityFloors) -> Result<(), Error> {
+        let result = self.refresh_authority(incoming);
+        self.publish();
+        result
+    }
+
+    fn refresh_authority(&mut self, incoming: &AuthorityFloors) -> Result<(), Error> {
         if incoming.generations.len() > MAX_PROJECTS
             || incoming.retired_networks.len() > MAX_FENCED
             || incoming.retired_attachments.len() > MAX_FENCED
             || incoming.fenced_assignments.len() > MAX_FENCED
         {
             self.authority_held = true;
+            self.dns_held = true;
             return Err(Error::AuthorityFloor);
         }
         let last_prefix = self.floors.sealed_through;
@@ -877,6 +1035,7 @@ impl<E: Engine> ProjectNetworks<E> {
         let now = self.engine.now()?;
         if now.clock.is_nil() {
             self.authority_held = true;
+            self.dns_held = true;
             return Err(Error::Engine);
         }
         self.update_authority_hold(now);
@@ -884,32 +1043,53 @@ impl<E: Engine> ProjectNetworks<E> {
     }
 
     fn update_authority_hold(&mut self, now: Deadline) {
-        self.authority_held = self.state.boot != now.clock
-            || self
-                .state
+        let projects = || {
+            self.state
                 .projects
                 .values()
-                .any(|project| self.stale(project))
-            || self
-                .state
-                .pending
-                .values()
-                .any(|pending| self.stale(&pending.committed));
+                .chain(
+                    self.state
+                        .pending
+                        .values()
+                        .map(|pending| &pending.committed),
+                )
+                .filter(|project| !project.removed)
+        };
+        // A retired network generation, or another boot, holds DNS for the
+        // whole host. A floor naming one member holds operations but takes
+        // only that member out of DNS.
+        self.dns_held = self.state.boot != now.clock
+            || projects().any(|project| !self.current(project.network));
+        self.authority_held = self.dns_held
+            || projects().any(|project| {
+                project
+                    .endpoints
+                    .values()
+                    .any(|endpoint| self.member_stale(endpoint))
+            });
+        // Every caller has saved before this; DNS must see the hold change.
+        self.publish();
     }
 
     fn stale(&self, project: &Project) -> bool {
         !project.removed
             && (!self.current(project.network)
-                || project.endpoints.values().any(|endpoint| {
-                    self.floors
-                        .retired_attachments
-                        .contains(&endpoint.spec.attachment)
-                        || (endpoint.state != EndpointState::Fenced
-                            && self
-                                .floors
-                                .fenced_assignments
-                                .contains(&endpoint.spec.assignment))
-                }))
+                || project
+                    .endpoints
+                    .values()
+                    .any(|endpoint| self.member_stale(endpoint)))
+    }
+
+    /// A floor retired this attachment or fenced this live assignment.
+    fn member_stale(&self, endpoint: &Endpoint) -> bool {
+        self.floors
+            .retired_attachments
+            .contains(&endpoint.spec.attachment)
+            || (endpoint.state != EndpointState::Fenced
+                && self
+                    .floors
+                    .fenced_assignments
+                    .contains(&endpoint.spec.assignment))
     }
 
     fn check_range(&self) -> Result<(), Error> {
@@ -984,7 +1164,7 @@ impl<E: Engine> ProjectNetworks<E> {
             && self.state.projects.values().all(|project| project.removed)
         {
             self.state.boot = now.clock;
-            self.journal.save(&self.state)?;
+            self.save()?;
         }
         if self.state.boot == now.clock {
             self.reconcile()?;
@@ -1003,16 +1183,18 @@ impl<E: Engine> ProjectNetworks<E> {
                     .map(|endpoint| endpoint.spec.attachment)
             }));
         if let Some(pending) = self.state.pending.remove(&id) {
-            let receipt = self
-                .state
-                .receipts
-                .get_mut(&pending.id)
-                .ok_or(Error::Journal)?;
-            receipt.outcome = if matches!(pending.effect, Effect::Remove(..)) {
-                Outcome::Removed
-            } else {
-                Outcome::Refused(Refusal::Retired)
-            };
+            if let Some(operation) = pending.id {
+                let receipt = self
+                    .state
+                    .receipts
+                    .get_mut(&operation)
+                    .ok_or(Error::Journal)?;
+                receipt.outcome = if matches!(pending.effect, Effect::Remove(..)) {
+                    Outcome::Removed
+                } else {
+                    Outcome::Refused(Refusal::Retired)
+                };
+            }
             self.state.projects.insert(id, pending.committed);
         }
         let project = self.state.projects.get_mut(&id).ok_or(Error::Journal)?;
@@ -1035,7 +1217,7 @@ impl<E: Engine> ProjectNetworks<E> {
                 .outcome = Outcome::Fenced;
         }
         self.prune();
-        self.journal.save(&self.state)
+        self.save()
     }
 
     fn current(&self, network: Network) -> bool {
@@ -1061,7 +1243,7 @@ impl<E: Engine> ProjectNetworks<E> {
                 outcome: outcome.clone(),
             },
         );
-        self.journal.save(&self.state)?;
+        self.save()?;
         Ok(outcome)
     }
 
@@ -1104,7 +1286,7 @@ impl<E: Engine> ProjectNetworks<E> {
         }
         self.state.fences.insert(id, (network, assignment));
         self.record(id, fingerprint, Outcome::Refused(Refusal::Held))?;
-        self.journal.dispatch()?;
+        self.dispatch()?;
         self.apply_fence(id)?;
         Ok(self.state.receipts[&id].outcome.clone())
     }
@@ -1195,7 +1377,7 @@ impl<E: Engine> ProjectNetworks<E> {
                     );
             }
             self.prune();
-            self.journal.save(&self.state)?;
+            self.save()?;
             let now = self.engine.now()?;
             self.update_authority_hold(now);
         }
@@ -1237,12 +1419,14 @@ impl<E: Engine> ProjectNetworks<E> {
                     let pending = self.state.pending.remove(&project).ok_or(Error::Journal)?;
                     // Attach needs a new, live namespace descriptor. The old ID
                     // keeps its receipt and the caller can retry with a fresh ID.
-                    self.state
-                        .receipts
-                        .get_mut(&pending.id)
-                        .ok_or(Error::Journal)?
-                        .outcome = Outcome::Refused(Refusal::InvalidTarget);
-                    self.journal.save(&self.state)?;
+                    if let Some(id) = pending.id {
+                        self.state
+                            .receipts
+                            .get_mut(&id)
+                            .ok_or(Error::Journal)?
+                            .outcome = Outcome::Refused(Refusal::InvalidTarget);
+                    }
+                    self.save()?;
                 }
                 Ok(Confirmation::Unknown) | Err(_) => {}
             }
@@ -1262,12 +1446,14 @@ impl<E: Engine> ProjectNetworks<E> {
         }
         self.state.projects.insert(project, pending.committed);
         self.prune();
-        self.state
-            .receipts
-            .get_mut(&pending.id)
-            .ok_or(Error::Journal)?
-            .outcome = pending.success.clone();
-        self.journal.save(&self.state)?;
+        if let Some(id) = pending.id {
+            self.state
+                .receipts
+                .get_mut(&id)
+                .ok_or(Error::Journal)?
+                .outcome = pending.success.clone();
+        }
+        self.save()?;
         Ok(pending.success)
     }
 
@@ -1514,6 +1700,239 @@ fn find_endpoint(
         .get_mut(&handle.attachment)
         .filter(|endpoint| endpoint.handle == handle)
         .ok_or(Refusal::Stale)
+}
+
+fn ready_addresses(project: &Project, name: &EndpointName, now: Deadline) -> Vec<Ipv4Addr> {
+    project
+        .endpoints
+        .values()
+        .filter(|endpoint| {
+            endpoint.state == EndpointState::Ready
+                && (&endpoint.spec.service == name || &endpoint.spec.replica == name)
+                && endpoint
+                    .spec
+                    .deadline
+                    .is_none_or(|deadline| deadline.valid_at(now))
+        })
+        .map(|endpoint| endpoint.address)
+        .collect()
+}
+
+/// What the project resolver may answer: the controller's committed state as
+/// of its last journal write or authority refresh.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Default)]
+pub(crate) struct DnsView {
+    boot: Uuid,
+    serving: bool,
+    projects: BTreeMap<ProjectId, Project>,
+    /// Every assignment with an unfenced endpoint, so a newer caller floor
+    /// removes its members as the controller's own refresh would.
+    assignments: BTreeSet<AssignmentId>,
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[derive(Default)]
+struct DnsAuthority {
+    view: Arc<DnsView>,
+    fenced: BTreeSet<AssignmentId>,
+    /// `view` without the members of `fenced`, kept until either changes.
+    filtered: Option<Arc<DnsView>>,
+}
+
+/// The published resolver view. The controller replaces it under a lock it
+/// holds only for the swap, and the resolver reads it without the
+/// controller.
+#[derive(Clone, Default)]
+pub struct DnsSnapshot(Arc<Mutex<DnsAuthority>>);
+
+impl DnsSnapshot {
+    /// Replace the assignments the caller's floor fences. Until the
+    /// controller refreshes with that floor, their members are left out of
+    /// every view, as queriers and as answers. A caller with more than one
+    /// thread adding assignments uses `fence_more` and `unfence` instead:
+    /// a replacement drops what another thread added and has not committed.
+    pub fn fence(&self, fenced: &BTreeSet<AssignmentId>) {
+        self.change(|set| set.clone_from(fenced));
+    }
+
+    /// Add assignments to the fenced set without dropping any.
+    pub fn fence_more(&self, fenced: &BTreeSet<AssignmentId>) {
+        self.change(|set| set.extend(fenced.iter().copied()));
+    }
+
+    /// Remove only these assignments from the fenced set.
+    pub fn unfence(&self, assignments: &BTreeSet<AssignmentId>) {
+        self.change(|set| set.retain(|assignment| !assignments.contains(assignment)));
+    }
+
+    /// The assignments fenced ahead of the controller.
+    pub fn fenced(&self) -> BTreeSet<AssignmentId> {
+        self.0
+            .lock()
+            .map(|authority| authority.fenced.clone())
+            .unwrap_or_default()
+    }
+
+    fn change(&self, change: impl FnOnce(&mut BTreeSet<AssignmentId>)) {
+        if let Ok(mut authority) = self.0.lock() {
+            change(&mut authority.fenced);
+            authority.filtered = None;
+        }
+    }
+
+    fn publish(&self, view: DnsView) {
+        if let Ok(mut authority) = self.0.lock() {
+            authority.view = Arc::new(view);
+            authority.filtered = None;
+        }
+    }
+
+    /// The current view without the caller-fenced members, or one that
+    /// answers nothing.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn view(&self) -> Arc<DnsView> {
+        let Ok(mut authority) = self.0.lock() else {
+            return Arc::default();
+        };
+        if authority.view.assignments.is_disjoint(&authority.fenced) {
+            return authority.view.clone();
+        }
+        let DnsAuthority {
+            view,
+            fenced,
+            filtered,
+        } = &mut *authority;
+        filtered
+            .get_or_insert_with(|| Arc::new(view.without(fenced)))
+            .clone()
+    }
+}
+
+/// What one query from a project member gets.
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) enum DnsServe {
+    /// Send it unless this deadline has passed by then.
+    Reply(Vec<u8>, Option<Deadline>),
+    Forward(AttachmentHandle),
+    Drop,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl DnsView {
+    /// This view without the members of `fenced`.
+    fn without(&self, fenced: &BTreeSet<AssignmentId>) -> Self {
+        let mut view = self.clone();
+        for project in view.projects.values_mut() {
+            project
+                .endpoints
+                .retain(|_, endpoint| !fenced.contains(&endpoint.spec.assignment));
+        }
+        view.assignments
+            .retain(|assignment| !fenced.contains(assignment));
+        view
+    }
+
+    fn project(&self, network: Network, now: Deadline) -> Option<&Project> {
+        if !self.serving || self.boot != now.clock {
+            return None;
+        }
+        self.projects
+            .get(&network.project)
+            .filter(|project| project.network == network)
+    }
+
+    fn endpoint(&self, network: Network, address: Ipv4Addr, now: Deadline) -> Option<&Endpoint> {
+        self.project(network, now)?
+            .endpoints
+            .values()
+            .find(|endpoint| {
+                endpoint.address == address
+                    && matches!(
+                        endpoint.state,
+                        EndpointState::Ready | EndpointState::Attached
+                    )
+                    && endpoint
+                        .spec
+                        .deadline
+                        .is_none_or(|deadline| deadline.valid_at(now))
+            })
+    }
+
+    pub(crate) fn accepts_forwarded_reply(
+        &self,
+        handle: AttachmentHandle,
+        address: Ipv4Addr,
+        now: Deadline,
+    ) -> bool {
+        self.endpoint(handle.network, address, now)
+            .is_some_and(|endpoint| {
+                endpoint.handle == handle && endpoint.spec.egress == Egress::Outbound
+            })
+    }
+
+    pub(crate) fn ready(
+        &self,
+        network: Network,
+        name: &EndpointName,
+        now: Deadline,
+    ) -> Vec<Ipv4Addr> {
+        self.project(network, now)
+            .map_or_else(Vec::new, |project| ready_addresses(project, name, now))
+    }
+
+    /// Current endpoints the caller's committed evidence selects. None means
+    /// unavailable evidence, which answers SERVFAIL.
+    pub(crate) fn committed(
+        &self,
+        network: Network,
+        name: &EndpointName,
+        now: Deadline,
+        handles: &[AttachmentHandle],
+    ) -> Option<Vec<Ipv4Addr>> {
+        let addresses: Vec<_> = self
+            .project(network, now)?
+            .endpoints
+            .values()
+            .filter(|endpoint| {
+                endpoint.state != EndpointState::Fenced
+                    && (&endpoint.spec.service == name || &endpoint.spec.replica == name)
+                    && handles.contains(&endpoint.handle)
+                    && endpoint
+                        .spec
+                        .deadline
+                        .is_some_and(|deadline| deadline.valid_at(now))
+            })
+            .map(|endpoint| endpoint.address)
+            .collect();
+        // Committed evidence named these endpoints, so the service exists.
+        // A fenced or expired attachment is unavailable, not absent.
+        (!addresses.is_empty()).then_some(addresses)
+    }
+
+    /// Answer one query that arrived on `network`'s listener from `source`.
+    pub(crate) fn serve(
+        &self,
+        network: Network,
+        source: Ipv4Addr,
+        query: &[u8],
+        now: Deadline,
+        upstream: bool,
+        mut lookup: impl FnMut(&Self, Network, &EndpointName, Deadline) -> Option<Vec<Ipv4Addr>>,
+    ) -> DnsServe {
+        let Some(endpoint) = self.endpoint(network, source, now) else {
+            return DnsServe::Drop;
+        };
+        let outbound = endpoint.spec.egress == Egress::Outbound && upstream;
+        match crate::resolver::resolve_checked(query, outbound, |name| {
+            lookup(self, network, name, now)
+        }) {
+            DnsAction::Reply(reply) => DnsServe::Reply(reply, endpoint.spec.deadline),
+            DnsAction::Forward if upstream => DnsServe::Forward(endpoint.handle),
+            DnsAction::Forward | DnsAction::Drop => DnsServe::Drop,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -4,6 +4,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[cfg(any(target_os = "linux", test))]
+mod attached_network;
+#[cfg(any(target_os = "linux", test))]
 mod journal;
 #[cfg(target_os = "linux")]
 mod native;
@@ -15,12 +17,21 @@ pub mod registry;
 mod runtime;
 mod spec;
 mod stop_proof;
+#[cfg(any(target_os = "linux", test))]
+mod stop_task;
 mod unpack;
 
 #[cfg(target_os = "linux")]
-pub use native::{CgroupBudget, Containerd, ContainerdConfig, ImageDiskBudget, VerifiedTool};
+pub use attached_network::AttachedNetwork;
+#[cfg(all(test, not(target_os = "linux")))]
+use attached_network::AttachedNetwork;
+#[cfg(target_os = "linux")]
+pub use native::{
+    CgroupBudget, Containerd, ContainerdConfig, ExitCutoffs, ImageDiskBudget, StopWatchdog,
+    VerifiedTool,
+};
 #[cfg(any(target_os = "linux", test))]
-pub use runtime::Runtime;
+pub use runtime::{ImagePreparer, Runtime};
 pub use spec::*;
 pub use stop_proof::{StopChallenge, SupervisorStopProof};
 

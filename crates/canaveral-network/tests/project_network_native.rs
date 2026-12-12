@@ -59,7 +59,6 @@ mod linux {
     impl Guest {
         fn new(name: &'static str) -> Self {
             ip(&["netns", "add", name]);
-            ip(&["-n", name, "link", "set", "lo", "up"]);
             Self(name)
         }
 
@@ -516,6 +515,11 @@ mod linux {
             lab.attach(attachment(a, 11, "client", Egress::Outbound), &client);
         let (a_handle, a_addr) = lab.attach(attachment(a, 12, "web", Egress::None), &a_web);
         let (b_handle, b_addr) = lab.attach(attachment(b, 13, "web", Egress::None), &b_web);
+        assert!(
+            a_web.ping(Ipv4Addr::LOCALHOST),
+            "attach must bring guest loopback up"
+        );
+        assert!(a_web.ping(a_addr), "local delivery to the attached address");
         assert_eq!(lab.run(Command::Ready(a_handle, true)), Outcome::Updated);
         assert_eq!(lab.run(Command::Ready(b_handle, true)), Outcome::Updated);
 
@@ -727,12 +731,32 @@ mod linux {
         let timed = Guest::new("fixture-timed");
         let mut spec = attachment(a, 14, "timed", Egress::None);
         let clock = lab.driver.clock().unwrap();
-        spec.deadline = Some(Deadline {
+        let initial = Deadline {
             millis: n(clock.millis.get() + 8_000),
             ..clock
-        });
+        };
+        spec.deadline = Some(initial);
         let (timed_handle, timed_addr) = lab.attach(spec, &timed);
         assert!(client.ping(timed_addr));
+        let renewed = Deadline {
+            millis: n(initial.millis.get() + 6_000),
+            ..initial
+        };
+        assert_eq!(
+            lab.driver
+                .renew_deadline(timed_handle, initial, renewed, &lab.floors)
+                .unwrap(),
+            Outcome::Updated
+        );
+        let now = lab.driver.clock().unwrap();
+        std::thread::sleep(Duration::from_millis(
+            initial.millis.get().saturating_sub(now.millis.get()) + 100,
+        ));
+        assert!(lab.driver.clock().unwrap().millis > initial.millis);
+        assert!(
+            client.ping(timed_addr),
+            "renewed nft rules must forward past the first cutoff"
+        );
         let deadline = Instant::now() + Duration::from_secs(10);
         while client.ping(timed_addr) {
             assert!(Instant::now() < deadline, "timed endpoint kept forwarding");

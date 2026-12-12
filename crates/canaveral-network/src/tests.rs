@@ -45,6 +45,9 @@ struct Fixture {
     vanished: BTreeSet<AttachmentId>,
     partial_attach: bool,
     partial_port: Option<AttachmentId>,
+    /// Hold the next renewal inside the engine for this long, after
+    /// saying so on the channel.
+    stall: Option<(std::time::Duration, std::sync::mpsc::Sender<()>)>,
 }
 
 #[derive(Default, Clone)]
@@ -76,6 +79,13 @@ impl Engine for Fake {
         after: &Inventory,
         _: Option<&u64>,
     ) -> Result<Confirmation, Error> {
+        if matches!(effect, Effect::RenewDeadline(..)) {
+            let stall = self.0.lock().unwrap().stall.take();
+            if let Some((pause, started)) = stall {
+                started.send(()).unwrap();
+                std::thread::sleep(pause);
+            }
+        }
         let mut engine = self.0.lock().unwrap();
         if engine.unavailable
             || (!matches!(effect, Effect::Fence(..))
@@ -143,6 +153,15 @@ impl Engine for Fake {
     ) -> Result<Confirmation, Error> {
         if self.confirm(root, effect, after)? == Confirmation::Confirmed {
             return Ok(Confirmation::Confirmed);
+        }
+        if matches!(effect, Effect::RenewDeadline(..)) {
+            return Ok(
+                if self.0.lock().unwrap().projects.get(&after.network) == before {
+                    Confirmation::Absent
+                } else {
+                    Confirmation::Unknown
+                },
+            );
         }
         if let Effect::Attach(endpoint, ..) = effect {
             let mut engine = self.0.lock().unwrap();
@@ -466,6 +485,93 @@ fn scoped_ready_names_withdraw_at_deadline_and_fence() {
         run(&mut driver, 9, Command::Ready(x, true)),
         Outcome::Refused(Refusal::Expired)
     );
+}
+
+#[test]
+fn renewal_flushes_intent_and_never_resurrects_an_attachment() {
+    use journal::Boundary::*;
+    let boundaries = [
+        StageCommitted,
+        WatermarkCommitted,
+        CheckpointCommitted,
+        Dispatch,
+        StageCommitted,
+        WatermarkCommitted,
+        CheckpointCommitted,
+    ];
+    let floors = AuthorityFloors::empty();
+    for cut in 0..=boundaries.len() {
+        let dir = directory();
+        let engine = Fake::default();
+        let mut driver = opened(&dir, &engine, &floors);
+        let id = network(1);
+        run(&mut driver, 1, Command::Ensure(id));
+        assert!(driver.active_subnet(id, &floors).unwrap().is_some());
+        let mut requested = spec(id, 12);
+        requested.deadline = Some(now(8_000));
+        let (handle, address) = attach(&mut driver, 2, requested.clone());
+        assert_eq!(
+            run(&mut driver, 3, Command::Ready(handle, true)),
+            Outcome::Updated
+        );
+        let other = AttachmentHandle {
+            token: Uuid::new_v4(),
+            ..handle
+        };
+        assert_eq!(
+            driver
+                .renew_deadline(other, now(8_000), now(10_000), &floors)
+                .unwrap(),
+            Outcome::Refused(Refusal::Stale)
+        );
+        let calls = engine.0.lock().unwrap().calls;
+        driver.journal.trace.clear();
+        driver.journal.cut = (cut < boundaries.len()).then_some(cut);
+        let result = driver.renew_deadline(handle, now(8_000), now(10_000), &floors);
+        assert_eq!(result.is_err(), cut < boundaries.len());
+        assert_eq!(
+            driver.journal.trace,
+            boundaries[..(cut + 1).min(boundaries.len())]
+        );
+        assert_eq!(
+            engine.0.lock().unwrap().calls,
+            calls + usize::from(cut >= 4)
+        );
+        drop(driver);
+        let mut driver = opened(&dir, &engine, &floors);
+        // Reopening first reads back the pending operation. The fake engine
+        // does not retry if the new deadline was never dispatched.
+        run(&mut driver, 4, Command::Recover);
+        let name = "web".to_owned().try_into().unwrap();
+        if cut >= 4 {
+            assert_eq!(driver.lookup(id, &name, now(8_001)), [address]);
+            assert_eq!(driver.state.receipts.len(), 4);
+        }
+        let mut fenced = floors.clone();
+        fenced.fenced_assignments.insert(requested.assignment);
+        assert!(matches!(
+            driver.renew_deadline(handle, now(10_000), now(12_000), &fenced),
+            Ok(Outcome::Refused(Refusal::Held))
+        ));
+        assert_eq!(
+            driver
+                .execute(
+                    n(5),
+                    Command::Fence(id, requested.assignment),
+                    None,
+                    &fenced
+                )
+                .unwrap(),
+            Outcome::Fenced
+        );
+        assert_eq!(
+            driver
+                .renew_deadline(handle, now(10_000), now(12_000), &fenced)
+                .unwrap(),
+            Outcome::Refused(Refusal::Expired)
+        );
+        assert!(driver.lookup(id, &name, now(9_000)).is_empty());
+    }
 }
 
 #[test]
@@ -1312,4 +1418,644 @@ fn interrupted_attach_requires_the_new_port_for_positive_confirmation() {
         Outcome::Refused(Refusal::InvalidTarget)
     );
     assert_eq!(run(&mut driver, 3, Command::Remove(net)), Outcome::Removed);
+}
+
+#[test]
+fn another_executions_fence_holds_renewal_only_until_its_local_fence() {
+    let dir = directory();
+    let engine = Fake::default();
+    let floors = AuthorityFloors::empty();
+    let mut driver = with_spare_addresses(&dir, &engine);
+    let id = network(1);
+    run(&mut driver, 1, Command::Ensure(id));
+    let mut fenced_spec = spec(id, 11);
+    fenced_spec.deadline = Some(now(8_000));
+    let mut running_spec = spec(id, 12);
+    running_spec.deadline = Some(now(8_000));
+    let (fenced_handle, _) = attach(&mut driver, 2, fenced_spec.clone());
+    let (running, _) = attach(&mut driver, 3, running_spec);
+    let mut fenced = floors.clone();
+    fenced.fenced_assignments.insert(fenced_spec.assignment);
+    // Control committed a fence for the first execution only. Until that
+    // execution's cleanup applies it, the shared controller holds the other.
+    for _ in 0..2 {
+        assert_eq!(
+            driver
+                .renew_deadline(running, now(8_000), now(10_000), &fenced)
+                .unwrap(),
+            Outcome::Refused(Refusal::Held)
+        );
+    }
+    assert_eq!(
+        driver
+            .execute(
+                n(4),
+                Command::Fence(id, fenced_spec.assignment),
+                None,
+                &fenced
+            )
+            .unwrap(),
+        Outcome::Fenced
+    );
+    assert_eq!(
+        driver
+            .renew_deadline(running, now(8_000), now(10_000), &fenced)
+            .unwrap(),
+        Outcome::Updated
+    );
+    assert_eq!(
+        driver
+            .renew_deadline(fenced_handle, now(8_000), now(10_000), &fenced)
+            .unwrap(),
+        Outcome::Refused(Refusal::Expired)
+    );
+}
+
+#[test]
+fn renewal_requires_a_strictly_later_deadline() {
+    let dir = directory();
+    let engine = Fake::default();
+    let floors = AuthorityFloors::empty();
+    let mut driver = opened(&dir, &engine, &floors);
+    let id = network(1);
+    run(&mut driver, 1, Command::Ensure(id));
+    let mut requested = spec(id, 12);
+    requested.deadline = Some(now(8_000));
+    let (handle, _) = attach(&mut driver, 2, requested);
+    for earlier_or_same in [now(7_000), now(8_000)] {
+        assert_eq!(
+            driver
+                .renew_deadline(handle, now(8_000), earlier_or_same, &floors)
+                .unwrap(),
+            Outcome::Refused(Refusal::Expired)
+        );
+    }
+    assert_eq!(
+        driver
+            .renew_deadline(handle, now(8_000), now(8_001), &floors)
+            .unwrap(),
+        Outcome::Updated
+    );
+}
+
+#[test]
+fn renewal_requires_the_old_deadline_to_cover_the_dispatch_margin() {
+    // The fake engine's clock reads one millisecond.
+    for (installed, expected) in [
+        (4_000, Outcome::Refused(Refusal::Expired)),
+        (4_001, Outcome::Updated),
+    ] {
+        let dir = directory();
+        let engine = Fake::default();
+        let floors = AuthorityFloors::empty();
+        let mut driver = opened(&dir, &engine, &floors);
+        let id = network(1);
+        run(&mut driver, 1, Command::Ensure(id));
+        let mut requested = spec(id, 12);
+        requested.deadline = Some(now(installed));
+        let (handle, _) = attach(&mut driver, 2, requested);
+        assert_eq!(
+            driver
+                .renew_deadline(handle, now(installed), now(10_000), &floors)
+                .unwrap(),
+            expected,
+            "installed {installed}"
+        );
+    }
+}
+
+fn dns_query(labels: &[&str]) -> Vec<u8> {
+    let mut bytes = vec![1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in labels {
+        bytes.push(label.len() as u8);
+        bytes.extend(label.as_bytes());
+    }
+    bytes.push(0);
+    bytes.extend([0, 1, 0, 1]);
+    bytes
+}
+
+/// A renewal holds the controller for 1.5 s inside the engine, as a native
+/// rule rewrite with its read-backs can. Lookups read the published view
+/// instead and are answered at once, from the committed deadline the
+/// renewal is replacing; the uncommitted one is never served.
+#[test]
+fn dns_answers_from_the_published_view_while_a_renewal_holds_the_controller() {
+    use std::time::{Duration, Instant as Wall};
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let network = network(1);
+    run(&mut driver, 1, Command::Ensure(network));
+    let deadline = Some(now(8_000));
+    let (server, server_address) = attach(
+        &mut driver,
+        2,
+        AttachmentSpec {
+            deadline,
+            ..spec(network, 11)
+        },
+    );
+    run(&mut driver, 3, Command::Ready(server, true));
+    // A project /30 holds one member, which asks for its own service.
+    let client_address = server_address;
+    let snapshot = driver.dns();
+    let query = dns_query(&["web", "cnv"]);
+    let answer = |at: u64| match snapshot.view().serve(
+        network,
+        client_address,
+        &query,
+        now(at),
+        false,
+        |view, network, name, now| view.committed(network, name, now, &[server]),
+    ) {
+        DnsServe::Reply(reply, until) => {
+            assert!(
+                until.is_some(),
+                "the querier's own deadline bounds the reply"
+            );
+            reply
+        }
+        _ => panic!("no reply at {at} ms"),
+    };
+    let addresses = |reply: Vec<u8>| -> Vec<u8> {
+        if reply[6..8] == [0, 1] {
+            reply[reply.len() - 4..].to_vec()
+        } else {
+            Vec::new()
+        }
+    };
+    let name = "web".to_owned().try_into().unwrap();
+    assert_eq!(
+        snapshot.view().ready(network, &name, now(1)),
+        [server_address]
+    );
+    assert_eq!(addresses(answer(1)), server_address.octets());
+
+    let (started, stalled) = std::sync::mpsc::channel();
+    engine.0.lock().unwrap().stall = Some((Duration::from_millis(1_500), started));
+    let controller = Arc::new(Mutex::new(driver));
+    let renewal = {
+        let controller = controller.clone();
+        std::thread::spawn(move || {
+            let mut driver = controller.lock().unwrap();
+            let floors = driver.floors.clone();
+            driver
+                .renew_deadline(server, now(8_000), now(10_000), &floors)
+                .unwrap()
+        })
+    };
+    stalled.recv().unwrap();
+    let held = Wall::now();
+    let mut lookups = 0;
+    while held.elapsed() < Duration::from_millis(1_000) {
+        assert!(
+            controller.try_lock().is_err(),
+            "the renewal holds the controller"
+        );
+        let asked = Wall::now();
+        assert_eq!(addresses(answer(1)), server_address.octets());
+        assert!(
+            asked.elapsed() < Duration::from_millis(250),
+            "lookup took {:?}",
+            asked.elapsed()
+        );
+        // The renewed deadline is not committed yet: past the installed one
+        // the service is unavailable, not answered.
+        assert!(snapshot
+            .view()
+            .committed(network, &name, now(8_500), &[server])
+            .is_none());
+        lookups += 1;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(lookups >= 5, "{lookups} lookups during the renewal");
+    assert_eq!(renewal.join().unwrap(), Outcome::Updated);
+    assert_eq!(
+        snapshot
+            .view()
+            .committed(network, &name, now(8_500), &[server]),
+        Some(vec![server_address])
+    );
+
+    // A floor the controller has not refreshed with yet still holds DNS.
+    snapshot.fence(&BTreeSet::from([spec(network, 11).assignment]));
+    assert!(matches!(
+        snapshot.view().serve(
+            network,
+            client_address,
+            &query,
+            now(1),
+            false,
+            |_, _, _, _| None
+        ),
+        DnsServe::Drop
+    ));
+    snapshot.fence(&BTreeSet::new());
+    assert_eq!(addresses(answer(1)), server_address.octets());
+    // Adding to the fenced set keeps what it already holds.
+    snapshot.fence(&BTreeSet::from([spec(network, 11).assignment]));
+    snapshot.fence_more(&BTreeSet::from([spec(network, 99).assignment]));
+    assert!(matches!(
+        snapshot.view().serve(
+            network,
+            client_address,
+            &query,
+            now(1),
+            false,
+            |_, _, _, _| None
+        ),
+        DnsServe::Drop
+    ));
+    snapshot.fence(&BTreeSet::new());
+    assert_eq!(addresses(answer(1)), server_address.octets());
+
+    // Any other operation in flight holds the project's DNS as before.
+    let mut driver = controller.lock().unwrap();
+    engine.0.lock().unwrap().lose_reply = true;
+    assert_eq!(
+        run(&mut driver, 4, Command::Ready(server, false)),
+        Outcome::Refused(Refusal::Held)
+    );
+    assert!(matches!(
+        snapshot.view().serve(
+            network,
+            client_address,
+            &query,
+            now(1),
+            false,
+            |_, _, _, _| None
+        ),
+        DnsServe::Drop
+    ));
+}
+
+/// A floor fencing one member holds operations until the member is fenced
+/// locally, but takes only that member out of DNS: the other project
+/// resolves throughout, and once the fence completes `lookup` and the view
+/// still agree.
+#[test]
+fn completed_fence_republishes_the_view_for_other_projects() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let (a, b) = (network(1), network(2));
+    run(&mut driver, 1, Command::Ensure(a));
+    run(&mut driver, 2, Command::Ensure(b));
+    let (first, _) = attach(&mut driver, 3, spec(a, 11));
+    let (second, address) = attach(&mut driver, 4, spec(b, 21));
+    run(&mut driver, 5, Command::Ready(first, true));
+    run(&mut driver, 6, Command::Ready(second, true));
+    let name: EndpointName = "web".to_owned().try_into().unwrap();
+    assert_eq!(driver.dns().view().ready(b, &name, now(1)), [address]);
+
+    let mut floors = driver.floors.clone();
+    floors.fenced_assignments.insert(spec(a, 11).assignment);
+    driver.refresh_floors(&floors).unwrap();
+    assert!(driver.authority_held);
+    assert!(driver.dns().view().ready(a, &name, now(1)).is_empty());
+    assert!(driver.lookup(a, &name, now(1)).is_empty());
+    assert_eq!(driver.dns().view().ready(b, &name, now(1)), [address]);
+    assert_eq!(
+        run_with(
+            &mut driver,
+            7,
+            Command::Fence(a, spec(a, 11).assignment),
+            &floors
+        ),
+        Outcome::Fenced
+    );
+    assert!(!driver.authority_held);
+    assert!(driver.dns().view().ready(a, &name, now(1)).is_empty());
+    assert!(driver.lookup(a, &name, now(1)).is_empty());
+    assert_eq!(driver.lookup(b, &name, now(1)), [address]);
+    assert_eq!(driver.dns().view().ready(b, &name, now(1)), [address]);
+}
+
+/// Each authority guard on the resolver view holds on its own: a held
+/// project, a fence pending on a project's network, held authority and a
+/// foreign boot clock each answer nothing, while an unaffected project
+/// keeps answering.
+#[test]
+fn the_resolver_view_answers_nothing_without_authority() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let (a, b) = (network(1), network(2));
+    run(&mut driver, 1, Command::Ensure(a));
+    run(&mut driver, 2, Command::Ensure(b));
+    let (first, first_address) = attach(&mut driver, 3, spec(a, 11));
+    let (second, second_address) = attach(&mut driver, 4, spec(b, 21));
+    run(&mut driver, 5, Command::Ready(first, true));
+    run(&mut driver, 6, Command::Ready(second, true));
+    let name: EndpointName = "web".to_owned().try_into().unwrap();
+    let ready = |driver: &ProjectNetworks<Fake>, network, at: Deadline| {
+        driver.dns().view().ready(network, &name, at)
+    };
+    assert_eq!(ready(&driver, a, now(1)), [first_address]);
+    assert_eq!(ready(&driver, b, now(1)), [second_address]);
+
+    // Another boot's clock.
+    let foreign = Deadline {
+        clock: Uuid::from_u128(193),
+        ..now(1)
+    };
+    assert!(ready(&driver, a, foreign).is_empty());
+    assert!(driver.lookup(a, &name, foreign).is_empty());
+
+    // Held authority: a retired network generation holds every project.
+    let mut floors = driver.floors.clone();
+    floors.retired_networks.insert(a);
+    driver.refresh_floors(&floors).unwrap();
+    assert!(ready(&driver, a, now(1)).is_empty());
+    assert!(ready(&driver, b, now(1)).is_empty());
+    assert!(driver.lookup(b, &name, now(1)).is_empty());
+    driver.refresh_floors(&AuthorityFloors::empty()).unwrap();
+    assert_eq!(ready(&driver, b, now(1)), [second_address]);
+
+    // An unhealthy journal holds every project.
+    driver.journal.set_healthy(false);
+    driver.publish();
+    assert!(ready(&driver, b, now(1)).is_empty());
+    assert!(driver.lookup(b, &name, now(1)).is_empty());
+    driver.journal.set_healthy(true);
+    driver.publish();
+    assert_eq!(ready(&driver, b, now(1)), [second_address]);
+
+    // A fence still pending on A's network holds A only.
+    engine.0.lock().unwrap().unavailable = true;
+    assert_eq!(
+        run(&mut driver, 7, Command::Fence(a, spec(a, 11).assignment)),
+        Outcome::Refused(Refusal::Held)
+    );
+    engine.0.lock().unwrap().unavailable = false;
+    assert!(ready(&driver, a, now(1)).is_empty());
+    assert_eq!(ready(&driver, b, now(1)), [second_address]);
+    drop(driver);
+
+    // A held project: B's port vanished, so reopening cannot audit it.
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    run(&mut driver, 1, Command::Ensure(a));
+    run(&mut driver, 2, Command::Ensure(b));
+    let (first, first_address) = attach(&mut driver, 3, spec(a, 11));
+    let (second, _) = attach(&mut driver, 4, spec(b, 21));
+    run(&mut driver, 5, Command::Ready(first, true));
+    run(&mut driver, 6, Command::Ready(second, true));
+    drop(driver);
+    engine
+        .0
+        .lock()
+        .unwrap()
+        .vanished
+        .insert(spec(b, 21).attachment);
+    let driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    assert!(driver.state.projects[&b.project].held);
+    assert!(ready(&driver, b, now(1)).is_empty());
+    assert_eq!(ready(&driver, a, now(1)), [first_address]);
+}
+
+/// A member's own fence or pending operation takes only that member out of
+/// project DNS, as an answer and as a querier; the other members of the
+/// project keep resolving, and `lookup` agrees with the published view.
+#[test]
+fn member_fences_and_operations_silence_only_their_member() {
+    let dir = directory();
+    let engine = Fake::default();
+    let range = Range {
+        project_prefix: 28,
+        ..RANGE
+    };
+    let mut driver = ProjectNetworks::open(
+        &dir.path().canonicalize().unwrap(),
+        range,
+        &AuthorityFloors::empty(),
+        engine.clone(),
+    )
+    .unwrap();
+    let project = network(1);
+    let (web, api): (EndpointName, EndpointName) = (
+        "web".to_owned().try_into().unwrap(),
+        "api".to_owned().try_into().unwrap(),
+    );
+    run(&mut driver, 1, Command::Ensure(project));
+    let (b, b_address) = attach(
+        &mut driver,
+        2,
+        AttachmentSpec {
+            service: api.clone(),
+            ..spec(project, 21)
+        },
+    );
+    let (a, a_address) = attach(&mut driver, 3, spec(project, 11));
+    run(&mut driver, 4, Command::Ready(b, true));
+    run(&mut driver, 5, Command::Ready(a, true));
+    let query = |name: &str| dns_query(&[name, "cnv"]);
+    // What one name resolves to, from the published view and from lookup,
+    // which must agree.
+    let names = |driver: &ProjectNetworks<Fake>, name: &EndpointName| {
+        let view = driver.dns().view().ready(project, name, now(1));
+        assert_eq!(
+            view,
+            driver.lookup(project, name, now(1)),
+            "view and lookup"
+        );
+        view
+    };
+    // Whether a querier at `source` gets a reply at all.
+    let replies = |driver: &ProjectNetworks<Fake>, source: Ipv4Addr| {
+        matches!(
+            driver.dns().view().serve(
+                project,
+                source,
+                &query("api"),
+                now(1),
+                false,
+                |view, network, name, now| { Some(view.ready(network, name, now)) }
+            ),
+            DnsServe::Reply(..)
+        )
+    };
+    let b_resolves = |driver: &ProjectNetworks<Fake>| {
+        assert_eq!(names(driver, &api), [b_address]);
+        assert!(replies(driver, b_address), "B is answered");
+    };
+    let a_silent = |driver: &ProjectNetworks<Fake>| {
+        assert!(names(driver, &web).is_empty(), "A is never named");
+        assert!(!replies(driver, a_address), "A is never answered");
+    };
+    b_resolves(&driver);
+    assert_eq!(names(&driver, &web), [a_address]);
+    assert!(replies(&driver, a_address));
+
+    // A pending Ready of A.
+    engine.0.lock().unwrap().lose_reply = true;
+    assert_eq!(
+        run(&mut driver, 6, Command::Ready(a, false)),
+        Outcome::Refused(Refusal::Held)
+    );
+    assert!(matches!(
+        driver.state.pending[&project.project].effect,
+        Effect::Ready(..)
+    ));
+    b_resolves(&driver);
+    a_silent(&driver);
+    run(&mut driver, 7, Command::Recover);
+    run(&mut driver, 8, Command::Ready(a, true));
+    assert_eq!(names(&driver, &web), [a_address]);
+
+    // A pending Attach of a new member C, which is never named either.
+    engine.0.lock().unwrap().lose_reply = true;
+    assert_eq!(
+        run(&mut driver, 9, Command::Attach(spec(project, 13))),
+        Outcome::Refused(Refusal::Held)
+    );
+    assert!(matches!(
+        driver.state.pending[&project.project].effect,
+        Effect::Attach(..)
+    ));
+    b_resolves(&driver);
+    assert_eq!(names(&driver, &web), [a_address]);
+    assert!(names(&driver, &"web-13".to_owned().try_into().unwrap()).is_empty());
+    run(&mut driver, 10, Command::Recover);
+
+    // A floor fencing A, before the controller fences it locally, and the
+    // same assignment fenced in the resolver ahead of the controller.
+    let mut floors = driver.floors.clone();
+    floors
+        .fenced_assignments
+        .insert(spec(project, 11).assignment);
+    driver.refresh_floors(&floors).unwrap();
+    b_resolves(&driver);
+    a_silent(&driver);
+    driver.refresh_floors(&AuthorityFloors::empty()).unwrap();
+    assert_eq!(names(&driver, &web), [a_address]);
+    driver
+        .dns()
+        .fence_more(&BTreeSet::from([spec(project, 11).assignment]));
+    b_resolves(&driver);
+    assert!(driver.dns().view().ready(project, &web, now(1)).is_empty());
+    assert!(!replies(&driver, a_address));
+    driver.dns().fence(&BTreeSet::new());
+
+    // A's cleanup: its fence pending, then complete, then its detach pending.
+    engine.0.lock().unwrap().unavailable = true;
+    assert_eq!(
+        run(
+            &mut driver,
+            11,
+            Command::Fence(project, spec(project, 11).assignment)
+        ),
+        Outcome::Refused(Refusal::Held)
+    );
+    assert!(!driver.state.fences.is_empty(), "the fence is pending");
+    engine.0.lock().unwrap().unavailable = false;
+    b_resolves(&driver);
+    a_silent(&driver);
+    run(&mut driver, 12, Command::Recover);
+    assert!(driver.state.fences.is_empty(), "the fence completed");
+    b_resolves(&driver);
+    a_silent(&driver);
+    engine.0.lock().unwrap().lose_reply = true;
+    assert_eq!(detach(&mut driver, 13, a), Outcome::Refused(Refusal::Held));
+    assert!(matches!(
+        driver.state.pending[&project.project].effect,
+        Effect::Detach(..)
+    ));
+    b_resolves(&driver);
+    a_silent(&driver);
+    run(&mut driver, 14, Command::Recover);
+    assert!(driver.state.pending.is_empty());
+    assert!(!driver.state.projects[&project.project]
+        .endpoints
+        .contains_key(&a.attachment));
+    b_resolves(&driver);
+    a_silent(&driver);
+
+    // Ensure and Remove stay project-level. Neither can be pending while a
+    // member is live (Ensure needs an absent or removed project, Remove an
+    // empty one), so build that state directly.
+    let installed = driver.state.projects[&project.project].clone();
+    for effect in [
+        Effect::Ensure(project, installed.subnet),
+        Effect::Remove(project, installed.subnet),
+    ] {
+        driver.state.pending.insert(
+            project.project,
+            Pending {
+                id: None,
+                effect,
+                committed: installed.clone(),
+                success: Outcome::Updated,
+            },
+        );
+        driver.publish();
+        assert!(
+            names(&driver, &api).is_empty(),
+            "a project-level operation holds B"
+        );
+        assert!(!replies(&driver, b_address));
+    }
+    driver.state.pending.clear();
+    driver.publish();
+    b_resolves(&driver);
+    // A removed project keeps no members; a tombstone that did would still
+    // answer nothing.
+    driver
+        .state
+        .projects
+        .get_mut(&project.project)
+        .unwrap()
+        .removed = true;
+    driver.publish();
+    assert!(names(&driver, &api).is_empty(), "a removed project holds B");
+    assert!(!replies(&driver, b_address));
+}
+
+/// A view filtered by caller-fenced assignments is built once and reused
+/// until the controller publishes or the fenced set changes, and each
+/// rebuild reflects the change.
+#[test]
+fn the_filtered_view_is_cached_until_a_publish_or_fence_change() {
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let (a, b) = (network(1), network(2));
+    run(&mut driver, 1, Command::Ensure(a));
+    run(&mut driver, 2, Command::Ensure(b));
+    let (first, _) = attach(&mut driver, 3, spec(a, 11));
+    let (second, address) = attach(&mut driver, 4, spec(b, 21));
+    run(&mut driver, 5, Command::Ready(first, true));
+    run(&mut driver, 6, Command::Ready(second, true));
+    let name: EndpointName = "web".to_owned().try_into().unwrap();
+    let snapshot = driver.dns();
+    snapshot.fence_more(&BTreeSet::from([spec(a, 11).assignment]));
+    let filtered = snapshot.view();
+    assert!(
+        Arc::ptr_eq(&filtered, &snapshot.view()),
+        "reused per lookup"
+    );
+    assert!(filtered.ready(a, &name, now(1)).is_empty());
+    assert_eq!(filtered.ready(b, &name, now(1)), [address]);
+
+    driver.publish();
+    let republished = snapshot.view();
+    assert!(
+        !Arc::ptr_eq(&filtered, &republished),
+        "a publish rebuilds it"
+    );
+    assert!(republished.ready(a, &name, now(1)).is_empty());
+
+    snapshot.fence_more(&BTreeSet::from([spec(b, 21).assignment]));
+    assert!(
+        snapshot.view().ready(b, &name, now(1)).is_empty(),
+        "a fence rebuilds it"
+    );
+    snapshot.unfence(&BTreeSet::from([
+        spec(a, 11).assignment,
+        spec(b, 21).assignment,
+    ]));
+    assert_eq!(snapshot.view().ready(b, &name, now(1)), [address]);
+    assert!(snapshot.fenced().is_empty());
 }

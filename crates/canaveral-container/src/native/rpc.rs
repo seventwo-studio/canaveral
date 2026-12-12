@@ -41,38 +41,78 @@ impl Socket<'_> {
         message: impl Message,
     ) -> Result<Option<Vec<T>>, Error> {
         let run = async {
-            let stream = UnixStream::connect(self.path)
-                .await
-                .map_err(|_| Error::EngineUnavailable)?;
-            let peer = stream.peer_cred().map_err(|_| Error::EngineUnavailable)?;
-            let pid = peer
-                .pid()
-                .filter(|pid| *pid > 0)
-                .ok_or(Error::EngineUnavailable)?;
-            if peer.uid() != self.uid
-                || std::fs::read_link(format!("/proc/{pid}/ns/cgroup"))?
-                    != std::fs::read_link("/proc/self/ns/cgroup")?
-            {
-                return Err(Error::EngineUnavailable);
-            }
-            let hierarchy = std::fs::metadata(format!("/proc/{pid}/root/sys/fs/cgroup"))?;
-            let expected = self.cgroups.hierarchy.metadata()?;
-            if (hierarchy.dev(), hierarchy.ino()) != (expected.dev(), expected.ino()) {
-                return Err(Error::EngineUnavailable);
-            }
-            self.cgroups.require_outside(&pid.to_string())?;
-            self.cgroups.require_outside("self")?;
-            let (mut client, connection) =
-                http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
-                    .await
-                    .map_err(|_| Error::EngineUnavailable)?;
-            let _driver = AbortOnDrop(tokio::spawn(connection).abort_handle());
-            call(&mut client, namespace, service, method, message).await
+            let (mut client, _driver) = self.connect().await?;
+            let request = request(namespace, service, method, message, Some("8S"))?;
+            decode(client.send_request(request).await, service, method).await
         };
         tokio::time::timeout(Duration::from_secs(8), run)
             .await
             .map_err(|_| Error::EngineUnavailable)?
     }
+
+    pub(super) async fn watch_exit(&self, namespace: &str, id: &str) -> Result<ExitWatch, Error> {
+        use super::wire as w;
+        let (mut client, driver) = tokio::time::timeout(Duration::from_secs(8), self.connect())
+            .await
+            .map_err(|_| Error::EngineUnavailable)??;
+        let request = request(namespace, w::TASKS, "Wait", w::Name::from(id), None)?;
+        // Queue the Wait before the caller can send Start. Hyper dispatches
+        // synchronously here and returns a future for the eventual response.
+        let reply = client.send_request(request);
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        let worker = tokio::spawn(async move {
+            let _driver = driver;
+            let _client = client;
+            if let Ok(Some(outcomes)) = decode::<w::WaitReply>(reply.await, w::TASKS, "Wait").await
+            {
+                if let [outcome] = outcomes.as_slice() {
+                    if outcome.exited_at.as_ref().is_some_and(|time| {
+                        time.seconds > 0 && (0..1_000_000_000).contains(&time.nanos)
+                    }) {
+                        let _ = sender.send(Some(outcome.exit_status));
+                    }
+                }
+            }
+        });
+        Ok(ExitWatch {
+            receiver,
+            _worker: AbortOnDrop(worker.abort_handle()),
+        })
+    }
+
+    async fn connect(&self) -> Result<(http2::SendRequest<Full<Bytes>>, AbortOnDrop), Error> {
+        let stream = UnixStream::connect(self.path)
+            .await
+            .map_err(|_| Error::EngineUnavailable)?;
+        let peer = stream.peer_cred().map_err(|_| Error::EngineUnavailable)?;
+        let pid = peer
+            .pid()
+            .filter(|pid| *pid > 0)
+            .ok_or(Error::EngineUnavailable)?;
+        if peer.uid() != self.uid
+            || std::fs::read_link(format!("/proc/{pid}/ns/cgroup"))?
+                != std::fs::read_link("/proc/self/ns/cgroup")?
+        {
+            return Err(Error::EngineUnavailable);
+        }
+        let hierarchy = std::fs::metadata(format!("/proc/{pid}/root/sys/fs/cgroup"))?;
+        let expected = self.cgroups.hierarchy.metadata()?;
+        if (hierarchy.dev(), hierarchy.ino()) != (expected.dev(), expected.ino()) {
+            return Err(Error::EngineUnavailable);
+        }
+        self.cgroups.require_outside(&pid.to_string())?;
+        self.cgroups.require_outside("self")?;
+        let (client, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .map_err(|_| Error::EngineUnavailable)?;
+        let driver = AbortOnDrop(tokio::spawn(connection).abort_handle());
+        Ok((client, driver))
+    }
+}
+
+pub(super) struct ExitWatch {
+    pub receiver: tokio::sync::watch::Receiver<Option<u32>>,
+    _worker: AbortOnDrop,
 }
 
 struct AbortOnDrop(tokio::task::AbortHandle);
@@ -82,13 +122,13 @@ impl Drop for AbortOnDrop {
     }
 }
 
-async fn call<T: Message + Default>(
-    client: &mut http2::SendRequest<Full<Bytes>>,
+fn request(
     namespace: &str,
     service: &str,
     method: &str,
     message: impl Message,
-) -> Result<Option<Vec<T>>, Error> {
+    timeout: Option<&str>,
+) -> Result<Request<Full<Bytes>>, Error> {
     let length = message.encoded_len();
     if length > MAX_MESSAGE {
         return Err(Error::EngineUnavailable);
@@ -99,19 +139,26 @@ async fn call<T: Message + Default>(
     message
         .encode(&mut body)
         .map_err(|_| Error::EngineUnavailable)?;
-    let request = Request::post(format!(
+    let mut request = Request::post(format!(
         "http://localhost/containerd.services.{service}/{method}"
     ))
     .header("content-type", "application/grpc")
     .header("te", "trailers")
-    .header("grpc-timeout", "8S")
-    .header("containerd-namespace", namespace)
-    .body(Full::new(Bytes::from(body)))
-    .map_err(|_| Error::EngineUnavailable)?;
-    let response = client
-        .send_request(request)
-        .await
-        .map_err(|_| Error::EngineUnavailable)?;
+    .header("containerd-namespace", namespace);
+    if let Some(timeout) = timeout {
+        request = request.header("grpc-timeout", timeout);
+    }
+    request
+        .body(Full::new(Bytes::from(body)))
+        .map_err(|_| Error::EngineUnavailable)
+}
+
+async fn decode<T: Message + Default>(
+    response: Result<hyper::Response<hyper::body::Incoming>, hyper::Error>,
+    _service: &str,
+    _method: &str,
+) -> Result<Option<Vec<T>>, Error> {
+    let response = response.map_err(|_| Error::EngineUnavailable)?;
     if !response.status().is_success()
         || !response
             .headers()
@@ -169,7 +216,7 @@ async fn call<T: Message + Default>(
                     .as_ref()
                     .map_or(&[][..], hyper::header::HeaderValue::as_bytes);
                 let message = String::from_utf8_lossy(&message[..message.len().min(4096)]);
-                eprintln!("{service}/{method} failed with {status:?}: {message:?}");
+                eprintln!("{_service}/{_method} failed with {status:?}: {message:?}");
             }
             if status.as_ref().is_some_and(|code| {
                 matches!(

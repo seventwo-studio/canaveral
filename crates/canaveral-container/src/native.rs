@@ -4,13 +4,20 @@ pub use disk::ImageDiskBudget;
 mod cgroup;
 use crate::oci;
 use crate::registry::PulledImage;
-pub use cgroup::CgroupBudget;
 use cgroup::Cgroups;
+pub use cgroup::{CgroupBudget, ExitCutoffs};
 mod rpc;
+mod stop_watchdog;
 mod wire;
+pub use stop_watchdog::StopWatchdog;
 
-use crate::runtime::{Engine, EngineMember, ExclusionInventory, Probe, PruneResult, Target};
-use crate::{spec, AuthorityFloors, ContainerSpec, Effect, Error, Id, PruneFailure, Runtime};
+use crate::runtime::{
+    retain_member_exit, Engine, EngineMember, ExclusionInventory, PrepareImages, Probe,
+    PruneResult, Target,
+};
+use crate::{
+    spec, AttachedNetwork, AuthorityFloors, ContainerSpec, Effect, Error, Id, PruneFailure, Runtime,
+};
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -19,6 +26,7 @@ use std::io::{self, Seek};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wire as w;
 
@@ -93,11 +101,29 @@ pub struct ContainerdConfig {
 pub type Containerd = Runtime;
 
 struct Native {
-    config: ContainerdConfig,
+    shared: Arc<Shared>,
     executor: tokio::runtime::Runtime,
+    exit_watches: Mutex<BTreeMap<String, rpc::ExitWatch>>,
+}
+
+/// What the controller and its image preparer share: the verified engine
+/// configuration, cgroups and image disk of one containerd.
+struct Shared {
+    config: ContainerdConfig,
     cgroups: Cgroups,
     disk: Disk,
     uid: u32,
+    /// Serializes imports. A preparer unpacking outside the runtime lock and
+    /// a create importing under it never run `ctr import` at once.
+    imports: tokio::sync::Mutex<()>,
+}
+
+impl std::ops::Deref for Native {
+    type Target = Shared;
+
+    fn deref(&self) -> &Shared {
+        &self.shared
+    }
 }
 
 impl Runtime {
@@ -111,18 +137,23 @@ impl Runtime {
         config.ctr.verify()?;
         config.shim.verify()?;
         config.runc.verify()?;
-        let executor = tokio::runtime::Builder::new_current_thread()
+        let executor = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()?;
         let disk = Disk::open(&config.image_disk, path)?;
         let cgroups = Cgroups::open(&config.cgroups)?;
         let config_key = config.supervisor_key;
         let native = Native {
-            config,
+            shared: Arc::new(Shared {
+                config,
+                cgroups,
+                disk,
+                uid,
+                imports: tokio::sync::Mutex::new(()),
+            }),
             executor,
-            cgroups,
-            disk,
-            uid,
+            exit_watches: Mutex::new(BTreeMap::new()),
         };
         native.executor.block_on(native.check_version())?;
         native.cgroups.configure()?;
@@ -154,6 +185,27 @@ fn verify_socket(path: &Path, uid: u32) -> Result<(), Error> {
 }
 
 impl Engine for Native {
+    fn image_preparer(&self) -> Option<Arc<dyn PrepareImages>> {
+        Some(self.shared.clone())
+    }
+
+    fn fence_execution(&mut self, target: &Target<'_>) -> Result<(), Error> {
+        self.cgroups.fence_replica(target.root, target.execution)
+    }
+    fn arm_stop_watchdog(
+        &mut self,
+        target: &Target<'_>,
+        deadline: u64,
+    ) -> Result<StopWatchdog, Error> {
+        let group = self.cgroups.prepare(target.root, target.execution)?;
+        StopWatchdog::arm(group, target.root, target.execution, deadline)
+    }
+
+    fn containment_confirmed(&self, target: &Target<'_>) -> Result<bool, Error> {
+        self.cgroups
+            .containment_confirmed(target.root, target.execution)
+    }
+
     fn probe(&mut self, target: &Target<'_>) -> Result<Probe, Error> {
         self.executor.block_on(self.inspect(target))
     }
@@ -345,6 +397,14 @@ fn labels(target: &Target<'_>) -> BTreeMap<String, String> {
     ])
 }
 
+fn network_label(target: &Target<'_>) -> &'static str {
+    if target.network.is_some() {
+        "attached-project"
+    } else {
+        "isolated-placeholder"
+    }
+}
+
 fn has(actual: &BTreeMap<String, String>, required: &BTreeMap<String, String>) -> bool {
     required
         .iter()
@@ -358,7 +418,7 @@ fn snapshot_key(id: &str) -> w::SnapshotKey {
     }
 }
 
-impl Native {
+impl Shared {
     fn socket(&self) -> Result<rpc::Socket<'_>, Error> {
         verify_socket(&self.config.socket, self.uid)?;
         Ok(rpc::Socket {
@@ -403,27 +463,28 @@ impl Native {
             .find(|namespace| namespace.name == org))
     }
 
+    async fn snapshot(&self, org: &str, id: &str) -> Result<Option<w::Snapshot>, Error> {
+        self.rpc::<w::SnapshotReply>(org, w::SNAPSHOTS, "Stat", snapshot_key(id))
+            .await?
+            .map(|response| required(response.info))
+            .transpose()
+    }
+}
+
+impl Native {
     fn owns_namespace(target: &Target<'_>, namespace: &w::Namespace) -> bool {
-        namespace.name == target.execution.namespace()
-            && namespace.labels.get(ROOT) == Some(&target.root.to_string())
-            && namespace.labels.get("canaveral.organisation")
-                == Some(&uuid::Uuid::from(target.execution.organisation).to_string())
-            && target
-                .namespace_owner
-                .is_some_and(|owner| namespace.labels.get(OWNER) == Some(&owner.owner()))
+        owns_namespace(
+            target.root,
+            target.execution,
+            target.namespace_owner,
+            namespace,
+        )
     }
 
     async fn container(&self, org: &str, id: &str) -> Result<Option<w::Container>, Error> {
         self.rpc::<w::ContainerReply>(org, w::CONTAINERS, "Get", w::Name::from(id))
             .await?
             .map(|response| required(response.container))
-            .transpose()
-    }
-
-    async fn snapshot(&self, org: &str, id: &str) -> Result<Option<w::Snapshot>, Error> {
-        self.rpc::<w::SnapshotReply>(org, w::SNAPSHOTS, "Stat", snapshot_key(id))
-            .await?
-            .map(|response| required(response.info))
             .transpose()
     }
 
@@ -440,11 +501,34 @@ impl Native {
             .transpose()
     }
 
+    async fn waited_exit(&self, id: &str) -> Option<u32> {
+        let mut receipt = self.exit_watches.lock().ok()?.get(id)?.receiver.clone();
+        if receipt.borrow().is_none() {
+            // An empty cgroup can become visible just before the shim's
+            // Wait response. Give that response a bounded chance to arrive.
+            let _ = tokio::time::timeout(Duration::from_millis(150), receipt.changed()).await;
+        }
+        let value = *receipt.borrow();
+        value
+    }
+
+    fn remove_exit_watch(&self, id: &str) -> Result<(), Error> {
+        self.exit_watches
+            .lock()
+            .map_err(|_| Error::EngineUnavailable)?
+            .remove(id);
+        Ok(())
+    }
+
     fn task_in_cgroup(&self, target: &Target<'_>, id: &str, pid: u32) -> Result<bool, Error> {
         if pid == 0 || self.cgroup_empty(target, id)? {
             return Ok(false);
         }
-        let membership = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+        let membership = match std::fs::read_to_string(format!("/proc/{pid}/cgroup")) {
+            Ok(membership) => membership,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
         let path = self.cgroups.oci_path(target.root, target.execution, id);
         Ok(membership
             .lines()
@@ -475,7 +559,7 @@ impl Native {
             && container
                 .labels
                 .get(NETWORK)
-                .is_some_and(|network| network == "isolated-placeholder")
+                .is_some_and(|network| network == network_label(target))
             && container.snapshotter == SNAPSHOTTER
             && container.snapshot_key == id
             && container.image == member.image.as_str()
@@ -484,6 +568,7 @@ impl Native {
                 member,
                 &self.cgroups.oci_path(target.root, target.execution, id),
                 &target.execution.owner(),
+                target.network,
                 &spec.value,
                 std::env::consts::ARCH,
                 require_current_policy,
@@ -563,23 +648,32 @@ impl Native {
                     if container.labels.get(STAMP) != Some(&target.stamp.to_string()) {
                         Unknown
                     } else {
-                        match self.task(&org, &id).await? {
-                            Some(task)
+                        match self.task(&org, &id).await {
+                            Ok(Some(task))
                                 if task.state == 2
                                     && self.task_in_cgroup(target, &id, task.pid)? =>
                             {
                                 Running
                             }
-                            Some(task) if task.state == 3 && task.exited_at.is_some() => {
+                            Ok(Some(task)) if task.state == 3 && task.exited_at.is_some() => {
                                 Exited(task.exit_status)
                             }
-                            None if self.cgroup_empty(target, &id)? => {
-                                match container.labels.get(PHASE).map(String::as_str) {
-                                    Some("prepared") => Prepared,
-                                    Some("stopped") => Stopped,
+                            task if self.cgroup_empty(target, &id)? => {
+                                let waited = self.waited_exit(&id).await;
+                                let inventory = match (
+                                    &task,
+                                    container.labels.get(PHASE).map(String::as_str),
+                                ) {
+                                    (Ok(None), Some("prepared")) => Prepared,
+                                    (Ok(None), Some("stopped")) => Stopped,
                                     _ => Unknown,
+                                };
+                                match (task, waited) {
+                                    (Err(error), None) => return Err(error),
+                                    _ => retain_member_exit(inventory, waited, true),
                                 }
                             }
+                            Err(error) => return Err(error),
                             _ => Unknown,
                         }
                     }
@@ -653,6 +747,11 @@ impl Native {
     }
 
     async fn create(&self, target: &Target<'_>) -> Result<(), Error> {
+        let _network_pins = target
+            .network
+            .map(AttachedNetwork::verify)
+            .transpose()
+            .map_err(|_| Error::NoEffect)?;
         let org = target.execution.namespace();
         let probe = self.inspect(target).await?;
         if !probe
@@ -737,7 +836,7 @@ impl Native {
             let mut object_labels = labels(target);
             object_labels.insert(STAMP.into(), target.stamp.to_string());
             object_labels.insert(PHASE.into(), "prepared".into());
-            object_labels.insert(NETWORK.into(), "isolated-placeholder".into());
+            object_labels.insert(NETWORK.into(), network_label(target).into());
             let container = w::Container {
                 id: id.clone(),
                 labels: object_labels,
@@ -752,6 +851,7 @@ impl Native {
                         member,
                         &self.cgroups.oci_path(target.root, target.execution, &id),
                         &target.execution.owner(),
+                        target.network,
                     )?,
                 }),
                 snapshotter: SNAPSHOTTER.into(),
@@ -781,7 +881,9 @@ impl Native {
             Err(Error::EngineUnavailable)
         }
     }
+}
 
+impl Shared {
     async fn registered_image(
         &self,
         org: &str,
@@ -815,6 +917,20 @@ impl Native {
             }
             Ok(())
         };
+        // Registered by this root and unpacked to its committed top layer:
+        // nothing is left to import, so a create under the runtime lock does
+        // not unpack again what a preparer already did outside it.
+        let unpacked = || async {
+            let Some(registered) = self.registered_image(org, image).await? else {
+                return Ok(false);
+            };
+            owns(registered)?;
+            Ok::<_, Error>(
+                self.snapshot(org, &verified.chain)
+                    .await?
+                    .is_some_and(|layer| layer.name == verified.chain && layer.kind == 3),
+            )
+        };
         if let Some(registered) = self.registered_image(org, image).await? {
             owns(registered)?;
         }
@@ -823,6 +939,13 @@ impl Native {
             || self.disk.cache_block_size()? > verified.block_size
         {
             return Err(Error::ImageUnpackBudget);
+        }
+        if unpacked().await? {
+            return Ok(verified.chain.clone());
+        }
+        let _import = self.imports.lock().await;
+        if unpacked().await? {
+            return Ok(verified.chain.clone());
         }
         self.disk.check_cache(
             verified
@@ -891,7 +1014,9 @@ impl Native {
         self.disk.check_cache(8 * 1024 * 1024)?;
         result
     }
+}
 
+impl Native {
     async fn change(
         &self,
         target: &Target<'_>,
@@ -902,10 +1027,28 @@ impl Native {
         if effect != Effect::Start {
             return self.contain(target, prior, effect).await;
         }
+        let _network_pins = target
+            .network
+            .map(AttachedNetwork::verify)
+            .transpose()
+            .map_err(|_| Error::NoEffect)?;
         let org = target.execution.namespace();
         self.config.runc.verify().map_err(|_| Error::NoEffect)?;
         self.config.shim.verify().map_err(|_| Error::NoEffect)?;
-        self.cgroups.prepare(target.root, target.execution)?;
+        if let Some(watchdog) = target.watchdog {
+            let group = watchdog.release_group(target.root, target.execution)?;
+            if target.network.is_none()
+                || !self
+                    .cgroups
+                    .owns_replica(target.root, target.execution, group)?
+            {
+                return Err(Error::NoEffect);
+            }
+        } else if target.network.is_some() {
+            return Err(Error::NoEffect);
+        } else {
+            self.cgroups.prepare(target.root, target.execution)?;
+        }
         let mut containers = containers;
         // Stamp every engine object that can dispatch a task before releasing
         // any member. A crash or mixed stamp holds the entire replica.
@@ -926,8 +1069,41 @@ impl Native {
                 Err(error) => return Err(error),
             }
         }
+        if let Some(network) = target.network {
+            if self
+                .verify_task_networks(target, &org, &containers, network)
+                .await
+                .is_err()
+            {
+                self.abort_start(target, prior, &org, &mut containers)
+                    .await?;
+                return Err(Error::NoEffect);
+            }
+        }
         for container in &containers {
+            if let Some(watchdog) = target.watchdog {
+                watchdog
+                    .release_group(target.root, target.execution)
+                    .map_err(|_| Error::EngineUnavailable)?;
+            }
             self.start_task(target, &org, &container.id).await?;
+        }
+        Ok(())
+    }
+
+    async fn verify_task_networks(
+        &self,
+        target: &Target<'_>,
+        org: &str,
+        containers: &[w::Container],
+        network: &AttachedNetwork,
+    ) -> Result<(), Error> {
+        for container in containers {
+            let task = required(self.task(org, &container.id).await?)?;
+            if task.state != 1 || !self.task_in_cgroup(target, &container.id, task.pid)? {
+                return Err(Error::EngineUnavailable);
+            }
+            network.verify_task(task.pid)?;
         }
         Ok(())
     }
@@ -952,7 +1128,9 @@ impl Native {
         if !self.cgroups.replica_empty(target.root, target.execution)? {
             return Err(Error::EngineUnavailable);
         }
-        self.cgroups.remove(target.root, target.execution)?;
+        if target.watchdog.is_none() {
+            self.cgroups.remove(target.root, target.execution)?;
+        }
         let prepared = Target {
             stamp: prior,
             ..*target
@@ -1069,8 +1247,11 @@ impl Native {
             {
                 return Err(Error::EngineUnavailable);
             }
+            self.remove_exit_watch(id)?;
         }
-        self.cgroups.remove(target.root, target.execution)?;
+        if target.network.is_none() || effect == Effect::Destroy {
+            self.cgroups.remove(target.root, target.execution)?;
+        }
         Ok(())
     }
 
@@ -1109,6 +1290,7 @@ impl Native {
         if self.task(org, id).await?.is_some() || !self.cgroup_empty(target, id)? {
             return Err(Error::EngineUnavailable);
         }
+        self.remove_exit_watch(id)?;
         let rootfs = required(
             self.rpc::<w::Mounts>(org, w::SNAPSHOTS, "Mounts", snapshot_key(id))
                 .await?,
@@ -1138,82 +1320,112 @@ impl Native {
     }
 
     async fn start_task(&self, target: &Target<'_>, org: &str, id: &str) -> Result<(), Error> {
+        let watch = self.socket()?.watch_exit(org, id).await?;
+        self.exit_watches
+            .lock()
+            .map_err(|_| Error::EngineUnavailable)?
+            .insert(id.into(), watch);
         required(
             self.rpc::<w::Empty>(org, w::TASKS, "Start", w::Name::from(id))
                 .await?,
         )?;
-        match required(self.task(org, id).await?)? {
-            task if task.state == 2 && self.task_in_cgroup(target, id, task.pid)? => Ok(()),
-            task if task.state == 3 && task.exited_at.is_some() => Ok(()),
+        match self.task(org, id).await {
+            Ok(Some(task)) if task.state == 2 && self.task_in_cgroup(target, id, task.pid)? => {
+                Ok(())
+            }
+            Ok(Some(task)) if task.state == 3 && task.exited_at.is_some() => Ok(()),
+            _ if self.cgroup_empty(target, id)? && self.waited_exit(id).await.is_some() => Ok(()),
             _ => Err(Error::EngineUnavailable),
         }
     }
 
     async fn stop_task(&self, target: &Target<'_>, org: &str, id: &str) -> Result<(), Error> {
-        if let Some(task) = self.task(org, id).await? {
-            if task.state != 3 {
-                if !matches!(task.state, 1 | 2) || !self.task_in_cgroup(target, id, task.pid)? {
-                    return Err(Error::EngineUnavailable);
-                }
-                let graceful = if task.state == 2 {
-                    self.signal(org, id, 15, false).await?;
-                    self.wait_stopped(org, id, Duration::from_secs(2)).await?
-                } else {
-                    false
-                };
-                if !graceful {
-                    self.signal(org, id, 9, true).await?;
-                    if !self.wait_stopped(org, id, Duration::from_secs(5)).await? {
-                        return Err(Error::EngineUnavailable);
-                    }
-                }
-            } else if task.exited_at.is_none() {
-                return Err(Error::EngineUnavailable);
-            }
-            required(
-                self.rpc::<w::Empty>(org, w::TASKS, "Delete", w::Name::from(id))
-                    .await?,
-            )?;
-        }
-        if self.task(org, id).await?.is_none() && self.cgroup_empty(target, id)? {
-            Ok(())
-        } else {
-            Err(Error::EngineUnavailable)
-        }
-    }
+        use crate::stop_task::{self, Task};
 
-    async fn signal(&self, org: &str, id: &str, signal: u32, all: bool) -> Result<(), Error> {
-        let result = self
-            .rpc::<w::Empty>(
-                org,
-                w::TASKS,
-                "Kill",
-                w::Kill {
-                    container_id: id.into(),
-                    signal,
-                    all,
-                },
-            )
-            .await;
-        if result.is_err() && self.task(org, id).await?.is_none_or(|task| task.state != 3) {
-            return Err(Error::EngineUnavailable);
-        }
-        Ok(())
-    }
-
-    async fn wait_stopped(&self, org: &str, id: &str, budget: Duration) -> Result<bool, Error> {
-        let wait = async {
-            let mut poll = tokio::time::interval(Duration::from_millis(25));
-            loop {
-                poll.tick().await;
-                if required(self.task(org, id).await?)?.state == 3 {
-                    return Ok(true);
+        let inspect = async || {
+            match self.task(org, id).await {
+                Ok(None) => Ok(Task::Gone),
+                Ok(Some(task)) if task.state == 3 && task.exited_at.is_some() => Ok(Task::Exited),
+                Ok(Some(task))
+                    if matches!(task.state, 1 | 2)
+                        && self.task_in_cgroup(target, id, task.pid)? =>
+                {
+                    Ok(if task.state == 1 {
+                        Task::Created
+                    } else {
+                        Task::Running
+                    })
                 }
+                // A stale PID or a disconnected shim is transient only
+                // while independent inventory already shows an empty group.
+                _ if self.cgroup_empty(target, id)? => Ok(Task::Going),
+                Err(error) => Err(error),
+                _ => Err(Error::EngineUnavailable),
             }
         };
-        match tokio::time::timeout(budget, wait).await {
-            Ok(result) => result,
-            Err(_) => Ok(false),
-        }
+        stop_task::stop(
+            inspect,
+            async |signal, all| {
+                let _ = self
+                    .rpc::<w::Empty>(
+                        org,
+                        w::TASKS,
+                        "Kill",
+                        w::Kill {
+                            container_id: id.into(),
+                            signal,
+                            all,
+                        },
+                    )
+                    .await;
+            },
+            async || {
+                let _ = self
+                    .rpc::<w::Empty>(org, w::TASKS, "Delete", w::Name::from(id))
+                    .await;
+            },
+            || self.cgroup_empty(target, id),
+        )
+        .await
+    }
+}
+
+fn owns_namespace(
+    root: uuid::Uuid,
+    execution: crate::Execution,
+    owner: Option<crate::Execution>,
+    namespace: &w::Namespace,
+) -> bool {
+    namespace.name == execution.namespace()
+        && namespace.labels.get(ROOT) == Some(&root.to_string())
+        && namespace.labels.get("canaveral.organisation")
+            == Some(&uuid::Uuid::from(execution.organisation).to_string())
+        && owner.is_some_and(|owner| namespace.labels.get(OWNER) == Some(&owner.owner()))
+}
+
+impl PrepareImages for Shared {
+    /// Imports into the organisation's existing, owned namespace on an
+    /// executor of its own, so the caller holds no runtime meanwhile.
+    fn prepare(
+        &self,
+        root: uuid::Uuid,
+        owner: crate::Execution,
+        execution: crate::Execution,
+        images: &[PulledImage],
+    ) -> Result<(), Error> {
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        executor.block_on(async {
+            let org = execution.namespace();
+            let namespace = self.namespace(&org).await?.ok_or(Error::NoEffect)?;
+            if !owns_namespace(root, execution, Some(owner), &namespace) {
+                return Err(Error::EngineUnavailable);
+            }
+            for image in images {
+                self.import(root, &org, image).await?;
+            }
+            Ok(())
+        })
     }
 }

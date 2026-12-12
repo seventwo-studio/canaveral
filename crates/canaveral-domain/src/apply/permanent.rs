@@ -355,7 +355,7 @@ fn reservation_for_permit(
 
 fn conditions(value: &PermanentResource) -> Vec<PermanentCondition> {
     use PermanentConditionType::*;
-    let mut result = BTreeSet::from([ReferenceUnresolved]);
+    let mut result = BTreeSet::new();
     if matches!(value.spec.workload, PermanentConfig::Route(_)) {
         result.insert(PublicationPending);
     }
@@ -471,6 +471,74 @@ pub(super) fn track_offer(
         Record::PermanentRuns(tracked.into_values().collect()),
     );
     Ok(())
+}
+
+pub(super) fn retire_refused_remote_run(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    value: &mut PermanentResource,
+    work: PermanentWork,
+) -> Decision<()> {
+    let mut tracked = runs(reader, work.object)?;
+    let run = tracked
+        .get_mut(&work.permit.id)
+        .filter(|run| {
+            run.work == work
+                && run.sample.is_none()
+                && matches!(run.hold, None | Some(PermanentHold::Start))
+        })
+        .ok_or(ErrorCode::PermanentReportStale)?;
+    run.retiring = true;
+    run.hold = None;
+    run.resolution = Some(PermanentResolution::Absent);
+    let message = format!("Replica {}, permit {}", work.replica, work.permit.id);
+    value.conditions.retain(|condition| {
+        condition.reason != PermanentHold::Start.reason()
+            || condition.message.as_deref() != Some(message.as_str())
+    });
+    plan.put(
+        RecordKey::PermanentRuns(work.object),
+        Record::PermanentRuns(tracked.into_values().collect()),
+    );
+    Ok(())
+}
+
+pub(super) fn clean_retired_remote_run(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    mut value: PermanentResource,
+    work: PermanentWork,
+    receipt: Option<RemoteProgress>,
+) -> Decision<()> {
+    if let Some(RemoteProgress {
+        sequence,
+        result: RemoteResult::Exited { .. },
+        ..
+    }) = receipt
+    {
+        let run = runs(reader, work.object)?;
+        if run
+            .get(&work.permit.id)
+            .is_some_and(|run| run.resolution != Some(PermanentResolution::Absent))
+        {
+            if retire_absent_remote_run(plan, reader, &mut value, work, sequence, true)? {
+                publish(plan, work.object, value)?;
+            }
+            return Ok(());
+        }
+    }
+    let change = if receipt.is_some() {
+        RunChange::Update(PermanentRunUpdate::Cleaned)
+    } else {
+        RunChange::CleanUnstarted
+    };
+    change_run(plan, reader, &mut value, work, change)?;
+    storage::ensure_detached(reader, work.permit)?;
+    plan.put(
+        RecordKey::PermanentPermit(work.object, work.replica),
+        Record::Pruned,
+    );
+    publish(plan, work.object, value)
 }
 
 fn run_key(work: PermanentWork) -> RecordKey {
@@ -709,12 +777,73 @@ fn restart_reserved(
             Some(Record::PermanentRestart(restart)) if restart.generation == value.generation && restart.retry_at.is_some()))
 }
 
+fn record_exit_restart(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    work: PermanentWork,
+    exit: PermanentExit,
+    service: bool,
+    observation: ExitObservation,
+) -> StorageResult<()> {
+    let mut attempts = restart_state(reader, work.object, work.replica, work.generation())?
+        .map_or(0, |restart| restart.attempts)
+        .saturating_add(exit.count);
+    if service {
+        // A service restart backs off across the confirmed exits of this
+        // slot and generation, whichever permit observed them.
+        let key = RecordKey::ServiceRestartStreak(work.object, work.replica);
+        let count = match reader.get(&key)? {
+            Some(Record::ServiceRestartStreak { generation, count })
+                if generation == work.generation() =>
+            {
+                count.saturating_add(1)
+            }
+            Some(Record::ServiceRestartStreak { .. }) | None => 1,
+            _ => return Err(StoreError::Corrupt),
+        };
+        plan.put(
+            key,
+            Record::ServiceRestartStreak {
+                generation: work.generation(),
+                count,
+            },
+        );
+        attempts = count;
+    }
+    let delay = 1 << attempts.min(6);
+    let retry_at = if !exit.restart {
+        None
+    } else if observation == ExitObservation::Member {
+        Some(exit.observed_at.saturating_add(delay))
+    } else {
+        // A remote exit can arrive with up to two clock ticks outstanding.
+        issuer_deadline(exit.observed_at, delay)
+    };
+    plan.put(
+        RecordKey::PermanentRestart(work.object, work.replica),
+        Record::PermanentRestart(PermanentRestart {
+            generation: work.generation(),
+            attempts,
+            retry_at,
+        }),
+    );
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExitObservation {
+    Member,
+    RemoteReplica,
+    PromoteCommitted,
+}
+
 fn accept_observation(
     plan: &mut Plan,
     reader: &impl Reader,
     value: Option<&mut PermanentResource>,
     run: &mut PermanentRun,
     sample: PermanentObservation,
+    exit_observation: ExitObservation,
 ) -> Decision<(bool, bool)> {
     use PermanentObservationState::*;
     let work = run.work;
@@ -727,9 +856,11 @@ fn accept_observation(
             .find(|report| report.permit_id == work.permit.id)
     });
     if !(1..=MAX_API_INTEGER).contains(&sample.sequence)
-        || run
-            .sample
-            .is_some_and(|last| sample.sequence <= last.sequence)
+        || run.sample.is_some_and(|last| {
+            sample.sequence < last.sequence
+                || (sample.sequence == last.sequence
+                    && exit_observation != ExitObservation::PromoteCommitted)
+        })
     {
         return Err(ErrorCode::PermanentReportStale.into());
     }
@@ -804,14 +935,24 @@ fn accept_observation(
         } = sample.state
         {
             let value = value.as_ref().ok_or(StoreError::Corrupt)?;
-            let policy = match (&value.spec.workload, container) {
-                (PermanentConfig::Vm(_), None) => RestartPolicy::Always,
+            let restarts = |policy| {
+                policy == RestartPolicy::Always || (policy == RestartPolicy::OnFailure && failed)
+            };
+            let restart = match (&value.spec.workload, container) {
+                (PermanentConfig::Vm(_), None) => true,
                 (PermanentConfig::Service(service), Some(index)) => {
-                    service
+                    let member = service
                         .containers
                         .get(usize::from(index))
-                        .ok_or(ErrorCode::InvalidRequest)?
-                        .restart_policy
+                        .ok_or(ErrorCode::InvalidRequest)?;
+                    if exit_observation == ExitObservation::RemoteReplica {
+                        service
+                            .containers
+                            .iter()
+                            .any(|member| restarts(member.restart_policy))
+                    } else {
+                        restarts(member.restart_policy)
+                    }
                 }
                 _ => return Err(ErrorCode::InvalidRequest.into()),
             };
@@ -822,8 +963,7 @@ fn accept_observation(
                 run.exit = Some(PermanentExit {
                     count: sample.exits,
                     observed_at: maintenance::clock(reader)?.at,
-                    restart: policy == RestartPolicy::Always
-                        || (policy == RestartPolicy::OnFailure && failed),
+                    restart,
                 });
             }
         }
@@ -853,41 +993,7 @@ fn accept_observation(
         });
     if retire_after_exit {
         let exit = run.exit.ok_or(StoreError::Corrupt)?;
-        let mut attempts = restart_state(reader, work.object, work.replica, work.generation())?
-            .map_or(0, |restart| restart.attempts)
-            .saturating_add(exit.count);
-        if service {
-            // A service restart backs off across the confirmed exits of this
-            // slot and generation, whichever permit observed them.
-            let key = RecordKey::ServiceRestartStreak(work.object, work.replica);
-            let count = match reader.get(&key)? {
-                Some(Record::ServiceRestartStreak { generation, count })
-                    if generation == work.generation() =>
-                {
-                    count.saturating_add(1)
-                }
-                Some(Record::ServiceRestartStreak { .. }) | None => 1,
-                _ => return Err(StoreError::Corrupt.into()),
-            };
-            plan.put(
-                key,
-                Record::ServiceRestartStreak {
-                    generation: work.generation(),
-                    count,
-                },
-            );
-            attempts = count;
-        }
-        plan.put(
-            RecordKey::PermanentRestart(work.object, work.replica),
-            Record::PermanentRestart(PermanentRestart {
-                generation: work.generation(),
-                attempts,
-                retry_at: exit
-                    .restart
-                    .then(|| exit.observed_at.saturating_add(1 << attempts.min(6))),
-            }),
-        );
+        record_exit_restart(plan, reader, work, exit, service, exit_observation)?;
         run.retiring = true;
     }
 
@@ -966,6 +1072,39 @@ fn has_run_report(resource: &PermanentResource, work: PermanentWork) -> bool {
         .any(|report| report.permit_id == work.permit.id)
 }
 
+/// A remote host proved stop, destroy and detach of this exact execution
+/// or supplied a committed exit receipt that already proves the same cleanup.
+/// One plan retires the run and records its absence.
+pub(super) fn retire_absent_remote_run(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    value: &mut PermanentResource,
+    work: PermanentWork,
+    sequence: Version,
+    promote_committed_exit: bool,
+) -> Decision<bool> {
+    change_run(
+        plan,
+        reader,
+        value,
+        work,
+        RunChange::RetireAbsent {
+            sequence,
+            promote_committed_exit,
+        },
+    )
+}
+
+enum RunChange {
+    Update(PermanentRunUpdate),
+    RemoteExit(PermanentObservation),
+    CleanUnstarted,
+    RetireAbsent {
+        sequence: Version,
+        promote_committed_exit: bool,
+    },
+}
+
 fn update_run(
     plan: &mut Plan,
     reader: &impl Reader,
@@ -973,13 +1112,23 @@ fn update_run(
     work: PermanentWork,
     update: PermanentRunUpdate,
 ) -> Decision<bool> {
+    change_run(plan, reader, value, work, RunChange::Update(update))
+}
+
+fn change_run(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    value: &mut PermanentResource,
+    work: PermanentWork,
+    change: RunChange,
+) -> Decision<bool> {
     let mut runs = runs(reader, work.object)?;
     let before = runs.get(&work.permit.id).copied();
     if let Some(run) = before {
         if run.work != work {
             return Err(ErrorCode::PermanentReportAuthority.into());
         }
-    } else if !matches!(update, PermanentRunUpdate::Track { .. })
+    } else if !matches!(change, RunChange::Update(PermanentRunUpdate::Track { .. }))
         || report_permit(reader, work.object, work.replica)? != Some(work.permit)
     {
         return Err(ErrorCode::PermanentReportAuthority.into());
@@ -1001,7 +1150,7 @@ fn update_run(
     }
     let reported = has_run_report(value, work);
     let (after, report_changed, freshness_changed) =
-        apply_run_update(plan, reader, Some(value), run, update, reported)?;
+        apply_run_update(plan, reader, Some(value), run, change, reported)?;
     if after == before {
         return Ok(false);
     }
@@ -1029,13 +1178,83 @@ fn apply_run_update(
     reader: &impl Reader,
     value: Option<&mut PermanentResource>,
     mut run: PermanentRun,
-    update: PermanentRunUpdate,
+    change: RunChange,
     reported: bool,
 ) -> Decision<(Option<PermanentRun>, bool, bool)> {
     let work = run.work;
     let unobserved = run.first_dispatch.is_none() && run.sample.is_none() && !reported;
     let mut report_changed = false;
     let mut freshness_changed = false;
+    let exit_observation = match change {
+        RunChange::RemoteExit(_) => ExitObservation::RemoteReplica,
+        RunChange::RetireAbsent {
+            promote_committed_exit: true,
+            ..
+        } => ExitObservation::PromoteCommitted,
+        _ => ExitObservation::Member,
+    };
+    let update = match change {
+        RunChange::Update(update) => update,
+        RunChange::RemoteExit(sample) => {
+            // A remote exit receipt follows confirmed host cleanup. A
+            // generic engine exit sample need not prove whole-replica stop.
+            if run.hold == Some(PermanentHold::Start) {
+                run.hold = None;
+            }
+            PermanentRunUpdate::Observe(sample)
+        }
+        RunChange::CleanUnstarted => {
+            if !unobserved || run.hold.is_some() {
+                return Err(ErrorCode::PermanentBusy.into());
+            }
+            run.retiring = true;
+            PermanentRunUpdate::Cleaned
+        }
+        RunChange::RetireAbsent { sequence, .. } => {
+            let value = value.as_ref().ok_or(StoreError::Corrupt)?;
+            if exit_observation == ExitObservation::PromoteCommitted {
+                if !run.sample.is_some_and(|sample| {
+                    sample.sequence == sequence
+                        && matches!(
+                            sample.state,
+                            PermanentObservationState::Exited {
+                                container: Some(_),
+                                pending_hold: None,
+                                ..
+                            }
+                        )
+                }) {
+                    return Err(ErrorCode::PermanentReportStale.into());
+                }
+                if !run.retiring
+                    && value.state == PermanentState::Desired
+                    && value.generation == work.generation()
+                {
+                    let exit = run.exit.ok_or(StoreError::Corrupt)?;
+                    record_exit_restart(plan, reader, work, exit, true, exit_observation)?;
+                }
+            }
+            let reported = value
+                .observed
+                .iter()
+                .find(|report| report.permit_id == work.permit.id);
+            run.retiring = true;
+            run.resolution = None;
+            PermanentRunUpdate::Observe(PermanentObservation {
+                sequence,
+                exits: run
+                    .sample
+                    .map_or(0, |last| last.exits)
+                    .max(reported.map_or(0, |last| last.exits)),
+                restarts: run
+                    .sample
+                    .map_or(0, |last| last.restarts)
+                    .max(reported.map_or(0, |last| last.restarts)),
+                state: PermanentObservationState::Absent,
+                uncertain_if_live: false,
+            })
+        }
+    };
     let after = match update {
         PermanentRunUpdate::Track { retiring } => {
             if retiring && !run.retiring {
@@ -1087,7 +1306,7 @@ fn apply_run_update(
         }
         PermanentRunUpdate::Observe(sample) => {
             (report_changed, freshness_changed) =
-                accept_observation(plan, reader, value, &mut run, sample)?;
+                accept_observation(plan, reader, value, &mut run, sample, exit_observation)?;
             Some(run)
         }
         PermanentRunUpdate::Resolve(resolution) => {
@@ -1180,6 +1399,38 @@ fn write_runs(plan: &mut Plan, object: Object, runs: &BTreeMap<Version, Permanen
             Record::PermanentRuns(runs.values().copied().collect())
         },
     );
+}
+
+pub(super) fn observe_remote_exit(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    mut value: PermanentResource,
+    work: PermanentWork,
+    sequence: Version,
+    container: u16,
+    exit_status: u32,
+) -> Decision<()> {
+    let sample = PermanentObservation {
+        sequence,
+        exits: 1,
+        restarts: 0,
+        uncertain_if_live: true,
+        state: PermanentObservationState::Exited {
+            container: Some(container),
+            failed: exit_status != 0,
+            pending_hold: None,
+        },
+    };
+    if change_run(
+        plan,
+        reader,
+        &mut value,
+        work,
+        RunChange::RemoteExit(sample),
+    )? {
+        publish(plan, work.object, value)?;
+    }
+    Ok(())
 }
 
 fn missing_exit_evidence(run: PermanentRun) -> bool {
@@ -1362,6 +1613,16 @@ fn is_run_condition(condition: &PermanentCondition) -> bool {
     .any(|hold| condition.reason == hold.reason())
 }
 
+/// Drop conditions that no code sets any more from a stored record that
+/// predates their removal. `resolver_pending` was always present and said
+/// nothing; image pins are committed by digest.
+pub(super) fn strip_retired_conditions(value: &mut PermanentResource) {
+    value.conditions.retain(|condition| {
+        !(condition.kind == PermanentConditionType::ReferenceUnresolved
+            && condition.reason == "resolver_pending")
+    });
+}
+
 pub(super) fn publish(
     plan: &mut Plan,
     object: Object,
@@ -1378,13 +1639,8 @@ pub(super) fn publish(
                 "no_executor" | "remote_executor_refused"
             )
     }));
-    if projected
-        .iter()
-        .any(|condition| condition.reason == "registry_resolution_unconfirmed")
-    {
-        projected.retain(|condition| condition.reason != "resolver_pending");
-    }
     value.conditions = projected;
+    value.replica_steps.clear();
     let list_key = RecordKey::Subject(Subject::Object(obj(
         Collection::PermanentLive {
             project: value.project,
@@ -1542,7 +1798,14 @@ pub(super) fn prepare(
                     version: revision,
                 }));
             }
-            let (after, ..) = apply_run_update(&mut plan, reader, None, run, update, reported)?;
+            let (after, ..) = apply_run_update(
+                &mut plan,
+                reader,
+                None,
+                run,
+                RunChange::Update(update),
+                reported,
+            )?;
             if after != Some(run) {
                 let record = match after {
                     Some(run) => {
@@ -1590,6 +1853,7 @@ pub(super) fn prepare(
                 drift: None,
                 observed: Vec::new(),
                 conditions: Vec::new(),
+                replica_steps: Vec::new(),
             },
         )?;
         redact_write(&mut plan, identity);
@@ -1609,6 +1873,7 @@ pub(super) fn prepare(
         _ => None,
     };
     let mut value = row(reader, object)?;
+    let previous_generation = value.generation;
     if matches!(
         command.mutation,
         EditPermanent { .. } | DeletePermanent { .. } | ManagePermanent { .. }
@@ -1957,6 +2222,11 @@ pub(super) fn prepare(
             return Ok(plan);
         }
         _ => return Err(StoreError::Corrupt.into()),
+    }
+    if value.generation != previous_generation {
+        value.conditions.retain(|condition| {
+            condition.reason != super::remote_service::IMAGE_RESOLUTION_UNCONFIRMED
+        });
     }
     publish(&mut plan, object, value)?;
     redact_write(&mut plan, identity);

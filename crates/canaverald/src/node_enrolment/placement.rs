@@ -2,8 +2,18 @@ use super::*;
 use std::future::Future;
 
 pub(super) const REPLY_BYTES: usize = 512 * 1024;
+pub(super) const ENDPOINT_PAGE_SIZE: u16 = 64;
 const JOURNAL: &str = "remote-dispatch.json";
 const OBSERVATION_PREFIX: &str = "remote-dispatch-observe-";
+/// The wait between full scans of this node's dispatches.
+const SCAN_PAUSE: Duration = Duration::from_secs(2);
+/// The wait between the requests of one scan. Each running execution takes
+/// a poll and a report per scan, so with N of them its report cadence is
+/// about `SCAN_PAUSE + (2N + 1) * SCAN_STEP` plus round trips: about 3 s
+/// alone and 7 s with the eight a host can run. A running sample leaves a
+/// consumer 14 s, so that keeps 7 s of slack. One request per step keeps
+/// the loop within 20 of a node's 32 placement requests per five seconds.
+const SCAN_STEP: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -15,6 +25,19 @@ pub(super) enum Request {
     Report {
         nonce: Uuid,
         progress: RemoteProgress,
+    },
+    Authorize {
+        claim: Box<super::first_placement::Claim>,
+    },
+    FenceFloor {
+        nonce: Uuid,
+        executions: Vec<Uuid>,
+    },
+    ServiceEndpoints {
+        nonce: Uuid,
+        consumer: PermanentWork,
+        object: Object,
+        after: Option<ServiceEndpointCursor>,
     },
 }
 
@@ -41,6 +64,25 @@ pub(super) enum Reply {
         recipient: SubjectId,
         progress: RemoteProgress,
     },
+    Authority {
+        grant: Box<super::first_placement::Grant>,
+    },
+    SharedContainerHost {
+        nonce: Uuid,
+    },
+    FenceFloor {
+        nonce: Uuid,
+        controller: NodeActor,
+        recipient: SubjectId,
+        fenced: Vec<Uuid>,
+    },
+    Endpoints {
+        nonce: Uuid,
+        controller: NodeActor,
+        recipient: SubjectId,
+        object: Object,
+        page: ServiceEndpointPage,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -62,6 +104,10 @@ pub(crate) trait Executor: Send + Sync {
         &'a self,
         dispatch: &'a RemoteDispatch,
     ) -> std::pin::Pin<Box<dyn Future<Output = RemoteResult> + Send + 'a>>;
+
+    fn acknowledge_terminal(&self, _progress: RemoteProgress) -> Result<(), Failure> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -112,6 +158,19 @@ impl Member {
             observations: directory.to_path_buf(),
             observation_after: 0,
         })
+    }
+
+    /// How long to wait before the next pass: a short step while a scan is
+    /// under way (a report to send or more dispatches to poll), otherwise
+    /// and after any failure a full pause.
+    pub(super) fn next_pause(&self, passed: bool) -> Duration {
+        let mid_scan =
+            self.after.is_some() || matches!(self.journal.active, Some(Stage::Report { .. }));
+        if passed && mid_scan {
+            SCAN_STEP
+        } else {
+            SCAN_PAUSE
+        }
     }
 
     fn set(&mut self, journal: Journal) -> Result<(), Failure> {
@@ -165,7 +224,7 @@ impl Member {
         }
         if matches!(
             tokio::time::timeout(DEADLINE, executor.observe(&dispatch)).await,
-            Ok(RemoteResult::Exited { .. } | RemoteResult::Refused { .. })
+            Ok(RemoteResult::Exited { .. } | RemoteResult::Refused { .. } | RemoteResult::Absent)
         ) {
             self.forget_observation(dispatch.work)?;
         }
@@ -185,7 +244,12 @@ impl Member {
         let subject = self.journal.subject;
         if let Some(Stage::Report { progress }) = self.journal.active {
             match send_report(subject, progress, probe, exchange).await {
-                Ok(()) => self.forget_observation(progress.work)?,
+                Ok(()) => {
+                    if let Some(executor) = executor {
+                        acknowledge_terminal(executor, progress)?;
+                    }
+                    self.forget_observation(progress.work)?;
+                }
                 Err(Failure::Api(code)) if definitive_report_refusal(code) => {
                     log_report_refusal(progress, code);
                     self.after = None;
@@ -206,7 +270,10 @@ impl Member {
             },
             probe.clone(),
         )
-        .await?;
+        .await
+        .inspect_err(|error| {
+            tracing::debug!(request = "poll", path = "placement_v1/poll", %error, "dispatch poll failed");
+        })?;
         let Reply::Dispatch {
             nonce: echoed,
             controller,
@@ -260,8 +327,11 @@ impl Member {
         let progress = dispatch.progress;
         if matches!(
             progress.map(|progress| progress.result),
-            Some(RemoteResult::Refused { .. } | RemoteResult::Exited { .. })
+            Some(RemoteResult::Refused { .. } | RemoteResult::Exited { .. } | RemoteResult::Absent)
         ) {
+            if let (Some(executor), Some(progress)) = (executor, progress) {
+                acknowledge_terminal(executor, progress)?;
+            }
             return Ok(());
         }
         let start = match self.journal.active {
@@ -364,6 +434,16 @@ impl Member {
     }
 }
 
+fn acknowledge_terminal(executor: &dyn Executor, progress: RemoteProgress) -> Result<(), Failure> {
+    if matches!(
+        progress.result,
+        RemoteResult::Refused { .. } | RemoteResult::Exited { .. } | RemoteResult::Absent
+    ) {
+        executor.acknowledge_terminal(progress)?;
+    }
+    Ok(())
+}
+
 fn definitive_report_refusal(code: ErrorCode) -> bool {
     matches!(
         code,
@@ -398,12 +478,49 @@ where
     Fut: Future<Output = Result<Reply, Failure>>,
 {
     let nonce = Uuid::new_v4();
-    match exchange(Request::Report { nonce, progress }, probe.clone()).await? {
+    let reply = exchange(Request::Report { nonce, progress }, probe.clone())
+        .await
+        .inspect_err(|error| {
+            let field = match (&progress.result, error) {
+                (RemoteResult::Probe { sample }, Failure::Api(ErrorCode::InvalidRequest)) => {
+                    if sample.version != 1 {
+                        "progress.result.sample.version"
+                    } else if !(1..=MAX_API_INTEGER).contains(&sample.sequence) {
+                        "progress.result.sample.sequence"
+                    } else {
+                        "progress.result.sample.container"
+                    }
+                }
+                (_, Failure::Api(ErrorCode::PermanentReportAuthority)) => "progress.work",
+                (_, Failure::Api(ErrorCode::PermanentReportStale)) => "progress",
+                _ => "",
+            };
+            tracing::debug!(
+                request = "report",
+                path = "placement_v1/report",
+                field,
+                %error,
+                "execution progress report held"
+            );
+        })?;
+    match reply {
         Reply::Reported {
             nonce: echoed,
             recipient,
             progress: applied,
-        } if echoed == nonce && recipient == subject && applied == progress => Ok(()),
+        } if echoed == nonce && recipient == subject && applied == progress => {
+            if let RemoteResult::Probe { sample } = applied.result {
+                tracing::debug!(
+                    request = "report",
+                    path = "placement_v1/report",
+                    container = sample.container,
+                    sequence = sample.sequence,
+                    passed = sample.passed,
+                    "control committed service probe"
+                );
+            }
+            Ok(())
+        }
         _ => Err(crypto_error()),
     }
 }
@@ -423,11 +540,9 @@ pub(super) async fn run_member<F, Fut>(
         std::future::pending::<()>().await;
         return;
     };
-    let mut timer = tokio::time::interval(Duration::from_secs(2));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        timer.tick().await;
-        let _ = member.pass(&probe, executor, &mut exchange).await;
+        let passed = member.pass(&probe, executor, &mut exchange).await.is_ok();
+        tokio::time::sleep(member.next_pause(passed)).await;
     }
 }
 
@@ -453,12 +568,14 @@ mod tests {
     use std::{
         cell::{Cell, RefCell},
         future::ready,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     struct FakeExecutor {
         starts: AtomicUsize,
         observes: AtomicUsize,
+        acknowledgements: AtomicUsize,
+        fail_acknowledgement: AtomicBool,
         observation: RemoteResult,
     }
 
@@ -467,12 +584,22 @@ mod tests {
             Self {
                 starts: 0.into(),
                 observes: 0.into(),
+                acknowledgements: 0.into(),
+                fail_acknowledgement: false.into(),
                 observation,
             }
         }
     }
 
     impl Executor for FakeExecutor {
+        fn acknowledge_terminal(&self, _: RemoteProgress) -> Result<(), Failure> {
+            if self.fail_acknowledgement.swap(false, Ordering::SeqCst) {
+                return Err(local("simulated acknowledgement write failure"));
+            }
+            self.acknowledgements.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
         fn start<'a>(
             &'a self,
             _: &'a RemoteDispatch,
@@ -496,6 +623,75 @@ mod tests {
             node_id: Uuid::from_u128(2),
             incarnation: 1,
         }
+    }
+
+    #[tokio::test]
+    async fn terminal_cleanup_acknowledgement_requires_exact_committed_reply() {
+        let directory = tempfile::tempdir().unwrap();
+        let subject = subject();
+        let mut member = Member::open(directory.path(), subject).unwrap();
+        let progress = RemoteProgress {
+            work: dispatch().work,
+            sequence: 3,
+            result: RemoteResult::Refused {
+                reason: RemoteRefusal::ExecutorRefused,
+            },
+        };
+        let executor = FakeExecutor::new(RemoteResult::Unknown);
+        let (probe, _unused) = mesh::probe_channel();
+        member
+            .set(Journal {
+                active: Some(Stage::Report { progress }),
+                ..member.journal
+            })
+            .unwrap();
+        let mut exchange = |request, _| {
+            let Request::Report { nonce, progress } = request else {
+                panic!("expected report")
+            };
+            ready(Ok(Reply::Reported {
+                nonce,
+                recipient: subject,
+                progress: RemoteProgress {
+                    sequence: progress.sequence + 1,
+                    ..progress
+                },
+            }))
+        };
+        assert!(member
+            .pass(&probe, Some(&executor), &mut exchange)
+            .await
+            .is_err());
+        assert_eq!(executor.acknowledgements.load(Ordering::SeqCst), 0);
+        let mut exchange = |request, _| {
+            let Request::Report {
+                nonce,
+                progress: submitted,
+            } = request
+            else {
+                panic!("expected retried report")
+            };
+            assert_eq!(submitted, progress);
+            ready(Ok(Reply::Reported {
+                nonce,
+                recipient: subject,
+                progress,
+            }))
+        };
+        executor.fail_acknowledgement.store(true, Ordering::SeqCst);
+        assert!(member
+            .pass(&probe, Some(&executor), &mut exchange)
+            .await
+            .is_err());
+        drop(member);
+        let mut member = Member::open(directory.path(), subject).unwrap();
+        assert!(matches!(member.journal.active, Some(Stage::Report { .. })));
+        member
+            .pass(&probe, Some(&executor), &mut exchange)
+            .await
+            .unwrap();
+        assert_eq!(executor.acknowledgements.load(Ordering::SeqCst), 1);
+        assert!(member.journal.active.is_none());
     }
 
     fn control() -> NodeActor {
@@ -597,6 +793,11 @@ mod tests {
                         })
                     }
                 }
+                Request::Authorize { .. }
+                | Request::FenceFloor { .. }
+                | Request::ServiceEndpoints { .. } => {
+                    panic!("unexpected lease request")
+                }
             })
         };
         let (probe, mut probes) = mesh::probe_channel();
@@ -662,6 +863,11 @@ mod tests {
             let observed_old = Cell::new(false);
             let mut exchange = |request, _: mesh::Probe| {
                 ready(match request {
+                    Request::Authorize { .. }
+                    | Request::FenceFloor { .. }
+                    | Request::ServiceEndpoints { .. } => {
+                        panic!("placement journal fixture received an executor request")
+                    }
                     Request::Poll { nonce, after } => Ok(Reply::Dispatch {
                         nonce,
                         controller: control(),
@@ -716,6 +922,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_running_execution_reports_within_seven_seconds_inside_its_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let subject = subject();
+        let dispatches: Vec<_> = (0..8u16)
+            .map(|replica| {
+                let mut next = dispatch();
+                next.work.replica = replica;
+                next.work.permit.id = 8 + u64::from(replica);
+                next.assignment_id = permanent_assignment(next.work.object, replica);
+                next.progress = Some(RemoteProgress {
+                    work: next.work,
+                    sequence: 2,
+                    result: RemoteResult::Started,
+                });
+                next
+            })
+            .collect();
+        let executor = FakeExecutor::new(RemoteResult::Started);
+        let mut member = Member::open(directory.path(), subject).unwrap();
+        let (probe, _probes) = mesh::probe_channel();
+        // Time advances only by the loop's own pauses: round trips are zero.
+        let clock = Cell::new(Duration::ZERO);
+        let requests = RefCell::new(Vec::new());
+        let reports = RefCell::new(std::collections::BTreeMap::<u64, Vec<Duration>>::new());
+        let mut exchange = |request, _: mesh::Probe| {
+            requests.borrow_mut().push(clock.get());
+            ready(match request {
+                Request::Poll { nonce, after } => {
+                    let index = after.map_or(0, |cursor| cursor.as_u128() as usize + 1);
+                    Ok(Reply::Dispatch {
+                        nonce,
+                        controller: control(),
+                        recipient: subject,
+                        epoch: EPOCH,
+                        revision: 10,
+                        dispatch: dispatches.get(index).cloned().map(Box::new),
+                        next_after: (index + 1 < dispatches.len())
+                            .then(|| Uuid::from_u128(index as u128)),
+                    })
+                }
+                Request::Report { nonce, progress } => {
+                    reports
+                        .borrow_mut()
+                        .entry(progress.work.permit.id)
+                        .or_default()
+                        .push(clock.get());
+                    Ok(Reply::Reported {
+                        nonce,
+                        recipient: subject,
+                        progress,
+                    })
+                }
+                _ => panic!("member loop sent an executor request"),
+            })
+        };
+        while clock.get() < Duration::from_secs(120) {
+            let passed = member
+                .pass(&probe, Some(&executor), &mut exchange)
+                .await
+                .is_ok();
+            assert!(passed);
+            clock.set(clock.get() + member.next_pause(passed));
+        }
+        let reports = reports.into_inner();
+        assert_eq!(reports.len(), dispatches.len());
+        for times in reports.values() {
+            let widest = times
+                .windows(2)
+                .map(|pair| pair[1] - pair[0])
+                .max()
+                .unwrap();
+            assert!(widest <= Duration::from_secs(7), "{widest:?}");
+        }
+        let requests = requests.into_inner();
+        for (index, start) in requests.iter().enumerate() {
+            let within = requests[index..]
+                .iter()
+                .take_while(|at| **at - *start < MIN_HEARTBEAT)
+                .count();
+            assert!(within <= 20, "{within} requests in one window");
+        }
+    }
+
+    #[tokio::test]
     async fn final_gate_refusal_records_unstarted_work_and_recovers() {
         let directory = tempfile::tempdir().unwrap();
         let subject = subject();
@@ -726,6 +1016,11 @@ mod tests {
         let accepted = Cell::new(None);
         let mut exchange = |request, _: mesh::Probe| {
             ready(Ok(match request {
+                Request::Authorize { .. }
+                | Request::FenceFloor { .. }
+                | Request::ServiceEndpoints { .. } => {
+                    panic!("placement journal fixture received an executor request")
+                }
                 Request::Poll { nonce, .. } => Reply::Dispatch {
                     nonce,
                     controller: control(),
@@ -856,6 +1151,11 @@ mod tests {
         let (probe, _) = mesh::probe_channel();
         let mut exchange = |request, _: mesh::Probe| {
             ready(match request {
+                Request::Authorize { .. }
+                | Request::FenceFloor { .. }
+                | Request::ServiceEndpoints { .. } => {
+                    panic!("placement journal fixture received an executor request")
+                }
                 Request::Poll { nonce, .. } => Ok(Reply::Dispatch {
                     nonce,
                     controller: control(),
@@ -940,6 +1240,44 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn committed_proven_absence_is_never_started_or_observed_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let subject = subject();
+        let dispatch = dispatch();
+        let mut member = Member::open(directory.path(), subject).unwrap();
+        let (probe, _) = mesh::probe_channel();
+        let executor = FakeExecutor::new(RemoteResult::Started);
+        let mut exchange = |request, _: mesh::Probe| {
+            let Request::Poll { nonce, .. } = request else {
+                panic!("expected poll");
+            };
+            ready(Ok(Reply::Dispatch {
+                nonce,
+                controller: control(),
+                recipient: subject,
+                epoch: EPOCH,
+                revision: 5,
+                dispatch: Some(Box::new(RemoteDispatch {
+                    progress: Some(RemoteProgress {
+                        work: dispatch.work,
+                        sequence: 3,
+                        result: RemoteResult::Absent,
+                    }),
+                    ..dispatch.clone()
+                })),
+                next_after: None,
+            }))
+        };
+        member
+            .pass(&probe, Some(&executor), &mut exchange)
+            .await
+            .unwrap();
+        assert!(member.journal.active.is_none());
+        assert_eq!(executor.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(executor.observes.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

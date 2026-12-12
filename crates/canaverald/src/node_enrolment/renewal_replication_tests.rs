@@ -20,6 +20,10 @@ use std::collections::BTreeSet;
 const SEED: u64 = 9077;
 const HELD_FRAME: Duration = Duration::from_secs(31);
 
+// Each fixture runs three real stores with wall-clock election and request
+// deadlines. Avoid competing with two more clusters on the same runner.
+static CLUSTER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Default)]
 struct FollowerDelay {
     entered: tokio::sync::Notify,
@@ -136,13 +140,28 @@ impl TestVoter {
         (stop, server)
     }
 
-    fn options(
+    /// Options for this voter's next store. `shutdown` stops the old store's
+    /// sessions but does not wait for their detached tasks, which hold its
+    /// transport until they finish, so a reopened voter waits for that
+    /// endpoint to close as the store's own restart helper does.
+    async fn options(
         &self,
         network: &MemoryNetwork,
         first: &Self,
         feature: OrdinaryRenewal,
     ) -> ReplicationOptions {
-        let mut options = ReplicationOptions::new(network.attach(self.peer().identity).unwrap());
+        let identity = self.peer().identity;
+        let transport = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Ok(transport) = network.attach(identity) {
+                    break transport;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("seed {SEED}: previous transport did not close"));
+        let mut options = ReplicationOptions::new(transport);
         options.timing_seed = SEED;
         options.membership_domain_effect = Some(Arc::new(ControlDomainEffect));
         options.gate = Arc::new(ControlRenewalGate::new(feature));
@@ -340,7 +359,7 @@ async fn three_fixed_voters_with_clock(
     let first = &voters[0];
     let disabled = OrdinaryRenewal::Disabled;
     let (purged, mut purged_through) = tokio::sync::watch::channel(0);
-    let mut bootstrap = first.options(&network, first, disabled);
+    let mut bootstrap = first.options(&network, first, disabled).await;
     bootstrap.gate = Arc::new(BootstrapPurge(purged));
     let leader = SqliteStore::create_replicated(
         first.path(),
@@ -421,7 +440,7 @@ async fn three_fixed_voters_with_clock(
                 node_id: voter.subject.node_id,
                 epoch: 1,
             },
-            voter.options(&network, first, disabled),
+            voter.options(&network, first, disabled).await,
         )
         .await
         .unwrap();
@@ -434,7 +453,7 @@ async fn three_fixed_voters_with_clock(
     let leader = SqliteStore::open_replicated(
         first.path(),
         marker,
-        first.options(&network, first, disabled),
+        first.options(&network, first, disabled).await,
     )
     .await
     .unwrap();
@@ -465,7 +484,9 @@ async fn three_fixed_voters_with_clock(
             SqliteStore::open_replicated(
                 voter.path(),
                 marker,
-                voter.options(&network, first, OrdinaryRenewal::FixedEpoch),
+                voter
+                    .options(&network, first, OrdinaryRenewal::FixedEpoch)
+                    .await,
             )
             .await
             .unwrap(),
@@ -502,7 +523,9 @@ async fn three_fixed_voters_with_clock(
             SqliteStore::open_replicated(
                 learner.path(),
                 marker,
-                learner.options(&network, first, OrdinaryRenewal::FixedEpoch),
+                learner
+                    .options(&network, first, OrdinaryRenewal::FixedEpoch)
+                    .await,
             )
             .await
             .unwrap(),
@@ -592,6 +615,7 @@ async fn assert_follower_refuses(
 
 #[tokio::test]
 async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
+    let _cluster = CLUSTER.lock().await;
     let (mut voters, stores, network, heartbeat) = three_fixed_voters().await;
     let old = elected(&voters, &stores, None).await;
     let checkpoint = control_proof::current(&stores[old]).await.unwrap();
@@ -753,6 +777,7 @@ async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
 
 #[tokio::test]
 async fn disabled_voter_applies_renewal_and_refuses_heartbeat_authority() {
+    let _cluster = CLUSTER.lock().await;
     let (mut voters, mut stores, network, heartbeat) = three_fixed_voters().await;
     let leader = elected(&voters, &stores, None).await;
     let disabled = (leader + 1) % voters.len();
@@ -762,7 +787,9 @@ async fn disabled_voter_applies_renewal_and_refuses_heartbeat_authority() {
     let store = SqliteStore::open_replicated(
         voters[disabled].path(),
         marker,
-        voters[disabled].options(&network, &voters[0], OrdinaryRenewal::Disabled),
+        voters[disabled]
+            .options(&network, &voters[0], OrdinaryRenewal::Disabled)
+            .await,
     )
     .await
     .unwrap();
@@ -825,6 +852,7 @@ async fn disabled_voter_applies_renewal_and_refuses_heartbeat_authority() {
 #[tokio::test]
 async fn delayed_quorum_does_not_drop_mtls_renewals_or_release_the_active_writer() {
     const HOST_BUDGET: Duration = Duration::from_millis(1583);
+    let _cluster = CLUSTER.lock().await;
     let delay = Arc::new(FollowerDelay::default());
     let (mut voters, stores, network, _, operator) =
         three_fixed_voters_with_clock(delay.clone()).await;
@@ -952,7 +980,12 @@ async fn delayed_quorum_does_not_drop_mtls_renewals_or_release_the_active_writer
     }
     assert_eq!(answered, 16);
     let mut next = connect_heartbeat(endpoint, certificate, (&next_key, &next_issued)).await;
+    let started = tokio::time::Instant::now();
     let granted = tokio::time::timeout(HOST_BUDGET, async {
+        // A refusal can reach its caller while the store still owns the
+        // writer. Observe its release inside the same recovery deadline.
+        lane.drain().await;
+        assert_eq!(lane.available(), 64, "seed 9077: renewal slots still held");
         send_heartbeat(
             &mut next,
             next_request,
@@ -967,6 +1000,11 @@ async fn delayed_quorum_does_not_drop_mtls_renewals_or_release_the_active_writer
     })
     .await
     .expect("seed 9077: renewal did not resume after the delayed writer");
+    if let Reply::RenewalRefused { reason, .. } = &granted {
+        let elapsed = started.elapsed();
+        let current = store.leader_command_authority().await.map(|a| a.term);
+        panic!("seed {SEED}: {reason:?} after {elapsed:?}, sent term {term}, now {current:?}");
+    }
     assert_eq!(verified_grant(granted, &checkpoint).heartbeat, next_request);
     stop.send(()).unwrap();
     server.await.unwrap();
@@ -989,20 +1027,42 @@ async fn propose_over_mtls(
 ) -> Reply {
     let ca = &voters[leader].ca.certificate;
     let client = &voters[0];
-    let Reply::RenewalReady { term } =
-        heartbeat_exchange(endpoint, ca, client, heartbeat, None).await
-    else {
-        panic!("seed {SEED}: missing local leader term");
-    };
-    assert!(previous_term.is_none_or(|previous| term > previous));
-    heartbeat_exchange(
-        endpoint,
-        ca,
-        client,
-        heartbeat,
-        Some(renewal::Attempt::new(term, false)),
-    )
+    // A loaded leader can refuse the quorum write as busy or unavailable.
+    // Like a host, retry the same heartbeat, marking the attempt as a retry
+    // once a refusal no longer proves it stayed out of the store's queue.
+    // Every other reply, grant or final refusal, goes back to the caller.
+    let mut submitted = None;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let Reply::RenewalReady { term } =
+                heartbeat_exchange(endpoint, ca, client, heartbeat, None).await
+            else {
+                panic!("seed {SEED}: missing local leader term");
+            };
+            assert!(previous_term.is_none_or(|previous| term > previous));
+            let attempt = renewal::Attempt::new(term, submitted == Some(term));
+            let reply = heartbeat_exchange(endpoint, ca, client, heartbeat, Some(attempt)).await;
+            match reply {
+                Reply::RenewalRefused {
+                    reason: renewal::Refused::Busy,
+                    ..
+                } => {}
+                Reply::RenewalRefused {
+                    reason: renewal::Refused::Unavailable,
+                    not_submitted,
+                    ..
+                } => {
+                    if !not_submitted {
+                        submitted = Some(term);
+                    }
+                }
+                reply => return reply,
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
     .await
+    .unwrap_or_else(|_| panic!("seed {SEED}: the leader stayed busy or unavailable"))
 }
 
 async fn heartbeat_exchange(

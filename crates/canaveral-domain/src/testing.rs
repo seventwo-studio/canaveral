@@ -2653,6 +2653,8 @@ async fn verify_service_receipts(store: &impl Store, at: Timestamp, operator: Ac
                 restart_policy: RestartPolicy::Never,
                 volumes: Vec::new(),
                 secrets: Vec::new(),
+                command: None,
+                args: None,
             }],
         }),
     };

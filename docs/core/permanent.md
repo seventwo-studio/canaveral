@@ -39,6 +39,19 @@ leaves firmware and TPM capability unset until a driver can report them.
 A service has one to eight containers and one to 32 whole replicas.
 Zero replicas returns `invalid_request`. Container names, named TCP ports
 and port numbers are unique within the service.
+A container may declare `command` and `args` under the Kubernetes override
+rule: `command` replaces the image's `Entrypoint` and drops its `Cmd`,
+`args` replaces `Cmd`, and `args` alone keeps the image's `Entrypoint`. The
+process is the resulting entrypoint followed by its arguments, so `command`
+alone runs without arguments. A declared `command` starts
+with an absolute, normalized executable of at most 256 bytes. Together
+with `args` it has at most 64 items, each at most 4096 bytes without NUL,
+and at most 16384 bytes in total. Arguments alone continue the image's
+`Entrypoint`. The API refuses a violation with `invalid_request`, and the
+host checks the merged process again with the same rule. Omit a field to
+keep the image default; `null` is not a write value. A merge patch replaces
+the whole `containers` array, so leave the field out of the patched
+container to restore the image default. Environment is not part of this extension.
 Health-check intervals and timeouts are durations in seconds. A route
 has one HTTPS hostname or TCP port, one backend (a service's named port or
 an ephemeral request's numbered port) and one audience (public, project
@@ -154,13 +167,16 @@ The reconciliation package must expose a current-grant check for the node
 to use, including after a delayed reply or restart.
 
 Stack apply and export reuse this API. File format, transfer and prune
-semantics, automatic spread and rolling updates remain open. No default
+semantics and rolling updates remain open. Service replicas spread across
+eligible hosts ([replica placement](containers.md#replica-placement)). No default
 failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
-The store requires schema and state format 46 and Raft format 43 at open
-before replay, and `CNVSNP38` at snapshot install. These add host observations.
+The store requires schema and state format 47 and Raft format 44 at open
+before replay, and `CNVSNP39` at snapshot install. These bind container admissions
+to the launch digest and record proven absence. Formats 46, 43 and `CNVSNP38`
+added host observations.
 Formats 45, 42 and `CNVSNP37` added remote placement
 progress and issuer margins to formats 44, 41 and `CNVSNP36`, which added
 protected execution records. Formats 43, 40 and `CNVSNP35` added leader-proven
@@ -309,8 +325,8 @@ a running cluster sets how long that takes; it has not been measured.
 ## Additive extensions
 
 Storage adds volume mount targets and access modes. The secret and container
-packages add injection names and typed command, argument and environment
-fields. Windows integration adds operator media authority while preserving the
+packages add injection names and typed environment fields. Typed command and
+argument fields are part of the service container spec. Windows integration adds operator media authority while preserving the
 project image reference for other guests. Ingress ties an environment route
 to a concrete lease so request lifetime and garbage collection cannot change
 its target. These extensions add fields under the API compatibility rule.
@@ -463,6 +479,14 @@ by every permit. Changing that class advances desired generation. Ordinary
 placement and dispatch refuse protected execution. No public protection
 write is exposed by this package.
 
+The project's restrictive reading of A4 and Fencing requires a separate
+supervisor for a direct containerd execution on a dedicated Linux node.
+Its admission binds the exact committed project, service, replica, generation,
+node incarnation, reservation revision and permit. Ordinary renewal
+revalidates that binding against current committed state. Shared hosts need
+an organisation-specific runtime VM. A VM role on the node supplies no
+authority for a direct container execution.
+
 ### VM adapter specification
 
 Resolve immutable media before dispatch. Derive the VM instance identity
@@ -478,7 +502,7 @@ PID and an uncertain Apple helper exit require further evidence.
 
 D36 makes a service replica the unit of placement and lifecycle. D37
 withdraws traffic on health failure while the execution and reservation
-stay in place. The lead's reading uses `always`, `on_failure` and `never` for
+stay in place. The project's reading uses `always`, `on_failure` and `never` for
 a container's confirmed exit. The whole replica is stopped and cleaned
 before an allowed restart uses a fresh permit on the same live reservation.
 Restart deadlines are 2, 4, 8, 16, 32 and 64 seconds apart, capped at 64
@@ -486,7 +510,7 @@ seconds across confirmed exits at the same slot and generation. A lifecycle
 generation change or retirement resets this count. Restart deadlines use
 committed logical time.
 An absence without matching exit evidence keeps `exit_evidence_missing`.
-The lead's placement reading keeps deterministic placement with explicit
+The project's placement reading keeps deterministic placement with explicit
 exclusions. Automatic spread, rollouts and autoscaling remain separate.
 
 The adapter observes all members of the replica. It reports a whole-replica
@@ -516,8 +540,13 @@ Readiness needs a fresh running sample and all configured probes ready.
 The implementation default is two consecutive passes to recover readiness.
 The configured failure threshold counts consecutive failures. A running
 sample has a nominal lifetime of 15 seconds. An individual probe has a nominal
-lifetime of three intervals plus its timeout. Both are measured from commit
-with the ten-second issuer margin. Expired samples withdraw
+lifetime of three intervals plus its timeout, and never less than 15
+seconds: probe results share the execution's report channel with running
+samples, so missing results cannot be detected sooner. Both are measured
+from commit with the ten-second issuer margin. A host reports a probe
+result in place of a running sample, only while its running receipt is
+current, so an accepted result also refreshes a current running
+observation. It never revives a lapsed one. Expired samples withdraw
 endpoints immediately and reconciliation refreshes the resource status.
 Probe failures and expiry leave lifecycle effects unchanged.
 
@@ -549,11 +578,16 @@ refresh is visible on re-reading at the pinned clock without an upsert.
 A committed fence or retirement that withdraws an endpoint also advances it.
 
 Consumers must re-read on revision or clock changes. For cached traffic
-decisions, start with `validUntil - clock` at the read. Subtract one second
-for clock granularity. Also subtract the ten-second issuer margin and bounds for delayed clock ticks,
-sampling through commit, and reading through applying the endpoint page.
-Freshness starts at commit time, so report delivery delay adds to the age
-of the evidence.
+decisions, start with `validUntil - clock` at the read and subtract
+`SERVICE_ENDPOINT_CONSUMER_MARGIN_SECONDS`, eleven seconds: one second for
+clock granularity and the ten-second issuer margin, since after the read
+the committed clock can still charge one in-flight tick and one accumulated
+interval. Count the remainder from before the request was sent. Do not also
+subtract the evidence's age: control set the lifetime from commit, and a
+consumer that subtracts it again leaves a healthy replica unserved between
+reports. Freshness starts at commit time, so report delivery delay adds to
+the age of the evidence, and a probe result can be up to its interval plus
+timeout old when reported.
 Expire the result with a monotonic timer even if no watch event arrives.
 A re-read at the same revision and clock may shorten the timer.
 Extending it requires a fresh read with an advanced revision or clock.
@@ -572,3 +606,60 @@ The engine must never restart an individual component on its own.
 A service with any writable volume reference accepts a single desired
 replica. The stable refusal is `volume_writer_busy`. Actual volume
 attachment remains a prerequisite to replica dispatch.
+
+## Remote service dispatch
+
+The control daemon reconciles remote service replicas on enrolled Linux
+container hosts dedicated to the service's organisation. It reads the
+committed host roles, incarnation, tenancy, capacity ledger, holds and mesh
+admission. It prefers a fit that uses no failover reserve, then the lowest
+node UUID. An enrolled host cannot issue assignments or permits.
+
+Before reserving a replica, control resolves every image ID under that
+service's project and commits the immutable descriptors for its generation.
+The control daemon's private `--registry-imports` file binds a project and
+image ID to a digest-pinned repository reference. The lookup is exact and
+registry access must also be allowed by the effective project policy. This
+path uses anonymous reads of public repositories. A missing binding or
+uncertain resolution leaves `registry_resolution_unconfirmed` and issues
+no permit. Later replicas of the same generation reuse the committed pins.
+A service read shows each replica's placement step and any
+`placement_blocked` reason ([placement status](containers.md#placement-status)).
+Check the selected host's executor journal for launch refusals. The
+always-present `resolver_pending` condition is gone; reads drop it from
+records stored before its removal.
+
+The operator `GET /api/v1/placement` endpoint explains the supplied capacity
+request. `workloadKind=isolated_service` asks for a VM-backed runtime and
+checks hypervisor capabilities. For a budget check on a dedicated Linux
+container host, use `workloadKind=general`, `role=container`,
+`bucket=permanent`, the service organisation and resource requirements,
+and `requiredNode` set to that host's ID. This preview leaves live mesh
+admission, image resolution and execution authority to remote placement.
+
+The host pulls one current offer over enrolment mTLS. The request proves
+that the host's local mesh worker still has a verified direct path to the
+answering control node and a live gate. Control commits a short admission
+bound to the host's exact mesh identity revision and the answering control
+node's boot clock. The admission expires after five committed seconds or
+five seconds on the same suspend-counting boot clock, whichever comes first.
+A multi-voter cluster refuses these writes while the committed clock is
+frozen. A permit and its reservation identify the replica, exact node
+incarnation and service generation. The host checks both before accepting.
+It records intent durably before reporting acceptance and records the
+execution boundary before calling the executor. A lost response retries the
+same result. After crossing the execution boundary, a restart only observes
+that execution. A confirmed exit carries the container index and exit
+status. Uncertainty holds the execution until observation can establish the
+result. After a cleanup in which stop, destroy and detach are each proven
+without a natural exit, the host reports `absent`. Control records the
+replica as stopped with `absence_confirmed`, clears the start hold and
+releases the permit before a fresh offer. Any unproven cleanup step leaves
+the report unknown and the execution held. The same lane carries readiness probes for the current permit.
+Observations of running tasks refresh the committed service health watermark.
+
+The current host reports `no_executor` when no supervised service executor
+is configured. The executor receives the exact dispatch, including project
+scope, spec, permit and immutable image descriptors. It is responsible for
+launching under the permit and for obtaining observations through its own
+runtime journal. It does not choose placement or modify the offer.

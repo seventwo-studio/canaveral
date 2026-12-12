@@ -460,6 +460,7 @@ pub(crate) struct Listener {
     retry_at: Instant,
     replicated: bool,
     renewal: OrdinaryRenewal,
+    renewal_lane: Option<Arc<renewal::Lane>>,
     #[cfg(test)]
     fail_once: bool,
     #[cfg(test)]
@@ -483,6 +484,7 @@ impl Listener {
             retry_at: Instant::now(),
             replicated: false,
             renewal: OrdinaryRenewal::default(),
+            renewal_lane: None,
             #[cfg(test)]
             fail_once: false,
             #[cfg(test)]
@@ -512,6 +514,24 @@ impl Listener {
 
     pub(crate) fn bound_address(&self) -> Option<SocketAddr> {
         self.socket.as_ref()?.local_addr().ok()
+    }
+
+    pub(crate) async fn enable_ordinary_renewal(
+        &mut self,
+        store: &SqliteStore,
+    ) -> Result<(), Failure> {
+        if !self.replicated {
+            return Err(local("ordinary_renewal_requires_replicated_store"));
+        }
+        if self.bound_address().is_none() {
+            return Err(local("ordinary_renewal_requires_enrolment_listener"));
+        }
+        let lane = renewal::Lane::for_single_voter(store)
+            .await
+            .map_err(|error| local(error.condition()))?;
+        self.renewal = OrdinaryRenewal::FixedEpoch;
+        self.renewal_lane = Some(Arc::new(lane));
+        Ok(())
     }
 
     pub(crate) fn set_replicated(&mut self) {
@@ -595,7 +615,10 @@ pub(crate) async fn listen(
     let members = Arc::new(Semaphore::new(512));
     let visitors = Arc::new(Semaphore::new(16));
     let issuance = Arc::new(Mutex::new(()));
-    let renewal_lane = Arc::new(renewal::Lane::new(listener.renewal));
+    let renewal_lane = listener
+        .renewal_lane
+        .take()
+        .unwrap_or_else(|| Arc::new(renewal::Lane::new(listener.renewal)));
     #[cfg(test)]
     let renewal_lane = listener.test_renewal_lane.take().unwrap_or(renewal_lane);
     let mut connections = JoinSet::new();
@@ -805,9 +828,11 @@ struct Admission {
     joins: std::sync::Mutex<Window>,
     reanchors: std::sync::Mutex<Window>,
     members: std::sync::Mutex<MemberWindow>,
+    renewals: std::sync::Mutex<MemberWindow>,
     checkpoints: std::sync::Mutex<MemberWindow>,
     mesh: std::sync::Mutex<MemberWindow>,
     placement: std::sync::Mutex<MemberWindow>,
+    endpoints: std::sync::Mutex<MemberWindow>,
     placement_attestations: std::sync::Mutex<BTreeMap<Uuid, MeshPlacementAdmission>>,
     mesh_read_back: std::sync::Mutex<BTreeMap<Uuid, (u64, u64)>>,
 }
@@ -818,9 +843,13 @@ impl Default for Admission {
             joins: Window::new(JOIN_QUOTA).into(),
             reanchors: Window::new(REANCHOR_QUOTA).into(),
             members: std::sync::Mutex::default(),
+            // Up to two rounds in five seconds, two RPCs per round, for
+            // eight host executions and one ordinary supervisor mailbox.
+            renewals: MemberWindow::new((super::executor::ACTIVE_EXECUTIONS + 1) * 2 * 2).into(),
             checkpoints: MemberWindow::new(control_proof::RETAINED_STEPS).into(),
             mesh: std::sync::Mutex::default(),
             placement: MemberWindow::new(32).into(),
+            endpoints: MemberWindow::new(64).into(),
             placement_attestations: std::sync::Mutex::default(),
             mesh_read_back: std::sync::Mutex::default(),
         }
@@ -922,6 +951,10 @@ impl Admission {
 
     fn member(&self, node: Uuid) -> Result<(), Failure> {
         Self::node_request(&self.members, node)
+    }
+
+    fn renewal(&self, node: Uuid) -> Result<(), Failure> {
+        Self::node_request(&self.renewals, node)
     }
 
     fn checkpoint(&self, node: Uuid) -> Result<(), Failure> {
@@ -1202,7 +1235,12 @@ async fn placement_reply(
     let current = cluster_for(store, services.replicated).await?;
     let (leaf, intermediates) = chain.split_first().ok_or_else(crypto_error)?;
     let (subject, enrolment_key) = current.authenticate(leaf)?;
-    Admission::node_request(&services.limits.placement, subject.node_id)?;
+    let window = if matches!(request, placement::Request::ServiceEndpoints { .. }) {
+        &services.limits.endpoints
+    } else {
+        &services.limits.placement
+    };
+    Admission::node_request(window, subject.node_id)?;
     current
         .client_verifier()?
         .verify_client_cert(leaf, intermediates, UnixTime::now())
@@ -1304,7 +1342,7 @@ async fn placement_reply(
             if nonce.is_nil() || progress.work.node() != subject.actor() {
                 return Err(Failure::Api(ErrorCode::PermanentReportAuthority));
             }
-            crate::remote_placement::submit(
+            let applied = crate::remote_placement::submit(
                 store,
                 services.replicated,
                 controller,
@@ -1315,10 +1353,132 @@ async fn placement_reply(
                 services.signal,
             )
             .await?;
+            if let (
+                RemoteResult::Exited {
+                    container,
+                    exit_status,
+                },
+                Applied::Resource(Resource::Permanent(value)),
+            ) = (progress.result, applied)
+            {
+                if value.observed.iter().any(|row| {
+                    row.permit_id == progress.work.permit.id
+                        && row.state == canaveral_domain::ReplicaState::NotReady
+                        && row.exits > 0
+                }) {
+                    tracing::info!(
+                        service = %progress.work.object.id, permit = progress.work.permit.id,
+                        node = %subject.node_id, container, exit_status,
+                        "committed remote container exit"
+                    );
+                }
+            }
             placement::Reply::Reported {
                 nonce,
                 recipient: subject,
                 progress,
+            }
+        }
+        placement::Request::Authorize { claim } => {
+            if !services.replicated || !services.renewal.enabled() {
+                return Err(Failure::Api(ErrorCode::Unavailable));
+            }
+            let checkpoint = current
+                .checkpoint
+                .as_ref()
+                .ok_or(Failure::Api(ErrorCode::Unavailable))?;
+            let grant = super::first_placement::issue(
+                store,
+                checkpoint,
+                subject,
+                (&services.ca.certificate, &services.ca.private_key),
+                services.renewal_lane,
+                *claim,
+            )
+            .await;
+            match grant {
+                Ok(grant) => placement::Reply::Authority {
+                    grant: Box::new(grant),
+                },
+                Err(Failure::Api(ErrorCode::NoEligibleNode)) => {
+                    placement::Reply::SharedContainerHost { nonce: claim.nonce }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        placement::Request::ServiceEndpoints {
+            nonce,
+            consumer,
+            object,
+            after,
+        } => {
+            if nonce.is_nil()
+                || consumer.node() != subject.actor()
+                || consumer.object.collection.project().is_none()
+                || consumer.object.collection.project() != object.collection.project()
+            {
+                return Err(Failure::Api(ErrorCode::PermanentReportAuthority));
+            }
+            // Scope the read to the enrolled host. The domain query checks
+            // that its exact consumer permit is current and runnable.
+            let snapshot = store
+                .read(Query {
+                    actor: Actor::Node(subject.actor()),
+                    at: 0,
+                    kind: QueryKind::ServiceEndpoints {
+                        object,
+                        consumer: Some(consumer),
+                        after,
+                        limit: placement::ENDPOINT_PAGE_SIZE,
+                    },
+                })
+                .await
+                .map_err(|_| Failure::Api(ErrorCode::Unavailable))?
+                .map_err(Failure::Api)?;
+            let View::ServiceEndpoints(page) = snapshot.value else {
+                return Err(crypto_error());
+            };
+            placement::Reply::Endpoints {
+                nonce,
+                controller,
+                recipient: subject,
+                object,
+                page,
+            }
+        }
+        placement::Request::FenceFloor { nonce, executions } => {
+            if !services.replicated || nonce.is_nil() || executions.len() > 1024 {
+                return Err(Failure::Api(ErrorCode::InvalidRequest));
+            }
+            let barrier = store
+                .leader_barrier()
+                .await
+                .map_err(|_| Failure::Api(ErrorCode::Unavailable))?;
+            if barrier.leader.node_id != controller.node_id
+                || barrier.leader.incarnation != controller.incarnation
+            {
+                return Err(Failure::Api(ErrorCode::Unavailable));
+            }
+            let snapshot = store
+                .read(Query {
+                    actor: Actor::Internal,
+                    at: 0,
+                    kind: QueryKind::ContainerFenceFloor {
+                        node: subject.actor(),
+                        executions,
+                    },
+                })
+                .await
+                .map_err(|_| Failure::Api(ErrorCode::Unavailable))?
+                .map_err(Failure::Api)?;
+            let View::ContainerFenceFloor(fenced) = snapshot.value else {
+                return Err(crypto_error());
+            };
+            placement::Reply::FenceFloor {
+                nonce,
+                controller,
+                recipient: subject,
+                fenced,
             }
         }
     };
@@ -1519,7 +1679,7 @@ async fn renewal_reply(
         .client_verifier()?
         .verify_client_cert(leaf, intermediates, UnixTime::now())
         .map_err(|_| Failure::Api(ErrorCode::InvalidCredentials))?;
-    services.limits.member(subject.node_id)?;
+    services.limits.renewal(subject.node_id)?;
     Ok(renewal::answer(
         services.store,
         (services.renewal, services.renewal_lane),
@@ -1834,7 +1994,7 @@ mod tests {
     use super::*;
     use crate::node_enrolment::member::{connect, exchange};
 
-    async fn enrol_host(
+    pub(super) async fn enrol_host(
         store: &SqliteStore,
         operator: Actor,
         inventory: &NodeInventory,
@@ -2238,39 +2398,18 @@ mod tests {
 
     #[tokio::test]
     async fn two_hosts_pull_durable_service_placement_over_mtls() {
+        remote_placement_fixture(false).await;
+    }
+
+    #[tokio::test]
+    async fn registry_lookup_does_not_delay_placement_or_cleanup() {
+        remote_placement_fixture(true).await;
+    }
+
+    async fn remote_placement_fixture(registry_test: bool) {
         use crate::node_enrolment::member::{contact_placement, MemberState};
         use crate::remote_placement::{boot_time, submit, PlacementReconciler};
-        use std::{
-            cell::Cell,
-            future::{ready, Future},
-            pin::Pin,
-            sync::atomic::{AtomicUsize, Ordering},
-        };
-
-        struct Executor(AtomicUsize);
-        impl placement::Executor for Executor {
-            fn start<'a>(
-                &'a self,
-                _: &'a RemoteDispatch,
-            ) -> Pin<Box<dyn Future<Output = RemoteResult> + Send + 'a>> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Box::pin(ready(RemoteResult::Started))
-            }
-
-            fn observe<'a>(
-                &'a self,
-                _: &'a RemoteDispatch,
-            ) -> Pin<Box<dyn Future<Output = RemoteResult> + Send + 'a>> {
-                Box::pin(ready(RemoteResult::Probe {
-                    sample: ServiceProbeReport {
-                        version: 1,
-                        container: 0,
-                        sequence: 1,
-                        passed: true,
-                    },
-                }))
-            }
-        }
+        use std::cell::Cell;
 
         let directory = tempfile::tempdir().unwrap();
         let db = directory.path().join("store");
@@ -2296,7 +2435,7 @@ mod tests {
                 project,
                 resource_kind: PermanentKind::Service,
             },
-            id: Uuid::new_v4(),
+            id: Uuid::from_u128(3),
         };
         let image_id = Uuid::new_v4();
         let resources = Resources {
@@ -2323,12 +2462,14 @@ mod tests {
                         port: "http".into(),
                         interval_seconds: 1,
                         timeout_seconds: 1,
-                        success_threshold: 1,
+                        success_threshold: 2,
                         failure_threshold: 1,
                     }),
                     restart_policy: RestartPolicy::Never,
                     volumes: vec![],
                     secrets: vec![],
+                    command: None,
+                    args: None,
                 }],
             }),
         };
@@ -2353,12 +2494,16 @@ mod tests {
             (
                 Mutation::CreatePermanent {
                     object,
-                    spec: Box::new(spec),
+                    spec: Box::new(spec.clone()),
                     manager: PermanentManager::Direct,
                 },
                 "service",
             ),
         ] {
+            // The registry regression creates its own two services.
+            if registry_test && label == "service" {
+                continue;
+            }
             assert!(
                 matches!(
                     propose(
@@ -2441,6 +2586,77 @@ mod tests {
             hosts.push((signing, certificate));
         }
         hosts.sort_by_key(|(_, certificate)| certificate.subject.node_id);
+        let blob = RegistryBlob {
+            digest: format!("sha256:{}", "bc".repeat(32)),
+            size: 900,
+            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+        };
+        let images: ServiceImages = [(
+            image_id,
+            RegistryImageDescriptor {
+                name: RegistryRepository {
+                    registry: "registry.example".into(),
+                    repository: "fixture/hello".into(),
+                },
+                root: blob.clone(),
+                manifest: blob,
+                platform: RegistryPlatform::Arm64,
+            },
+        )]
+        .into();
+        if registry_test {
+            let _ = stop.send(());
+            listener.await.unwrap();
+            let time = boot_time().unwrap();
+            let expires_at = placement::committed_clock(&store).await.unwrap() + 5;
+            let nodes = cluster(store.as_ref()).await.unwrap().nodes;
+            for (_, host) in &hosts {
+                let node = host.subject.actor();
+                let identity_revision = nodes
+                    .iter()
+                    .find(|row| row.id == node.node_id)
+                    .unwrap()
+                    .cluster
+                    .identity
+                    .revision;
+                crate::remote_placement::submit_at(
+                    &store,
+                    false,
+                    controller,
+                    RemotePlacement::AttestMesh {
+                        node,
+                        identity_revision,
+                        expires_at,
+                        observed: time,
+                    },
+                    None,
+                    time,
+                )
+                .await
+                .unwrap();
+            }
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                registry_lookup_isolated_from_reconciliation(
+                    &store,
+                    operator,
+                    PlacementReconciler::new_at(controller, time),
+                    controller,
+                    object,
+                    spec,
+                    &images,
+                ),
+            )
+            .await
+            .expect("registry lookup stalled unrelated reconciliation");
+            Arc::try_unwrap(store)
+                .ok()
+                .unwrap()
+                .shutdown()
+                .await
+                .unwrap();
+            return;
+        }
         let [(first_key, first), (second_key, second)] = hosts.as_slice() else {
             unreachable!()
         };
@@ -2487,24 +2703,6 @@ mod tests {
             matches!(reply.value, View::PermanentExecution(view) if view.permit.is_none()
             && view.resource.conditions.iter().any(|entry| entry.reason == "registry_resolution_unconfirmed"))
         );
-        let blob = RegistryBlob {
-            digest: format!("sha256:{}", "bc".repeat(32)),
-            size: 900,
-            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
-        };
-        let images: ServiceImages = [(
-            image_id,
-            RegistryImageDescriptor {
-                name: RegistryRepository {
-                    registry: "registry.example".into(),
-                    repository: "fixture/hello".into(),
-                },
-                root: blob.clone(),
-                manifest: blob,
-                platform: RegistryPlatform::Arm64,
-            },
-        )]
-        .into();
         submit(
             &store,
             false,
@@ -2566,7 +2764,8 @@ mod tests {
         let state = MemberState::placement_fixture(endpoint, trusted[0].clone(), first.clone());
         let path = tempfile::tempdir().unwrap();
         let mut host = placement::Member::open(path.path(), first.subject).unwrap();
-        let executor = Executor(0.into());
+        let executor =
+            super::super::executor::Queue::test_queue(path.path().join("queue"), first.subject);
         let lose_ack = Cell::new(true);
         let mut turn = |request, probe| {
             let state = &state;
@@ -2585,12 +2784,33 @@ mod tests {
             Err(Failure::Network)
         ));
         assert!(!lose_ack.get());
-        assert_eq!(executor.0.load(Ordering::SeqCst), 0);
+        assert!(executor.intent(&dispatch).unwrap().is_none());
         let mut host = placement::Member::open(path.path(), first.subject).unwrap();
         host.pass(&probe, Some(&executor), &mut turn).await.unwrap();
         let mut host = placement::Member::open(path.path(), first.subject).unwrap();
         host.pass(&probe, Some(&executor), &mut turn).await.unwrap();
-        assert_eq!(executor.0.load(Ordering::SeqCst), 1);
+        let intent = executor
+            .intent(&dispatch)
+            .unwrap()
+            .expect("durable handoff");
+        let current_progress = || async {
+            let response = contact_placement(&state, first_key, poll(), probe.clone())
+                .await
+                .unwrap();
+            let placement::Reply::Dispatch {
+                dispatch: Some(dispatch),
+                ..
+            } = response
+            else {
+                panic!("control lost the execution");
+            };
+            dispatch.progress.expect("committed progress")
+        };
+        assert_eq!(current_progress().await.result, RemoteResult::Unknown);
+        executor.record_test_observation(&dispatch, None);
+        host.pass(&probe, Some(&executor), &mut turn).await.unwrap();
+        host.pass(&probe, Some(&executor), &mut turn).await.unwrap();
+        assert_eq!(executor.intent(&dispatch).unwrap().unwrap(), intent);
 
         let snapshot = store
             .read(Query {
@@ -2611,8 +2831,81 @@ mod tests {
             && current.progress.is_some_and(|p| p.work == dispatch.work && p.result == RemoteResult::Started))
         );
 
-        host.pass(&probe, Some(&executor), &mut turn).await.unwrap();
-        host.pass(&probe, Some(&executor), &mut turn).await.unwrap();
+        let endpoints = |object, consumer| placement::Request::ServiceEndpoints {
+            nonce: Uuid::new_v4(),
+            consumer,
+            object,
+            after: None,
+        };
+        let sample = |sequence| ServiceProbeReport {
+            version: 1,
+            container: 0,
+            sequence,
+            passed: true,
+        };
+        let started = current_progress().await;
+        assert!(matches!(
+            contact_placement(
+                &state,
+                first_key,
+                placement::Request::Report {
+                    nonce: Uuid::new_v4(),
+                    progress: RemoteProgress {
+                        sequence: started.sequence + 1,
+                        result: RemoteResult::Probe {
+                            sample: ServiceProbeReport {
+                                container: 1,
+                                ..sample(1)
+                            },
+                        },
+                        ..started
+                    },
+                },
+                probe.clone(),
+            )
+            .await,
+            Err(Failure::Api(ErrorCode::InvalidRequest))
+        ));
+        assert_eq!(current_progress().await, started);
+        for sequence in 1..=2 {
+            let clock = placement::committed_clock(&store).await.unwrap();
+            assert!(matches!(
+                store
+                    .propose(Command::V2(CommandV2 {
+                        actor: Actor::Internal,
+                        at: 0,
+                        if_match: None,
+                        operation: None,
+                        mutation: Mutation::AdvanceClock {
+                            expected_at: clock,
+                            elapsed_seconds: 1
+                        },
+                    }))
+                    .await
+                    .unwrap(),
+                Outcome::V1(Applied::Empty)
+            ));
+            executor.record_test_observation(&dispatch, Some(sample(sequence)));
+            for _ in 0..3 {
+                host.pass(&probe, Some(&executor), &mut turn).await.unwrap();
+            }
+            assert_eq!(
+                current_progress().await.result,
+                RemoteResult::Probe {
+                    sample: sample(sequence)
+                }
+            );
+            let page = contact_placement(
+                &state,
+                first_key,
+                endpoints(object, dispatch.work),
+                probe.clone(),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(page, placement::Reply::Endpoints { page, .. }
+                if page.items.len() == usize::try_from(sequence - 1).unwrap()));
+        }
         let readiness = store
             .read(Query {
                 actor: Actor::Node(controller),
@@ -2631,6 +2924,50 @@ mod tests {
             matches!(readiness.value, View::ServiceEndpoints(page) if page.items.len() == 1
             && page.items[0].execution == dispatch.work && page.items[0].port == 8080)
         );
+
+        let other = MemberState::placement_fixture(endpoint, trusted[0].clone(), second.clone());
+        assert!(matches!(
+            contact_placement(
+                &other,
+                second_key,
+                endpoints(object, dispatch.work),
+                probe.clone()
+            )
+            .await,
+            Err(Failure::Api(ErrorCode::PermanentReportAuthority))
+        ));
+        let mut obsolete = dispatch.work;
+        obsolete.permit.reservation_revision = None;
+        assert!(matches!(
+            contact_placement(
+                &state,
+                first_key,
+                endpoints(object, obsolete),
+                probe.clone()
+            )
+            .await,
+            Err(Failure::Api(ErrorCode::NotFound))
+        ));
+        let cross_project = Object {
+            collection: Collection::Permanent {
+                project: ProjectScope {
+                    project_id: Uuid::new_v4(),
+                    ..project
+                },
+                resource_kind: PermanentKind::Service,
+            },
+            ..object
+        };
+        assert!(matches!(
+            contact_placement(
+                &state,
+                first_key,
+                endpoints(cross_project, dispatch.work),
+                probe.clone()
+            )
+            .await,
+            Err(Failure::Api(ErrorCode::PermanentReportAuthority))
+        ));
 
         // Withdraw the idle host and enrol the same node again with a fresh
         // key. Neither incarnation may use the other host's execution permit.
@@ -2748,6 +3085,213 @@ mod tests {
             .unwrap();
     }
 
+    // Exercise the real durable scan and mutations against the two admitted
+    // hosts before the mTLS test uses their capacity for its own service.
+    async fn registry_lookup_isolated_from_reconciliation(
+        store: &SqliteStore,
+        operator: Actor,
+        mut planner: crate::remote_placement::PlacementReconciler,
+        controller: NodeActor,
+        template: Object,
+        spec: PermanentSpec,
+        images: &ServiceImages,
+    ) {
+        let slow = Object {
+            id: Uuid::from_u128(1),
+            ..template
+        };
+        let other = Object {
+            id: Uuid::from_u128(2),
+            ..template
+        };
+        assert!(other.id < template.id);
+        let change = |version, mutation| async move {
+            let Outcome::V1(applied) = store
+                .propose(Command::V2(CommandV2 {
+                    actor: operator,
+                    at: 0,
+                    if_match: version,
+                    operation: operation(Uuid::new_v4().as_bytes()),
+                    mutation,
+                }))
+                .await
+                .unwrap();
+            assert!(matches!(applied, Applied::Resource(_)), "{applied:?}");
+        };
+        let execution = |object, replica| async move {
+            store
+                .read(Query {
+                    actor: Actor::Node(controller),
+                    at: 0,
+                    kind: QueryKind::PermanentExecution { object, replica },
+                })
+                .await
+                .unwrap()
+                .map(|view| {
+                    let View::PermanentExecution(execution) = view.value else {
+                        panic!("expected execution view");
+                    };
+                    execution
+                })
+        };
+        for (object, name, replicas) in [(slow, "slow-registry", 1), (other, "other-registry", 2)] {
+            let mut desired = spec.clone();
+            desired.name = name.into();
+            let PermanentConfig::Service(service) = &mut desired.workload else {
+                panic!("expected service spec");
+            };
+            service.replicas = replicas;
+            change(
+                None,
+                Mutation::CreatePermanent {
+                    object,
+                    manager: PermanentManager::Direct,
+                    spec: Box::new(desired),
+                },
+            )
+            .await;
+        }
+
+        // A's reply is driven by the test. The durable store runs on
+        // real time so its background I/O does not advance a mock clock.
+        let (reply, delayed) = tokio::sync::oneshot::channel();
+        let (completed, completion) = tokio::sync::oneshot::channel();
+        let mut delayed = Some((delayed, completed));
+        let mut resolve = |_, spec: &ServiceSpec| {
+            let wait = (spec.replicas == 1).then(|| delayed.take()).flatten();
+            let ready = images.clone();
+            Some(async move {
+                match wait {
+                    Some((wait, completed)) => {
+                        let result = wait.await.ok();
+                        completed.send(()).unwrap();
+                        result
+                    }
+                    None => Some(ready),
+                }
+            })
+        };
+        assert!(planner
+            .step_with_resolver(store, false, None, &mut resolve)
+            .await
+            .unwrap());
+        let view = store
+            .read(Query {
+                actor: operator,
+                at: 0,
+                kind: QueryKind::Get(Subject::Object(slow)),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(view.value, View::Resource(Resource::Permanent(service))
+            if service.replica_steps[0].remote_placement == RemotePlacementStep::Pending)
+        );
+        for _ in 0..16 {
+            if execution(other, 0).await.unwrap().permit.is_some()
+                && execution(other, 1).await.unwrap().permit.is_some()
+            {
+                break;
+            }
+            planner
+                .step_with_resolver(store, false, None, &mut resolve)
+                .await
+                .unwrap();
+        }
+        let placed = execution(other, 0).await.unwrap();
+        let second = execution(other, 1).await.unwrap();
+        assert!(
+            placed.permit.is_some() && second.permit.is_some(),
+            "unrelated placement stalled: conditions={:?}, reservations={:?}",
+            placed.resource.conditions,
+            [placed.reservation, second.reservation],
+        );
+        change(
+            Some(placed.resource.version),
+            Mutation::EditPermanent {
+                object: other,
+                patch: serde_json::json!({"workload": {"config": {"replicas": 1}}}),
+                manager: PermanentManager::Direct,
+            },
+        )
+        .await;
+        assert_eq!(execution(other, 0).await.unwrap().retiring_replica, Some(1));
+        for _ in 0..16 {
+            if execution(other, 0)
+                .await
+                .unwrap()
+                .retiring_replica
+                .is_none()
+            {
+                break;
+            }
+            planner
+                .step_with_resolver(store, false, None, &mut resolve)
+                .await
+                .unwrap();
+        }
+        let scaled = execution(other, 0).await.unwrap();
+        assert!(scaled.retiring_replica.is_none());
+        assert!(scaled.permit.is_some());
+        change(
+            Some(scaled.resource.version),
+            Mutation::DeletePermanent { object: other },
+        )
+        .await;
+        for _ in 0..16 {
+            if matches!(execution(other, 0).await, Err(ErrorCode::NotFound)) {
+                break;
+            }
+            planner
+                .step_with_resolver(store, false, None, &mut resolve)
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            execution(other, 0).await,
+            Err(ErrorCode::NotFound)
+        ));
+        assert!(!reply.is_closed(), "the slow lookup is still outstanding");
+
+        let previous = execution(slow, 0).await.unwrap().resource;
+        change(
+            Some(previous.version),
+            Mutation::EditPermanent {
+                object: slow,
+                patch: serde_json::json!({"name": "edited-registry"}),
+                manager: PermanentManager::Direct,
+            },
+        )
+        .await;
+        let edited = execution(slow, 0).await.unwrap().resource;
+        assert_ne!(edited.generation, previous.generation);
+        reply.send(images.clone()).unwrap();
+        completion.await.unwrap();
+        // A completion is recorded even if this step reaches the end of the scan.
+        planner
+            .step_with_resolver(store, false, None, |_, _| Some(std::future::pending()))
+            .await
+            .unwrap();
+        let current = execution(slow, 0).await.unwrap().resource;
+        assert_eq!(
+            current.version, edited.version,
+            "stale registry reply changed the service"
+        );
+        change(
+            Some(current.version),
+            Mutation::DeletePermanent { object: slow },
+        )
+        .await;
+        for _ in 0..16 {
+            if matches!(execution(slow, 0).await, Err(ErrorCode::NotFound)) {
+                break;
+            }
+            planner.step(store, false, None, None).await.unwrap();
+        }
+        assert!(matches!(execution(slow, 0).await, Err(ErrorCode::NotFound)));
+    }
+
     #[test]
     fn legacy_leaf_can_renew_into_matching_dual_identity() {
         let subject = SubjectId {
@@ -2858,6 +3402,31 @@ mod tests {
                 assert!(members.take(Uuid::from_u128(node), tick));
             }
         }
+    }
+
+    #[test]
+    fn renewal_budget_covers_a_full_host_and_is_separate_from_reads_and_reports() {
+        let limits = Admission::default();
+        let node = Uuid::from_u128(1);
+        for window in [&limits.members, &limits.endpoints, &limits.placement] {
+            let count = window.lock().unwrap().limit;
+            for _ in 0..count {
+                assert!(Admission::node_request(window, node).is_ok());
+            }
+            assert!(matches!(
+                Admission::node_request(window, node),
+                Err(Failure::Api(ErrorCode::RateLimited))
+            ));
+        }
+        // Every execution can probe and submit twice inside the same window.
+        for _ in 0..36 {
+            assert!(limits.renewal(node).is_ok());
+        }
+        assert!(matches!(
+            limits.renewal(node),
+            Err(Failure::Api(ErrorCode::RateLimited))
+        ));
+        assert!(limits.renewal(Uuid::from_u128(2)).is_ok());
     }
 
     #[test]

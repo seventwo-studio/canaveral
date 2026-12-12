@@ -174,12 +174,22 @@ pub fn place(snapshot: PlacementSnapshot<'_>) -> PlacementDecision {
 pub(crate) fn summarize(
     nodes: impl Iterator<Item = NodePlacementExplanation>,
 ) -> PlacementDecision {
+    summarize_spread(nodes.map(|node| (node, 0)))
+}
+
+/// Choose like [`summarize`], but first prefer the placeable candidate that
+/// already holds the fewest replicas of the same service. The count only
+/// orders candidates that can already take the replica; it never makes a
+/// refused node placeable. Equal counts keep the existing order.
+pub(crate) fn summarize_spread(
+    nodes: impl Iterator<Item = (NodePlacementExplanation, u16)>,
+) -> PlacementDecision {
     let mut best = None;
     let mut blocked = None;
-    for NodePlacementExplanation { node, decision } in nodes {
+    for (NodePlacementExplanation { node, decision }, held) in nodes {
         match decision {
             PlacementDecision::Place { borrowed, .. } => {
-                let key = (borrowed != Resources::default(), node);
+                let key = (held, borrowed != Resources::default(), node);
                 if best.is_none_or(|(current, _)| key < current) {
                     best = Some((key, decision));
                 }
@@ -433,6 +443,61 @@ fn ephemeral_admission_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spread_count_orders_only_placeable_candidates() {
+        let actor = |id: u128| NodeActor {
+            node_id: Uuid::from_u128(id),
+            incarnation: 1,
+        };
+        let place = |id, borrowed| NodePlacementExplanation {
+            node: actor(id),
+            decision: PlacementDecision::Place {
+                node: actor(id),
+                expected_revision: 1,
+                resources: Resources::default(),
+                borrowed: Resources {
+                    cpu_millicores: borrowed,
+                    ..Resources::default()
+                },
+            },
+        };
+        let refused = |id| NodePlacementExplanation {
+            node: actor(id),
+            decision: PlacementDecision::blocked(ErrorCode::NodeTenancyMismatch),
+        };
+        let winner =
+            |nodes: Vec<(NodePlacementExplanation, u16)>| match summarize_spread(nodes.into_iter())
+            {
+                PlacementDecision::Place { node, .. } => Some(node.node_id.as_u128()),
+                PlacementDecision::Blocked { .. } => None,
+            };
+        // Fewest replicas of the service wins, wherever it is in the order.
+        assert_eq!(
+            winner(vec![(place(1, 0), 2), (place(2, 0), 1), (place(3, 0), 1)]),
+            Some(2)
+        );
+        assert_eq!(winner(vec![(place(3, 0), 0), (place(1, 0), 1)]), Some(3));
+        assert_eq!(winner(vec![(place(1, 0), 1), (place(3, 0), 0)]), Some(3));
+        // The count comes before the existing order, including reserve use.
+        assert_eq!(winner(vec![(place(1, 0), 1), (place(2, 5), 0)]), Some(2));
+        // Equal counts keep the existing order: no reserve first, then id.
+        assert_eq!(
+            winner(vec![(place(1, 5), 1), (place(3, 0), 1), (place(2, 0), 1)]),
+            Some(2)
+        );
+        // A refused node is never chosen to spread, however empty it is.
+        assert_eq!(winner(vec![(refused(1), 0), (place(2, 0), 7)]), Some(2));
+        assert_eq!(
+            summarize_spread([(refused(1), 0)].into_iter()),
+            PlacementDecision::blocked(ErrorCode::NodeTenancyMismatch)
+        );
+        // Other workloads keep the plain order.
+        assert_eq!(
+            summarize([place(2, 0), place(1, 0)].into_iter()),
+            place(1, 0).decision
+        );
+    }
 
     #[test]
     fn only_preemptible_environments_occupy_the_failover_reserve() {

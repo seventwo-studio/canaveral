@@ -63,6 +63,17 @@ fn samples() -> Golden {
         node_id: Uuid::from_u128(2),
         incarnation: 2,
     };
+    let remote_work = PermanentWork {
+        object: remote_service,
+        replica: 0,
+        permit: ReportPermit {
+            id: 9,
+            generation: 1,
+            reservation_revision: Some(5),
+            node: remote_node,
+            protection: PermanentProtection::Local,
+        },
+    };
     let image = RegistryBlob {
         digest: format!("sha256:{}", "ab".repeat(32)),
         size: 1337,
@@ -85,17 +96,7 @@ fn samples() -> Golden {
     let remote_report = |result| {
         remote(RemotePlacement::Report {
             progress: RemoteProgress {
-                work: PermanentWork {
-                    object: remote_service,
-                    replica: 0,
-                    permit: ReportPermit {
-                        id: 9,
-                        generation: 1,
-                        reservation_revision: Some(5),
-                        node: remote_node,
-                        protection: PermanentProtection::Local,
-                    },
-                },
+                work: remote_work,
                 sequence: 3,
                 result,
             },
@@ -159,6 +160,10 @@ fn samples() -> Golden {
             generation: 1,
             node: remote_node,
         }),
+        remote(RemotePlacement::Release {
+            object: remote_service,
+            replica: 0,
+        }),
         remote_report(RemoteResult::Exited {
             container: 0,
             exit_status: 2,
@@ -171,6 +176,7 @@ fn samples() -> Golden {
                 passed: true,
             },
         }),
+        remote_report(RemoteResult::Absent),
         (
             Actor::ProjectKey(verifier),
             Mutation::IssueLeaseKey {
@@ -208,8 +214,30 @@ fn samples() -> Golden {
             Actor::Internal,
             Mutation::AdmitProtectedExecution {
                 admission: LeaseAdmission {
+                    binding: LeaseBinding::Vm,
                     execution,
                     permit_id: 1,
+                    admission: position,
+                    required_revocation: 1,
+                    roster: position,
+                    voter_keys_digest: [1; 32],
+                },
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::AdmitProtectedExecution {
+                admission: LeaseAdmission {
+                    execution: ProtectedExecution {
+                        workload_id: permanent_assignment(remote_work.object, remote_work.replica),
+                        node: remote_work.node(),
+                        ..execution
+                    },
+                    binding: LeaseBinding::Container {
+                        work: remote_work,
+                        launch: Fingerprint::of(b"fixture-launch"),
+                    },
+                    permit_id: remote_work.permit.id,
                     admission: position,
                     required_revocation: 1,
                     roster: position,
@@ -820,28 +848,51 @@ fn samples() -> Golden {
         workload: PermanentConfig::Service(ServiceSpec {
             architecture: "aarch64".into(),
             replicas: 3,
-            containers: vec![ServiceContainer {
-                name: "web".into(),
-                image: ImageRef { id },
-                resources: Resources {
-                    cpu_millicores: 100,
-                    ..Default::default()
+            containers: vec![
+                ServiceContainer {
+                    name: "web".into(),
+                    image: ImageRef { id },
+                    resources: Resources {
+                        cpu_millicores: 100,
+                        ..Default::default()
+                    },
+                    ports: vec![ServicePort {
+                        name: "http".into(),
+                        port: 8080,
+                    }],
+                    health_check: Some(HealthCheck {
+                        port: "http".into(),
+                        interval_seconds: 10,
+                        timeout_seconds: 2,
+                        failure_threshold: 3,
+                        success_threshold: 2,
+                    }),
+                    restart_policy: RestartPolicy::OnFailure,
+                    volumes: vec![],
+                    secrets: vec![],
+                    command: None,
+                    args: None,
                 },
-                ports: vec![ServicePort {
-                    name: "http".into(),
-                    port: 8080,
-                }],
-                health_check: Some(HealthCheck {
-                    port: "http".into(),
-                    interval_seconds: 10,
-                    timeout_seconds: 2,
-                    failure_threshold: 3,
-                    success_threshold: 2,
-                }),
-                restart_policy: RestartPolicy::OnFailure,
-                volumes: vec![],
-                secrets: vec![],
-            }],
+                ServiceContainer {
+                    name: "client".into(),
+                    image: ImageRef { id },
+                    resources: Resources {
+                        cpu_millicores: 100,
+                        ..Default::default()
+                    },
+                    ports: vec![],
+                    health_check: None,
+                    restart_policy: RestartPolicy::Never,
+                    volumes: vec![],
+                    secrets: vec![],
+                    command: Some(vec!["/bin/wget".into()]),
+                    args: Some(vec![
+                        "-q".into(),
+                        "-O-".into(),
+                        "http://svc.cnv:8080/".into(),
+                    ]),
+                },
+            ],
         }),
     };
     let route_spec = PermanentSpec {
@@ -1261,6 +1312,7 @@ fn samples() -> Golden {
             ]
             .into_iter()
             .collect(),
+            replica_steps: Vec::new(),
         }))
     });
     let resources = [
@@ -1465,6 +1517,86 @@ fn command_roundtrip() {
     let golden = include_str!("command_v2.json");
     assert_eq!(encoded, golden);
     assert_eq!(serde_json::from_str::<Golden>(golden).unwrap(), fixture);
+    for mut command in serde_json::from_str::<serde_json::Value>(golden).unwrap()["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .cloned()
+    {
+        let action = &command["command"]["mutation"]["action"];
+        if !action.is_null() {
+            assert_eq!(
+                serde_json::from_value::<PredecessorStep>(action.clone()).is_err(),
+                action["step"] == "release"
+            );
+        }
+        let result = &command["command"]["mutation"]["action"]["progress"]["result"];
+        if !result.is_null() {
+            let absent = result["state"] == "absent";
+            assert_eq!(
+                serde_json::from_value::<PredecessorResult>(result.clone()).is_err(),
+                absent
+            );
+        }
+        let binding = command["command"]["mutation"]["admission"]["binding"].clone();
+        if !binding.is_null() {
+            let container = binding["kind"] == "container";
+            assert_eq!(
+                serde_json::from_value::<PredecessorBinding>(binding).is_err(),
+                container
+            );
+            if container {
+                let mut predecessor = command.clone();
+                predecessor["command"]["mutation"]["admission"]["binding"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("launch")
+                    .unwrap();
+                assert!(serde_json::from_value::<Command>(predecessor).is_err());
+            }
+        }
+        let admission = &mut command["command"]["mutation"]["admission"];
+        if let Some(fields) = admission.as_object_mut() {
+            assert!(fields.remove("binding").is_some());
+            assert!(serde_json::from_value::<Command>(command).is_err());
+        }
+    }
     assert!(serde_json::from_str::<Command>(r#"{"version":"1","command":{}}"#).is_err());
     assert!(serde_json::from_str::<Outcome>(r#"{"version":"2","outcome":{}}"#).is_err());
+}
+
+/// Raft format 27 decoders for content that format 28 changed. They must
+/// refuse the new absent result, the launch-bound container admission and
+/// the deleting replica release step.
+/// The additive service `command` and `args` fields have no such content
+/// refusal, so the snapshot, frame and ALPN identities change with them.
+#[derive(Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(dead_code)]
+enum PredecessorResult {
+    Accepted,
+    Started,
+    Probe { sample: serde_json::Value },
+    Exited { container: u16, exit_status: u32 },
+    Refused { reason: serde_json::Value },
+    Unknown,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+#[allow(dead_code)]
+enum PredecessorStep {
+    AttestMesh(serde_json::Map<String, serde_json::Value>),
+    ResolveImages(serde_json::Map<String, serde_json::Value>),
+    Reserve(serde_json::Map<String, serde_json::Value>),
+    Offer(serde_json::Map<String, serde_json::Value>),
+    Report(serde_json::Map<String, serde_json::Value>),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(dead_code)]
+enum PredecessorBinding {
+    Vm,
+    Container { work: serde_json::Value },
 }

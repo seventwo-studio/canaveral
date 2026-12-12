@@ -161,7 +161,9 @@ pins, endpoint updates and trust checkpoint archives to the control state.
 Schema and state 43, Raft 40 and `CNVSNP35` carry them forward and add
 leader-proven internal commands, renewal confirmations and the loss prefix
 hold. Schema and state 44, Raft 41 and `CNVSNP36` add protected executions.
-Schema and state 46, Raft 43 and `CNVSNP38` add host observations.
+Schema and state 47, Raft 44 and `CNVSNP39` bind container admissions to the
+launch digest and record proven absence. Schema and state 46, Raft 43 and
+`CNVSNP38` added host observations.
 Schema and state 45, Raft 42 and `CNVSNP37` added remote placement progress
 and committed-clock issuer margins.
 

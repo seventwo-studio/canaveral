@@ -25,7 +25,8 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 The SQLite application ID identifies Canaveral. Open requires SQLite schema
-and state format 46 and Raft format 43 before replay. These markers add host
+and state format 47 and Raft format 44 before replay. These bind container admissions
+to the launch digest and record proven absence. Formats 46 and 43 added host
 observations to format 45 and Raft 42. The previous markers added
 remote placement progress and issuer margins to format 44 and Raft 41, which added
 protected execution admission, renewal ledgers and retirement to format 43
@@ -94,7 +95,7 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-Snapshot install requires the exact marker `CNVSNP38` and Raft format 43.
+Snapshot install requires the exact marker `CNVSNP39` and Raft format 44.
 The header includes committed control membership state. `CNVSNP37` adds
 remote placement progress. `CNVSNP36` adds
 protected execution ledgers to `CNVSNP35`, which added
@@ -204,7 +205,7 @@ socket's existing address, so a port can be handed over without a
 release-and-rebind gap.
 
 Each TLS connection uses TLS 1.3, client and server certificate validation,
-and ALPN `canaveral-store/26`. Version 2 carried the membership entries and
+and ALPN `canaveral-store/27`. Version 2 carried the membership entries and
 reports applied positions in append replies. Version 3 adds leaf pins,
 endpoint updates, trust archives and the `ActiveLeafPin` query. Its single leaf needs the URI SAN
 `urn:canaveral:store:<installation>:<node>:<incarnation>:<epoch>` and the
@@ -230,7 +231,7 @@ and write races that deadline, so a peer that stalls inside a frame or
 stops reading cannot hold the channel past it. Renew a node's certificate
 before it expires and bind a new transport with it.
 
-On TLS, a four-byte network-order length prefixes each wire v26 `CNVR` frame. The
+On TLS, a four-byte network-order length prefixes each wire v27 `CNVS` frame. The
 frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
 64-bit correlation ID and the sender and destination identities. Control
 bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.

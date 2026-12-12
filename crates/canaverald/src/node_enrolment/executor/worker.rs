@@ -1,0 +1,1996 @@
+use super::{endpoints, liveness, recovery, *};
+use canaveral_container::{self as containers, registry, ContainerRuntime};
+use canaveral_network as network;
+use canaveral_supervisor::{self as ss, renewal as wire};
+use canaveral_vm::{InstanceHandle, SupervisorToken, VmState};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    net::Ipv4Addr,
+    num::NonZeroU64,
+    os::unix::fs::PermissionsExt,
+    sync::Mutex,
+};
+
+mod driver;
+use driver::{ContainerDriver, Phase};
+use recovery::{ArmedDeadline, NaturalExit};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Settings {
+    organisation: Uuid,
+    runtime_root: PathBuf,
+    network_root: PathBuf,
+    registry_staging: PathBuf,
+    containerd_socket: PathBuf,
+    containerd_version: String,
+    cgroup_parent: PathBuf,
+    cpu_millis: u32,
+    memory_bytes: u64,
+    process_limit: u32,
+    image_root: PathBuf,
+    image_cache_bytes: u64,
+    image_bytes: u64,
+    range: network::Range,
+    ctr: Tool,
+    shim: Tool,
+    runc: Tool,
+    ip: Tool,
+    nsenter: Tool,
+    nft: Tool,
+    conntrack: Tool,
+    #[serde(default, rename = "unshare")]
+    _legacy_unshare: Option<Tool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tool {
+    path: PathBuf,
+    sha256: String,
+}
+
+impl Tool {
+    fn container(&self) -> Result<containers::VerifiedTool, Failure> {
+        containers::VerifiedTool::new(self.path.clone(), self.sha256.clone())
+            .map_err(|_| local("host_executor_container_tool_unverified"))
+    }
+
+    fn network(&self) -> Result<network::Tool, Failure> {
+        let bytes = self.sha256.as_bytes();
+        let digit = |byte: u8| (byte as char).to_digit(16).map(|digit| digit as u8);
+        let mut digest = [0; 32];
+        if bytes.len() != 64 {
+            return Err(local("host_executor_network_tool_unverified"));
+        }
+        for (pair, output) in bytes.as_chunks::<2>().0.iter().zip(&mut digest) {
+            let high =
+                digit(pair[0]).ok_or_else(|| local("host_executor_network_tool_unverified"))?;
+            let low =
+                digit(pair[1]).ok_or_else(|| local("host_executor_network_tool_unverified"))?;
+            *output = high << 4 | low;
+        }
+        network::Tool::new(self.path.clone(), digest)
+            .map_err(|_| local("host_executor_network_tool_unverified"))
+    }
+}
+
+struct Anonymous;
+impl registry::RegistryCredentials for Anonymous {
+    fn bearer_login(
+        &self,
+        _: registry::RegistryProject,
+        _: &str,
+        _: &str,
+        _: &reqwest::Url,
+    ) -> Result<Option<registry::RegistryLogin>, registry::PullError> {
+        Ok(None)
+    }
+}
+
+type Cut = recovery::Cut<network::AttachmentHandle>;
+
+/// A renewal submitted off the supervision loop: the reply, if any, and the
+/// heartbeat worker handed back for the next one.
+type RenewalThread =
+    std::thread::JoinHandle<Option<(Option<wire::VerifiedEnvelope>, member::HeartbeatWorker)>>;
+
+/// A fence-floor read on a thread of its own; `None` if it panicked.
+type FloorRead = std::thread::JoinHandle<Option<Result<Vec<Uuid>, Failure>>>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FenceFloor {
+    subject: SubjectId,
+    fenced: BTreeSet<network::AssignmentId>,
+}
+
+#[derive(Clone)]
+struct Host {
+    state_dir: PathBuf,
+    queue: Queue,
+    runtime: Arc<Mutex<containers::Runtime>>,
+    restart_cutoffs: Arc<containers::ExitCutoffs>,
+    restart_contained_at: Option<(Uuid, Instant)>,
+    network: Arc<Mutex<Networks>>,
+    /// Serves project DNS on a thread of its own; it never takes `network`.
+    dns: network::DnsServer,
+    publications: Arc<Mutex<BTreeMap<Uuid, Publication>>>,
+    settings: Arc<Settings>,
+    io: Arc<tokio::runtime::Runtime>,
+    #[cfg(all(test, feature = "native-host-fixture"))]
+    registry_ca: Option<Vec<u8>>,
+    #[cfg(all(test, feature = "native-host-fixture"))]
+    fixture_control: Option<Arc<FixtureControl>>,
+}
+
+struct Networks {
+    controller: network::ProjectNetworks<network::Linux>,
+    floors: network::AuthorityFloors,
+}
+
+struct Publication {
+    network: network::Network,
+    work: PermanentWork,
+    handle: network::AttachmentHandle,
+    evidence: endpoints::Evidence,
+}
+
+/// The local fence floor, persisted beside the queue and held in the
+/// controller.
+struct LocalFloor<'a> {
+    network: std::sync::MutexGuard<'a, Networks>,
+    path: PathBuf,
+    subject: SubjectId,
+}
+
+impl fence_floor::Floor for LocalFloor<'_> {
+    fn fenced(&self) -> &BTreeSet<network::AssignmentId> {
+        &self.network.floors.fenced_assignments
+    }
+
+    fn commit(&mut self, next: BTreeSet<network::AssignmentId>) -> Result<(), Failure> {
+        save(
+            &self.path,
+            &FenceFloor {
+                subject: self.subject,
+                fenced: next.clone(),
+            },
+            true,
+        )?;
+        let mut floors = self.network.floors.clone();
+        floors.fenced_assignments = next;
+        self.network.set_floors(floors);
+        Ok(())
+    }
+}
+
+impl Networks {
+    fn execute(
+        &mut self,
+        id: NonZeroU64,
+        command: network::Command,
+        target: Option<&network::NetNamespace>,
+    ) -> Result<network::Outcome, Failure> {
+        self.controller
+            .execute(id, command, target, &self.floors)
+            .map_err(engine_unavailable)
+    }
+
+    /// Hand the controller a changed floor, so the view DNS answers from is
+    /// republished with it.
+    fn set_floors(&mut self, floors: network::AuthorityFloors) {
+        self.floors = floors;
+        if let Err(error) = self.controller.refresh_floors(&self.floors) {
+            tracing::debug!(%error, "project network authority held");
+        }
+    }
+}
+
+/// The local endpoints whose committed evidence is current for `name`.
+fn published_dns(
+    publications: &BTreeMap<Uuid, Publication>,
+    network: network::Network,
+    name: &network::EndpointName,
+    clock: network::Deadline,
+) -> Option<Vec<network::AttachmentHandle>> {
+    let now = Instant(clock.millis.get().saturating_mul(1_000_000));
+    let named = |entry: &&Publication| {
+        let object = entry.work.object.id;
+        entry.network == network
+            && (name.as_str() == format!("svc-{object}")
+                || name.as_str() == format!("svc-{object}-{}", entry.work.replica))
+    };
+    let handles: Vec<_> = publications
+        .values()
+        .filter(named)
+        .filter(|entry| entry.evidence.current(now) == Some(true))
+        .map(|entry| entry.handle)
+        .collect();
+    if handles.is_empty() {
+        for entry in publications.values().filter(named) {
+            tracing::debug!(
+                permit = entry.work.permit.id,
+                evidence = ?entry.evidence.current(now),
+                "project DNS answered SERVFAIL"
+            );
+        }
+    }
+    endpoints::answer(handles)
+}
+
+/// Project DNS on a thread of its own. It reads the view the network
+/// controller publishes and the publications, never the controller, so an
+/// operation in flight there does not delay it.
+fn start_dns(
+    dns: network::DnsServer,
+    publications: Arc<Mutex<BTreeMap<Uuid, Publication>>>,
+) -> Result<threads::DnsPolling, Failure> {
+    let failing = std::sync::atomic::AtomicBool::new(false);
+    threads::DnsPolling::start(move || {
+        use std::sync::atomic::Ordering;
+        let served = dns.poll_committed(|network, name, clock| {
+            let publications = publications.lock().ok()?;
+            published_dns(&publications, network, name, clock)
+        });
+        match served {
+            // Warn once when polling starts failing, and once when it recovers.
+            Err(error) if !failing.swap(true, Ordering::AcqRel) => tracing::warn!(
+                condition = "host_executor_dns_unavailable",
+                %error,
+                "project DNS unavailable"
+            ),
+            Err(error) => tracing::debug!(%error, "project DNS unavailable"),
+            Ok(_) if failing.swap(false, Ordering::AcqRel) => {
+                tracing::warn!("project DNS available again")
+            }
+            Ok(_) => {}
+        }
+    })
+    .map_err(engine_unavailable)
+}
+
+pub(super) fn container_floors() -> containers::AuthorityFloors {
+    containers::AuthorityFloors::new(
+        None,
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    )
+}
+
+fn network_floors() -> network::AuthorityFloors {
+    network::AuthorityFloors::new(
+        None,
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    )
+}
+
+fn engine_unavailable(_: impl std::fmt::Debug) -> Failure {
+    local("host_executor_engine_unavailable")
+}
+
+#[cfg(all(test, feature = "native-host-fixture"))]
+#[derive(Default)]
+pub(crate) struct FixtureControl {
+    pub(crate) opened: std::sync::atomic::AtomicBool,
+    pub(crate) stop: std::sync::atomic::AtomicBool,
+    pub(crate) park: std::sync::atomic::AtomicBool,
+    pub(crate) parked: std::sync::atomic::AtomicBool,
+    pub(crate) first_cutoff_ms: std::sync::atomic::AtomicU64,
+    pub(crate) extended_leases: Mutex<BTreeMap<u64, u64>>,
+}
+
+impl Worker {
+    pub(crate) async fn run(self) -> Result<(), Failure> {
+        tokio::task::spawn_blocking(move || self.run_separately())
+            .await
+            .map_err(engine_unavailable)?
+    }
+
+    fn run_separately(self) -> Result<(), Failure> {
+        let (host, _owner) = self.build_host()?;
+        host.run_loop(|| false)
+    }
+
+    #[cfg(all(test, feature = "native-host-fixture"))]
+    pub(crate) fn run_fixture(
+        state_dir: PathBuf,
+        queue: PathBuf,
+        config: PathBuf,
+        ca: Vec<u8>,
+        control: Arc<FixtureControl>,
+    ) -> Result<(), Failure> {
+        let (mut host, _owner) = Self {
+            state_dir,
+            queue,
+            config,
+        }
+        .build_host()?;
+        host.registry_ca = Some(ca);
+        host.fixture_control = Some(control.clone());
+        control
+            .opened
+            .store(true, std::sync::atomic::Ordering::Release);
+        host.run_loop(|| control.stop.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn build_host(self) -> Result<(Host, File), Failure> {
+        let settings: Settings =
+            load(&self.config)?.ok_or_else(|| local("host_executor_configuration_missing"))?;
+        private_file::private_state_dir(&self.queue).map_err(engine_unavailable)?;
+        let owner = private_file::open_private(&self.queue.join("supervisor.lock"), true)
+            .map_err(engine_unavailable)?;
+        owner
+            .try_lock()
+            .map_err(|_| local("host_executor_already_owned"))?;
+        let cgroups = containers::CgroupBudget {
+            parent: settings.cgroup_parent.clone(),
+            limits: containers::Limits {
+                cpu_millis: settings.cpu_millis,
+                memory_bytes: settings.memory_bytes,
+                processes: settings.process_limit,
+            },
+        };
+        let restart_cutoffs = cgroups
+            .contain_on_restart()
+            .map_err(|_| local("host_executor_restart_containment_unconfirmed"))?;
+        let restart_contained_at =
+            BootClock::open().and_then(|clock| clock.sample_non_decreasing());
+
+        let (subject, _) = member::MemberState::read(&self.state_dir)?
+            .ok_or_else(|| local("host_executor_enrolment_missing"))?
+            .local_identity()?;
+        let queue = Queue::open(self.queue, subject)?;
+        let mut network_floors = network_floors();
+        if let Some(record) = load::<FenceFloor>(&queue.root.join("fence-floor.json"))? {
+            if record.subject != subject || record.fenced.len() > fence_floor::MAX_FENCED {
+                return Err(local("host_executor_fence_floor_invalid"));
+            }
+            network_floors.fenced_assignments = record.fenced;
+        }
+        for dir in [
+            &settings.runtime_root,
+            &settings.network_root,
+            &settings.registry_staging,
+        ] {
+            private_file::private_state_dir(dir).map_err(engine_unavailable)?;
+        }
+        let organisation =
+            containers::Id::try_from(settings.organisation).map_err(engine_unavailable)?;
+        let runtime = containers::Runtime::open(
+            &settings.runtime_root,
+            containers::ContainerdConfig {
+                organisation,
+                supervisor_key: None,
+                cgroups,
+                image_disk: containers::ImageDiskBudget {
+                    root: settings.image_root.clone(),
+                    max_cache_bytes: settings.image_cache_bytes,
+                    max_image_bytes: settings.image_bytes,
+                },
+                socket: settings.containerd_socket.clone(),
+                version: settings.containerd_version.clone(),
+                ctr: settings.ctr.container()?,
+                shim: settings.shim.container()?,
+                runc: settings.runc.container()?,
+            },
+            &container_floors(),
+        )
+        .map_err(|_error| {
+            #[cfg(all(test, feature = "native-host-fixture"))]
+            eprintln!("fixture runtime open failed: {_error:?}");
+            local("host_executor_containerd_unavailable")
+        })?;
+        let engine = network::Linux::new(network::LinuxConfig {
+            ip: settings.ip.network()?,
+            nsenter: settings.nsenter.network()?,
+            nft: settings.nft.network()?,
+            conntrack: settings.conntrack.network()?,
+            uplink: None,
+            denied: Vec::new(),
+            upstream: None,
+            dns_port: 53,
+        })
+        .map_err(|_| local("host_executor_network_engine_unavailable"))?;
+        let network = network::ProjectNetworks::open(
+            &settings.network_root,
+            settings.range,
+            &network_floors,
+            engine,
+        )
+        .map_err(|_| local("host_executor_network_journal_unavailable"))?;
+        let host = Host {
+            state_dir: self.state_dir,
+            queue,
+            settings: Arc::new(settings),
+            io: Arc::new(threads::io_runtime().map_err(engine_unavailable)?),
+            runtime: Arc::new(Mutex::new(runtime)),
+            restart_cutoffs: Arc::new(restart_cutoffs),
+            restart_contained_at,
+            dns: network.dns_server(),
+            publications: Arc::default(),
+            network: Arc::new(Mutex::new(Networks {
+                controller: network,
+                floors: network_floors,
+            })),
+            #[cfg(all(test, feature = "native-host-fixture"))]
+            registry_ca: None,
+            #[cfg(all(test, feature = "native-host-fixture"))]
+            fixture_control: None,
+        };
+        Ok((host, owner))
+    }
+}
+
+#[derive(Default)]
+struct Reaper {
+    next: Option<std::time::Instant>,
+    after: u64,
+    query: Option<FloorRead>,
+    recovery_after: u64,
+    recovery: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Host {
+    fn run_loop(&self, finished: impl Fn() -> bool) -> Result<(), Failure> {
+        // Stopped when the loop returns, on every path.
+        let mut dns = start_dns(self.dns.clone(), self.publications.clone())?;
+        let mut jobs = BTreeMap::new();
+        let mut next_scan = std::time::Instant::now();
+        let mut reaper = Reaper::default();
+        loop {
+            let stopping = finished();
+            if std::time::Instant::now() >= next_scan {
+                if let Err(error) = self.pass(&mut jobs, stopping, &mut reaper) {
+                    tracing::warn!(condition = "host_executor_queue_scan_failed", %error, "container queue held");
+                }
+                next_scan = std::time::Instant::now() + Duration::from_millis(250);
+            }
+            if stopping && jobs.is_empty() && reaper.query.is_none() && reaper.recovery.is_none() {
+                return Ok(());
+            }
+            dns.check();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn pass(
+        &self,
+        jobs: &mut BTreeMap<u64, std::thread::JoinHandle<()>>,
+        stopping: bool,
+        reaper: &mut Reaper,
+    ) -> Result<(), Failure> {
+        let finished: Vec<_> = jobs
+            .iter()
+            .filter(|(_, job)| job.is_finished())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in finished {
+            if jobs.remove(&id).expect("finished job").join().is_err() {
+                tracing::error!(thread = "host-execution", "host executor thread failed");
+            }
+        }
+        if reaper
+            .recovery
+            .as_ref()
+            .is_some_and(|job| job.is_finished())
+            && reaper
+                .recovery
+                .take()
+                .expect("finished recovery")
+                .join()
+                .is_err()
+        {
+            tracing::error!(
+                thread = "host-executor-recovery",
+                "host executor recovery thread failed"
+            );
+        }
+        let retired = if reaper
+            .query
+            .as_ref()
+            .is_some_and(|query| query.is_finished())
+        {
+            match reaper.query.take().expect("finished query").join() {
+                Ok(Some(Ok(retired))) => retired,
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        if stopping {
+            return Ok(());
+        }
+        let mut queued = Vec::new();
+        let mut held = BTreeSet::new();
+        let mut done = Vec::new();
+        let mut recovery = Vec::new();
+        for intent in self.queue.queued_intents()? {
+            let permit = intent.dispatch.work.permit.id;
+            let work = intent.dispatch.work;
+            if jobs.contains_key(&permit) {
+                held.insert(intent.dispatch.assignment_id);
+                continue;
+            }
+            let cut_file = self.queue.path(work, "execution");
+            let cut = match load::<Cut>(&cut_file) {
+                Ok(Some(cut)) if cut.generation == intent.generation => cut,
+                Ok(None) => {
+                    queued.push((intent, cut_file));
+                    continue;
+                }
+                _ => {
+                    held.insert(intent.dispatch.assignment_id);
+                    tracing::debug!(
+                        condition = "host_executor_queue_row_invalid",
+                        permit,
+                        "invalid execution cut"
+                    );
+                    continue;
+                }
+            };
+            if cut.done {
+                if cut.uncertain_start() && !retired.contains(&intent.generation) {
+                    let assignment = intent.generation.try_into().map_err(engine_unavailable)?;
+                    if !self.network.try_lock().is_ok_and(|network| {
+                        network.floors.fenced_assignments.contains(&assignment)
+                    }) {
+                        held.insert(intent.dispatch.assignment_id);
+                    }
+                }
+                done.push(intent);
+                continue;
+            }
+            held.insert(intent.dispatch.assignment_id);
+            if reaper.recovery.is_none() {
+                recovery.push((intent, cut_file, cut));
+            }
+        }
+        if !done.is_empty() {
+            if let Err(error) = self.reap_finished(&done, &retired) {
+                tracing::debug!(condition = "host_executor_prune_deferred", %error, "finished execution pruning deferred");
+            }
+        }
+        let now = std::time::Instant::now();
+        if reaper.query.is_none() && !done.is_empty() && reaper.next.is_none_or(|next| now >= next)
+        {
+            let first =
+                done.partition_point(|intent| intent.dispatch.work.permit.id <= reaper.after);
+            let batch: Vec<_> = done[first..]
+                .iter()
+                .chain(&done[..first])
+                .take(32)
+                .collect();
+            reaper.after = batch
+                .last()
+                .expect("nonempty reap batch")
+                .dispatch
+                .work
+                .permit
+                .id;
+            reaper.next = Some(now + Duration::from_secs(10));
+            let host = self.clone();
+            let ids = batch.into_iter().map(|intent| intent.generation).collect();
+            reaper.query = Some(
+                threads::spawn("host-executor-retirement", move || {
+                    host.read_fence_floor(ids)
+                })
+                .map_err(engine_unavailable)?,
+            );
+        }
+        // A held execution prevents another start of its slot.
+        for (intent, cut_file) in queued {
+            if let Some(condition) =
+                recovery::dispatch_refusal(jobs.len(), &held, intent.dispatch.assignment_id)
+            {
+                let mut cut = Cut::new(intent.generation);
+                cut.refusal = Some(condition.to_owned());
+                save(&cut_file, &cut, false)?;
+                self.queue.refuse(&intent, condition)?;
+                cut.done = true;
+                save(&cut_file, &cut, true)?;
+                continue;
+            }
+            let mut host = self.clone();
+            let id = intent.dispatch.work.permit.id;
+            held.insert(intent.dispatch.assignment_id);
+            let job = std::thread::Builder::new().name("host-execution".into()).spawn(move || {
+                if let Err(error) = host.run_intent(intent.clone(), cut_file.clone(), None) {
+                    if cut_file.symlink_metadata().is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
+                        let condition = refusal_condition(&error);
+                        let mut cut = Cut::new(intent.generation);
+                        cut.refusal = Some(condition.to_owned());
+                        if save(&cut_file, &cut, false).is_ok() && host.queue.refuse(&intent, condition).is_ok() {
+                            cut.done = true;
+                            let _ = save(&cut_file, &cut, true);
+                        }
+                    }
+                    tracing::warn!(condition = "host_executor_execution_held", %error, "container execution held");
+                }
+            }).map_err(engine_unavailable)?;
+            jobs.insert(id, job);
+        }
+        if !recovery.is_empty() {
+            let index = recovery.partition_point(|(intent, _, _)| {
+                intent.dispatch.work.permit.id <= reaper.recovery_after
+            });
+            let (intent, cut_file, cut) = recovery.swap_remove(index % recovery.len());
+            let permit = intent.dispatch.work.permit.id;
+            reaper.recovery_after = permit;
+            let mut host = self.clone();
+            reaper.recovery = Some(std::thread::Builder::new()
+                .name("host-executor-recovery".into())
+                .spawn(move || {
+                    if let Err(error) = host.run_intent(intent, cut_file, Some(cut)) {
+                        tracing::warn!(condition = "host_executor_execution_held", permit, %error, "container recovery held");
+                    }
+                }).map_err(engine_unavailable)?);
+        }
+        Ok(())
+    }
+
+    fn networks(&self) -> Result<std::sync::MutexGuard<'_, Networks>, Failure> {
+        self.network.lock().map_err(engine_unavailable)
+    }
+
+    fn publications(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, BTreeMap<Uuid, Publication>>, Failure> {
+        self.publications.lock().map_err(engine_unavailable)
+    }
+
+    /// Reads this publication's own endpoint row every
+    /// [`endpoints::READ_PERIOD`] on a thread of its own, so no call the
+    /// supervision loop makes (a renewal, a fence-floor read, waiting for the
+    /// runtime) can delay the evidence the resolver relies on. The thread
+    /// ends once the publication is gone; the supervision loop fails the
+    /// execution if it ends sooner.
+    fn spawn_endpoint_reads(
+        &self,
+        generation: Uuid,
+        work: PermanentWork,
+        ports: usize,
+    ) -> Result<std::thread::JoinHandle<Option<()>>, Failure> {
+        let (reader, host) = (self.clone(), self.clone());
+        let mut condition = None;
+        threads::spawn_reads(
+            self.io.clone(),
+            endpoints::READ_BOUND,
+            endpoints::READ_PERIOD,
+            move || reader.endpoint_request(work),
+            move |result| {
+                let result = result.and_then(|(page, boot, sent)| {
+                    let (_, received) = host
+                        .queue
+                        .sample()
+                        .filter(|(current, _)| *current == boot)
+                        .ok_or_else(crypto_error)?;
+                    Ok((page, sent, received))
+                });
+                let degraded = match &result {
+                    Err(Failure::Api(ErrorCode::RateLimited)) => {
+                        Some("host_executor_endpoint_reads_rate_limited")
+                    }
+                    Ok((page, ..)) if !endpoints::own_rows_complete(page, work.replica, ports) => {
+                        Some("host_executor_endpoint_page_overflow")
+                    }
+                    _ => None,
+                };
+                if degraded.is_some() && degraded != condition {
+                    tracing::warn!(
+                        condition = degraded,
+                        permit = work.permit.id,
+                        request = "service_endpoints",
+                        path = "placement_v1/service_endpoints",
+                        "endpoint evidence reads degraded"
+                    );
+                }
+                condition = degraded;
+                let Ok(mut publications) = host.publications.lock() else {
+                    return false;
+                };
+                let Some(publication) = publications
+                    .get_mut(&generation)
+                    .filter(|publication| publication.work == work)
+                else {
+                    return false;
+                };
+                match result {
+                    // Every row of one replica carries the same
+                    // `validUntil`, so even a partial page is evidence.
+                    Ok((page, sent, received)) => {
+                        publication.evidence.set(work, &page, sent, received)
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            permit = work.permit.id,
+                            request = "service_endpoints",
+                            path = "placement_v1/service_endpoints",
+                            %error,
+                            "endpoint evidence read failed"
+                        );
+                        publication.evidence.failed(&error);
+                    }
+                }
+                true
+            },
+        )
+        .map_err(engine_unavailable)
+    }
+
+    /// One request for this replica's own rows: the page starts right after
+    /// the previous replica, so one page always holds them. It returns the
+    /// boot and send time it sampled with the page.
+    fn endpoint_request(
+        &self,
+        work: PermanentWork,
+    ) -> Result<
+        impl std::future::Future<Output = Result<(ServiceEndpointPage, Uuid, Instant), Failure>>,
+        Failure,
+    > {
+        let member = self.member()?;
+        let (subject, key) = member.local_identity()?;
+        if subject != self.queue.subject {
+            return Err(local("host_executor_enrolment_changed"));
+        }
+        let (boot, sent) = self.queue.sample().ok_or_else(crypto_error)?;
+        let request = placement::Request::ServiceEndpoints {
+            nonce: Uuid::new_v4(),
+            consumer: work,
+            object: work.object,
+            after: endpoints::own_rows_after(work.replica),
+        };
+        Ok(async move {
+            let (probe, _unused) = mesh::probe_channel();
+            let reply = member::contact_placement(&member, &key, request, probe).await?;
+            let placement::Reply::Endpoints { page, .. } = reply else {
+                return Err(crypto_error());
+            };
+            Ok((page, boot, sent))
+        })
+    }
+
+    fn member(&self) -> Result<member::MemberState, Failure> {
+        member::MemberState::read(&self.state_dir)?
+            .ok_or_else(|| local("host_executor_enrolment_missing"))
+    }
+
+    fn read_fence_floor(&self, executions: Vec<Uuid>) -> Result<Vec<Uuid>, Failure> {
+        let member = self.member()?;
+        let (subject, key) = member.local_identity()?;
+        if subject != self.queue.subject {
+            return Err(local("host_executor_enrolment_changed"));
+        }
+        let (probe, _unused) = mesh::probe_channel();
+        let placement::Reply::FenceFloor { fenced, .. } =
+            self.io.block_on(member::contact_placement(
+                &member,
+                &key,
+                placement::Request::FenceFloor {
+                    nonce: Uuid::new_v4(),
+                    executions,
+                },
+                probe,
+            ))?
+        else {
+            return Err(crypto_error());
+        };
+        Ok(fenced)
+    }
+
+    fn refresh_floor(&self, executions: Vec<Uuid>) -> Result<(), Failure> {
+        if executions.is_empty() {
+            return Ok(());
+        }
+        let fenced = self.read_fence_floor(executions)?;
+        self.apply_floor(fenced)
+    }
+
+    /// Adds the fenced executions control returned to the local floor.
+    fn apply_floor(&self, fenced: Vec<Uuid>) -> Result<(), Failure> {
+        let fenced = fenced
+            .into_iter()
+            .map(network::AssignmentId::try_from)
+            .collect::<Result<BTreeSet<_>, _>>()
+            .map_err(engine_unavailable)?;
+        fence_floor::add(
+            self.dns.snapshot(),
+            || Ok(self.local_floor(self.networks()?)),
+            &fenced,
+        )
+    }
+
+    fn local_floor<'a>(&self, network: std::sync::MutexGuard<'a, Networks>) -> LocalFloor<'a> {
+        LocalFloor {
+            network,
+            path: self.queue.root.join("fence-floor.json"),
+            subject: self.queue.subject,
+        }
+    }
+
+    fn reap_finished(&self, done: &[Intent], fenced: &[Uuid]) -> Result<(), Failure> {
+        let mut completed = Vec::new();
+        for intent in done {
+            if !self.queue.retirement_confirmed(intent, fenced) {
+                continue;
+            }
+            match self.queue.prune_retired_sidecars(intent) {
+                Ok(()) => completed.push(intent),
+                Err(error) => tracing::debug!(condition = "host_executor_prune_deferred",
+                    permit = intent.dispatch.work.permit.id, %error, "finished execution pruning deferred"),
+            }
+        }
+        if completed.is_empty() {
+            return Ok(());
+        }
+        let reaped = completed
+            .iter()
+            .map(|intent| network::AssignmentId::try_from(intent.generation))
+            .collect::<Result<BTreeSet<_>, _>>()
+            .map_err(engine_unavailable)?;
+        let mut floor = self.local_floor(self.network.try_lock().map_err(engine_unavailable)?);
+        fence_floor::remove(self.dns.snapshot(), &mut floor, &reaped)?;
+        drop(floor);
+        for intent in completed {
+            // Preserve the done cut until its launchable queue entry is gone.
+            self.queue
+                .remove_execution_rows(intent, &["intent", "terminal-ack", "execution"])?;
+        }
+        Ok(())
+    }
+
+    fn run_intent(
+        &mut self,
+        intent: Intent,
+        cut_file: PathBuf,
+        old: Option<Cut>,
+    ) -> Result<(), Failure> {
+        let work = intent.dispatch.work;
+        let Collection::Permanent {
+            project,
+            resource_kind: PermanentKind::Service,
+        } = work.object.collection
+        else {
+            return Err(local("host_executor_workload_unsupported"));
+        };
+        if project.organisation_id != self.settings.organisation {
+            return Err(local("host_executor_organisation_mismatch"));
+        }
+        let scope = registry::RegistryProject {
+            organisation: project
+                .organisation_id
+                .try_into()
+                .map_err(engine_unavailable)?,
+            project: project.project_id.try_into().map_err(engine_unavailable)?,
+        };
+        let execution = containers::Execution {
+            organisation: scope.organisation,
+            workload: intent
+                .dispatch
+                .assignment_id
+                .try_into()
+                .map_err(engine_unavailable)?,
+            generation: NonZeroU64::new(work.generation())
+                .ok_or_else(|| local("host_executor_invalid_work"))?,
+            slot: work.replica,
+            node_incarnation: NonZeroU64::new(work.node().incarnation)
+                .ok_or_else(|| local("host_executor_invalid_work"))?,
+            permit: Uuid::from_u128(work.permit.id.into())
+                .try_into()
+                .map_err(engine_unavailable)?,
+        };
+        if work.permit.id > u64::MAX / 32 - 1 {
+            return Err(local("host_executor_invalid_permit"));
+        }
+        let recovering = old.is_some();
+        let mut cut = old.unwrap_or_else(|| Cut::new(intent.generation));
+        let network_id = network::Network {
+            project: project.project_id.try_into().map_err(engine_unavailable)?,
+            generation: NonZeroU64::MIN,
+        };
+        let assignment = intent.generation.try_into().map_err(engine_unavailable)?;
+        let private = self.queue.root.join(intent.generation.to_string());
+        let exit_path = private.join("natural-exit.json");
+        if recovering {
+            if cut.may_have_started
+                && !cut.done
+                && cut.recover_exits(&exit_path, self.restart_contained_at, || {
+                    Ok(self
+                        .runtime
+                        .try_lock()
+                        .map_err(engine_unavailable)?
+                        .exits_before_fence(execution, &self.restart_cutoffs)
+                        .unwrap_or_default())
+                })?
+            {
+                save(&cut_file, &cut, true)?;
+            }
+            return self.cleanup(
+                &intent, execution, network_id, assignment, &private, &cut_file, &mut cut,
+            );
+        }
+        // Once the cut exists, recovery only cleans up or publishes a refusal.
+        save(&cut_file, &cut, false)?;
+        let started = (|| {
+            let member = self.member()?;
+            let (subject, key) = member.local_identity()?;
+            if subject != self.queue.subject {
+                return Err(local("host_executor_enrolment_changed"));
+            }
+            let checkpoint = member.verified_checkpoint()?;
+            // Before any control contact, which would only answer unavailable.
+            let (control, roster) = sole_control_voter(checkpoint)?;
+            self.refresh_floor(vec![intent.generation])?;
+            if self
+                .networks()?
+                .floors
+                .fenced_assignments
+                .contains(&assignment)
+            {
+                return Err(local("host_executor_assignment_fenced"));
+            }
+            let issuer = checkpoint
+                .peers
+                .get(&control)
+                .ok_or_else(crypto_error)?
+                .identity;
+            let target = ss::Target {
+                installation: subject.installation_id,
+                host: subject.node_id,
+                workload: intent.dispatch.assignment_id,
+            };
+            let placement = ss::Placement {
+                epoch: EPOCH,
+                incarnation: subject.incarnation,
+                generation: work.generation(),
+            };
+            let boot = self.queue.sample().ok_or_else(crypto_error)?.0;
+            let policy = roster.policy(wire::LeaseDuration(LEASE_DURATION_NS));
+            let config = wire::ConfigurationInput {
+                roster: &roster,
+                duration: policy.duration,
+                authenticated_digest: roster.configuration_digest(policy.duration),
+            };
+
+            private_file::private_state_dir(&private).map_err(engine_unavailable)?;
+            let owner = SupervisorToken::issue();
+            let mut store = ss::FileStore::new(private.join("authority"));
+            let first = ss::FirstPlacement::from_verified_new_placement(
+                ss::AppliedPlacement { target, placement },
+                owner,
+            )
+            .with_renewal_configuration(config)
+            .map_err(engine_unavailable)?;
+            store.provision(first).map_err(engine_unavailable)?;
+            let instance = InstanceHandle::issue(target.installation, target.workload);
+            let driver = Arc::new(ContainerDriver {
+                instance: instance.clone(),
+                generation: intent.generation,
+                execution,
+                clock: BootClock::open().ok_or_else(crypto_error)?,
+                runtime: Arc::clone(&self.runtime),
+                owner,
+                watchdog: Mutex::new(None),
+                phase: Mutex::new(Phase::Empty),
+                armed_until: Default::default(),
+                forced: Default::default(),
+                exit: Mutex::new(None),
+                exit_path,
+            });
+            let mut binding = ss::DriverBinding::recover(
+                Arc::clone(&driver),
+                &mut store,
+                instance,
+                ss::Config {
+                    target,
+                    boot,
+                    timing: timing()?,
+                    protected: true,
+                    has_other_node: true,
+                },
+                Duration::from_secs(8),
+            )
+            .map_err(engine_unavailable)?;
+            binding
+                .apply_renewal_configuration(Some(config))
+                .map_err(engine_unavailable)?;
+            let request = binding
+                .record_placement_request()
+                .map_err(engine_unavailable)?;
+            let challenge = first_placement::Claim {
+                nonce: Uuid::new_v4(),
+                work,
+                launch: container_launch_digest(&intent.dispatch.spec, &intent.dispatch.images),
+                heartbeat: wire::Heartbeat {
+                    execution: wire::Execution {
+                        target,
+                        placement,
+                        generation: intent.generation,
+                    },
+                    request,
+                    policy,
+                    term_floor: roster.id.term,
+                },
+                retry: false,
+            };
+            let (probe, _unused) = mesh::probe_channel();
+            let reply = self
+                .io
+                .block_on(member::contact_placement(
+                    &member,
+                    &key,
+                    placement::Request::Authorize {
+                        claim: Box::new(challenge),
+                    },
+                    probe,
+                ))
+                .inspect_err(|error| {
+                    let field = match error {
+                        Failure::Api(ErrorCode::InvalidRequest) => "admission",
+                        Failure::Api(ErrorCode::PermanentReportAuthority) => "claim.work",
+                        _ => "",
+                    };
+                    tracing::warn!(
+                        condition = "host_executor_execution_held",
+                        request = "authorize",
+                        path = "placement_v1/authorize",
+                        field,
+                        %error,
+                        "container execution held at first-placement authority"
+                    );
+                })?;
+            let placement::Reply::Authority { grant } = reply else {
+                return Err(crypto_error());
+            };
+            let authority = grant.verify(
+                challenge,
+                subject,
+                NodeActor {
+                    node_id: control,
+                    incarnation: issuer.incarnation,
+                },
+                checkpoint,
+            )?;
+            if !matches!(
+                binding.dispatch(ss::Event::Authority(&authority)).outcome,
+                Some(ss::Outcome::Accepted(_))
+            ) {
+                return Err(local("host_executor_first_placement_refused"));
+            }
+
+            let started = self.prepare_and_run(
+                &intent,
+                scope,
+                network_id,
+                assignment,
+                &private,
+                &cut_file,
+                &mut cut,
+                &driver,
+                &mut binding,
+            );
+            drop(binding);
+            if driver.fence_natural_end().is_err() {
+                driver.fence();
+            }
+            let exit = driver.exit.lock().ok().and_then(|exit| *exit);
+            if exit.is_some() {
+                cut.natural_exit = exit;
+                save(&cut_file, &cut, true)?;
+            }
+            started
+        })();
+        if let Err(error) = &started {
+            if !cut.may_have_started {
+                cut.refusal = Some(refusal_condition(error).to_owned());
+                // Before publishing a terminal refusal, make the cause and
+                // the no-release cut independently recoverable.
+                save(&cut_file, &cut, true)?;
+            }
+        }
+        let cleanup = self.cleanup(
+            &intent, execution, network_id, assignment, &private, &cut_file, &mut cut,
+        );
+        started.and(cleanup)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_and_run(
+        &mut self,
+        intent: &Intent,
+        scope: registry::RegistryProject,
+        network_id: network::Network,
+        assignment: network::AssignmentId,
+        private: &Path,
+        cut_file: &Path,
+        cut: &mut Cut,
+        driver: &Arc<ContainerDriver>,
+        binding: &mut ss::DriverBinding<'_, ContainerDriver, ss::FileStore>,
+    ) -> Result<(), Failure> {
+        let (spec, images) = self.io.block_on(self.pull(intent, scope))?;
+        // Unpack before taking the runtime that every other execution needs
+        // to observe its task: create then finds the images ready. The first
+        // replica of an organisation on this host still unpacks inside create.
+        let preparer = self
+            .runtime
+            .lock()
+            .map_err(engine_unavailable)?
+            .image_preparer(driver.execution);
+        if let Some(Err(error)) = preparer.map(|preparer| preparer.prepare(&images)) {
+            tracing::debug!(
+                condition = "host_executor_image_unpack_in_create",
+                permit = intent.dispatch.work.permit.id,
+                ?error,
+                "images unpack inside create instead"
+            );
+        }
+        let work = intent.dispatch.work;
+        let op = |offset| driver.operation(offset).operation;
+        let subnet = {
+            let mut managed = self.networks()?;
+            let Networks {
+                controller, floors, ..
+            } = &mut *managed;
+            if let Some(subnet) = controller
+                .active_subnet(network_id, floors)
+                .map_err(engine_unavailable)?
+            {
+                subnet
+            } else {
+                let network::Outcome::Ensured(subnet) =
+                    managed.execute(op(6), network::Command::Ensure(network_id), None)?
+                else {
+                    return Err(local("host_executor_network_unavailable"));
+                };
+                subnet
+            }
+        };
+        let namespace_path = private.join("netns");
+        let resolver_path = private.join("resolv.conf");
+        self.create_namespace(&namespace_path, &resolver_path, subnet.gateway())?;
+        let probe_namespace = File::open(&namespace_path).map_err(engine_unavailable)?;
+        let namespace =
+            network::NetNamespace::new(probe_namespace.try_clone().map_err(engine_unavailable)?)
+                .map_err(engine_unavailable)?;
+        let pins = containers::AttachedNetwork::open(
+            scope,
+            driver.execution,
+            &namespace_path,
+            &resolver_path,
+            subnet.gateway(),
+        )
+        .map_err(engine_unavailable)?;
+        let result = self
+            .runtime
+            .lock()
+            .map_err(engine_unavailable)?
+            .create_with_registry_images_and_network(
+                scope,
+                driver.operation(1),
+                spec,
+                images,
+                pins,
+                &container_floors(),
+            )
+            .map_err(engine_unavailable)?;
+        if result != containers::Outcome::Applied(containers::Effect::Create) {
+            return Err(local("host_executor_prepare_unconfirmed"));
+        }
+        let deadline = binding
+            .report()
+            .authority
+            .ok_or_else(|| local("host_executor_lease_unavailable"))?;
+        let mut installed = attachment_deadline(binding.report().origin.boot, deadline.due)?;
+        let attachment = network::Command::Attach(network::AttachmentSpec {
+            network: network_id,
+            assignment,
+            attachment: intent.generation.try_into().map_err(engine_unavailable)?,
+            service: format!("svc-{}", work.object.id)
+                .try_into()
+                .map_err(engine_unavailable)?,
+            replica: format!("svc-{}-{}", work.object.id, work.replica)
+                .try_into()
+                .map_err(engine_unavailable)?,
+            egress: network::Egress::None,
+            deadline: Some(installed),
+        });
+        let network::Outcome::Attached(handle, address) = cut.issue(
+            recovery::Effect::Attach,
+            |cut| save(cut_file, cut, true),
+            || {
+                self.networks()?
+                    .execute(op(7), attachment, Some(&namespace))
+            },
+        )?
+        else {
+            return Err(local("host_executor_attachment_unconfirmed"));
+        };
+        #[cfg(all(test, feature = "native-host-fixture"))]
+        if let Some(control) = &self.fixture_control {
+            use std::sync::atomic::Ordering;
+            let _ = control.first_cutoff_ms.compare_exchange(
+                0,
+                installed.millis.get(),
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
+        tracing::debug!(
+            permit = work.permit.id,
+            lease_due_ns = deadline.due.0,
+            attachment_due_ms = installed.millis.get(),
+            "installed first certified project attachment deadline"
+        );
+        cut.attachment = Some(handle);
+        save(cut_file, cut, true)?;
+        self.refresh_floor(vec![intent.generation])?;
+        if self
+            .networks()?
+            .floors
+            .fenced_assignments
+            .contains(&assignment)
+        {
+            return Err(local("host_executor_assignment_fenced"));
+        }
+        let mut probes =
+            super::probes::Probes::open(&self.queue, intent, probe_namespace, address)?;
+        let started = cut.issue(
+            recovery::Effect::Start,
+            |cut| save(cut_file, cut, true),
+            || {
+                driver.set_phase(Phase::Prepared)?;
+                Ok(binding.dispatch(ss::Event::Start))
+            },
+        )?;
+        if started.report.inventory.state() != VmState::Running {
+            return Err(local("host_executor_start_unconfirmed"));
+        }
+        cut.start_confirmed = true;
+        cut.armed_deadline = started.report.inventory.armed().map(|armed| ArmedDeadline {
+            boot: started.report.origin.boot,
+            due: armed.deadline.due,
+        });
+        save(cut_file, cut, true)?;
+        self.publications()?.insert(
+            intent.generation,
+            Publication {
+                network: network_id,
+                work,
+                handle,
+                evidence: endpoints::Evidence::default(),
+            },
+        );
+        let PermanentConfig::Service(service) = &intent.dispatch.spec.workload else {
+            return Err(local("host_executor_workload_unsupported"));
+        };
+        let ports = service
+            .containers
+            .iter()
+            .map(|container| container.ports.len())
+            .sum();
+        let reads = self.spawn_endpoint_reads(intent.generation, work, ports)?;
+
+        // Fence-floor reads and renewals wait for control on threads of
+        // their own: the loop keeps observing the task, so its receipt and
+        // its local DNS bound stay current while control answers.
+        let mut renew = Some(member::HeartbeatWorker::default());
+        let mut floor_read: Option<FloorRead> = None;
+        let mut renewal: Option<(wire::Heartbeat, RenewalThread)> = None;
+        let mut next = std::time::Instant::now();
+        // The supervisor boot, lease due and last observation of the task.
+        let mut lease: Option<(Uuid, Instant, Instant)> = None;
+        let mut last_renewal = None;
+        loop {
+            #[cfg(all(test, feature = "native-host-fixture"))]
+            if let Some(control) = &self.fixture_control {
+                use std::sync::atomic::Ordering;
+                if control.park.load(Ordering::Acquire) {
+                    control.parked.store(true, Ordering::Release);
+                    while control.park.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+            if self.runtime.try_lock().is_err() {
+                // Another execution's native mutation can hold the runtime.
+                // No tick observes the task meanwhile, so the receipt lapses
+                // a receipt period after the last observation.
+                if let Some((boot, due, observed)) = lease {
+                    let cutoff = Instant(installed.millis.get() * 1_000_000);
+                    self.keep_started(intent, boot, observed, due, cutoff, Duration::ZERO)?;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            // A failed sample anchors no extension.
+            let before = self.queue.sample().map_or(Instant(0), |(_, now)| now);
+            let tick = binding.dispatch(ss::Event::Tick);
+            let report = tick.report;
+            let detail = (
+                tick.outcome,
+                report.inventory.state(),
+                last_renewal,
+                installed.millis.get(),
+            );
+            let due = match liveness::after_observation(
+                report.inventory.armed().map(|armed| armed.deadline.due),
+                report.inventory.state() == VmState::Running,
+                report
+                    .protected_lease_expired
+                    .is_some_and(|expiry| expiry.execution == intent.generation),
+                driver.exit.lock().is_ok_and(|exit| exit.is_some()),
+            ) {
+                liveness::TickVerdict::Running(due) => due,
+                liveness::TickVerdict::Ended(loss) => {
+                    if let Some(loss) = loss {
+                        self.queue.record_authority_loss(intent, loss, &detail)?;
+                    }
+                    return Ok(());
+                }
+            };
+            let observed = liveness::observation_anchor(report.inventory.observed_at(), before);
+            lease = Some((report.origin.boot, due, observed));
+            let certified = attachment_deadline(report.origin.boot, due)?;
+            if certified.millis > installed.millis {
+                let mut managed = self.networks()?;
+                let Networks {
+                    controller, floors, ..
+                } = &mut *managed;
+                let result = controller.renew_deadline(handle, installed, certified, floors);
+                drop(managed);
+                let after = if matches!(result, Ok(network::Outcome::Updated)) {
+                    Some(certified.millis.get())
+                } else {
+                    None
+                };
+                tracing::debug!(
+                    permit = work.permit.id,
+                    lease_due_ns = due.0,
+                    previous_attachment_due_ms = installed.millis.get(),
+                    requested_attachment_due_ms = certified.millis.get(),
+                    installed_attachment_due_ms = after,
+                    ?result,
+                    "project attachment renewal"
+                );
+                if after.is_some() {
+                    installed = certified;
+                } else {
+                    // Another execution's fence holds the shared controller
+                    // until its own cleanup fences that endpoint locally.
+                    let transient = matches!(
+                        result,
+                        Ok(network::Outcome::Refused(
+                            network::Refusal::Held | network::Refusal::Stale
+                        ))
+                    );
+                    let now = self
+                        .queue
+                        .sample()
+                        .map_or(Instant(u64::MAX), |(_, now)| now);
+                    let cutoff = Instant(installed.millis.get() * 1_000_000);
+                    let fenced_here = self
+                        .networks()?
+                        .floors
+                        .fenced_assignments
+                        .contains(&assignment);
+                    match liveness::after_unconfirmed_renewal(fenced_here, transient, cutoff, now) {
+                        liveness::DeadlineRenewal::Retry => {}
+                        liveness::DeadlineRenewal::Fenced => {
+                            self.queue.record_authority_loss(
+                                intent,
+                                liveness::AuthorityLoss::AssignmentFenced,
+                                &(result, intent.generation),
+                            )?;
+                            return Ok(());
+                        }
+                        liveness::DeadlineRenewal::Lost => {
+                            self.queue.record_authority_loss(
+                                intent,
+                                liveness::AuthorityLoss::AttachmentRenewalUnconfirmed,
+                                &(result, installed.millis.get(), now.0),
+                            )?;
+                            return Err(local("host_executor_attachment_renewal_unconfirmed"));
+                        }
+                    }
+                }
+            }
+            let cutoff = Instant(installed.millis.get() * 1_000_000);
+            let Some((_, now)) = self.queue.sample() else {
+                self.queue.record_authority_loss(
+                    intent,
+                    liveness::AuthorityLoss::ClockUnavailable,
+                    &installed.millis.get(),
+                )?;
+                return Ok(());
+            };
+            if now >= cutoff {
+                self.queue.record_authority_loss(
+                    intent,
+                    liveness::AuthorityLoss::AttachmentCutoff,
+                    &(due.0, installed.millis.get(), now.0),
+                )?;
+                return Ok(());
+            }
+            let boot = report.origin.boot;
+            self.keep_started(intent, boot, observed, due, cutoff, Duration::ZERO)?;
+            // The resolver answers for this replica only while this loop
+            // keeps seeing the task, and its probes, pass.
+            let local_until = match probes.pass(&self.queue, intent) {
+                Ok(()) => probes.publication_expiry(now),
+                Err(error) => {
+                    tracing::warn!(condition = "host_executor_probe_unavailable", %error, "service probe unavailable");
+                    None
+                }
+            };
+            if let Some(publication) = self.publications()?.get_mut(&intent.generation) {
+                publication.evidence.local(local_until);
+            }
+            // The publication outlives this loop, so its reads cannot have ended:
+            // without them the replica would serve SERVFAIL until withdrawn.
+            if reads.is_finished() {
+                tracing::error!(
+                    thread = "host-endpoint-reads",
+                    condition = "host_executor_endpoint_reads_stopped",
+                    permit = work.permit.id,
+                    "endpoint reads stopped; ending the execution"
+                );
+                return Err(local("host_executor_endpoint_reads_stopped"));
+            }
+            if floor_read.is_none() && renewal.is_none() && std::time::Instant::now() >= next {
+                let fenced_here = self
+                    .networks()?
+                    .floors
+                    .fenced_assignments
+                    .contains(&assignment);
+                if fenced_here {
+                    self.queue.record_authority_loss(
+                        intent,
+                        liveness::AuthorityLoss::AssignmentFenced,
+                        &intent.generation,
+                    )?;
+                    return Ok(());
+                }
+                let host = self.clone();
+                let generation = intent.generation;
+                floor_read = Some(
+                    threads::spawn("host-executor-fence-floor", move || {
+                        host.read_fence_floor(vec![generation])
+                    })
+                    .map_err(engine_unavailable)?,
+                );
+            }
+            if floor_read.as_ref().is_some_and(|read| read.is_finished()) {
+                let read = floor_read.take().expect("finished fence-floor read").join();
+                let local = self
+                    .networks()?
+                    .floors
+                    .fenced_assignments
+                    .contains(&assignment);
+                if liveness::assignment_fenced(local, || {
+                    // A panicked read was reported by name; the next period retries.
+                    self.apply_floor(read.ok().flatten()?.ok()?).ok()?;
+                    let network = self.networks().ok()?;
+                    Some(network.floors.fenced_assignments.contains(&assignment))
+                }) {
+                    self.queue.record_authority_loss(
+                        intent,
+                        liveness::AuthorityLoss::AssignmentFenced,
+                        &intent.generation,
+                    )?;
+                    return Ok(());
+                }
+                let request = binding.renewal_client().record_request(None);
+                match (
+                    self.queue.track_renewal_recording(intent, request)?,
+                    renew.take(),
+                ) {
+                    (Some(heartbeat), Some(mut worker)) => {
+                        let member = self.member()?;
+                        let (_, key) = member.local_identity()?;
+                        let io = Arc::clone(&self.io);
+                        let clock = self.queue.clock.clone();
+                        let submit = move || {
+                            let response = io.block_on(member::submit_heartbeat(
+                                &member,
+                                &key,
+                                heartbeat,
+                                clock.as_deref(),
+                                &mut worker,
+                            ));
+                            (response, worker)
+                        };
+                        renewal = Some((
+                            heartbeat,
+                            threads::spawn("host-executor-renewal", submit)
+                                .map_err(engine_unavailable)?,
+                        ));
+                    }
+                    (_, worker) => {
+                        renew = worker;
+                        next = std::time::Instant::now() + Duration::from_secs(4);
+                    }
+                }
+            }
+            if renewal
+                .as_ref()
+                .is_some_and(|(_, submit)| submit.is_finished())
+            {
+                let (heartbeat, submit) = renewal.take().expect("finished renewal");
+                let (response, worker) = submit
+                    .join()
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| local("host_executor_renewal_thread_failed"))?;
+                renew = Some(worker);
+                next = std::time::Instant::now() + Duration::from_secs(4);
+                if let Some(response) = response.as_ref() {
+                    let renewed = binding.dispatch(ss::Event::Renewal(response));
+                    let armed_deadline =
+                        renewed.report.inventory.armed().map(|armed| ArmedDeadline {
+                            boot: renewed.report.origin.boot,
+                            due: armed.deadline.due,
+                        });
+                    if cut.armed_deadline != armed_deadline {
+                        cut.armed_deadline = armed_deadline;
+                        save(cut_file, cut, true)?;
+                    }
+                    // Dispatch checks inventory before applying a grant.
+                    // A workload can exit while the reply is in flight.
+                    if let liveness::TickVerdict::Ended(loss) = liveness::after_observation(
+                        renewed
+                            .report
+                            .inventory
+                            .armed()
+                            .map(|armed| armed.deadline.due),
+                        renewed.report.inventory.state() == VmState::Running,
+                        renewed
+                            .report
+                            .protected_lease_expired
+                            .is_some_and(|expiry| expiry.execution == intent.generation),
+                        driver.exit.lock().is_ok_and(|exit| exit.is_some()),
+                    ) {
+                        if let Some(loss) = loss {
+                            self.queue.record_authority_loss(
+                                intent,
+                                loss,
+                                &(renewed.outcome, renewed.report.inventory.state()),
+                            )?;
+                        }
+                        return Ok(());
+                    }
+                    #[cfg(all(test, feature = "native-host-fixture"))]
+                    if let (Some(control), Some(ss::Outcome::Accepted(deadline))) =
+                        (&self.fixture_control, renewed.outcome)
+                    {
+                        if deadline.due > due {
+                            *control
+                                .extended_leases
+                                .lock()
+                                .unwrap()
+                                .entry(work.permit.id)
+                                .or_default() += 1;
+                        }
+                    }
+                    tracing::debug!(
+                        permit = work.permit.id,
+                        challenge = heartbeat.request.challenge,
+                        lease_due_before_ns = due.0,
+                        lease_due_after_ns = renewed.report.inventory.armed().map(|lease| lease.deadline.due.0),
+                        outcome = ?renewed.outcome,
+                        "supervisor processed lease renewal"
+                    );
+                    if renewed.outcome.is_some_and(|outcome| {
+                        !matches!(outcome, ss::Outcome::Accepted(_) | ss::Outcome::Replay(_))
+                    }) {
+                        tracing::warn!(
+                            condition = "host_executor_renewal_refused",
+                            permit = work.permit.id,
+                            outcome = ?renewed.outcome,
+                            lease_due_ns = due.0,
+                            "supervisor refused a lease renewal"
+                        );
+                    }
+                    last_renewal = renewed.outcome;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    fn create_namespace(
+        &self,
+        namespace: &Path,
+        resolver: &Path,
+        gateway: Ipv4Addr,
+    ) -> Result<(), Failure> {
+        private_file::write_durable(namespace, b"", false).map_err(engine_unavailable)?;
+        let target = namespace.to_owned();
+        std::thread::Builder::new()
+            .name("host-executor-netns".into())
+            .spawn(move || {
+                // rustix deprecates the safe wrapper for `unshare_unsafe`, whose
+                // hazards come from unsharing file tables or credentials. A new
+                // network namespace on this dedicated thread has none, so keep
+                // the safe call instead of adding `unsafe`.
+                #[allow(deprecated)]
+                rustix::thread::unshare(rustix::thread::UnshareFlags::NEWNET)?;
+                rustix::mount::mount_bind("/proc/thread-self/ns/net", &target)
+            })
+            .map_err(engine_unavailable)?
+            .join()
+            .map_err(engine_unavailable)?
+            .map_err(|_| local("host_executor_namespace_unavailable"))?;
+        let resolver_body = format!("nameserver {gateway}\nsearch cnv\n");
+        private_file::write_durable(resolver, resolver_body.as_bytes(), false)
+            .map_err(engine_unavailable)?;
+        fs::set_permissions(resolver, fs::Permissions::from_mode(0o444))
+            .map_err(engine_unavailable)?;
+        File::open(resolver)
+            .and_then(|file| file.sync_all())
+            .map_err(engine_unavailable)?;
+        Ok(())
+    }
+
+    async fn pull(
+        &self,
+        intent: &Intent,
+        scope: registry::RegistryProject,
+    ) -> Result<(containers::ReplicaSpec, Vec<registry::PulledImage>), Failure> {
+        let PermanentConfig::Service(service) = &intent.dispatch.spec.workload else {
+            return Err(local("host_executor_workload_unsupported"));
+        };
+        let client = self.registry_client(scope)?;
+        let mut pulled = BTreeMap::new();
+        let mut containers = Vec::new();
+        for member in &service.containers {
+            if !member.volumes.is_empty()
+                || !member.secrets.is_empty()
+                || member.resources.gpu_memory_bytes != 0
+            {
+                return Err(local("host_executor_attached_inputs_unsupported"));
+            }
+            if let std::collections::btree_map::Entry::Vacant(slot) = pulled.entry(member.image.id)
+            {
+                let pin = intent
+                    .dispatch
+                    .images
+                    .get(&member.image.id)
+                    .ok_or_else(|| local("host_executor_committed_image_missing"))?;
+                let resolved =
+                    serde_json::from_value(serde_json::to_value(pin).map_err(engine_unavailable)?)
+                        .map_err(engine_unavailable)?;
+                slot.insert(
+                    client
+                        .pull(&resolved)
+                        .await
+                        .map_err(|_| local("host_executor_registry_pull_refused"))?,
+                );
+            }
+            let image = &pulled[&member.image.id];
+            let launch = image.checked_process().map_err(|refusal| {
+                tracing::warn!(
+                    condition = "host_executor_image_process_unsupported",
+                    field = refusal.field(),
+                    "image process configuration refused"
+                );
+                local("host_executor_image_process_unsupported")
+            })?;
+            // The Kubernetes override rule over the verified image config. The merged vector
+            // is checked again with the rule the control API applies.
+            let command = member.launch_arguments(&launch.entrypoint, &launch.cmd);
+            if !canaveral_domain::process_arguments_valid(&command) {
+                return Err(local("host_executor_process_invalid"));
+            }
+            containers.push(containers::ContainerSpec {
+                name: member.name.clone().try_into().map_err(engine_unavailable)?,
+                image: image.image_digest().clone(),
+                command,
+                environment: launch.environment.clone(),
+                limits: containers::Limits {
+                    cpu_millis: member
+                        .resources
+                        .cpu_millicores
+                        .try_into()
+                        .map_err(engine_unavailable)?,
+                    memory_bytes: member.resources.memory_bytes,
+                    processes: self.settings.process_limit,
+                },
+                ports: member
+                    .ports
+                    .iter()
+                    .map(|port| containers::Port {
+                        number: port.port,
+                        protocol: containers::Protocol::Tcp,
+                    })
+                    .collect(),
+                volumes: Vec::new(),
+                secrets: Vec::new(),
+            });
+        }
+        Ok((
+            containers::ReplicaSpec { containers },
+            pulled.into_values().collect(),
+        ))
+    }
+
+    fn registry_client(
+        &self,
+        scope: registry::RegistryProject,
+    ) -> Result<registry::RegistryClient, Failure> {
+        #[cfg(all(test, feature = "native-host-fixture"))]
+        if let Some(ca) = self.registry_ca.as_deref() {
+            return registry::RegistryClient::native_fixture(
+                scope,
+                Arc::new(Anonymous),
+                self.settings.registry_staging.clone(),
+                registry::PullLimits::default(),
+                Some(ca),
+            )
+            .map_err(engine_unavailable);
+        }
+        registry::RegistryClient::new(
+            scope,
+            Arc::new(Anonymous),
+            self.settings.registry_staging.clone(),
+            registry::PullLimits::default(),
+        )
+        .map_err(engine_unavailable)
+    }
+
+    fn write_receipt(
+        &self,
+        intent: &Intent,
+        boot: Uuid,
+        valid_through: Instant,
+        result: RemoteResult,
+    ) -> Result<(), Failure> {
+        self.queue.save_receipt(intent, boot, valid_through, result)
+    }
+
+    /// Rewrites the `Started` receipt so it stays current across a call that
+    /// can block for `blocking`, counted from the tick that last observed the
+    /// task running, and never past the lease or the cutoff.
+    #[allow(clippy::too_many_arguments)]
+    fn keep_started(
+        &self,
+        intent: &Intent,
+        boot: Uuid,
+        observed_at: Instant,
+        lease_due: Instant,
+        cutoff: Instant,
+        blocking: Duration,
+    ) -> Result<(), Failure> {
+        let Some((_, now)) = self.queue.sample() else {
+            return Ok(());
+        };
+        match liveness::started_until(observed_at, now, lease_due, cutoff, blocking) {
+            Some(until) => self.write_receipt(intent, boot, until, RemoteResult::Started),
+            None => Ok(()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cleanup(
+        &mut self,
+        intent: &Intent,
+        execution: containers::Execution,
+        network_id: network::Network,
+        assignment: network::AssignmentId,
+        private: &Path,
+        cut_file: &Path,
+        cut: &mut Cut,
+    ) -> Result<(), Failure> {
+        cut.clean(&mut Cleanup {
+            host: self,
+            intent,
+            execution,
+            network_id,
+            assignment,
+            private,
+            cut_file,
+        })?;
+        if let Some((container, exit_status)) = cut.natural_exit {
+            self.write_receipt(
+                intent,
+                Uuid::nil(),
+                Instant(0),
+                RemoteResult::Exited {
+                    container,
+                    exit_status,
+                },
+            )?;
+        } else if cut.may_have_started && cut.refusal.is_none() {
+            // Every step above returns early unless it is proven: stop and
+            // destroy applied, the attachment detached or never present, and
+            // the namespace removed. On any early return the receipt written
+            // before cleanup keeps this execution unknown and held.
+            self.write_receipt(intent, Uuid::nil(), Instant(0), RemoteResult::Absent)?;
+        }
+        cut.done = true;
+        save(cut_file, cut, true)?;
+        Ok(())
+    }
+    fn recover_attachment(
+        &self,
+        operation: NonZeroU64,
+        network_id: network::Network,
+        assignment: network::AssignmentId,
+    ) -> Result<Option<network::AttachmentHandle>, Failure> {
+        let unknown = || local("host_executor_attachment_inventory_unconfirmed");
+        let network::Outcome::Observed(inventory) =
+            self.networks()?
+                .execute(operation, network::Command::Recover, None)?
+        else {
+            return Err(unknown());
+        };
+        let project = inventory
+            .iter()
+            .find(|item| item.network == network_id && !item.held)
+            .ok_or_else(unknown)?;
+        Ok(project
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.spec.assignment == assignment)
+            .map(|endpoint| endpoint.handle))
+    }
+}
+
+struct Cleanup<'a> {
+    host: &'a Host,
+    intent: &'a Intent,
+    execution: containers::Execution,
+    network_id: network::Network,
+    assignment: network::AssignmentId,
+    private: &'a Path,
+    cut_file: &'a Path,
+}
+
+impl Cleanup<'_> {
+    fn op(&self, offset: u64) -> NonZeroU64 {
+        NonZeroU64::new(self.intent.dispatch.work.permit.id * 32 + offset).expect("positive op")
+    }
+}
+
+impl recovery::Cleanup<network::AttachmentHandle> for Cleanup<'_> {
+    fn fence_tasks(&mut self, need_proof: bool) -> Result<bool, Failure> {
+        let mut runtime = self.host.runtime.try_lock().map_err(engine_unavailable)?;
+        // Stop and destroy receipts allow replay after the cgroup is gone.
+        // A refusal still needs fresh positive containment and inventory proof.
+        let _ = runtime.fence_execution(self.execution);
+        Ok(need_proof && runtime.prove_unreleased(self.execution).unwrap_or(false))
+    }
+
+    fn save_cut(&mut self, cut: &Cut) -> Result<(), Failure> {
+        save(self.cut_file, cut, true)
+    }
+
+    fn withdraw_endpoints(&mut self) -> Result<(), Failure> {
+        self.host.publications()?.remove(&self.intent.generation);
+        Ok(())
+    }
+
+    fn report(&mut self, may_have_started: bool, refusal: Option<&str>) -> Result<(), Failure> {
+        if may_have_started && refusal.is_none() {
+            self.host
+                .write_receipt(self.intent, Uuid::nil(), Instant(0), RemoteResult::Unknown)
+        } else {
+            self.host.queue.refuse(
+                self.intent,
+                refusal.unwrap_or("host_executor_interrupted_before_start"),
+            )
+        }
+    }
+
+    fn fence_network(&mut self) -> Result<(), Failure> {
+        let fence = self.host.networks()?.execute(
+            self.op(8),
+            network::Command::Fence(self.network_id, self.assignment),
+            None,
+        )?;
+        if fence != network::Outcome::Fenced {
+            return Err(local("host_executor_network_fence_unconfirmed"));
+        }
+        Ok(())
+    }
+
+    fn remove_tasks(&mut self, may_have_started: bool) -> Result<(), Failure> {
+        let request = |offset| containers::Request {
+            execution: self.execution,
+            operation: self.op(offset),
+        };
+        let mut runtime = self.host.runtime.try_lock().map_err(engine_unavailable)?;
+        let stopped = runtime
+            .stop(request(3), &container_floors())
+            .map_err(engine_unavailable)?;
+        match stopped {
+            containers::Outcome::Applied(containers::Effect::Stop) => {
+                let removed = runtime
+                    .destroy(request(4), &container_floors())
+                    .map_err(engine_unavailable)?;
+                if removed != containers::Outcome::Applied(containers::Effect::Destroy) {
+                    return Err(local("host_executor_destroy_unconfirmed"));
+                }
+            }
+            containers::Outcome::Refused(containers::Refusal::StaleExecution)
+                if !may_have_started => {}
+            _ => return Err(local("host_executor_stop_unconfirmed")),
+        }
+        Ok(())
+    }
+
+    fn detach(
+        &mut self,
+        attach_issued: bool,
+        attachment: Option<network::AttachmentHandle>,
+    ) -> Result<(), Failure> {
+        let attach = match (attach_issued, attachment) {
+            (true, None) => {
+                self.host
+                    .recover_attachment(self.op(9), self.network_id, self.assignment)?
+            }
+            (_, handle) => handle,
+        };
+        if let Some(handle) = attach {
+            let detached = self.host.networks()?.execute(
+                self.op(10),
+                network::Command::Detach(
+                    handle,
+                    network::DetachProof {
+                        retired: handle,
+                        evidence: self.op(4),
+                    },
+                ),
+                None,
+            )?;
+            if detached != network::Outcome::Detached {
+                return Err(local("host_executor_detach_unconfirmed"));
+            }
+        }
+        Ok(())
+    }
+
+    fn unpin(&mut self) -> Result<(), Failure> {
+        let namespace = self.private.join("netns");
+        if namespace.exists() {
+            match rustix::mount::unmount(&namespace, rustix::mount::UnmountFlags::empty()) {
+                Ok(()) | Err(rustix::io::Errno::INVAL) => {}
+                Err(error) => return Err(engine_unavailable(error)),
+            }
+            private_file::remove_durable(&namespace).map_err(engine_unavailable)?;
+        }
+        Ok(())
+    }
+}
+
+fn refusal_condition(error: &Failure) -> &'static str {
+    match error {
+        Failure::Local(condition) => condition,
+        Failure::Api(code) => code.code(),
+        Failure::Network | Failure::ControlLeader(_) => "host_executor_authority_unreachable",
+        _ => "host_executor_preparation_refused",
+    }
+}
+
+fn attachment_deadline(boot: Uuid, deadline: Instant) -> Result<network::Deadline, Failure> {
+    Ok(network::Deadline {
+        clock: boot,
+        millis: NonZeroU64::new(deadline.0 / 1_000_000).ok_or_else(crypto_error)?,
+    })
+}
+
+fn timing() -> Result<ss::Timing, Failure> {
+    ss::Timing::new(ss::TimingLimits {
+        fast_rate_ppm: 1_001_000,
+        max_duration_ns: LEASE_DURATION_NS,
+        initiation_real_ns: 500_000_000,
+        completion_host_ns: 8_000_000_000,
+        lost_host_ns: 250_000_000,
+        timer_quantum_ns: 25_000_000,
+    })
+    .map_err(engine_unavailable)
+}

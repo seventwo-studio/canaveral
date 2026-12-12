@@ -427,8 +427,10 @@ pub(super) fn prepare(
         | Mutation::FinishServiceScaleDown { .. }
         | Mutation::ConfirmPermanentRemoval { .. } => permanent::prepare(reader, identity, command),
         Mutation::AdmitProtectedExecution { admission } => {
-            crate::lease::check_admission(reader, admission)?
-                .map_err(|_| ErrorCode::InvalidRequest)?;
+            crate::lease::check_admission(reader, admission)?.map_err(|reason| match reason {
+                LeaseRefusal::SharedContainerHost => ErrorCode::NoEligibleNode,
+                _ => ErrorCode::InvalidRequest,
+            })?;
             let id = admission.execution.execution_generation;
             let mut plan = Plan::new(Applied::Empty);
             let permit = RecordKey::LeasePermit(admission.permit_id);
@@ -439,11 +441,11 @@ pub(super) fn prepare(
                     plan.put(permit, Record::LeaseExecution(id));
                     plan.put(
                         RecordKey::LeaseAdmission(id),
-                        Record::LeaseLedger(LeaseLedger {
+                        Record::LeaseLedger(Box::new(LeaseLedger {
                             admission: *admission,
                             retired: false,
                             last: None,
-                        }),
+                        })),
                     );
                 }
                 None => return Err(ErrorCode::AlreadyExists.into()),
@@ -460,7 +462,7 @@ pub(super) fn prepare(
             let mut plan = Plan::new(Applied::Empty);
             plan.put(
                 RecordKey::LeaseAdmission(id),
-                Record::LeaseLedger(ledger.record(renewal, *committing_term)??),
+                Record::LeaseLedger(Box::new(ledger.record(renewal, *committing_term)??)),
             );
             let node = renewal.execution.node;
             let contact = crate::host_contact::observe(reader, node, None)??;
@@ -478,7 +480,10 @@ pub(super) fn prepare(
             let mut plan = Plan::new(Applied::Empty);
             if !ledger.retired {
                 ledger.retired = true;
-                plan.put(RecordKey::LeaseAdmission(id), Record::LeaseLedger(ledger));
+                plan.put(
+                    RecordKey::LeaseAdmission(id),
+                    Record::LeaseLedger(Box::new(ledger)),
+                );
             }
             Ok(plan)
         }

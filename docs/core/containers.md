@@ -67,7 +67,8 @@ The private root is initialized for one organisation and checks that binding
 on open and on requests. The organisation namespace records the journal UUID
 and its founding execution. Container and active snapshot labels identify the
 full execution. Tasks inherit their owned container association and OCI
-ownership annotation. The network placeholder is an owned container label.
+ownership annotation. An owned container label distinguishes a fresh isolated
+namespace from an execution bound to a project attachment.
 
 The controller publishes the start stamp on each container before task
 effects. If a replay finds every previously owned object still on the
@@ -125,12 +126,30 @@ execution must serve one organisation. Running this adapter directly on a
 shared host would share the kernel and that host identity across tenants.
 
 The policy drops all capabilities, sets no-new-privileges and installs a
-fixed default-deny seccomp allowlist. The policy omits `fchmod`, `utimensat`,
-`sendfile`, `memfd_create`, `timerfd_*` and `signalfd4`. Workloads that need
-those syscalls can fail. x86-64 admits legacy syscall forms
+fixed default-deny seccomp allowlist. Unlisted calls return `ENOSYS` so
+libc can fall back to allowed interfaces. This lets musl retry positional
+writes through `pwrite64`, and lets glibc use `preadv` and `pwritev` for
+unflagged calls to the newer variants. Those vector calls operate on
+already-open descriptors and caller buffers. `sendfile` uses the caller's
+readable input and writable output descriptors directly.
+
+The policy already admits `statx`, `faccessat2`, `epoll_pwait2`, `rseq`,
+`membarrier` and `close_range`. It keeps `copy_file_range`, `splice` and
+`tee` off the allowlist. Applications can use buffered I/O for file and
+pipe transfers. `openat2` and `clone3` return `ENOSYS`. `openat` is
+available, and ordinary process creation uses the restricted `clone` path.
+File advice, locks and explicit mapped writeback (`fadvise64`, `flock` and
+`msync`) stay outside this profile. It also excludes anonymous file creation
+with `memfd_create`, directory changes by descriptor with `fchdir`, and
+file timestamp, mode and owner changes through `utimensat`, `fchmod`,
+`fchmodat`, `fchown` and `fchownat`. Thread signalling uses `tgkill`.
+Timed waits can use `nanosleep` or an event poll timeout. The profile keeps
+`tkill`, interval timer signals and process priority controls unavailable.
+
+x86-64 admits legacy syscall forms
 with an unfiltered equivalent in the common policy. Its argumentless
 `fork` and `vfork` use fixed flags that satisfy the namespace mask on
-`clone`. Existing x86-64 objects with a previous exact profile can be
+`clone`. Existing objects with a previous exact profile can be
 observed and removed. Recreate them to start with the updated policy.
 Socket operations allow UNIX, IPv4 and
 IPv6. Socketpair permits UNIX. NETLINK, VSOCK, namespace changes, mounts,
@@ -152,8 +171,9 @@ Compatibility reference for the independently maintained syscall list is the
 licensed under [Apache-2.0](https://github.com/moby/profiles/blob/main/LICENSE).
 The required Linux job pulls an image from a loopback HTTPS registry using a
 fixture CA, starts it in containerd, and checks its running state and cleanup.
-The job also runs the ordinary image and in-task denial probe and reads back
-resource and isolation settings from the kernel. A separate comparison
+The job also verifies shell writes to stdout and stderr, positional I/O,
+file-to-socket transfer, syscall denials and kernel resource and isolation
+settings. A separate comparison
 shows that Go classifies the ambiguous entry as a directory and the
 scanner refuses the layer before containerd receives it. This comparison
 ends at the scanner and leaves containerd’s unpack behavior untested.
@@ -164,7 +184,7 @@ the Mac execution path and physical recovery require authorized native trials.
 
 ## Registry resolution and pull
 
-The lead's reading of the architecture is that the registry is an import
+The project's reading of the architecture is that the registry is an import
 source for a project image. The daemon must enforce the project's allowed
 image sources before resolving or pulling. The authenticated reconciler
 supplies a locally applied project, its private staging directory with
@@ -201,6 +221,21 @@ reserved capacity, and an implementation of `RegistryCredentials`.
    digest and invokes the ordinary create path. A missing or mismatched
    bundle returns `ImageNotPrepared` before dispatch and leaves the operation
    ID available. A successful create still needs a separate start command.
+
+`PulledImage::process` projects the verified selected image config into
+its `Entrypoint`, `Cmd` and environment. It accepts the runtime's fixed
+working directory `/` and `Entrypoint` and `Cmd` items within the shared
+argument bounds, and uses Linux entries verbatim. `ArgsEscaped` has no
+Linux effect. A service container's declared `command` replaces
+`Entrypoint` and drops `Cmd`, its `args` replace `Cmd`, and `args` alone
+keep `Entrypoint`; the process is the entrypoint followed by its arguments. The host refuses a merged process that fails the
+control API's argument rule (absolute executable, at most 64 items of at
+most 4096 bytes each, 16384 bytes in total, no NUL) with
+`host_executor_process_invalid`. The runtime sets UID and GID 65534,
+mounts, ports and stop handling independently of image defaults. Image
+labels and build directives have no effect on launch. A declared image
+volume or active image healthcheck is refused by field. Configure
+readiness on the service.
 
 Pull enforces a deadline and per-project concurrency for transfers and
 staged archives. The client reserves `staging_bytes` for the whole OCI
@@ -242,3 +277,779 @@ milestone. A shared storage image cache can reduce later transfers once
 it can establish an equivalent project access proof and supply verified,
 immutable bytes for local import. The daemon still needs per-project
 staging reservations and admission within the engine's shared disk budget.
+
+## Replica placement
+
+Control places a service one replica slot at a time. A host is a candidate
+only when it passes every existing check: Linux, the container role,
+dedicated tenancy for the service's organisation, active and neither
+draining nor fenced, an enrolment key, a current mesh placement admission
+to this controller, the image architecture, no conflicting capacity hold
+and room in its permanent budget. The controller itself is never a
+candidate.
+
+Among the candidates, control prefers the host that already holds the
+fewest replicas of the same service. Ties keep the existing order: a host
+that needs no failover reserve first, then the lowest node ID. Three
+replicas on three eligible hosts land on three hosts; three replicas on two
+eligible hosts land two and one. Spreading only orders candidates. It never
+makes an ineligible or full host placeable, and with fewer eligible hosts
+than replicas the replicas share hosts. It compares replicas of one service
+only, so two single-replica services, as in the trial below, still land on
+the same host. The service definition has no setting for it.
+
+A slot counts on a host while it holds a committed assignment there: from
+the commit of its reservation (admitted), through its offer and run, while
+it retires after a scale-down, until its release prunes the assignment,
+whatever generation reserved it. The slot being placed never counts against
+itself. The count reads only committed state and `Reserve` derives the
+choice again when it applies, so every control node computes the same host
+and a replay gives the same placement. A proposal read before another
+replica committed is refused with `no_eligible_node`.
+
+Running replicas are never moved to rebalance. A replica lost with its host
+is placed again by the same rule once the committed fence releases its
+assignment, so it prefers a host without a replica of the service. Scale-down
+retires the highest slot first, wherever it runs. The slot number is the
+replica's identity in its reservation, permit and execution records, and
+the replica span only shrinks from the top, so retiring from the host that
+holds the most replicas would need slots retired out of order. That is not
+built.
+
+Spreading does not yet give cross-host reachability. A service name
+resolves only for clients on a host that runs a replica of that service, and
+then only to the replicas on that host; cross-host resolution is not built.
+A client on a host without a replica cannot reach the service by name.
+
+### Registry resolution during placement
+
+The controller scans placement and cleanup while registry lookups run in
+background tasks. Each controller keeps at most four service lookups in
+flight, one per service, with an eight-second timeout for all images in
+one lookup. A full pool defers new lookups to later scans. Placement of
+already pinned services, scale-down and deletion continue.
+
+A failed lookup retries after 4, 8, 16, 32, then at most 60 seconds,
+rounded up to the next service scan. A committed pin or a spec edit
+resets that service's backoff. The backoff is local to the controller
+process. Control commits a lookup's result only if the service is still
+desired at that generation.
+
+### Placement status
+
+A single service read (`GET` on the service, `cnv permanent ... service show`) carries
+`replicaSteps`: one entry per desired replica slot with its
+`remotePlacement` step. Control computes it from committed state when the
+service is read and never stores it, so every control node at the same
+committed index returns the same status, a replay returns it again and a
+refused proposal or a retry changes nothing. Pages, watch events and write
+responses carry the stored record without it.
+
+| `state` | Meaning |
+| --- | --- |
+| `pending` | Not yet decided. The current generation awaits its first confirmed image-resolution outcome, a host qualifies and control has not reserved it, or the slot is not control's to place now: it still holds a reservation of an older generation, its restart policy has suppressed a replacement, or it has failover protection. |
+| `placed` | The slot holds a reservation for the current generation on `nodeId`. |
+| `blocked` | Committed state leaves no host for the slot; `reason` says why. |
+
+While a slot is blocked the service also has one `placement_blocked`
+condition with the lowest blocked slot's reason and the message
+`Replica N`. It disappears when no slot is blocked. Reasons are public
+vocabulary:
+
+| `reason` | Cause |
+| --- | --- |
+| `image_source_not_allowed` | Project policy does not allow registry images. |
+| `images_unresolved` | The current generation has no image pin and control has committed `registry_resolution_unconfirmed` after a failed or refused resolution. A first lookup leaves placement pending. A committed failure remains visible while control retries, until a pin commits or a new generation clears it. Project policy that disallows registry images uses `image_source_not_allowed`. |
+| `volume_unavailable` | An attached volume is not ready or is held by another writer. |
+| `no_eligible_host` | No host dedicated to the organisation, and no shared container host, exists. |
+| `tenancy_not_dedicated` | A container host is shared, not dedicated to the organisation. |
+| `platform_unsupported` | The host is not Linux. |
+| `role_missing` | The host does not offer the container role. |
+| `host_joining` | The host has not finished joining. |
+| `host_removed` | The host is removed. |
+| `host_fenced` | The host is fenced. |
+| `host_draining` | The host is draining. |
+| `host_not_enrolled` | The host has no enrolment key. |
+| `mesh_admission_missing` | No unexpired committed mesh admission for the host's current incarnation and identity. |
+| `volume_host_mismatch` | The slot's volume lives on another host. |
+| `capacity_held` | An ephemeral preemption hold reserves the host for another request. |
+| `architecture_mismatch` | The host's architecture differs from the service's. |
+| `insufficient_budget` | The host's permanent budget or capacity cannot hold the replica. |
+
+The first three apply to the whole service and are checked first, in that
+order. The rest come from judging each host. When hosts refuse for
+different reasons, the status shows the one furthest down this table,
+whatever the hosts' order; one host that can take the replica makes the
+slot `pending`. No reason names a host.
+
+A host dedicated to another organisation contributes nothing, whatever its
+state, budget or role, so the status is the same as if it did not exist.
+A shared host reports only `tenancy_not_dedicated`, and only when it
+offers the container role. The other reasons come from hosts dedicated to
+the service's organisation, so `insufficient_budget` can reflect use by
+another project of the same organisation. Readers are the project's
+owners, members and viewers and project keys with project read; other
+organisations get the same answer as for a missing service.
+
+The controller also requires that it observed the host's mesh admission
+within five seconds on its own boot clock. That observation is not
+committed, so the status cannot see it: a slot can show `pending` while
+the controller still waits for a fresh admission.
+
+## Enrolled Linux host supervisor
+
+Direct execution uses an enrolled Linux node with the container role and
+dedicated tenancy for the service organisation. Enable ordinary renewal on
+the sole control voter with `--ordinary-renewal true` or
+`CANAVERAL_CORE_ORDINARY_RENEWAL=true`. It defaults to off.
+Control refuses to start renewal with `ordinary_renewal_requires_single_voter`
+unless its store has one committed voter, itself, with no learners or
+membership change in progress. The executor applies the same rule to its
+verified control checkpoint. With a second voter, including during a joint
+membership change, the supervisor refuses every launch with
+`ordinary_renewal_requires_single_voter` before it contacts control. The
+checkpoint does not list learners, so control alone enforces that part.
+Control answers a host's endpoint read from its own committed state with no
+leader barrier. That is sound only with this single voter: the eleven-second
+consumer margin assumes the clock in the page is the leader's committed
+clock. Before followers serve endpoint reads, add a barrier to that path or
+revisit the margin for a follower's lag.
+This follows the project's restrictive reading of A4 and Fencing. A dedicated
+node can also hold the VM role. Container executions always use the
+container admission binding. Shared nodes need a separate organisation
+runtime VM.
+
+Run the supervisor as a separate service, outside both the daemon's lifetime
+and the workload cgroup. On node 2, enrol the host and run both `serve` and
+`host-executor` as root. The enrolment identity and the queue must have
+the same owner as both processes. Keep state and queue directories
+root-owned with mode 0700 and their files with mode 0600. For a host
+enrolled as another user, follow the re-enrolment procedure with a fresh
+root-owned state directory and the prior node ID and incarnation.
+Running `serve` as root gives the network-facing daemon full root. It
+parses control replies and mesh traffic and holds the enrolment key, so a
+flaw there is no longer contained by an unprivileged account. It needs root
+only because the queue and the enrolment identity must have the
+supervisor's owner, and the supervisor needs root for containerd, cgroups
+and namespaces. A group-owned queue would remove that need: a root-owned
+queue directory with mode 2770 and files with mode 0660, shared with an
+unprivileged daemon through a dedicated group. That is not built. Both
+processes currently require owner equality and mode 0600 on every queue and
+identity file, and the change would need its own review.
+The control bootstrap node uses a separate identity and cannot use its
+control state to start this executor. Set `CANAVERAL_HOST_EXECUTOR_QUEUE` on the enrolled
+daemon and the supervisor to the same absolute private directory. The daemon
+durably queues the exact accepted dispatch. An observation reads receipts and
+never pulls or launches. Run the supervisor with the same enrolled state
+directory and its own private configuration file.
+
+```sh
+canaverald host-executor --state-dir /var/lib/canaveral/node \
+  --queue /var/lib/canaveral/host-executor \
+  --config /etc/canaveral/host-executor.json
+```
+
+| Configuration | Requirement | Condition |
+| --- | --- | --- |
+| `organisation` and the node's committed tenancy | Match the dedicated organisation | `host_executor_organisation_mismatch` or `host_executor_shared_container_host` |
+| `containerdSocket`, `containerdVersion`, `ctr`, `shim`, `runc` | Private socket and exact installed versions and hashes | `host_executor_containerd_unavailable` or `host_executor_container_tool_unverified` |
+| `cgroupParent`, `cpuMillis`, `memoryBytes`, `processLimit` | cgroup v2 delegated exclusively to this executor, with freeze and kill, outside the daemon, supervisor and engine cgroups | `host_executor_containerd_unavailable` |
+| `runtimeRoot`, `networkRoot`, `registryStaging`, `imageRoot`, `imageCacheBytes`, `imageBytes` | Private local state and a separate bounded containerd cache filesystem | `host_executor_engine_unavailable` or `host_executor_network_journal_unavailable` |
+| `range` with `base`, `prefix` and `project_prefix`, plus `ip`, `nft`, `nsenter`, `conntrack` | Reserved RFC1918 range and verified networking tools, in the managed network namespace | `host_executor_network_engine_unavailable` or `host_executor_network_tool_unverified` |
+| Network namespaces | Kernel permission to create and bind-mount a network namespace visible to runc | `host_executor_namespace_unavailable` |
+| Committed image descriptor | Verified pull from the project's anonymous HTTPS repository and supported launch defaults | `host_executor_committed_image_missing` or `host_executor_image_process_unsupported` |
+| Process | The declared `command` and `args` over the image's `Entrypoint` and `Cmd` give an absolute executable within the argument bounds | `host_executor_process_invalid` |
+| Control membership | Exactly one control voter in the verified checkpoint | `ordinary_renewal_requires_single_voter` |
+
+Every tool entry has a `path` and a hexadecimal `sha256`. The current native
+adapter needs root-owned trusted paths, namespace mount administration and
+network administration. The worker writes a stub resolver configuration for
+the project gateway on port 53. It uses no external workload egress.
+Query project DNS from a workload attached to that project's bridge.
+A query from the host network namespace is outside the bridge and times
+out by design.
+The host and control process need DNS and HTTPS access to the named registry
+for image resolution and pull. `imageBytes` independently caps each image's
+compressed transfer and expanded unpack budget, including archive framing
+and filesystem allocation. Size it for the expanded layers. The example
+uses 128 MiB to accommodate images such as the ARM64 nginx image with
+57.2 MiB of regular files before unpack overhead. Its 64-process limit
+leaves room for an nginx master and two auto workers on a two-vCPU host.
+
+A dedicated host may have both VM and container roles. Container admission
+still requires the dedicated tenancy and an exact committed container
+permit. A VM role supplies no alternative authority for that permit.
+
+The control service commits the container admission and an issuer obligation
+before answering the first challenge. The admission binds the work and a
+launch digest of the committed spec, including each container's command and
+arguments, and the pinned images at that generation; the replica count is
+excluded. The worker sends the digest of its own queued intent and accepts
+only an admission with the same digest, and every renewal checks it against
+committed state again, so a daemon or lane that substitutes a command,
+argument or pin cannot obtain or keep authority. The worker checks the signed horizon
+against the verified roster and the original suspend-counting send time.
+The supervisor persists that authority before pulling or preparing tasks.
+Linux releases an attached replica only after the cgroup watchdog is armed.
+The watchdog freezes and kills the owned cgroup without a containerd RPC.
+Cleanup requires physical and journal evidence. During recovery the executor
+requests a cgroup freeze and kill, waits for frozen-and-empty evidence, and
+reads the owned task inventory. An interrupted start with a durable
+prepared record and matching inventory can be refused. A start that may
+have run stays held for its slot after cleanup until control reports a
+committed fence. When cleanup proves stop, destroy, detach and namespace
+removal and no natural exit was recorded, the receipt becomes `absent` and
+keeps any loss condition for that execution; otherwise it stays unknown.
+The executor writes that receipt before it marks the cut done, and prunes
+the execution only after control commits the report or a fence. Recovery
+retries use a separate worker so the dispatch scan can continue serving
+other slots.
+
+An enrolled host supervises up to eight executions concurrently. Each uses
+its own binding and watchdog. The container and network journals serialize
+native mutations. A signed renewal first advances the watchdog, then
+replaces the exact attachment's kernel deadline after checking its previous
+live deadline and committed fence floor. Fencing one execution holds the
+shared project network until that execution's cleanup applies the fence
+locally. The worker first checks its own assignment in the local fence
+floor: if it is there, the execution ends with
+`host_executor_assignment_fenced`, whatever the refusal says, and the
+periodic fence check also reads that local floor before it asks control.
+Another execution whose extension is refused as held or stale keeps
+its installed deadline and retries while that deadline has at least four
+seconds left. Any other unconfirmed extension, or one without that margin,
+ends the execution and is fenced. Each execution's loop observes its task
+every 200 ms and rewrites the `Started` receipt from that observation, never
+past the lease or the installed attachment deadline. It never waits for
+control itself: the periodic fence-floor read, then the renewal, run on
+threads of their own and the loop applies each result when it arrives, so
+its receipt and its DNS bound stay current however long control takes.
+Images are pulled and unpacked before the runtime is taken. The runtime
+offers a preparer once it owns the organisation's engine namespace; create
+then finds each image registered and unpacked to its committed top layer
+and does not import again, and one import lock keeps a preparer and a
+create from importing at once. The first replica of an organisation on a
+host still unpacks inside create. While another execution holds the
+runtime, no tick runs and the receipt lapses three seconds after the last
+observation.
+When a running execution loses its authority, the worker logs a warning and
+records the condition in its local receipt: `host_executor_lease_expired`,
+`host_executor_task_not_running`, `host_executor_attachment_cutoff_reached`,
+`host_executor_attachment_renewal_unconfirmed`,
+`host_executor_assignment_fenced` or `host_executor_boot_clock_unavailable`.
+Cleanup keeps that condition. Control still observes `unknown`.
+The task keeps running only while the supervisor reports it running under
+an armed lease, after a tick and after a renewal reply alike. A natural exit
+with exit evidence, including a status the task wait retained after the
+task left inventory, is not a loss of authority, even if the lease expires
+later: no condition is recorded and cleanup reports the exit only after it
+proves teardown. Otherwise the worker names the lease expired
+only when the supervisor confirmed that expiry for this execution, and a
+task that stopped without either is `host_executor_task_not_running`. A renewal
+the supervisor refuses logs `host_executor_renewal_refused`.
+If the supervisor refuses to record a renewal request, the worker logs
+`host_executor_renewal_recording_failed` and records that condition and the
+cumulative count in `<permit>-renewal-status.json` in the private queue.
+Successful request recording clears the condition and preserves the count.
+The existing certified cutoff still applies while recording fails.
+Finished queue files are pruned after control confirms a fence or commits a
+terminal report for their exact execution. The terminal acknowledgement also
+allows cleanup of a pre-launch refusal that never acquired a lease record.
+The fence floor includes committed drain, service generation replacement,
+and service deletion.
+Malformed queue rows are flagged and skipped.
+A full execution set reports `host_executor_execution_capacity`. Known
+pre-launch refusals retain a condition in the local receipt and use
+`executor_refused` in the control report. Control resolves the exact
+unobserved run as absent and releases its permit before offering a fresh one.
+An ambiguous launch stays unknown.
+
+The host runs the declared named-port TCP probes from a disposable trusted
+thread in the replica's pinned network namespace. A failed probe withdraws
+readiness through the committed report path. The project resolver publishes
+addresses only while both the exact attachment and committed endpoint
+evidence are current. Its stub listens at the project gateway on UDP port 53.
+The stub publishes IPv4 A records. An AAAA query for an existing ready
+service returns an empty answer. While no endpoint of an existing service is
+current, both return SERVFAIL, never NXDOMAIN.
+
+### Service readiness timing
+
+Each value below protects one thing; together they keep two promises. A
+continuously healthy replica resolves continuously on its project network.
+An answer never outlives the moment control would withdraw the endpoint, nor
+the host's own authority.
+
+| Interval | Value | What it protects |
+| --- | --- | --- |
+| Committed clock tick | every second, at most 5 s charged (`CLOCK_TICK_CAP`) | Logical time cannot jump far |
+| Issuer margin | 10 s added to every control grant | A deadline survives one in-flight tick and one accumulated interval |
+| Running grant | commit + 15 + 10 s | Readiness lapses without reports |
+| Probe grant | commit + max(3 × interval + timeout, 15) + 10 s | A probe that stops reporting lapses |
+| Consumer margin | 11 s (1 + 2 × tick cap) | A consumer stops before control's clock can reach `validUntil` |
+| Host endpoint read | every 700 ms per replica on its own thread, one request, cached at most 3 s | A committed withdrawal reaches DNS in 3 s; no call of the execution loop delays it |
+| Stopped clock | 5 s after the last read that saw it advance | Answers stop when logical time stops |
+| Report cadence | 2 s between scans, 250 ms between requests | Each execution reports in about 3 s alone and at most 7 s with eight |
+| Probe report window | interval + timeout | A probe result is not lost to phase between probes and reports |
+| DNS answer TTL | 0 | No resolver extends an answer |
+| Local DNS bound | 3 s after the loop's last running sample, or the probe lifetime | Lease loss, a failed probe pass or a dead loop stops answers in 3 s |
+| Attachment deadline | renewed every 4 s from the lease | The kernel cuts traffic without the executor |
+
+A report carries a probe result when one is unreported and inside its window,
+otherwise a running sample. Control counts an accepted probe result as a
+running sample too, because the host sends one only while its running receipt
+is current. A result cannot revive a lapsed observation: after a report that
+control did not commit, the host sends a running sample. Checked containers
+share their execution's report channel. The one with the most results control
+has not seen goes first, older result first on a tie. An unreported result
+holds back its container's next probe for at most one interval.
+
+The invariant is that every report leaves at least `grant - 11 s` of serving
+time, and the next report of the same kind arrives first. A running sample
+leaves 14 s; a probe at least 14 s. With one checked container and a cadence
+of up to 7 s, at least 7 s of serving time remains at the worst read, which
+is the slack for a slow host or lost reads. Two checked containers each get a
+result at most every other report, which holds with at least 5 s of slack up
+to a 5 s cadence, about five executions on one host. More checked containers
+or more executions need a faster report channel. Control admits 32 placement
+requests per node in five seconds; the report loop uses at most 20.
+
+Lease heartbeats have a separate allowance of 36 requests per node in
+five seconds. A normal round against the single voter uses two requests,
+a term probe and a submission. At the four-second execution cadence,
+eight executions can each start two rounds in one window. The allowance
+also leaves two rounds for the ordinary supervisor mailbox. Endpoint reads,
+placement reports and inventory do not spend this allowance.
+
+When a client attachment commits, its first lookup for an already
+published, continuously Ready service is eligible on the next 20 ms DNS
+poll. The native fixture allows 250 ms for that first reply to cover local
+packet delivery and scheduling. A service that has just turned Ready
+still needs a fresh endpoint evidence read. Reads start on a 700 ms
+cadence, with a 2 s bound per read. An older read can still be in flight
+when readiness commits. The resolver can return SERVFAIL until it has
+current evidence.
+
+Each replica reads only its own rows, in one request: the cursor starts
+after the previous replica, and a service has at most 64 ports, one page.
+Control admits 64 endpoint reads per node in five seconds, which eight
+replicas on one host use exactly at 700 ms. The host logs
+`host_executor_endpoint_reads_rate_limited` when control refuses a read for
+that budget and `host_executor_endpoint_page_overflow` if a page ever ends
+inside its own replica. A refused or lost read keeps the last bounded answer.
+
+The kernel continues to enforce the installed network deadline while the
+supervisor is dead. Its in-process cgroup watchdog dies with it. Restart the
+supervisor independently of the daemon. Restart freezes and kills surviving
+replica cgroups and checks that they are frozen and empty before it opens
+containerd. The sweep uses the
+executor's exclusively delegated cgroup subtree, so malformed queue files
+and an unavailable engine cannot prevent it from requesting containment.
+Workload processes can continue until the supervisor restarts and the
+kernel confirms containment. The full host crash-cut matrix is pending.
+
+### Run a server and client on an enrolled three-node cluster
+
+Use node 1 as the sole Raft voter and control enrolment endpoint. It can
+also report host inventory. Service placement uses a remote enrolled host.
+Dedicate node 2 to the test organisation. Leave node 3 enrolled and shared
+so both workloads land on node 2. Project networking and `.cnv` DNS cover
+attachments on the same host. Follow the [Linux mesh setup](../../crates/canaverald/README.md#linux-mesh)
+for all three nodes and confirm `directPathVerified: true` from node 2 to
+node 1. For a fresh host, create its offer with `join-token create` and pass
+it as a private file to `sudo canaverald join --system --state-dir "$STATE"
+--offer-file "$OFFER"`. Join saves the verified control checkpoint with
+the member identity. Member certificate renewal persists verified
+checkpoint updates. Adding either host as a Raft learner prevents startup
+with ordinary renewal enabled. Control does not refuse a membership change
+while renewal is enabled, but any change, even an endpoint update or a
+prepared intent that is later withdrawn, latches the renewal lane: no lease
+renews again and every container lease ends within its 90 seconds. Disable
+renewal and restart control before preparing any membership change.
+
+On the operator machine, use an existing operator login. Set `API` to the
+control origin and `SESSION` to the private session file. For a private
+API CA, set `CANAVERAL_CORE_CA_CERT` to its PEM file.
+Use a private working directory for the commands below.
+
+~~~bash
+umask 077
+cnv() { canaverald --api "$API" --session-file "$SESSION" --output json "$@"; }
+auth() { jq -r '"header = \"Authorization: Bearer " + .token + "\""' "$SESSION"; }
+curl_ca=()
+if [[ -n ${CANAVERAL_CORE_CA_CERT:-} ]]; then curl_ca=(--cacert "$CANAVERAL_CORE_CA_CERT"); fi
+request() { curl --fail-with-body --silent --show-error "${curl_ca[@]}" --config <(auth) "$@"; }
+id() { uuidgen | tr '[:upper:]' '[:lower:]'; }
+ORG=$(id)
+PROJECT=$(id)
+SERVER=$(id)
+CLIENT=$(id)
+SERVER_IMAGE=$(id)
+CLIENT_IMAGE=$(id)
+
+cnv org create hello-lab --id "$ORG" --self-owner
+cnv project --organisation "$ORG" create hello --id "$PROJECT"
+cnv key --organisation "$ORG" --project "$PROJECT" create hello \
+  --project-read --permanent-write > hello-key.json
+base="$API/api/v1/organisations/$ORG/projects/$PROJECT"
+request "$base/ephemeral-policy" |
+  jq '.imageSources = ["registry"]' > registry-policy.json
+request -X PUT -H 'Content-Type: application/json' \
+  -H "Operation-Id: $(uuidgen)" --data-binary @registry-policy.json \
+  "$base/ephemeral-policy"
+~~~
+
+The organisation policy and its installation ceiling must allow `registry`.
+New organisations allow it by default. The project key can read the project
+and submit permanent workloads. Use the owner session for policy changes.
+An image ID in a workload refers to a project row in the control import
+catalogue. The registry pull uses anonymous HTTPS and requires a public
+address. Use the registry's literal API host in the reference. For Docker
+Hub use `registry-1.docker.io`, for example
+`registry-1.docker.io/nginxinc/nginx-unprivileged@sha256:<index-digest>`.
+Control allows eight seconds to resolve the images for a service generation. The
+project API key provides API access only.
+
+Set `NODE2` to the enrolled host's node ID from `cnv node list`. Configure its
+container role, tenancy and permanent budget using the existing node
+revision. Permanent budgets start at zero. Inspect node 2 with
+`cnv node usage "$NODE2"` and set a permanent budget that covers both
+containers and fits within inventory. The example uses 1000 millicores
+on a 2-vCPU node. Keep node 3 shared.
+
+~~~bash
+version=$(cnv node show "$NODE2" | jq -er .version)
+printf '%s\n' '{"control":false,"host":["container"]}' > roles.json
+jq -n --arg org "$ORG" '{kind:"dedicated",organisationId:$org}' > tenancy.json
+jq -n '
+  {cpuMillicores:0,memoryBytes:0,diskBytes:0,gpuMemoryBytes:0} as $zero |
+  {permanent:($zero + {cpuMillicores:1000,memoryBytes:1073741824,diskBytes:536870912}),
+   ephemeral:$zero,headroom:$zero,failoverReserve:null}' > budgets.json
+cnv node update "$NODE2" --version "$version" --roles-file roles.json \
+  --tenancy-file tenancy.json --budgets-file budgets.json
+~~~
+
+On node 2, start a private containerd instance as root with the approved
+containerd and runc binaries. Install `ip`, `nsenter`, `nft` and `conntrack`.
+Use verified root-owned binaries from the
+[installer pins](../../crates/host-installer/src/pins.json). The standalone
+installer's generated unit uses umask 0077. The executor currently needs an
+engine that creates traversable snapshot directories, so use the private
+unit below with umask 0022 and enclosing directories of mode 0700. Prepare a
+dedicated cgroup v2 subtree with CPU, memory and PID controllers, and mount
+a separate bounded filesystem for the image root. Choose an RFC1918 range that the node
+reserves for project networks. This example uses a 512 MiB cache filesystem,
+an existing root-owned `/var/lib/canaveral-host` directory with mode 0700,
+and binaries under `/usr/local/bin`. Run in a root shell on the dedicated
+host. Run the filesystem creation commands once on a new path.
+Apply the forwarding sysctls in the namespace that runs the executor.
+These settings affect its whole network namespace. The rehearsal uses a
+dedicated Linux host for that namespace.
+
+~~~bash
+root=/var/lib/canaveral-host
+QUEUE="$root/queue"
+umask 077
+install -d -m 0700 "$root"/{run,state,images,queue}
+(set -o noclobber; : > "$root/cache.ext4") && truncate -s 512M "$root/cache.ext4" || exit 1
+mkfs.ext4 -q "$root/cache.ext4"
+mount -o loop,nodev,nosuid "$root/cache.ext4" "$root/images"
+chmod 0700 "$root/images"
+printf '%s\n' '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control
+mkdir /sys/fs/cgroup/canaveral-executor
+sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 \
+  net.ipv4.conf.default.rp_filter=0
+if test -f /proc/sys/net/bridge/bridge-nf-call-iptables; then
+  sysctl -qw net.bridge.bridge-nf-call-iptables=0
+fi
+cat > "$root/containerd.toml" <<EOF
+version = 3
+root = "$root/images"
+state = "$root/state"
+disabled_plugins = ["io.containerd.cri.v1.images", "io.containerd.cri.v1.runtime", "io.containerd.nri.v1.nri"]
+[grpc]
+  address = "$root/run/containerd.sock"
+EOF
+systemd-run --unit=canaveral-containerd --property=UMask=0022 \
+  --setenv=PATH=/usr/local/bin:/usr/sbin:/usr/bin \
+  /usr/local/bin/containerd --config "$root/containerd.toml"
+socket="$root/run/containerd.sock"
+ready=false
+for attempt in {1..30}; do
+  if test -S "$socket" && ctr --address "$socket" --timeout 1s version; then
+    ready=true
+    break
+  fi
+  sleep 1
+done
+if [[ $ready != true ]]; then
+  journalctl -u canaveral-containerd -n 40 --no-pager
+  exit 1
+fi
+chmod 0600 "$socket"
+tool() {
+  local path
+  path=$(readlink -f "$(command -v "$1")") || return
+  jq -n --arg path "$path" --arg sha "$(sha256sum "$path" | cut -d ' ' -f1)" \
+    '{path:$path,sha256:$sha}'
+}
+# Set VERSION to the installed, approved containerd version without the v prefix.
+jq -n --arg org "$ORG" --arg root "$root" --arg version "$VERSION" \
+  --argjson ctr "$(tool ctr)" --argjson shim "$(tool containerd-shim-runc-v2)" \
+  --argjson runc "$(tool runc)" --argjson ip "$(tool ip)" \
+  --argjson nft "$(tool nft)" --argjson nsenter "$(tool nsenter)" \
+  --argjson conntrack "$(tool conntrack)" '
+  {organisation:$org,runtimeRoot:($root+"/runtime"),networkRoot:($root+"/network"),
+   registryStaging:($root+"/registry-staging"),imageRoot:($root+"/images"),
+   containerdSocket:($root+"/run/containerd.sock"),containerdVersion:$version,
+   cgroupParent:"/sys/fs/cgroup/canaveral-executor",cpuMillis:1000,
+   memoryBytes:268435456,processLimit:64,imageCacheBytes:536870912,imageBytes:134217728,
+   range:{base:"10.80.0.0",prefix:24,project_prefix:28},
+   ctr:$ctr,shim:$shim,runc:$runc,ip:$ip,nft:$nft,nsenter:$nsenter,conntrack:$conntrack}' \
+  > "$root/executor.json"
+systemd-run --unit=canaveral-host-executor --property=Restart=on-failure \
+  "$(command -v canaverald)" host-executor --state-dir "$STATE" \
+    --queue "$QUEUE" --config "$root/executor.json"
+export CANAVERAL_HOST_EXECUTOR_QUEUE="$QUEUE"
+canaverald serve --system --state-dir "$STATE" --runtime-dir "$RUNTIME" \
+  --control false --host true --mesh-advertise "$MESH_ENDPOINT"
+~~~
+
+For service-managed `serve`, use `--system` to avoid dependence on `HOME`.
+Keep explicit state, runtime, mesh and any custom config paths. Add the
+same queue variable to the existing host service environment and restart it.
+Node 3 runs the same host-only `serve` command with its own state, runtime
+and mesh endpoint and no queue variable. The mesh workers run independently.
+Node 1 keeps its existing API, TLS, replication, enrolment and mesh
+arguments. Restart it once with `--ordinary-renewal true --registry-imports
+/etc/canaveral-core/hello-imports.json` after installing the catalogue below.
+
+The client is a stock public image with a declared command. It uses the
+multi-architecture `busybox:1.37.0-musl` index,
+`registry-1.docker.io/library/busybox@sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478`.
+Its arm64 and amd64 entries hold a static musl BusyBox at `/bin/wget` with
+mode 0755, and the config sets only `Cmd` `["sh"]` and `PATH`. It needs no
+capability, file write or home directory, so it runs as UID 65534 on the
+read-only root. The musl resolver reads the bind-mounted `/etc/resolv.conf`,
+queries the project gateway over UDP, and accepts the project zone's A
+answer and empty AAAA answer. `wget` exits zero only after an HTTP 2xx
+response, so a stock nginx server also passes.
+
+Publish the server image for node 2's architecture to a public TLS
+registry. For a reproducible workload, compile
+[host_http.c](../../crates/canaveral-container/tests/fixtures/host_http.c)
+statically on the target architecture. Package it as `/hello` in a
+`FROM scratch` image with the OCI entrypoint `["/hello","serve"]`. Push it
+and record its immutable `repository@sha256:<digest>` reference in
+`SERVER_REF`. Set `ARCH` to node 2's inventory architecture (`aarch64` or
+`x86_64`). For example, on a Linux build machine of the same architecture
+with Docker Buildx and push access to the public repository `REPO`:
+
+~~~bash
+mkdir -p hello-build
+cc -std=c17 -O2 -static crates/canaveral-container/tests/fixtures/host_http.c \
+  -o hello-build/hello
+case "$ARCH" in aarch64) platform=linux/arm64 ;; x86_64) platform=linux/amd64 ;; esac
+printf 'FROM scratch\nCOPY hello /hello\nENTRYPOINT ["/hello","serve"]\n' \
+  > hello-build/server.Dockerfile
+docker buildx build --platform "$platform" --provenance=false --sbom=false \
+  --push --tag "$REPO:server-$SERVER" --metadata-file server-image.json \
+  --file hello-build/server.Dockerfile hello-build
+SERVER_REF="$REPO@$(jq -er '."containerimage.digest"' server-image.json)"
+CLIENT_REF=registry-1.docker.io/library/busybox@sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478
+~~~
+
+~~~bash
+jq -n --arg org "$ORG" --arg project "$PROJECT" \
+  --arg server "$SERVER_IMAGE" --arg client "$CLIENT_IMAGE" \
+  --arg serverRef "$SERVER_REF" --arg clientRef "$CLIENT_REF" '
+  {organisationId:$org, projectId:$project} as $scope |
+  [{project:$scope,imageId:$server,reference:$serverRef},
+   {project:$scope,imageId:$client,reference:$clientRef}]' > hello-imports.json
+~~~
+
+Copy the file to node 1. Set `CONTROL_USER` and `CONTROL_UNIT` to the
+running control daemon's user and systemd unit. Apply these settings to its
+existing service so it keeps the same cluster identity and addresses.
+
+~~~bash
+sudo install -d -m 0755 /etc/canaveral-core
+sudo install -o "$CONTROL_USER" -m 0600 hello-imports.json /etc/canaveral-core/hello-imports.json
+sudo systemctl edit "$CONTROL_UNIT"
+~~~
+
+~~~ini
+[Service]
+Environment=CANAVERAL_CORE_ORDINARY_RENEWAL=true
+Environment=CANAVERAL_CORE_REGISTRY_IMPORTS=/etc/canaveral-core/hello-imports.json
+~~~
+
+Run `sudo systemctl restart "$CONTROL_UNIT"`. Create the server, wait for
+a committed Ready observation and then create the client.
+
+~~~bash
+jq -n --arg arch "$ARCH" --arg image "$SERVER_IMAGE" '
+  {schemaVersion:1,name:"hello",workload:{kind:"service",config:{
+   architecture:$arch,replicas:1,containers:[{name:"hello",image:{id:$image},
+   resources:{cpuMillicores:250,memoryBytes:33554432,diskBytes:8388608,gpuMemoryBytes:0},
+   ports:[{name:"http",port:8080}],healthCheck:{port:"http",intervalSeconds:5,
+   timeoutSeconds:1,successThreshold:2,failureThreshold:1},
+   restartPolicy:"never",volumes:[],secrets:[]}]}}}' > server.json
+cnv permanent --organisation "$ORG" --project "$PROJECT" service create "$SERVER" --spec server.json
+for attempt in {1..45}; do
+  if cnv permanent --organisation "$ORG" --project "$PROJECT" service show "$SERVER" |
+    jq -e '.observed[] | select(.state == "ready")'; then
+    break
+  fi
+  sleep 2
+done
+cnv permanent --organisation "$ORG" --project "$PROJECT" service show "$SERVER" |
+  jq -e '.observed[] | select(.state == "ready")' || exit 1
+
+jq --arg image "$CLIENT_IMAGE" --arg url "http://svc-$SERVER.cnv:8080/" '
+  .name = "hello-client" | .workload.config.containers[0] |=
+  (.name = "fetch" | .image.id = $image | .ports = [] | .healthCheck = null |
+   .command = ["/bin/wget"] | .args = ["-q", "-O-", $url])' \
+  server.json > client.json
+cnv permanent --organisation "$ORG" --project "$PROJECT" service create "$CLIENT" --spec client.json
+~~~
+
+The declared `command` replaces the image's empty `Entrypoint` and drops
+its `Cmd`, and `args` supplies the arguments, so the client runs
+`/bin/wget -q -O- http://svc-<SERVER UUID>.cnv:8080/`. It resolves the
+server's project name and exits zero after an HTTP 2xx response. On node 1,
+search the control service journal
+for `committed remote container exit` with the client service ID and an
+exit status of zero. Use `sudo journalctl -u "$CONTROL_UNIT" --since '5 minutes ago'`.
+Delete the client after verification. A reported container exit includes
+proof that the host cleaned up the whole replica. After retiring the old
+permit, control can offer a replacement with bounded backoff for `always`
+or for a nonzero exit under `on_failure`. A successful exit under
+`on_failure` or any exit under `never` suppresses a replacement at that
+generation.
+
+### Exit and restart for a remote replica
+
+Any member's natural exit ends the replica. The host fences the entire
+replica, stops the still-running members and proves cleanup before reporting
+the exit. Statuses caused by that containment do not count as workload
+failures. A health check failure withdraws readiness without stopping members.
+
+For a service with mixed member policies, the replica policy is the
+strongest declared policy. Any `always` selects `always`. Otherwise any
+`on_failure` selects `on_failure`. All members must declare `never` for the
+replica to use `never`.
+
+| Proven natural member exit codes up to the fence | Replica outcome | `always` | `on_failure` | `never` | Still-running members |
+| --- | --- | --- | --- | --- | --- |
+| At least one exit, all zero | Succeeded | Restart after backoff | Stay stopped | Stay stopped | Fence and stop |
+| At least one nonzero exit, with or without zero exits | Failed | Restart after backoff | Restart after backoff | Stay stopped | Fence and stop |
+| No proven natural exit | No exit outcome | No exit-policy decision | No exit-policy decision | No exit-policy decision | Contain if authority is lost or on supervisor restart |
+
+Control commits the highest proven natural exit code. This preserves the
+actual failure code for a single failure and is deterministic when several
+members fail. For equal codes the reported member ordinal is the lowest
+matching ordinal, for attribution only. The outcome and restart decision
+are independent of observation order and ordinal.
+
+On restart, the supervisor fences surviving cgroups before contacting
+containerd. It accepts additional statuses only for members already empty
+at that fence, and only if a boot-time sample after containment has the
+same boot ID as the saved arm and is strictly earlier than its deadline.
+A missing arm, an older execution file, a changed boot, an unavailable
+clock or a fence at or after the deadline leaves only exit evidence
+already saved under authority. A missing shim status cannot be recovered.
+Control rejects new exit reports for a fenced permit. For a retired lease
+whose permit still accepts cleanup, a new exit report records absence
+without applying exit-based restart policy.
+
+Editing a running service's command, arguments or image withdraws the old
+permit's renewal. Control keeps receiving cleanup reports for that permit
+and waits for the host to confirm absence before replacing its replica.
+The host retains that receipt until control acknowledges it.
+The replacement uses a fresh permit and the edited generation's pinned
+image and launch settings.
+
+~~~bash
+version=$(cnv permanent --organisation "$ORG" --project "$PROJECT" service show "$CLIENT" | jq -er .version)
+cnv permanent --organisation "$ORG" --project "$PROJECT" service delete "$CLIENT" --version "$version"
+~~~
+
+If a replica stops being ready or leaves the endpoint list, read the host
+executor journal on node 2 with
+`sudo journalctl -u canaveral-host-executor --since '10 minutes ago'`.
+A warning names the cause: `host_executor_lease_expired`,
+`host_executor_task_not_running`, `host_executor_attachment_cutoff_reached`,
+`host_executor_attachment_renewal_unconfirmed`,
+`host_executor_assignment_fenced`, `host_executor_boot_clock_unavailable`
+or `host_executor_renewal_refused`. The same condition is in the replica's
+`<permit>-receipt.json` in the private queue. A task that exits by itself
+logs no warning. A renewal held by another
+execution's fence is retried and logs no warning unless the deadline margin
+runs out. A refusal with `ordinary_renewal_requires_single_voter` means
+control has a second voter or a learner.
+
+The native fixture uses the same enrolment, fixed-roster listener,
+digest catalogue, planner, placement handlers and worker. It supplies a
+fixture TLS CA and loopback registry, and injects a verified mesh response
+in place of WireGuard. A three-node trial must verify the live mesh and
+public registry. Its client resolves the ready server from its own
+namespace every 250 ms for 45 seconds, longer than every report cadence,
+endpoint grant, margin and cache above, while the member loop runs at
+production pacing, and only then sends its single request. One failed
+lookup or changed address fails the fixture. DNS that never answered, a
+connection failure, a response failure, an answer without the address, a
+changed address and a resolver that stayed silent each exit with their own
+status. Task output is not collected, so a second resolver run from the
+client's namespace logs every lookup with its time and response code, and
+the executor logs each endpoint read, each local probe result, each
+SERVFAIL and each gap in DNS polling. DNS is polled on its own thread from
+the published network view, so a project attachment renewal holding the
+network controller no longer opens such a gap.
+A third resolver runs from the server's namespace for the client's whole life
+and cleanup and logs to a file the fixture reads. Every lookup must yield
+the same IPv4 address or SERVFAIL. The watcher sleeps 250 ms after each
+reply. After the client's committed exit, the fixture requires observations
+no more than two watcher periods apart, through at least two seconds after
+the execution is pruned. SERVFAIL is expected while the server is
+deliberately unready after its one GET.
+The client's attach, fence and detach are member-level, so they never
+silence the server; before that change, the client's cleanup fence silenced
+the whole project for 0.85 to 2 s.
+
+The executor's helper threads (endpoint reads, project DNS, fence-floor
+reads, renewals and retirement reads) are plain OS threads with no ambient
+Tokio context. Each request enters the shared runtime with its bound
+created inside it, which a portable test checks on every hosted platform.
+A panic in any of them is logged at error level with the thread's name
+(`host_executor_thread_panicked`). Endpoint reads that end while their
+publication stands fail the execution (`host_executor_endpoint_reads_stopped`)
+rather than leave it resolving SERVFAIL. The DNS thread is restarted at most
+once a second (`host_executor_dns_thread_restarted`), since it keeps no state
+and every execution depends on it. Polling that starts failing warns once with
+`host_executor_dns_unavailable` and once when it recovers, and a gap over
+500 ms between polls warns with `host_executor_dns_poll_gap`. A panicked renewal fails the execution;
+a panicked fence-floor or retirement read counts as a failed read and is
+retried.
+
+The fixture requires a committed exit code of zero from the HTTP client
+after it has renewed its lease. The host opens a containerd task wait before
+start and retains the returned status if the task disappears from inventory.
+It saves a verified natural exit locally before deleting the task. Control
+receives that exit after the host proves cleanup. If the shim or daemon
+disappears before returning a status and no verified status was saved, the
+host can still prove absence but cannot report an exit code.
+
+Deleting a remote service withdraws renewal authority and adds its admitted
+executions to the host's fence floor. The host can stop them on its next
+successful floor read. If control is unreachable, the lease deadline still
+bounds execution.
+
+Control keeps accepting cleanup reports for the exact dispatched permit.
+Started and probe reports are acknowledged without a transition, and
+`unknown` keeps the run held. A proven `absent` or `exited` receipt records
+that the replica stopped. A `refused` receipt can retire a launch that never
+produced a runtime observation. Control accepts these terminal receipts
+during deletion and retires the matching admission. The reconciler cleans
+the run, releases the permit and reservation, and removes the service once
+all replicas are unbound.

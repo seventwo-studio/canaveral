@@ -270,6 +270,7 @@ async fn admit_with_permit(
     let through = store.leader_barrier().await.unwrap().through;
     let roster = heartbeat.policy.roster;
     let admission = LeaseAdmission {
+        binding: canaveral_domain::LeaseBinding::Vm,
         execution: ProtectedExecution {
             installation_id: subject.installation_id,
             workload_id: heartbeat.execution.target.workload,
@@ -320,10 +321,13 @@ pub(super) fn verified_grant(reply: Reply, checkpoint: &Checkpoint) -> RenewalGr
         signature,
     } = reply
     else {
-        if let Reply::RenewalRefused { reason, .. } = reply {
-            panic!("renewal refused: {reason:?}");
-        }
-        panic!("grant missing");
+        // Name only the reply kind and refusal reason, never its contents.
+        let reply = serde_json::to_value(&reply).unwrap();
+        panic!(
+            "grant missing: {} {}",
+            reply["type"],
+            reply.get("reason").unwrap_or(&serde_json::Value::Null)
+        );
     };
     let roster = roster_from_verified_checkpoint(checkpoint).unwrap();
     let verified = VerifiedEnvelope::verify(
@@ -533,6 +537,80 @@ async fn applied_confirmation_produces_a_grant_from_the_committed_voter_key() {
 }
 
 #[tokio::test]
+async fn production_renewal_refuses_heartbeats_after_a_committed_membership_intent() {
+    use canaveral_store::replication::{ControlEndpoints, MembershipChange, MembershipIntent};
+
+    let fixture = RenewalFixture::start().await;
+    let store = &fixture.store;
+    let request = heartbeat_for(fixture.subject, &fixture.checkpoint);
+    admit_heartbeat(store, fixture.subject, request).await;
+    let lane = Arc::new(renewal::Lane::for_single_voter(store).await.unwrap());
+    let envelope = STANDARD.encode(Message::Request(request).encode().unwrap());
+    let credentials = (
+        &fixture.authority.certificate,
+        fixture.authority.private_key.as_str(),
+    );
+    let answer = |attempt| {
+        renewal::answer(
+            store,
+            (OrdinaryRenewal::FixedEpoch, &lane),
+            Some(&fixture.checkpoint),
+            fixture.subject,
+            credentials,
+            &envelope,
+            attempt,
+        )
+    };
+    assert!(matches!(answer(None).await, Reply::RenewalReady { .. }));
+    let revision = store.view().await.unwrap().committed.revision.unwrap();
+    let operation_id = Uuid::new_v4();
+    store
+        .prepare_membership(MembershipIntent {
+            operation_id,
+            expected_revision: revision,
+            change: MembershipChange::UpdateEndpoints {
+                identity: fixture.subject.replication_identity(),
+                endpoints: ControlEndpoints::default(),
+                leaf_spki: None,
+            },
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        renewal::Lane::for_single_voter(store).await,
+        Err(renewal::StartupRefusal::RosterUnsettled)
+    ));
+    for attempt in [None, Some(first_attempt(store).await)] {
+        assert!(matches!(
+            answer(attempt).await,
+            Reply::RenewalRefused {
+                reason: renewal::Refused::RenewalMembershipChanged,
+                ..
+            }
+        ));
+    }
+    assert!(matches!(
+        renewal::grant(
+            store,
+            &fixture.checkpoint,
+            request,
+            credentials,
+            first_attempt(store).await,
+            &lane
+        )
+        .await,
+        Err(renewal::Refused::RenewalMembershipChanged)
+    ));
+    assert_eq!(store.renewal_cutoff().await.unwrap(), None);
+    Arc::try_unwrap(fixture.store)
+        .ok()
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn heartbeat_listener_authenticates_the_sender_and_refuses_missing_committed_admission() {
     let fixture = RenewalFixture::start().await;
     let heartbeat = heartbeat_for(fixture.subject, &fixture.checkpoint);
@@ -693,6 +771,10 @@ async fn same_term_retry_over_mtls_survives_queue_cancellation_and_reply_loss() 
     })
     .await;
     let heartbeat = heartbeat_for(fixture.subject, &fixture.checkpoint);
+    assert_eq!(
+        (heartbeat.policy.roster.term, heartbeat.policy.roster.index),
+        (0, 0)
+    );
     admit_heartbeat(&fixture.store, fixture.subject, heartbeat).await;
     let RenewalFixture {
         directory,
@@ -1568,3 +1650,7 @@ async fn signing_rechecks_retired_admission_after_confirmation() {
         .await
         .unwrap();
 }
+
+#[cfg(all(target_os = "linux", feature = "native-host-fixture"))]
+#[path = "host_executor_native.rs"]
+mod host_executor_native;

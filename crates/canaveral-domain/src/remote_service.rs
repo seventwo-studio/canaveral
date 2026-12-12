@@ -104,6 +104,17 @@ impl RegistryImageDescriptor {
 
 pub type ServiceImages = BTreeMap<Uuid, RegistryImageDescriptor>;
 
+/// Digest of everything a container host launches from at one generation:
+/// the committed spec, including each container's command and arguments,
+/// and the pinned images. A count-only replica change keeps the generation,
+/// so the replica count is excluded.
+pub fn container_launch_digest(spec: &PermanentSpec, images: &ServiceImages) -> crate::Fingerprint {
+    // All fields are infallibly JSON serializable with string map keys.
+    let bytes = serde_json::to_vec(&("container-launch-v1", spec.with_replica_count(0), images))
+        .expect("launch identity");
+    crate::Fingerprint::of(&bytes)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PinnedServiceImages {
@@ -123,9 +134,19 @@ pub enum RemoteRefusal {
 pub enum RemoteResult {
     Accepted,
     Started,
-    Probe { sample: crate::ServiceProbeReport },
-    Exited { container: u16, exit_status: u32 },
-    Refused { reason: RemoteRefusal },
+    Probe {
+        sample: crate::ServiceProbeReport,
+    },
+    Exited {
+        container: u16,
+        exit_status: u32,
+    },
+    Refused {
+        reason: RemoteRefusal,
+    },
+    /// Stop, destroy and detach of this exact execution were each proven
+    /// after it may have started, without a natural exit.
+    Absent,
     Unknown,
 }
 
@@ -178,6 +199,10 @@ pub enum RemotePlacement {
         progress: RemoteProgress,
         enrolment_key: String,
     },
+    /// Release a cleaned remote replica's reservation. For the highest
+    /// retiring slot, finish scale-down once it is unbound. For a deleting
+    /// service, the last desired slot then confirms removal.
+    Release { object: Object, replica: u16 },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -188,4 +213,31 @@ pub struct MeshPlacementAdmission {
     pub observed: PlacementTime,
     pub identity_revision: Version,
     pub expires_at: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SPEC: &str = r#"{"schemaVersion":1,"name":"fixture","workload":{"kind":"service","config":{"architecture":"aarch64","containers":[{"name":"web","image":{"id":"00000000-0000-0000-0000-0000000003de"},"resources":{"cpuMillicores":16,"memoryBytes":0,"diskBytes":0,"gpuMemoryBytes":0},"ports":[],"healthCheck":null,"restartPolicy":"on_failure","volumes":[],"secrets":[],"command":["/bin/wget"],"args":["-q","-O-"]},{"name":"worker","image":{"id":"00000000-0000-0000-0000-0000000003de"},"resources":{"cpuMillicores":16,"memoryBytes":0,"diskBytes":0,"gpuMemoryBytes":0},"ports":[],"healthCheck":null,"restartPolicy":"on_failure","volumes":[],"secrets":[]}],"replicas":2}}}"#;
+    const IMAGES: &str = r#"{"00000000-0000-0000-0000-0000000003de":{"name":{"registry":"registry.example","repository":"fixture/hello"},"root":{"digest":"sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1","size":642,"mediaType":"application/vnd.oci.image.manifest.v1+json"},"manifest":{"digest":"sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1","size":642,"mediaType":"application/vnd.oci.image.manifest.v1+json"},"platform":"arm64"}}"#;
+
+    /// The launch digest is committed in container admissions, so any change
+    /// to its serialisation changes replicated content and must be caught.
+    #[test]
+    fn container_launch_digest_golden() {
+        let spec: PermanentSpec = serde_json::from_str(SPEC).unwrap();
+        let images: ServiceImages = serde_json::from_str(IMAGES).unwrap();
+        assert_eq!(serde_json::to_string(&spec).unwrap(), SPEC);
+        assert_eq!(serde_json::to_string(&images).unwrap(), IMAGES);
+        let hex: String = container_launch_digest(&spec, &images)
+            .bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            hex,
+            "bd3f5dd25ded25c6e76c521d099c911ad0a30a231d4953e7ce4ee8e91f03f118"
+        );
+    }
 }

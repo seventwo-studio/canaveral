@@ -14,7 +14,7 @@ mod linux {
     use std::fs::File;
     use std::io::{Read, Seek, SeekFrom};
     use std::num::NonZeroU64;
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::time::{Duration, Instant};
@@ -22,6 +22,8 @@ mod linux {
 
     const CASE: &str = "pinned_containerd_replica_lifecycle";
     const REGISTRY_CASE: &str = "https_registry_pull_and_replica_start";
+    const NETWORK_CASE: &str = "containerd_joins_pinned_project_network";
+    const DEADLINE_CASE: &str = "containerd_cgroup_watchdog_stops_without_engine_call";
     const FIXTURE: &str = "CNV_CONTAINER_FIXTURE";
     const IMAGE: &str =
         "registry-1.docker.io/library/busybox@sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478";
@@ -46,6 +48,42 @@ mod linux {
             }
         }
         assert_eq!(outcome.unwrap(), Outcome::Applied(Effect::Start));
+    }
+
+    fn boottime_ns() -> u64 {
+        let value = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+        u64::try_from(value.tv_sec).unwrap() * 1_000_000_000 + u64::try_from(value.tv_nsec).unwrap()
+    }
+
+    struct PinnedNamespace(PathBuf);
+
+    impl PinnedNamespace {
+        fn create(path: PathBuf) -> Self {
+            File::create(&path).unwrap();
+            assert!(Command::new("unshare")
+                .args([
+                    "--net",
+                    "--",
+                    "sh",
+                    "-ec",
+                    "exec mount --bind /proc/self/ns/net \"$1\"",
+                    "fixture",
+                ])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success());
+            Self(path)
+        }
+    }
+
+    impl Drop for PinnedNamespace {
+        fn drop(&mut self) {
+            let result = Command::new("umount").arg(&self.0).status();
+            if !std::thread::panicking() {
+                assert!(result.unwrap().success());
+            }
+        }
     }
 
     fn ctr(root: &Path, args: &[&str]) -> String {
@@ -220,6 +258,8 @@ mod linux {
         if arguments.iter().any(|arg| arg == "--list") {
             println!("{CASE}: test");
             println!("{REGISTRY_CASE}: test");
+            println!("{NETWORK_CASE}: test");
+            println!("{DEADLINE_CASE}: test");
             return;
         }
         if let [option, reference] = arguments.as_slice() {
@@ -489,7 +529,13 @@ mod linux {
 
         let pulled = crate::native_registry::external(&root, project, IMAGE);
         let mut probe = member("probe");
-        probe.command = vec!["/isolation".into()];
+        probe.command = [
+            "/bin/sh",
+            "-ec",
+            "printf '%s\\n' stdout; printf '%s\\n' stderr >&2; exec /isolation",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         probe.limits.memory_bytes = 96 << 20;
         assert_eq!(
             runtime
@@ -519,6 +565,9 @@ mod linux {
                 assert_eq!(status, 0, "native isolation probe failed, stage {status}");
                 #[cfg(target_arch = "x86_64")]
                 println!("native in-task x86-64 fork, creat and open syscalls confirmed");
+                println!("native shell writes to stdout and stderr under set -e");
+                println!("native libc positional writes and sendfile response bytes confirmed");
+                println!("native preadv2, pwritev2 and clone3 syscalls return ENOSYS");
                 for name in [
                     "unshare",
                     "mount",
@@ -556,6 +605,123 @@ mod linux {
             Outcome::CachePruned
         );
         assert!(ctr(&root, &["images", "list", "--quiet"]).trim().is_empty());
+
+        let network_dir = tempfile::tempdir_in(&root).unwrap();
+        std::fs::set_permissions(network_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let namespace = PinnedNamespace::create(network_dir.path().join("namespace"));
+        let resolver = network_dir.path().join("resolv.conf");
+        let contents = b"nameserver 192.168.10.1\nsearch cnv\n";
+        let write_resolver = |path: &Path| {
+            std::fs::write(path, contents).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        };
+        write_resolver(&resolver);
+        let mut attached = member("attached");
+        attached.command = [
+            "/bin/sh",
+            "-ec",
+            "read -r server </etc/resolv.conf; test \"$server\" = 'nameserver 192.168.10.1'; exec /bin/sleep 120",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let network = AttachedNetwork::open(
+            project,
+            request(1200, 3).execution,
+            &namespace.0,
+            &resolver,
+            "192.168.10.1".parse().unwrap(),
+        )
+        .unwrap();
+        let pulled = crate::native_registry::external(&root, project, IMAGE);
+        assert_eq!(
+            runtime
+                .create_with_registry_images_and_network(
+                    project,
+                    request(1200, 3),
+                    ReplicaSpec {
+                        containers: vec![attached]
+                    },
+                    vec![pulled],
+                    network,
+                    &floors,
+                )
+                .unwrap(),
+            Outcome::Applied(Effect::Create),
+        );
+        drop(runtime);
+        let mut runtime = open();
+        assert_eq!(
+            runtime.start(request(1201, 3), &floors).unwrap(),
+            Outcome::Failed(Effect::Start)
+        );
+        assert!(ctr(&root, &["tasks", "list", "--quiet"]).trim().is_empty());
+        let watchdog = std::sync::Arc::new(
+            runtime
+                .arm_stop_watchdog(
+                    request(1201, 3).execution,
+                    boottime_ns() + 60_000_000_000,
+                    &floors,
+                )
+                .unwrap(),
+        );
+        let saved_resolver = resolver.with_extension("original");
+        std::fs::rename(&resolver, &saved_resolver).unwrap();
+        write_resolver(&resolver);
+        assert_eq!(
+            runtime
+                .start_guarded(request(1202, 3), &watchdog, &floors)
+                .unwrap(),
+            Outcome::Failed(Effect::Start)
+        );
+        assert!(ctr(&root, &["tasks", "list", "--quiet"]).trim().is_empty());
+        std::fs::rename(&saved_resolver, &resolver).unwrap();
+        require_started(
+            &root,
+            runtime.start_guarded(request(1203, 3), &watchdog, &floors),
+        );
+        let tasks = ctr(&root, &["tasks", "list"]);
+        let pid = tasks
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap();
+        let task_ns = std::fs::metadata(format!("/proc/{pid}/ns/net")).unwrap();
+        let pinned = std::fs::metadata(&namespace.0).unwrap();
+        assert_eq!((task_ns.dev(), task_ns.ino()), (pinned.dev(), pinned.ino()));
+        assert_eq!(
+            std::fs::read(format!("/proc/{pid}/root/etc/resolv.conf")).unwrap(),
+            contents
+        );
+        watchdog.renew(boottime_ns() + 250_000_000).unwrap();
+        let until = Instant::now() + Duration::from_secs(8);
+        while !watchdog.frozen_and_empty().unwrap() {
+            assert!(
+                Instant::now() < until,
+                "independent cgroup stop did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        watchdog.fence();
+        assert!(watchdog.renew(boottime_ns() + 60_000_000_000).is_err());
+        assert_eq!(
+            runtime.stop(request(1204, 3), &floors).unwrap(),
+            Outcome::Applied(Effect::Stop)
+        );
+        assert_eq!(
+            runtime.destroy(request(1205, 3), &floors).unwrap(),
+            Outcome::Applied(Effect::Destroy)
+        );
+        assert_eq!(
+            runtime
+                .prune_cached_image(request(1206, 3), image, &floors)
+                .unwrap(),
+            Outcome::CachePruned
+        );
+        println!("native task joined its pinned namespace with its read-only resolver");
         println!("Real containerd and runc ran the pinned OCI fixture; task, cgroup stop proof and owned cache cleanup passed");
     }
 }

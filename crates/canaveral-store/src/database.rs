@@ -1013,7 +1013,7 @@ fn migrate(
         .map_err(open_sql)?;
     // Schema IDs 10 through 37 belong to other drafts.
     // Existing stores must pass the format check before this initializer runs.
-    for next in (version + 1..=9).chain([38, 39, 40, 41, 42, 43, 44, 45, SCHEMA_VERSION]) {
+    for next in (version + 1..=9).chain([38, 39, 40, 41, 42, 43, 44, 45, 46, SCHEMA_VERSION]) {
         match next {
             1 => {
                 tx.execute_batch(include_str!("schema_v1.sql"))
@@ -1110,6 +1110,11 @@ fn migrate(
                     .map_err(open_sql)?;
             }
             // Format 46 records contact for each enrolled host incarnation.
+            46 => {
+                tx.execute("UPDATE identity SET raft_format = 43", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 47 persists remote execution and retirement evidence.
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;
