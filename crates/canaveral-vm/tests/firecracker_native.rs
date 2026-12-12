@@ -244,7 +244,16 @@ mod native {
             );
         }
         assert!(contained, "watchdog loss left the workload running");
-        let _ = scoped.force_stop(&run).unwrap();
+        // An empty workload cgroup proves containment, but the watchdog
+        // can still hold the instance lock while it records the exit.
+        await_condition(
+            "watchdog cleanup did not release the instance lock",
+            || match scoped.force_stop(&run) {
+                Err(DriverError::OutcomeUnknown(ErrorCode::InstanceLockUnavailable)) => None,
+                Ok(outcome) => Some(outcome),
+                Err(error) => panic!("watchdog cleanup failed: {error:?}"),
+            },
+        );
         scoped.acknowledge_exit(&run).unwrap();
         scoped.destroy(&prepared.instance).unwrap();
         assert_removed(root, &run);
