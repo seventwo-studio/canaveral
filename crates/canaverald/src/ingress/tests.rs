@@ -67,6 +67,9 @@ fn fixture(
         grant_deadline: 45,
         limits: Default::default(),
         withdrawals: Vec::new(),
+        hostname_challenges: Vec::new(),
+        hostname_http: Vec::new(),
+        hostname_https: Vec::new(),
         preparations: Vec::new(),
         publications: vec![IngressPublication {
             route,
@@ -94,7 +97,7 @@ fn fixture(
 #[test]
 fn ingress_policy_rejects_stale_or_foreign_projection_and_uses_earliest_deadline() {
     let (node, route, clock, horizon, projection) = fixture(9001);
-    let policy = Policy::validated(node, clock.as_ref(), horizon, projection.clone()).unwrap();
+    let policy = Policy::validated(node, clock.as_ref(), horizon, &projection).unwrap();
     let key = StreamKey {
         route,
         generation: 1,
@@ -118,14 +121,14 @@ fn ingress_policy_rejects_stale_or_foreign_projection_and_uses_earliest_deadline
         },
         clock.as_ref(),
         horizon,
-        projection.clone()
+        &projection
     )
     .is_err());
     clock
         .time
         .store(horizon.lease_deadline_nanos, Ordering::Relaxed);
     assert!(!policy.permits(clock.as_ref(), key));
-    assert!(Policy::validated(node, clock.as_ref(), horizon, projection).is_err());
+    assert!(Policy::validated(node, clock.as_ref(), horizon, &projection).is_err());
 }
 
 async fn connect(address: SocketAddr) -> TcpStream {
@@ -355,9 +358,9 @@ async fn ingress_tcp_freshness_stops_new_connections_and_preserves_a_granted_str
 
 #[test]
 fn ingress_descriptor_budget_counts_both_stream_ends_and_listeners() {
-    assert!(!descriptor_budget_allows(Some(1111), 2, 10));
-    assert!(descriptor_budget_allows(Some(1112), 2, 10));
-    assert!(!descriptor_budget_allows(Some(1112), 3, 10));
+    assert!(!descriptor_budget_allows(Some(1127), 2, 10));
+    assert!(descriptor_budget_allows(Some(1128), 2, 10));
+    assert!(!descriptor_budget_allows(Some(1128), 3, 10));
     assert!(descriptor_budget_allows(None, 512, u16::MAX));
 }
 
@@ -486,7 +489,14 @@ async fn ingress_tcp_installed_listener_recovers_from_a_transient_accept_error()
     let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (node, route, clock, horizon, mut projection) = fixture(address.port());
     projection.publications[0].backends[0].port = backend.local_addr().unwrap().port();
-    let engine = Engine::spawn_inner(node, clock, Arc::new(TestConnector), true).unwrap();
+    let engine = Engine::spawn_inner(
+        node,
+        clock,
+        Arc::new(TestConnector),
+        Box::new(http::bind),
+        true,
+    )
+    .unwrap();
     engine
         .reconcile(
             horizon,

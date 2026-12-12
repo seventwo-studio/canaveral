@@ -6,6 +6,12 @@ struct Flow {
     task: JoinHandle<()>,
 }
 
+enum Accepted {
+    Tcp(ListenerKey, TcpStream),
+    Http(std::net::IpAddr, TcpStream),
+    Https(https::Event),
+}
+
 struct Working {
     node: NodeActor,
     clock: Arc<dyn Clock>,
@@ -19,6 +25,8 @@ struct Working {
     restricted_revision: u64,
     control_progress: Option<(u64, u64)>,
     accepted: mpsc::Sender<(ListenerKey, TcpStream)>,
+    web: http::Listeners,
+    https: https::Front,
     #[cfg(test)]
     fail_first_accept: bool,
 }
@@ -27,11 +35,14 @@ pub(super) async fn run(
     node: NodeActor,
     clock: Arc<dyn Clock>,
     connector: Arc<dyn Connector>,
+    (http_bind, https): (http::Binder, Option<https::Configuration>),
     mut updates: mpsc::Receiver<Update>,
     #[cfg(test)] fail_first_accept: bool,
 ) {
     let (policy, _) = watch::channel(None);
     let (accepted, mut accepts) = mpsc::channel(ACCEPT_QUEUE);
+    let (web, mut web_accepts) = http::Listeners::new(Arc::clone(&clock), http_bind);
+    let https = https::Front::new(Arc::clone(&clock), https);
     let mut current = Working {
         node,
         clock,
@@ -45,6 +56,8 @@ pub(super) async fn run(
         restricted_revision: 0,
         control_progress: None,
         accepted,
+        web,
+        https,
         #[cfg(test)]
         fail_first_accept,
     };
@@ -56,9 +69,16 @@ pub(super) async fn run(
             update = updates.recv() => {
                 let Some(update) = update else { break };
                 match update {
+                    Update::HttpsStatus { result } => {
+                        let _ = result.send(current.https.status());
+                    }
+                    Update::ChallengeAcknowledgement { result } => {
+                        let _ = result.send(current.web.acknowledgement());
+                    }
                     Update::Suspend { result } => {
                         current.stop().await;
                         while let Ok((_, stream)) = accepts.try_recv() { drop(stream); }
+                        while let Ok((_, stream)) = web_accepts.try_recv() { drop(stream); }
                         let _ = result.send(());
                     }
                     Update::Apply { projection, horizon, ports, gates, result } => {
@@ -71,7 +91,17 @@ pub(super) async fn run(
                     }
                 }
             }
-            Some((listener, stream)) = accepts.recv() => current.accept(listener, stream),
+            accepted = async {
+                tokio::select! {
+                    Some((listener, stream)) = accepts.recv() => Accepted::Tcp(listener, stream),
+                    Some((address, stream)) = web_accepts.recv() => Accepted::Http(address, stream),
+                    event = current.https.next() => Accepted::Https(event),
+                }
+            } => match accepted {
+                Accepted::Tcp(listener, stream) => current.accept(listener, stream),
+                Accepted::Http(address, stream) => current.accept_web(address, stream),
+                Accepted::Https(event) => current.accept_https(event),
+            },
         }
     }
     current.stop().await;
@@ -91,10 +121,14 @@ impl Working {
         }
         self.flows.retain(|flow| !flow.task.is_finished());
         self.listeners.retain(|_, task| !task.is_finished());
+        self.web.sweep().await;
+        self.https.sweep().await;
     }
 
     async fn stop(&mut self) {
         self.policy.send_replace(None);
+        self.web.stop().await;
+        self.https.stop().await;
         self.stop_listeners().await;
         for flow in self.flows.drain(..) {
             finish(flow.task).await;
@@ -132,7 +166,9 @@ impl Working {
             _ => (logical, horizon.sent_nanos),
         };
         let withdrawals = projection.withdrawals.clone();
-        let mut policy = Policy::validated(self.node, self.clock.as_ref(), horizon, projection)?;
+        let web = http::Table::new(self.node, self.clock.as_ref(), horizon, &projection)?;
+        let mut policy = Policy::validated(self.node, self.clock.as_ref(), horizon, &projection)?;
+        let https = https::Table::new(horizon, &projection, &policy)?;
         policy.gates = gates;
         let policy = Arc::new(policy);
         if ports.len() > usize::from(MAX_INGRESS_LISTENERS_PER_NODE) {
@@ -164,7 +200,17 @@ impl Working {
         self.revision = revision;
         self.control_progress = Some(progress);
         self.policy.send_replace(Some(Arc::clone(&policy)));
+        if policy.node_limit != 0 {
+            self.https.install(https).await;
+        } else {
+            self.https.stop().await;
+        }
         self.prune(&policy, accepts).await;
+        if policy.node_limit != 0 {
+            self.web.install(web).await;
+        } else {
+            self.web.stop().await;
+        }
         for (key, listener) in new_ports {
             let accepted = self.accepted.clone();
             #[cfg(test)]
@@ -208,17 +254,22 @@ impl Working {
             return Err(invalid());
         }
         let withdrawals = projection.withdrawals.clone();
-        let allowed = Policy::validated(
-            self.node,
-            self.clock.as_ref(),
-            Horizon {
-                boot,
-                sent_nanos,
-                lease_deadline_nanos: u64::MAX,
-            },
-            projection,
-        )?;
+        let horizon = Horizon {
+            boot,
+            sent_nanos,
+            lease_deadline_nanos: u64::MAX,
+        };
+        let web = http::Table::new(self.node, self.clock.as_ref(), horizon, &projection)?;
+        let allowed = Policy::validated(self.node, self.clock.as_ref(), horizon, &projection)?;
+        let https = https::Table::new(horizon, &projection, &allowed)?;
         self.restricted_revision = revision;
+        if allowed.node_limit != 0 {
+            self.web.restrict(&web).await;
+            self.https.restrict(&https).await;
+        } else {
+            self.web.stop().await;
+            self.https.stop().await;
+        }
         let current = self.policy.borrow().clone();
         if let Some(current) = current {
             let mut policy = (*current).clone();
@@ -296,6 +347,16 @@ impl Working {
             }
         }
         self.flows = keep;
+        self.web
+            .trim(usize::from(policy.node_limit).saturating_sub(self.flows.len()))
+            .await;
+        self.https
+            .trim(
+                usize::from(policy.node_limit)
+                    .saturating_sub(self.flows.len() + self.web.connections()),
+                &self.tcp_projects(),
+            )
+            .await;
         // All removed accept tasks have joined. Empty the bounded handoff
         // queue before reporting any listener and its connections closed.
         while let Ok((key, stream)) = accepts.try_recv() {
@@ -353,13 +414,16 @@ impl Working {
         let Some(project) = project(listener.route) else {
             return;
         };
-        let refusal = if self.flows.len() >= usize::from(policy.node_limit) {
+        let refusal = if self.flows.len() + self.web.connections() + self.https.connections()
+            >= usize::from(policy.node_limit)
+        {
             Some(Refusal::NodeConnectionLimitExhausted)
         } else if self
             .flows
             .iter()
             .filter(|flow| flow.project == project)
             .count()
+            + self.https.project_connections(project)
             >= usize::from(publication.project_connections)
         {
             Some(Refusal::ProjectConnectionShareExhausted)
@@ -413,6 +477,44 @@ impl Working {
         });
         self.flows.push(Flow { key, task, project });
     }
+
+    fn accept_web(&mut self, address: std::net::IpAddr, stream: TcpStream) {
+        if let Some(policy) = self.policy.borrow().as_ref() {
+            let budget = usize::from(policy.node_limit).saturating_sub(
+                self.flows
+                    .iter()
+                    .filter(|flow| !flow.task.is_finished())
+                    .count()
+                    + self.https.connections(),
+            );
+            self.web.accept(address, stream, budget);
+        }
+    }
+
+    fn tcp_projects(&self) -> BTreeMap<ProjectScope, usize> {
+        let mut projects = BTreeMap::new();
+        for flow in self.flows.iter().filter(|flow| !flow.task.is_finished()) {
+            *projects.entry(flow.project).or_default() += 1;
+        }
+        projects
+    }
+
+    fn accept_https(&mut self, event: https::Event) {
+        let Some(policy) = self.policy.borrow().clone() else {
+            return;
+        };
+        let budget = usize::from(policy.node_limit).saturating_sub(
+            self.flows
+                .iter()
+                .filter(|flow| !flow.task.is_finished())
+                .count()
+                + self.web.connections(),
+        );
+        match event {
+            https::Event::Socket(accepted) => self.https.read(accepted, budget),
+            https::Event::Hello(hello) => self.https.admit(hello, budget, &self.tcp_projects()),
+        }
+    }
 }
 
 pub(super) async fn accept_with_backoff<T, F, Fut>(mut accept: F) -> T
@@ -430,7 +532,7 @@ where
     }
 }
 
-async fn finish(task: JoinHandle<()>) {
+pub(super) async fn finish(task: JoinHandle<()>) {
     task.abort();
     let _ = task.await;
 }

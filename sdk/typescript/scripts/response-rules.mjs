@@ -75,7 +75,10 @@ export function responseRules(document, operations) {
     // Inline schemas repeat primitive bounds and complete resource shapes.
     // Share exact structural matches as well as local references; reserving the
     // index before visiting children still supports recursive references.
-    const signature = (schema === document.components.schemas.WatchUpsert ? "watch:" : "") + JSON.stringify(schema);
+    // Ignore annotations only on this schema. A property named "description"
+    // inside its properties map is part of the wire contract.
+    const shape = Object.fromEntries(Object.entries(schema).filter(([key]) => !annotations.has(key)));
+    const signature = (schema === document.components.schemas.WatchUpsert ? "watch:" : "") + JSON.stringify(shape);
     if (compiled.has(signature)) return compiled.get(signature);
     const index = rules.length;
     compiled.set(signature, index);

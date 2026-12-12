@@ -173,8 +173,8 @@ failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
-The store requires schema and state format 49 and Raft format 46 at open
-before replay, and `CNVSNP41` at snapshot install. These persist ingress delegations, claims and attachments. Formats 48, 45 and `CNVSNP40` persist project network
+The store requires schema and state format 50 and Raft format 47 at open
+before replay, and `CNVSNP42` at snapshot install. These persist hostname claims and certificate orders. Formats 49, 46 and `CNVSNP41` persist ingress delegations, claims and attachments. Formats 48, 45 and `CNVSNP40` persist project network
 allocations. Formats 47, 44 and `CNVSNP39` bound container admissions
 to the launch digest and record proven absence. Formats 46, 43 and `CNVSNP38`
 added host observations.

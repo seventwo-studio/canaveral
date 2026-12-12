@@ -3,6 +3,7 @@
 
 //! HTTP control plane and local host supervision for Canaveral.
 
+pub mod acme;
 mod api;
 mod asset_types;
 mod auth;
@@ -27,7 +28,8 @@ mod watch;
 pub mod workload_host;
 
 pub use api::{
-    router, router_with_capability_channel, router_with_connector, ApiConfig, API_ROUTES,
+    router, router_with_capability_channel, router_with_connector, router_with_diagnostics,
+    ApiConfig, HostnameTxtResolver, TxtLookup, API_ROUTES,
 };
 pub use capability_host::{
     AgentConnection, CapabilityCall, CapabilityCaller, CapabilityFuture, CapabilityHop,
@@ -114,6 +116,12 @@ impl ApiError {
             }
             ErrorCode::CapabilityBusy | ErrorCode::LeaseKeyClaimRaced => {
                 headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            }
+            ErrorCode::HostnameVerificationLimited => {
+                headers.insert(
+                    header::RETRY_AFTER,
+                    HeaderValue::from(canaveral_domain::HOSTNAME_FAILED_PROOF_INTERVAL),
+                );
             }
             _ => {}
         }

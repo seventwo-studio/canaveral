@@ -124,7 +124,19 @@ impl ConsensusGate for ControlRenewalGate {
 
     fn requires_leader_proof(&self, command: &Command) -> bool {
         let Command::V2(body) = command;
-        admission_command(command) || matches!(body.mutation, Mutation::RemotePlacement { .. })
+        admission_command(command)
+            || matches!(
+                body.mutation,
+                Mutation::RemotePlacement { .. }
+                    | Mutation::CheckHostnameWrappingKey { .. }
+                    | Mutation::UpdateHostnameAcmeAccount { .. }
+                    | Mutation::BeginHostnameOrder { .. }
+                    | Mutation::RefreshHostnameProof { .. }
+            )
+            || matches!(
+                &body.mutation,
+                Mutation::UpdateHostnameOrder { update, .. } if update.requires_local_order_leader()
+            )
     }
 
     fn renewal_clock(&self) -> Option<RenewalInstant> {

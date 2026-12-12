@@ -201,6 +201,7 @@ impl From<Object> for WireSubject {
             | Collection::PermanentLive { .. }
             | Collection::PermanentRuns { .. }
             | Collection::PermanentReconcile
+            | Collection::HostnameReconcile
             | Collection::EphemeralWaiting => {
                 unreachable!("internal row has no watch subject")
             }

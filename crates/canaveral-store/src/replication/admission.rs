@@ -142,7 +142,8 @@ fn node_bound(actor: NodeActor, command: &CommandV2) -> Option<Relay> {
         Mutation::ReportInventory { .. } => {
             reports_itself(actor, command).then_some(Relay::OwnNode)
         }
-        Mutation::IssueIngressProjection { node, .. }
+        Mutation::ObserveHostnameNode { node, .. }
+        | Mutation::IssueIngressProjection { node, .. }
         | Mutation::ConfirmIngressWithdrawal { node, .. }
         | Mutation::ObserveHost { node, .. }
         | Mutation::ConfirmControlSet { node, .. } => (*node == actor).then_some(Relay::OwnNode),
@@ -242,6 +243,14 @@ fn credential_authorized(mutation: &Mutation) -> bool {
     match mutation {
         // Node or internal authority only.
         Mutation::Initialise { .. }
+        | Mutation::RefreshHostnameProof { .. }
+        | Mutation::AuthorizeHostnameServing { .. }
+        | Mutation::CheckHostnameWrappingKey { .. }
+        | Mutation::UpdateHostnameAcmeAccount { .. }
+        | Mutation::BeginHostnameOrder { .. }
+        | Mutation::UpdateHostnameOrder { .. }
+        | Mutation::FinishHostnameOrder { .. }
+        | Mutation::ObserveHostnameNode { .. }
         | Mutation::RefreshOperatorSetup { .. }
         | Mutation::IssueIngressProjection { .. } | Mutation::ConfirmIngressWithdrawal { .. } | Mutation::ObserveHost { .. }
         | Mutation::ConfirmControlSet { .. }
@@ -324,6 +333,11 @@ fn credential_authorized(mutation: &Mutation) -> bool {
         | Mutation::GrowVolume { .. }
         | Mutation::DeleteVolume { .. }
         | Mutation::ClearVolumeHold { .. }
+        | Mutation::SetHostnameLimits { .. }
+        | Mutation::SetSharedWebListeners { .. }
+        | Mutation::ClaimHostname { .. }
+        | Mutation::VerifyHostname { .. }
+        | Mutation::WithdrawHostname { .. }
         | Mutation::SetIngressLimits { .. } | Mutation::SetIngressAddresses { .. } | Mutation::SetIngressDelegation { .. } | Mutation::SetIngressPermission { .. } | Mutation::PublishIngress { .. } | Mutation::WithdrawIngress { .. } | Mutation::DiscardVolumeCopy { .. } => true,
     }
 }
@@ -339,11 +353,19 @@ mod tests {
     fn table(kind: &str) -> Option<Relay> {
         match kind {
             "refresh_operator_setup"
+            | "refresh_hostname_proof"
+            | "authorize_hostname_serving"
+            | "check_hostname_wrapping_key"
+            | "update_hostname_acme_account"
+            | "begin_hostname_order"
+            | "update_hostname_order"
+            | "finish_hostname_order"
             | "admit_protected_execution"
             | "renew_protected_execution"
             | "retire_protected_execution" => None,
             "initialise"
             | "report_inventory"
+            | "observe_hostname_node"
             | "issue_ingress_projection"
             | "confirm_ingress_withdrawal"
             | "observe_host"
@@ -386,6 +408,11 @@ mod tests {
             | "grow_volume"
             | "delete_volume"
             | "clear_volume_hold"
+            | "set_hostname_limits"
+            | "set_shared_web_listeners"
+            | "claim_hostname"
+            | "verify_hostname"
+            | "withdraw_hostname"
             | "set_ingress_limits"
             | "set_ingress_addresses"
             | "set_ingress_delegation"
@@ -652,7 +679,8 @@ mod tests {
                 *node_id = other.node_id;
                 *incarnation = other.incarnation;
             }
-            Mutation::IssueIngressProjection { node, .. }
+            Mutation::ObserveHostnameNode { node, .. }
+            | Mutation::IssueIngressProjection { node, .. }
             | Mutation::ConfirmIngressWithdrawal { node, .. }
             | Mutation::ObserveHost { node, .. }
             | Mutation::ConfirmControlSet { node, .. }
@@ -704,7 +732,7 @@ mod tests {
         let learner = peer(3, 1);
         let commands = fixtures();
         let kinds: BTreeSet<_> = commands.iter().map(|(kind, _)| kind.as_str()).collect();
-        assert_eq!(kinds.len(), 90, "the fixture names every mutation kind");
+        assert_eq!(kinds.len(), 103, "the fixture names every mutation kind");
         for (kind, command) in &commands {
             let rule = table(kind);
             // The originator's own command follows the table.

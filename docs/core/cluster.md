@@ -306,13 +306,14 @@ and a loss log prefix that holds until all pinned voters apply the resolving
 slot. Schema and state 44, Raft 41 and `CNVSNP36` add protected execution
 admissions, renewal identities and retirement records. Control checkpoints
 sign committed HTTP API endpoints alongside enrolment endpoints and peer pins.
+Schema and state 50, Raft 47 and `CNVSNP42` persist hostname claims and certificate orders.
 Schema and state 49, Raft 46 and `CNVSNP41` persist ingress delegations, claims and attachments.
 Schema and state 48, Raft 45 and `CNVSNP40` persist project network allocations.
 Schema and state 47, Raft 44 and `CNVSNP39` bound container admissions to the
 launch digest and record proven absence. Schema and state 46, Raft 43 and
 `CNVSNP38` added host observations.
 Schema and state 45, Raft 42 and `CNVSNP37` added remote placement progress
-and committed-clock issuer margins. Wire v29 uses `CNVU` and ALPN `canaveral-store/29`.
+and committed-clock issuer margins. Wire v30 uses `CNVV` and ALPN `canaveral-store/30`.
 The store exposes applied trust evidence
 for the last 16 membership positions.
 `CNVSNP29` added permanent reconcile records to `CNVSNP28`. Open checks the

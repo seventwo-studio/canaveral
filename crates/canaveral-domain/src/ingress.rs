@@ -155,7 +155,7 @@ pub enum IngressQuery {
     Publication { route: Object },
 }
 
-pub const INGRESS_PROJECTION_VERSION: u8 = 1;
+pub const INGRESS_PROJECTION_VERSION: u8 = 2;
 pub const INGRESS_GRANT_SECONDS: u64 = 25;
 pub const INGRESS_ACTIVATION_MARGIN_SECONDS: u64 = 11;
 
@@ -216,6 +216,34 @@ pub struct IngressProjection {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preparations: Vec<IngressPreparation>,
     pub withdrawals: Vec<IngressRetirement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hostname_challenges: Vec<HostnameChallengeGrant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hostname_http: Vec<HostnameHttpGrant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hostname_https: Vec<HostnameHttpsGrant>,
+}
+
+/// Serving authority for one exact hostname. The certificate reference carries
+/// no key material and is matched against the authenticated delivery.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostnameHttpsGrant {
+    pub listener: IngressRetirement,
+    pub hostname: String,
+    pub addresses: Vec<IpAddr>,
+    pub certificate: crate::HostnameCertificate,
+    pub hostname_connections: u16,
+    pub project_connections: u16,
+}
+
+/// Exact name and reserved addresses authorized on the node's shared HTTP port.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostnameHttpGrant {
+    pub listener: IngressRetirement,
+    pub hostname: String,
+    pub addresses: Vec<IpAddr>,
 }
 
 pub const MAX_INGRESS_OBSERVATIONS: usize = 32;
@@ -236,6 +264,17 @@ pub enum IngressRuntimeState {
 pub struct IngressObservation {
     pub listener: IngressRetirement,
     pub state: IngressRuntimeState,
+}
+
+/// Challenge installed on every projected port-80 address for this recipient.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostnameChallengeGrant {
+    pub listener: IngressRetirement,
+    pub attempt_id: Uuid,
+    pub hostname: String,
+    pub addresses: Vec<IpAddr>,
+    pub response: crate::HostnameChallengeResponse,
 }
 
 /// A complete observation contains only the installation-wide claim generation

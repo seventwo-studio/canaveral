@@ -1927,6 +1927,7 @@ async fn ingress_snapshot_uses_authenticated_ingress_node_over_mtls() {
                 ingress::Request::Snapshot {
                     nonce,
                     observations: IngressObservations::Complete(Default::default()),
+                    challenge_ack: None,
                 },
             )
             .await
@@ -1963,3 +1964,6 @@ async fn ingress_snapshot_uses_authenticated_ingress_node_over_mtls() {
         .await
         .unwrap();
 }
+
+#[path = "hostname_challenge_tests.rs"]
+mod hostname_challenge_tests;

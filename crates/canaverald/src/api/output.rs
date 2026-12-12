@@ -455,6 +455,8 @@ mod tests {
             None,
             Some(Diagnostics {
                 incarnation: controller.incarnation,
+                hostname_resolver: Arc::new(crate::api::hostname::SystemResolver),
+                acme_directory: crate::acme::Directory::default(),
                 enrolment_address: None,
                 node_id: controller.node_id,
                 started: std::time::Instant::now(),

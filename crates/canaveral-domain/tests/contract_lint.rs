@@ -205,7 +205,7 @@ fn contract_lint() {
             }
             assert!(matches!(
                 method.as_str(),
-                "get" | "put" | "patch" | "delete"
+                "get" | "put" | "post" | "patch" | "delete"
             ));
             let route = routes
                 .remove(&(method.to_ascii_uppercase(), path.clone()))
@@ -304,7 +304,10 @@ fn contract_lint() {
                 params.contains(&"#/components/parameters/IfMatch"),
                 method == "patch"
                     || (method == "delete" && id != "signOut")
-                    || matches!(id, "manageVm" | "manageService" | "manageRoute"),
+                    || matches!(
+                        id,
+                        "manageVm" | "manageService" | "manageRoute" | "verifyHostname"
+                    ),
                 "{id}"
             );
             let rules: Vec<Rule> =

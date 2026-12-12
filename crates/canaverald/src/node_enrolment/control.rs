@@ -16,6 +16,7 @@ use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, SignatureScheme,
 };
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Mutex, Semaphore},
@@ -463,6 +464,7 @@ impl ClientCertVerifier for Verifier {
 pub(crate) struct Listener {
     address: Option<SocketAddr>,
     socket: Option<TcpListener>,
+    wrapping_key_file: Option<PathBuf>,
     retry_at: Instant,
     replicated: bool,
     renewal: OrdinaryRenewal,
@@ -489,6 +491,7 @@ impl Listener {
         Self {
             address,
             socket: None,
+            wrapping_key_file: None,
             retry_at: Instant::now(),
             replicated: false,
             renewal: OrdinaryRenewal::default(),
@@ -506,6 +509,10 @@ impl Listener {
             #[cfg(test)]
             freeze_reanchors: false,
         }
+    }
+
+    pub(crate) fn set_wrapping_key_file(&mut self, file: Option<PathBuf>) {
+        self.wrapping_key_file = file;
     }
 
     pub(crate) async fn bind(&mut self) {
@@ -612,6 +619,12 @@ pub(crate) async fn listen(
     signal: Option<ChangeSignal>,
     mut stop: tokio::sync::watch::Receiver<()>,
 ) {
+    let wrapping_key_file = Arc::new(
+        listener
+            .wrapping_key_file
+            .take()
+            .unwrap_or_else(|| directory.join("hostname-wrapping-key")),
+    );
     let mut authority = None::<Arc<Authority>>;
     let mut server_key = None::<(Instant, Arc<rustls::sign::CertifiedKey>)>;
     let mut snapshot = None::<(Arc<Cluster>, tokio_rustls::TlsAcceptor)>;
@@ -743,6 +756,7 @@ pub(crate) async fn listen(
                 let renewal_lane = Arc::clone(&renewal_lane);
                 let local_placement_probe = listener.local_placement_probe.clone();
                 let output = Arc::clone(&listener.output);
+                let wrapping_key_file = Arc::clone(&wrapping_key_file);
                 connections.spawn(async move {
                     let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
                     drop((prefix_slot, slot));
@@ -752,7 +766,7 @@ pub(crate) async fn listen(
                     let services = Services {
                         store: &store, ca: &ca, issuance: &issuance, lifetime,
                         signal: signal.as_ref(), limits: &limits, replicated, renewal,
-                        output: &output, renewal_lane: &renewal_lane, local_placement_probe: local_placement_probe.as_ref(),
+                        wrapping_key_file: &wrapping_key_file, output: &output, renewal_lane: &renewal_lane, local_placement_probe: local_placement_probe.as_ref(),
                     };
                     let _ = tokio::time::timeout(DEADLINE - HANDSHAKE_TIMEOUT, connection(stream, peer, &captured, services)).await;
                 });
@@ -1210,6 +1224,7 @@ struct Services<'a> {
     renewal_lane: &'a Arc<renewal::Lane>,
     local_placement_probe: Option<&'a mesh::Probe>,
     output: &'a canaverald::container_output::Relay,
+    wrapping_key_file: &'a Path,
 }
 
 async fn connection(

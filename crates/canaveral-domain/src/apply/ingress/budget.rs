@@ -126,7 +126,7 @@ pub(super) fn shares(
 ) -> Decision<BTreeMap<ProjectScope, u16>> {
     let mut shares = BTreeMap::new();
     for project in projects.collect::<BTreeSet<_>>() {
-        let nodes = participants(reader, project)?;
+        let nodes = participants(reader, project, clock)?;
         let key = RecordKey::IngressBudget(project);
         let mut budget = match reader.get(&key)? {
             Some(Record::IngressBudget(current)) => current,
@@ -141,8 +141,14 @@ pub(super) fn shares(
     Ok(shares)
 }
 
-fn participants(reader: &impl Reader, project: ProjectScope) -> Decision<Vec<NodeActor>> {
-    let mut nodes = BTreeSet::new();
+fn participants(
+    reader: &impl Reader,
+    project: ProjectScope,
+    clock: Timestamp,
+) -> Decision<Vec<NodeActor>> {
+    let mut nodes: BTreeSet<_> = hostname::https::participants(reader, project, clock)?
+        .into_iter()
+        .collect();
     let mut unavailable = BTreeSet::new();
     let mut fences = BTreeMap::new();
     for route in routes(
@@ -201,9 +207,10 @@ pub(super) fn transitioning(reader: &impl Reader, project: ProjectScope) -> Deci
         return Ok(false);
     };
     let limit = limits(reader)?.project_connections;
-    let desired = participants(reader, project)?;
+    let clock = maintenance::clock(reader)?.at;
+    let desired = participants(reader, project, clock)?;
     Ok((budget.limit != limit || budget.nodes != desired)
-        && !budget.can_install(&desired, limit, maintenance::clock(reader)?.at))
+        && !budget.can_install(&desired, limit, clock))
 }
 
 #[cfg(test)]

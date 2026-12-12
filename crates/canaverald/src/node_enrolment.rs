@@ -511,7 +511,7 @@ async fn read_frame_detailed<T: DeserializeOwned>(
     if length == 0 || length > limit {
         return Err(FrameReadError::Size);
     }
-    let mut bytes = vec![0; length];
+    let mut bytes = zeroize::Zeroizing::new(vec![0; length]);
     stream
         .read_exact(&mut bytes)
         .await
@@ -524,8 +524,9 @@ async fn write_frame<T: Serialize>(
     message: &T,
     limit: usize,
 ) -> Result<(), Failure> {
-    let bytes =
-        serde_json::to_vec(message).map_err(|_| local("could not encode node protocol message"))?;
+    let bytes = zeroize::Zeroizing::new(
+        serde_json::to_vec(message).map_err(|_| local("could not encode node protocol message"))?,
+    );
     if bytes.len() > limit {
         return Err(local("invalid node protocol message size"));
     }

@@ -109,6 +109,16 @@ pub struct Settings {
     pub mesh_interface: Option<String>,
     #[arg(long, env = "CANAVERAL_CORE_MESH_SOCKET")]
     pub mesh_socket: Option<PathBuf>,
+    /// ACME directory URL for managed ingress certificates.
+    #[arg(long, env = "CANAVERAL_CORE_ACME_DIRECTORY")]
+    pub acme_directory: Option<String>,
+    /// Enable managed certificate orders and accept the selected CA's terms.
+    #[arg(long, env = "CANAVERAL_CORE_ACME_ACCEPT_TERMS")]
+    pub acme_accept_terms: Option<bool>,
+    /// Operator-provisioned 32-byte wrapping key for managed certificates.
+    #[arg(long, env = "CANAVERAL_CORE_ACME_WRAPPING_KEY_FILE")]
+    pub acme_wrapping_key_file: Option<PathBuf>,
+
     #[arg(long, env = "CANAVERAL_CORE_REGISTRY_IMPORTS")]
     pub registry_imports: Option<PathBuf>,
     #[arg(long, env = "CANAVERAL_CORE_ORIGIN")]
@@ -153,6 +163,21 @@ pub struct Settings {
 }
 
 impl Settings {
+    fn acme_directory(&self, file: &Self) -> Result<canaverald::acme::Directory, Failure> {
+        self.acme_directory
+            .as_deref()
+            .or(file.acme_directory.as_deref())
+            .map_or(
+                Ok(canaverald::acme::Directory::default()),
+                canaverald::acme::Directory::from_url,
+            )
+            .map_err(|_| {
+                local(
+                    "acme_directory must select the Let's Encrypt production or staging directory",
+                )
+            })
+    }
+
     fn snapshot_limits(&self, file: &Self) -> SnapshotLimits {
         let defaults = SnapshotLimits::default();
         SnapshotLimits {
@@ -267,6 +292,11 @@ impl Serve {
         let file = read_settings(self.config, &paths.config)?;
         let flags = self.overrides;
         let snapshot_limits = flags.snapshot_limits(&file);
+        let acme_directory = flags.acme_directory(&file)?;
+        let acme_enabled = flags
+            .acme_accept_terms
+            .or(file.acme_accept_terms)
+            .unwrap_or(false);
         let control = flags.control.or(file.control).unwrap_or(true);
         let ordinary_renewal =
             ordinary_renewal(flags.ordinary_renewal.or(file.ordinary_renewal), control)?;
@@ -434,6 +464,11 @@ impl Serve {
             None => enrolment_address,
         };
         let mut enrolment = node_enrolment::Listener::new(enrolment_bind);
+        let acme_wrapping_key_file = flags
+            .acme_wrapping_key_file
+            .or(file.acme_wrapping_key_file)
+            .unwrap_or_else(|| state.join("hostname-wrapping-key"));
+        enrolment.set_wrapping_key_file(Some(acme_wrapping_key_file.clone()));
         enrolment.bind().await;
         let local_enrolment_address = enrolment.bound_address().and_then(|bound| {
             enrolment_advertise.or_else(|| (!bound.ip().is_unspecified()).then_some(bound))
@@ -548,6 +583,7 @@ impl Serve {
                     let mut diagnostics = Diagnostics::sqlite(&store, host, started, bootstrap.node.actor().incarnation);
                     diagnostics.enrolment_address = local_enrolment_address;
                     diagnostics.output = Some(output_relay);
+                    diagnostics.acme_directory = acme_directory;
                     if replication.is_some() {
                         let directory = state.clone();
                         diagnostics = diagnostics.with_replication(Arc::new(move |store, id, request| {
@@ -631,6 +667,9 @@ impl Serve {
                     _ = replica_transport => Err(local("replication trust refresh stopped")),
                     _ = crate::remote_placement::run(&store, bootstrap.node.actor(), replication.is_some(), imports, change_signal.as_ref()), if control => Err(local("remote placement controller stopped")),
                     result = mesh_and_host => result,
+                    () = canaverald::acme::run_hostname_orders(&store, acme_directory,
+                        || private_file::hostname_wrapping_key(&acme_wrapping_key_file)),
+                        if control && replication.is_some() && acme_enabled => Err(local("hostname order worker stopped")),
                     () = drive_clock(&store, replication.is_some(), change_signal.as_ref()), if control => Err(local("clock driver stopped")),
                 };
                 let _ = stop_enrolment.send(());
@@ -878,6 +917,36 @@ impl Signals {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn acme_directory_accepts_staging_and_prioritises_the_flag() {
+        use canaverald::acme::Directory;
+        let defaults = super::Settings::default();
+        let staging = super::Settings {
+            acme_directory: Some(Directory::Staging.url().into()),
+            ..super::Settings::default()
+        };
+        let production = super::Settings {
+            acme_directory: Some(Directory::Production.url().into()),
+            ..super::Settings::default()
+        };
+        let invalid = super::Settings {
+            acme_directory: Some("https://example.com/directory".into()),
+            ..super::Settings::default()
+        };
+        assert_eq!(
+            defaults.acme_directory(&defaults).unwrap(),
+            Directory::Production
+        );
+        assert_eq!(
+            defaults.acme_directory(&staging).unwrap(),
+            Directory::Staging
+        );
+        assert_eq!(
+            production.acme_directory(&staging).unwrap(),
+            Directory::Production
+        );
+        assert!(invalid.acme_directory(&staging).is_err());
+    }
     use super::*;
 
     #[test]

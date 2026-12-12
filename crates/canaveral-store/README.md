@@ -25,7 +25,7 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 The SQLite application ID identifies Canaveral. Open requires SQLite schema
-and state format 49 and Raft format 46 before replay. These persist ingress delegations, claims and attachments. Formats 48, 45 and `CNVSNP40` persist project network
+and state format 50 and Raft format 47 before replay. These persist hostname claims and certificate orders. Formats 49, 46 and `CNVSNP41` persist ingress delegations, claims and attachments. Formats 48, 45 and `CNVSNP40` persist project network
 allocations. Formats 47 and 44 bound container admissions
 to the launch digest and record proven absence. Formats 46 and 43 added host
 observations to format 45 and Raft 42. The previous markers added
@@ -96,7 +96,7 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-Snapshot install requires the exact marker `CNVSNP41` and Raft format 46.
+Snapshot install requires the exact marker `CNVSNP42` and Raft format 47.
 The header includes committed control membership state. `CNVSNP37` adds
 remote placement progress. `CNVSNP36` adds
 protected execution ledgers to `CNVSNP35`, which added
@@ -206,7 +206,7 @@ socket's existing address, so a port can be handed over without a
 release-and-rebind gap.
 
 Each TLS connection uses TLS 1.3, client and server certificate validation,
-and ALPN `canaveral-store/29`. Version 2 carried the membership entries and
+and ALPN `canaveral-store/30`. Version 2 carried the membership entries and
 reports applied positions in append replies. Version 3 adds leaf pins,
 endpoint updates, trust archives and the `ActiveLeafPin` query. Its single leaf needs the URI SAN
 `urn:canaveral:store:<installation>:<node>:<incarnation>:<epoch>` and the
@@ -232,7 +232,7 @@ and write races that deadline, so a peer that stalls inside a frame or
 stops reading cannot hold the channel past it. Renew a node's certificate
 before it expires and bind a new transport with it.
 
-On TLS, a four-byte network-order length prefixes each wire v29 `CNVU` frame. The
+On TLS, a four-byte network-order length prefixes each wire v30 `CNVV` frame. The
 frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
 64-bit correlation ID and the sender and destination identities. Control
 bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.
@@ -307,6 +307,9 @@ encoding; forwarded entries wrap it with the member's identity.
 | `Initialise` | A member, internal, for its own installation and node | The installation and node are the member's own | Initialise only an empty store as itself |
 | `SignIn` | A voter, internal | The member is a voter; the domain checks the account version the voter verified the password against | Nothing: refused |
 | `RefreshOperatorSetup`, `AdvanceClock`, `RemotePlacement` | Nobody | — | Nothing: refused |
+| `SetHostnameLimits`, `SetSharedWebListeners`, `ClaimHostname`, `VerifyHostname`, `WithdrawHostname` | Voter | Domain checks the caller’s credential | None |
+| `ObserveHostnameNode` | Own node | The actor must match the node and incarnation | Own observation only |
+| `RefreshHostnameProof`, `AuthorizeHostnameServing`, `CheckHostnameWrappingKey`, `UpdateHostnameAcmeAccount`, `BeginHostnameOrder`, `UpdateHostnameOrder`, `FinishHostnameOrder` | Local internal command | Never forwarded by a peer | None |
 | `SetIngressLimits`, `SetIngressAddresses`, `SetIngressDelegation`, `SetIngressPermission`, `PublishIngress`, `WithdrawIngress` | Voter | Client credential checked by the domain | None |
 | `CreateVolume`, `GrowVolume`, `DeleteVolume`, `ClearVolumeHold`, `DiscardVolumeCopy` | Voter | Client credential checked by the domain | None |
 | `AllocateVolume` | Voter | The domain checks the actor's active control role | None |

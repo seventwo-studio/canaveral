@@ -825,7 +825,73 @@ route!(
     [PublishIngress]
 );
 
+route!(
+    GET_HOSTNAME_LIMITS,
+    "GET",
+    "/installation/hostname-limits",
+    "getHostnameLimits",
+    "QueryKind::Hostname(Limits)",
+    [ConfigureIngress]
+);
+route!(
+    SET_HOSTNAME_LIMITS,
+    "PUT",
+    "/installation/hostname-limits",
+    "setHostnameLimits",
+    "Mutation::SetHostnameLimits",
+    [ConfigureIngress]
+);
+route!(
+    GET_SHARED_WEB_LISTENERS,
+    "GET",
+    "/nodes/{nodeId}/shared-web-listeners",
+    "getSharedWebListeners",
+    "QueryKind::Hostname(SharedListeners)",
+    [ConfigureIngress]
+);
+route!(
+    SET_SHARED_WEB_LISTENERS,
+    "PUT",
+    "/nodes/{nodeId}/shared-web-listeners",
+    "setSharedWebListeners",
+    "Mutation::SetSharedWebListeners",
+    [ConfigureIngress]
+);
+route!(
+    GET_HOSTNAME,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/hostname",
+    "getHostname",
+    "QueryKind::Hostname(Status)",
+    [ReadPermanent]
+);
+route!(
+    CLAIM_HOSTNAME,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/hostname",
+    "claimHostname",
+    "Mutation::ClaimHostname",
+    [PublishIngress]
+);
+route!(VERIFY_HOSTNAME, "POST", "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/hostname/verification", "verifyHostname", "Mutation::VerifyHostname", [PublishIngress]);
+route!(
+    WITHDRAW_HOSTNAME,
+    "DELETE",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/hostname",
+    "withdrawHostname",
+    "Mutation::WithdrawHostname",
+    [PublishIngress]
+);
+
 pub const HTTP_ROUTES: &[HttpRoute] = &[
+    GET_HOSTNAME_LIMITS,
+    SET_HOSTNAME_LIMITS,
+    GET_SHARED_WEB_LISTENERS,
+    SET_SHARED_WEB_LISTENERS,
+    GET_HOSTNAME,
+    CLAIM_HOSTNAME,
+    VERIFY_HOSTNAME,
+    WITHDRAW_HOSTNAME,
     GET_INGRESS_LIMITS,
     SET_INGRESS_LIMITS,
     GET_INGRESS_ADDRESSES,

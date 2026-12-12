@@ -647,6 +647,88 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/installation/hostname-limits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read hostname limits */
+        get: operations["getHostnameLimits"];
+        /** Set hostname limits */
+        put: operations["setHostnameLimits"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/nodes/{nodeId}/shared-web-listeners": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                nodeId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** Read shared web listener reservations */
+        get: operations["getSharedWebListeners"];
+        /** Reserve shared web listeners on a node */
+        put: operations["setSharedWebListeners"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/hostname": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** Read the hostname claim, DNS proof and certificate status */
+        get: operations["getHostname"];
+        /** Claim the exact hostname of an HTTPS route */
+        put: operations["claimHostname"];
+        post?: never;
+        /** Withdraw the hostname claim */
+        delete: operations["withdrawHostname"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/hostname/verification": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Verify the TXT record at _canaveral.<hostname> and commit the result */
+        post: operations["verifyHostname"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/installation/ingress-limits": {
         parameters: {
             query?: never;
@@ -1670,6 +1752,7 @@ export interface components {
             listener: {
                 /** @constant */
                 kind: "https";
+                /** @description An exact DNS name. Input is limited to 1024 UTF-8 bytes and the canonical IDNA name to 242 bytes. */
                 hostname: string;
             } | {
                 /** @constant */
@@ -1846,6 +1929,65 @@ export interface components {
         ServiceWrite: {
             spec: components["schemas"]["ServiceSpec"];
             manager?: components["schemas"]["PermanentWriteManager"];
+        };
+        HostnameLimits: {
+            /** @default 16 */
+            projectHostnames: number;
+            /** @default 256 */
+            hostnameConnectionsPerNode: number;
+            /** @default 4 */
+            projectOrdersPerDay: number;
+            /** @default 20 */
+            installationOrdersPerDay: number;
+        };
+        SharedWebListeners: {
+            addresses: components["schemas"]["IngressAddress"][];
+            ports: (80 | 443)[];
+        };
+        ClaimHostname: {
+            routeGeneration: components["schemas"]["Version"];
+            nodes: components["schemas"]["Id"][];
+        };
+        /** @enum {unknown} */
+        HostnameState: "pending" | "verified" | "active" | "withdrawing" | "released";
+        HostnameVerification: {
+            generation: components["schemas"]["Version"];
+            observedAt: components["schemas"]["Timestamp"];
+            verifier: {
+                nodeId: components["schemas"]["Id"];
+                incarnation: components["schemas"]["Version"];
+            };
+            /** @enum {unknown} */
+            result: "matched" | "token_missing" | "lookup_failed" | "lookup_timed_out" | "answer_limit_exceeded" | "invalid_answer" | "hostname_unavailable";
+        };
+        HostnameStatus: {
+            routeId: components["schemas"]["Id"];
+            /** @description Canonical absolute DNS name without the trailing dot. */
+            hostname: string;
+            generation: components["schemas"]["Version"];
+            state: components["schemas"]["HostnameState"];
+            verification: components["schemas"]["HostnameVerification"] | null;
+            /** @description Absolute TXT record owner with the _canaveral prefix and without the trailing dot. */
+            txtName: string;
+            txtValue: string;
+            nodes: components["schemas"]["Id"][];
+            readyNodes: components["schemas"]["Id"][];
+            certificate: components["schemas"]["HostnameCertificateStatus"];
+        };
+        HostnameCertificateStatus: {
+            /** @enum {unknown} */
+            state: "not_requested" | "issuing" | "ready" | "renewing" | "expired" | "failed" | "withdrawing";
+            /** @description Expiry of the last stored certificate in Unix seconds. */
+            expiresAt: number | null;
+            /** @description Committed start time of the last certificate attempt in Unix seconds. */
+            lastAttemptAt: number | null;
+            /** @enum {unknown} */
+            failureReason: null | "cancelled" | "proof_recheck_failed" | "creation_uncertain" | "order_rejected" | "challenge_timed_out" | "validation_rejected" | "finalisation_rejected" | "certificate_rejected" | "hostname_wrapping_key_unavailable";
+            /**
+             * @description The control leader's wrapping-key issue while certificate work is paused.
+             * @enum {unknown}
+             */
+            wrappingKeyIssue?: "missing" | "mismatch";
         };
         IngressLimits: {
             projectRoutes: number;
@@ -2331,7 +2473,7 @@ export interface components {
         /** @description Opaque cursor scoped to the authenticated principal, view and installation. */
         Cursor: string;
         /** @enum {string} */
-        ErrorCode: "ingress_invalid" | "ingress_already_published" | "ingress_refresh_rate_too_low" | "ingress_wildcard_address" | "ingress_loopback_address" | "ingress_mesh_address" | "ingress_project_address" | "ingress_address_denied" | "ingress_port_not_delegated" | "ingress_port_taken" | "ingress_route_limit" | "ingress_listener_limit" | "ingress_attachment_unavailable" | "host_project_network_limit" | "project_host_addresses_exhausted" | "project_host_slices_exhausted" | "project_network_pool_exhausted" | "project_network_cleanup_pending" | "ingress_node_unavailable" | "ingress_platform_unavailable" | "ingress_withdrawal_pending" | "ingress_claim_stale" | "volume_size_invalid" | "volume_shrink" | "volume_topology_unsupported" | "volume_quota" | "volume_contribution" | "volume_referenced" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "volume_report_stale" | "volume_report_authority" | "lease_key_already_issued" | "lease_key_claim_raced" | "capability_not_found" | "capability_unsupported" | "capability_unavailable" | "capability_remote" | "capability_busy" | "capability_lease_ended" | "capability_channel_lost" | "capability_publish_uncertain" | "ssh_host_key_changed" | "invalid_path" | "permission_denied" | "conflict" | "limit_exceeded" | "display_size_exceeded" | "integrity_mismatch" | "cancelled" | "deadline_exceeded" | "io" | "invalid_request" | "unauthenticated" | "invalid_credentials" | "forbidden" | "origin_rejected" | "not_found" | "method_not_allowed" | "request_timeout" | "operation_conflict" | "control_membership_required" | "control_checkpoint_required" | "control_leaf_key_inactive" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "cursor_expired" | "version_conflict" | "payload_too_large" | "unsupported_media_type" | "upgrade_required" | "precondition_required" | "receipt_quota_exceeded" | "rate_limited" | "certificate_change_forbidden" | "node_identity_in_use" | "untrusted_certificate_issuer" | "role_has_reservations" | "assignment_already_reserved" | "reservation_limit_exceeded" | "stale_incarnation" | "last_control_node" | "node_has_reservations" | "node_has_direct_reservations" | "node_not_active" | "no_eligible_node" | "node_affinity_mismatch" | "node_excluded" | "node_fenced" | "node_draining" | "node_over_committed" | "node_tenancy_mismatch" | "platform_mismatch" | "macos_guest_limit" | "preemption_required" | "no_role" | "architecture_mismatch" | "insufficient_cpu" | "insufficient_memory" | "insufficient_disk" | "insufficient_gpu_memory" | "insufficient_failover_reserve" | "failover_reserve_occupied" | "budget_cpu_exceeded" | "budget_memory_exceeded" | "budget_disk_exceeded" | "budget_gpu_memory_exceeded" | "invalid_failover_reserve" | "permanent_quota" | "permanent_busy" | "permanent_management_conflict" | "permanent_report_authority" | "permanent_report_stale" | "permanent_placement_stale" | "ephemeral_intent_conflict" | "ephemeral_transition" | "ephemeral_quota" | "ephemeral_clock_unavailable" | "service_clock_unavailable" | "ephemeral_policy_denied" | "ephemeral_unsatisfiable" | "ephemeral_admission_changed" | "internal" | "unavailable" | "voter_required" | "loss_retention_full" | "control_quorum_unavailable" | "control_leader_required" | "control_leader_address_unavailable" | "enrolment_unavailable";
+        ErrorCode: "hostname_reserved" | "hostname_verification_limited" | "hostname_invalid" | "hostname_already_claimed" | "hostname_unavailable" | "hostname_proof_stale" | "hostname_limit" | "hostname_connection_limit" | "hostname_project_order_limit" | "hostname_installation_order_limit" | "hostname_order_not_due" | "hostname_order_transition" | "hostname_order_pending" | "shared_web_listener_required" | "shared_web_listener_in_use" | "ingress_invalid" | "ingress_already_published" | "ingress_refresh_rate_too_low" | "ingress_wildcard_address" | "ingress_loopback_address" | "ingress_mesh_address" | "ingress_project_address" | "ingress_address_denied" | "ingress_port_not_delegated" | "ingress_port_taken" | "ingress_route_limit" | "ingress_listener_limit" | "ingress_attachment_unavailable" | "host_project_network_limit" | "project_host_addresses_exhausted" | "project_host_slices_exhausted" | "project_network_pool_exhausted" | "project_network_cleanup_pending" | "ingress_node_unavailable" | "ingress_platform_unavailable" | "ingress_withdrawal_pending" | "ingress_claim_stale" | "volume_size_invalid" | "volume_shrink" | "volume_topology_unsupported" | "volume_quota" | "volume_contribution" | "volume_referenced" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "volume_report_stale" | "volume_report_authority" | "lease_key_already_issued" | "lease_key_claim_raced" | "capability_not_found" | "capability_unsupported" | "capability_unavailable" | "capability_remote" | "capability_busy" | "capability_lease_ended" | "capability_channel_lost" | "capability_publish_uncertain" | "ssh_host_key_changed" | "invalid_path" | "permission_denied" | "conflict" | "limit_exceeded" | "display_size_exceeded" | "integrity_mismatch" | "cancelled" | "deadline_exceeded" | "io" | "invalid_request" | "unauthenticated" | "invalid_credentials" | "forbidden" | "origin_rejected" | "not_found" | "method_not_allowed" | "request_timeout" | "operation_conflict" | "control_membership_required" | "control_checkpoint_required" | "control_leaf_key_inactive" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "cursor_expired" | "version_conflict" | "payload_too_large" | "unsupported_media_type" | "upgrade_required" | "precondition_required" | "receipt_quota_exceeded" | "rate_limited" | "certificate_change_forbidden" | "node_identity_in_use" | "untrusted_certificate_issuer" | "role_has_reservations" | "assignment_already_reserved" | "reservation_limit_exceeded" | "stale_incarnation" | "last_control_node" | "node_has_reservations" | "node_has_direct_reservations" | "node_not_active" | "no_eligible_node" | "node_affinity_mismatch" | "node_excluded" | "node_fenced" | "node_draining" | "node_over_committed" | "node_tenancy_mismatch" | "platform_mismatch" | "macos_guest_limit" | "preemption_required" | "no_role" | "architecture_mismatch" | "insufficient_cpu" | "insufficient_memory" | "insufficient_disk" | "insufficient_gpu_memory" | "insufficient_failover_reserve" | "failover_reserve_occupied" | "budget_cpu_exceeded" | "budget_memory_exceeded" | "budget_disk_exceeded" | "budget_gpu_memory_exceeded" | "invalid_failover_reserve" | "permanent_quota" | "permanent_busy" | "permanent_management_conflict" | "permanent_report_authority" | "permanent_report_stale" | "permanent_placement_stale" | "ephemeral_intent_conflict" | "ephemeral_transition" | "ephemeral_quota" | "ephemeral_clock_unavailable" | "service_clock_unavailable" | "hostname_wrapping_key_unavailable" | "ephemeral_policy_denied" | "ephemeral_unsatisfiable" | "ephemeral_admission_changed" | "internal" | "unavailable" | "voter_required" | "loss_retention_full" | "control_quorum_unavailable" | "control_leader_required" | "control_leader_address_unavailable" | "enrolment_unavailable";
         /** @description Internal refusal when an issuing control node or CA fingerprint does not match the trust bundle. */
         EnrolmentProblem: components["schemas"]["Problem"] & {
             /** @constant */
@@ -2766,7 +2908,7 @@ export interface components {
                     /** @constant */
                     status?: 400;
                     /** @enum {unknown} */
-                    code?: "volume_size_invalid" | "invalid_request" | "invalid_path" | "ingress_invalid" | "ingress_refresh_rate_too_low" | "ingress_wildcard_address" | "ingress_loopback_address" | "ingress_mesh_address" | "ingress_project_address" | "ingress_address_denied";
+                    code?: "volume_size_invalid" | "invalid_request" | "invalid_path" | "ingress_invalid" | "ingress_refresh_rate_too_low" | "ingress_wildcard_address" | "ingress_loopback_address" | "ingress_mesh_address" | "ingress_project_address" | "ingress_address_denied" | "hostname_reserved" | "hostname_invalid";
                 };
             };
         };
@@ -2850,7 +2992,7 @@ export interface components {
                     /** @constant */
                     status?: 409;
                     /** @enum {unknown} */
-                    code?: "volume_shrink" | "volume_topology_unsupported" | "volume_quota" | "volume_contribution" | "volume_referenced" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "volume_report_stale" | "permanent_quota" | "permanent_busy" | "permanent_management_conflict" | "permanent_report_authority" | "permanent_report_stale" | "permanent_placement_stale" | "ephemeral_intent_conflict" | "ephemeral_transition" | "ephemeral_quota" | "ephemeral_policy_denied" | "ephemeral_unsatisfiable" | "ephemeral_admission_changed" | "operation_conflict" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "stale_incarnation" | "last_control_node" | "control_membership_required" | "node_has_reservations" | "node_has_direct_reservations" | "node_identity_in_use" | "role_has_reservations" | "node_not_active" | "failover_reserve_occupied" | "lease_key_already_issued" | "conflict" | "cancelled" | "control_checkpoint_required" | "control_leaf_key_inactive" | "ingress_already_published" | "ingress_port_taken" | "ingress_route_limit" | "ingress_listener_limit" | "ingress_attachment_unavailable" | "host_project_network_limit" | "project_host_addresses_exhausted" | "project_host_slices_exhausted" | "project_network_pool_exhausted" | "project_network_cleanup_pending" | "ingress_node_unavailable" | "ingress_platform_unavailable" | "ingress_withdrawal_pending" | "ingress_claim_stale";
+                    code?: "volume_shrink" | "volume_topology_unsupported" | "volume_quota" | "volume_contribution" | "volume_referenced" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "volume_report_stale" | "permanent_quota" | "permanent_busy" | "permanent_management_conflict" | "permanent_report_authority" | "permanent_report_stale" | "permanent_placement_stale" | "ephemeral_intent_conflict" | "ephemeral_transition" | "ephemeral_quota" | "ephemeral_policy_denied" | "ephemeral_unsatisfiable" | "ephemeral_admission_changed" | "operation_conflict" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "stale_incarnation" | "last_control_node" | "control_membership_required" | "node_has_reservations" | "node_has_direct_reservations" | "node_identity_in_use" | "role_has_reservations" | "node_not_active" | "failover_reserve_occupied" | "lease_key_already_issued" | "conflict" | "cancelled" | "control_checkpoint_required" | "control_leaf_key_inactive" | "ingress_already_published" | "ingress_port_taken" | "ingress_route_limit" | "ingress_listener_limit" | "ingress_attachment_unavailable" | "host_project_network_limit" | "project_host_addresses_exhausted" | "project_host_slices_exhausted" | "project_network_pool_exhausted" | "project_network_cleanup_pending" | "ingress_node_unavailable" | "ingress_platform_unavailable" | "ingress_withdrawal_pending" | "ingress_claim_stale" | "hostname_already_claimed" | "hostname_unavailable" | "hostname_proof_stale" | "hostname_limit" | "hostname_connection_limit" | "hostname_project_order_limit" | "hostname_installation_order_limit" | "hostname_order_pending" | "hostname_order_not_due" | "hostname_order_transition" | "shared_web_listener_required" | "shared_web_listener_in_use";
                 };
             };
         };
@@ -2972,7 +3114,7 @@ export interface components {
                     /** @constant */
                     status?: 429;
                     /** @enum {unknown} */
-                    code?: "receipt_quota_exceeded" | "rate_limited" | "capability_busy";
+                    code?: "receipt_quota_exceeded" | "rate_limited" | "capability_busy" | "hostname_verification_limited";
                 };
             };
         };
@@ -3004,7 +3146,7 @@ export interface components {
                     /** @constant */
                     status?: 503;
                     /** @enum {unknown} */
-                    code?: "unavailable" | "ephemeral_clock_unavailable" | "service_clock_unavailable" | "capability_unavailable" | "capability_remote" | "capability_channel_lost" | "capability_publish_uncertain" | "lease_key_claim_raced" | "voter_required" | "loss_retention_full" | "control_quorum_unavailable" | "control_leader_required" | "control_leader_address_unavailable";
+                    code?: "unavailable" | "ephemeral_clock_unavailable" | "service_clock_unavailable" | "capability_unavailable" | "capability_remote" | "capability_channel_lost" | "capability_publish_uncertain" | "lease_key_claim_raced" | "voter_required" | "loss_retention_full" | "control_quorum_unavailable" | "control_leader_required" | "control_leader_address_unavailable" | "hostname_wrapping_key_unavailable";
                 };
             };
         };
@@ -4959,6 +5101,308 @@ export interface operations {
             410: components["responses"]["Problem410"];
             413: components["responses"]["Problem413"];
             415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getHostnameLimits: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostnameLimits"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    setHostnameLimits: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HostnameLimits"];
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getSharedWebListeners: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                nodeId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedWebListeners"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    setSharedWebListeners: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                nodeId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SharedWebListeners"];
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getHostname: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    /** @description Hostname claim generation. */
+                    ETag: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostnameStatus"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    claimHostname: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClaimHostname"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    /** @description Hostname claim generation. */
+                    ETag: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostnameStatus"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    withdrawHostname: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+                /** @description Strong ETag of the resource, including quotation marks. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Accepted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            412: components["responses"]["Problem412"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            428: components["responses"]["Problem428"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    verifyHostname: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+                /** @description Strong ETag of the resource, including quotation marks. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    /** @description Hostname claim generation. */
+                    ETag: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostnameStatus"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            412: components["responses"]["Problem412"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            428: components["responses"]["Problem428"];
             429: components["responses"]["Problem429"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];

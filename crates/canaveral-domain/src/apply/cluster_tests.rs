@@ -111,7 +111,7 @@ fn fixture_issuer() -> ControlCaIssuer {
     }
 }
 
-fn node(actor: NodeActor, control: bool) -> Node {
+pub(super) fn node(actor: NodeActor, control: bool) -> Node {
     Node {
         id: actor.node_id,
         name: "Fixture node".into(),
@@ -1814,6 +1814,19 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::FailEphemeral { .. }
         | Mutation::IssueLeaseKey { .. }
         | Mutation::RemotePlacement { .. }
+        | Mutation::SetHostnameLimits { .. }
+        | Mutation::SetSharedWebListeners { .. }
+        | Mutation::ClaimHostname { .. }
+        | Mutation::VerifyHostname { .. }
+        | Mutation::RefreshHostnameProof { .. }
+        | Mutation::WithdrawHostname { .. }
+        | Mutation::AuthorizeHostnameServing { .. }
+        | Mutation::ObserveHostnameNode { .. }
+        | Mutation::CheckHostnameWrappingKey { .. }
+        | Mutation::UpdateHostnameAcmeAccount { .. }
+        | Mutation::BeginHostnameOrder { .. }
+        | Mutation::UpdateHostnameOrder { .. }
+        | Mutation::FinishHostnameOrder { .. }
         | Mutation::IssueIngressProjection { .. }
         | Mutation::SetIngressLimits { .. }
         | Mutation::SetIngressAddresses { .. }

@@ -70,7 +70,7 @@ it("keeps each operation's exact declared statuses when sharing error tables", (
 it("shares identical inline schemas and encodes required rule zero without losing sibling constraints", () => {
   const document = parse(readFileSync(source, "utf8"));
   const schema = { type: "object", required: ["id", "sibling"], properties: {
-    id: { type: "integer", minimum: 0 }, optionalId: { type: "integer", minimum: 0 },
+    id: { type: "integer", minimum: 0 }, optionalId: { type: "integer", minimum: 0, description: "An optional field" }, description: { type: "string" },
   } };
   document.paths = {
     "/test": { get: { operationId: "test", responses: {
@@ -82,7 +82,7 @@ it("shares identical inline schemas and encodes required rule zero without losin
   const { rules, responses } = generatedRules(document, new Set(["test"]));
   const rule = rules[responses.test[201]];
   expect(responses.test[200]).toBe(0);
-  expect(rule.o).toEqual({ id: -1, optionalId: 0 });
+  expect(rule.o).toEqual({ id: -1, optionalId: 0, description: 2 });
   expect(rule.r).toEqual(["sibling"]);
 });
 

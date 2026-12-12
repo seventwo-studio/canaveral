@@ -34,7 +34,7 @@ interface OperationDoc {
   requestBody?: { required?: boolean; content: Record<string, Content> };
   responses: Record<string, ResponseDoc>;
 }
-type HttpMethod = "get" | "put" | "patch" | "delete";
+type HttpMethod = "get" | "post" | "put" | "patch" | "delete";
 type Path = { parameters?: Parameter[] } & Partial<Record<HttpMethod, OperationDoc>>;
 interface Contract {
   paths: Record<string, Path>;
@@ -83,7 +83,7 @@ export interface FakeReply {
 }
 
 const entries = Object.entries(contract.paths).flatMap(([path, item]) =>
-  (["get", "put", "patch", "delete"] as const).flatMap(method => {
+  (["get", "post", "put", "patch", "delete"] as const).flatMap(method => {
     const operation = item[method];
     if (!operation) return [];
     const regexp = new RegExp(`^/api/v1${path.replace(/\{(\w+)\}/g, "(?<$1>[^/]+)")}$`);

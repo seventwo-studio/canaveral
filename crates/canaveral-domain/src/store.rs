@@ -99,6 +99,7 @@ pub struct Query {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QueryKind {
     Ingress(crate::IngressQuery),
+    Hostname(crate::HostnameQuery),
     ServicePlacement {
         object: Object,
         replica: u16,
@@ -269,6 +270,31 @@ pub enum View {
     IngressDelegation(Vec<crate::IngressPortRange>),
     IngressPermission(bool),
     IngressStatus(crate::IngressStatus),
+    HostnameLimits(crate::HostnameLimits),
+    HostnameStatus(Box<crate::HostnameStatus>),
+    HostnameVerificationReplay,
+    HostnameOrder {
+        claim: Box<crate::HostnameClaim>,
+        order: Option<Box<crate::HostnameOrder>>,
+        certificate: Option<crate::HostnameCertificate>,
+    },
+    HostnameOrderWork {
+        routes: Vec<Object>,
+        next_after: Option<Uuid>,
+    },
+    HostnameAcmeAccount(Option<Box<crate::HostnameAcmeAccount>>),
+    HostnameWrappingKey(crate::HostnameWrappingKeyStatus),
+    HostnameIngressCertificate {
+        hostname: String,
+        material: Box<crate::HostnameCertificateMaterial>,
+    },
+    HostnameChallenge {
+        status: Box<crate::HostnameStatus>,
+        cooling_down: bool,
+        ownership_epoch: crate::Version,
+        observed_at: Timestamp,
+    },
+    SharedWebListeners(crate::SharedWebListeners),
     ServicePlacement {
         images_pinned: bool,
         registry_allowed: bool,

@@ -1085,9 +1085,21 @@ fn migrate(
         .map_err(open_sql)?;
     // Schema IDs 10 through 37 belong to other drafts.
     // Existing stores must pass the format check before this initializer runs.
-    for next in
-        (version + 1..=9).chain([38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, SCHEMA_VERSION])
-    {
+    for next in (version + 1..=9).chain([
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        SCHEMA_VERSION,
+    ]) {
         match next {
             1 => {
                 tx.execute_batch(include_str!("schema_v1.sql"))
@@ -1199,6 +1211,11 @@ fn migrate(
                     .map_err(open_sql)?;
             }
             // Format 49 adds ingress delegations, claims and attachments.
+            49 => {
+                tx.execute("UPDATE identity SET raft_format = 46", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 50 adds hostname claims and certificate orders.
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;

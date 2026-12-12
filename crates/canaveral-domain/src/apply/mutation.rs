@@ -84,6 +84,42 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
                 path: String::new(),
             })
         }
+        SetHostnameLimits { .. } => (SET_HOSTNAME_LIMITS, Target::Installation, &[]),
+        SetSharedWebListeners { ref node_id, .. } => (
+            SET_SHARED_WEB_LISTENERS,
+            Target::Installation,
+            std::slice::from_ref(node_id),
+        ),
+        ClaimHostname { route, .. } => return ingress::route_access(route, CLAIM_HOSTNAME),
+        VerifyHostname { route, .. } => return ingress::route_access(route, VERIFY_HOSTNAME),
+        WithdrawHostname { route } => return ingress::route_access(route, WITHDRAW_HOSTNAME),
+        AuthorizeHostnameServing { route, .. } => {
+            return permanent::internal_path(route, "hostname-serving")
+        }
+        ObserveHostnameNode { route, .. } => {
+            return permanent::internal_path(route, "hostname-observe")
+        }
+        CheckHostnameWrappingKey { .. } | UpdateHostnameAcmeAccount { .. } => {
+            return Ok(Access {
+                action: Action::Internal,
+                target: Target::Public,
+                method: None,
+                path: String::new(),
+            });
+        }
+        RefreshHostnameProof { .. } | BeginHostnameOrder { .. } | UpdateHostnameOrder { .. } => {
+            // Claim generations and order revisions guard these internal
+            // commands. The controller polls without public operation receipts.
+            return Ok(Access {
+                action: Action::Internal,
+                target: Target::Public,
+                method: None,
+                path: String::new(),
+            });
+        }
+        FinishHostnameOrder { route, .. } => {
+            return permanent::internal_path(route, "hostname-finish-order")
+        }
         SetIngressLimits { .. } => (SET_INGRESS_LIMITS, Target::Installation, &[]),
         SetIngressAddresses { ref node_id, .. } => {
             (SET_INGRESS_ADDRESSES, Target::Installation, &[*node_id])
@@ -438,6 +474,19 @@ pub(super) fn prepare(
     let at = command.at;
     let version = command.if_match;
     match &command.mutation {
+        Mutation::SetHostnameLimits { .. }
+        | Mutation::SetSharedWebListeners { .. }
+        | Mutation::ClaimHostname { .. }
+        | Mutation::VerifyHostname { .. }
+        | Mutation::RefreshHostnameProof { .. }
+        | Mutation::WithdrawHostname { .. }
+        | Mutation::AuthorizeHostnameServing { .. }
+        | Mutation::ObserveHostnameNode { .. }
+        | Mutation::CheckHostnameWrappingKey { .. }
+        | Mutation::UpdateHostnameAcmeAccount { .. }
+        | Mutation::BeginHostnameOrder { .. }
+        | Mutation::UpdateHostnameOrder { .. }
+        | Mutation::FinishHostnameOrder { .. } => hostname::prepare(reader, identity, command),
         Mutation::IssueIngressProjection { .. }
         | Mutation::SetIngressLimits { .. }
         | Mutation::SetIngressAddresses { .. }

@@ -202,6 +202,7 @@ pub(super) fn fingerprint(
         Mutation::RedeemSetup { display_name, .. } => {
             serde_json::to_vec(&(version, actor, display_name))
         }
+        Mutation::VerifyHostname { route, .. } => serde_json::to_vec(&(version, route)),
         _ => serde_json::to_vec(&(version, mutation)),
     }
     .map_err(|_| ErrorCode::Internal)?;
@@ -247,6 +248,13 @@ struct IngressPublishInput {
     route_generation: Version,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HostnameClaimInput {
+    route_generation: Version,
+    nodes: Vec<Uuid>,
+}
+
 pub(super) async fn mutation(
     endpoint: Endpoint,
     method: &Method,
@@ -264,6 +272,30 @@ pub(super) async fn mutation(
             .ok_or(ErrorCode::Internal)
     };
     Ok(match (endpoint, method) {
+        (HostnameLimits, &Method::PUT) => Mutation::SetHostnameLimits {
+            limits: body(request).await?,
+        },
+        (SharedWebListeners, &Method::PUT) => {
+            let mut listeners: canaveral_domain::SharedWebListeners = body(request).await?;
+            listeners.addresses.sort_unstable();
+            listeners.ports.sort_unstable();
+            Mutation::SetSharedWebListeners {
+                node_id: required(ids.node_id)?,
+                listeners,
+            }
+        }
+        (Hostname, &Method::PUT) => {
+            let mut input: HostnameClaimInput = body(request).await?;
+            input.nodes.sort_unstable();
+            Mutation::ClaimHostname {
+                route: Endpoint::PermanentItem(PermanentKind::Route).object(&ids)?,
+                route_generation: input.route_generation,
+                nodes: input.nodes,
+            }
+        }
+        (Hostname, &Method::DELETE) => Mutation::WithdrawHostname {
+            route: Endpoint::PermanentItem(PermanentKind::Route).object(&ids)?,
+        },
         (IngressLimits, &Method::PUT) => Mutation::SetIngressLimits {
             limits: body(request).await?,
         },

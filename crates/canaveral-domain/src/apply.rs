@@ -5,6 +5,7 @@ use uuid::Uuid;
 mod ephemeral;
 mod lease_key;
 pub use lease_key::LeaseCredential;
+mod hostname;
 mod ingress;
 mod maintenance;
 mod mutation;
@@ -33,6 +34,24 @@ pub(crate) use remote_service::committed_container_work;
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum RecordKey {
+    HostnameLimits,
+    SharedWebListeners(Uuid),
+    SharedWebPort(u16),
+    HostnameClaim(Object),
+    HostnameOrder(Object, Version),
+    HostnameCertificate(Object, Version),
+    HostnameCertificateMaterial(Object, Version),
+    HostnameAcmeAccount(AcmeEnvironment),
+    HostnameWrappingKey,
+    HostnameOwner(String),
+    HostnameEpoch(String),
+    HostnameEpochMaintenance,
+    HostnameEpochPruneQueue(u64),
+    ProjectHostnames(ProjectScope),
+    NodeHostnames(NodeActor),
+    NodeHostnameRoutes(NodeActor),
+    NodeHostnameChallenges(NodeActor),
+    HostnameOrders(Option<ProjectScope>),
     IngressLimits,
     IngressAddresses(NodeActor),
     IngressPlatform(NodeActor),
@@ -270,6 +289,15 @@ pub struct SetupRecord {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Record {
+    HostnameLimits(HostnameLimits),
+    SharedWebListeners(NodeActor, SharedWebListeners),
+    HostnameClaim(Box<HostnameClaim>),
+    HostnameOrder(Box<HostnameOrder>),
+    HostnameCertificate(HostnameCertificate),
+    HostnameCertificateMaterial(Box<HostnameCertificateMaterial>),
+    HostnameAcmeAccount(Box<HostnameAcmeAccount>),
+    HostnameWrappingKey(HostnameWrappingKeyStatus),
+    HostnameOrderTimes(Vec<Timestamp>),
     IngressLimits(IngressLimits),
     IngressBudget(ingress::IngressBudget),
     IngressObservation {
@@ -534,6 +562,7 @@ impl Collection {
             Self::Nodes
             | Self::VolumeEngineFloors { .. }
             | Self::PermanentReconcile
+            | Self::HostnameReconcile
             | Self::PermanentRuns { .. }
             | Self::Organisations
             | Self::JoinTokens
@@ -589,9 +618,10 @@ impl Collection {
             Self::LiveVolumes { .. }
             | Self::VolumeReferences { .. }
             | Self::VolumeEngineFloors { .. } => return Action::Internal,
-            Self::PermanentLive { .. } | Self::PermanentRuns { .. } | Self::PermanentReconcile => {
-                return Action::Internal
-            }
+            Self::PermanentLive { .. }
+            | Self::PermanentRuns { .. }
+            | Self::PermanentReconcile
+            | Self::HostnameReconcile => return Action::Internal,
             Self::Ephemeral { .. } => GET_EPHEMERAL,
             Self::EphemeralWaiting
             | Self::EphemeralHoldDeadline
@@ -619,9 +649,10 @@ impl Collection {
             Self::LiveVolumes { .. }
             | Self::VolumeReferences { .. }
             | Self::VolumeEngineFloors { .. } => return Action::Internal,
-            Self::PermanentLive { .. } | Self::PermanentRuns { .. } | Self::PermanentReconcile => {
-                return Action::Internal
-            }
+            Self::PermanentLive { .. }
+            | Self::PermanentRuns { .. }
+            | Self::PermanentReconcile
+            | Self::HostnameReconcile => return Action::Internal,
             Self::Ephemeral { .. } => LIST_EPHEMERAL,
             Self::EphemeralWaiting
             | Self::EphemeralHoldDeadline
@@ -952,6 +983,7 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
                                 | Collection::VolumeEngineFloors { .. }
                                 | Collection::PermanentLive { .. }
                                 | Collection::PermanentReconcile
+                                | Collection::HostnameReconcile
                                 | Collection::PermanentRuns { .. } => false,
                                 Collection::Nodes
                                 | Collection::JoinTokens
@@ -1099,6 +1131,7 @@ fn settle(tx: &impl Reader, command: &CommandV2) -> Decision<Settled> {
         }
         _ => {}
     }
+    hostname::guard(tx, identity, &command.mutation)?;
     ingress::guard(tx, identity, &command.mutation)?;
     ephemeral::guard(tx, identity, &command.mutation)?;
     permanent::guard(tx, identity, &command.mutation)?;
@@ -1281,7 +1314,11 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
             Ok(plan) => plan,
             // A stale claim must leave its operation ID available for re-proposal.
             Err(
-                error @ Failure::Rejected(ErrorCode::RateLimited | ErrorCode::LeaseKeyClaimRaced),
+                error @ Failure::Rejected(
+                    ErrorCode::RateLimited
+                    | ErrorCode::LeaseKeyClaimRaced
+                    | ErrorCode::HostnameVerificationLimited,
+                ),
             ) => return Err(error),
             Err(Failure::Rejected(code)) => Plan::new(Applied::Rejected(code)),
             Err(error) => return Err(error),
@@ -1305,6 +1342,12 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
     let mut prune_targets = Vec::new();
     for (key, row) in plan.writes {
         match (&key, &row) {
+            (RecordKey::HostnameEpoch(hostname), Record::ExecutionRevision(generation)) => {
+                prune_targets.push(PruneTarget::HostnameEpoch {
+                    hostname: hostname.clone(),
+                    generation: *generation,
+                });
+            }
             (
                 RecordKey::Setup(verifier),
                 Record::Setup(SetupRecord {
@@ -1457,6 +1500,7 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
     let at = maintenance::clock(reader)?.at;
     let identity = identify(reader, query.actor, at)?;
     let value = match query.kind {
+        QueryKind::Hostname(query) => hostname::read(reader, identity, query)?,
         QueryKind::Ingress(query) => ingress::read(reader, identity, query)?,
         QueryKind::Get(Subject::Installation) => {
             check(
@@ -1956,6 +2000,7 @@ fn list(
         | Collection::PermanentLive { .. }
         | Collection::VolumeEngineFloors { .. }
         | Collection::PermanentReconcile
+        | Collection::HostnameReconcile
         | Collection::PermanentRuns { .. } => None,
         Collection::Volumes { project }
         | Collection::Permanent { project, .. }

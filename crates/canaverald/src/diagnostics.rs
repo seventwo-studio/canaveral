@@ -32,6 +32,8 @@ type Membership<S> = Arc<
 pub struct Diagnostics<S> {
     pub node_id: Uuid,
     pub incarnation: u64,
+    pub acme_directory: crate::acme::Directory,
+    pub hostname_resolver: Arc<dyn crate::HostnameTxtResolver>,
     pub started: Instant,
     pub host_enabled: bool,
     pub health: Probe<S, StoreHealth>,
@@ -52,6 +54,8 @@ impl Diagnostics<SqliteStore> {
         Self {
             node_id: store.identity().node_id,
             incarnation,
+            acme_directory: crate::acme::Directory::default(),
+            hostname_resolver: Arc::new(crate::api::hostname::SystemResolver),
             started,
             host_enabled,
             health: |store| Box::pin(store.health()),

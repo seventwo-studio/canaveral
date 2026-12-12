@@ -28,6 +28,8 @@ use uuid::Uuid;
 mod capabilities;
 mod capability_display;
 mod capability_network;
+pub(crate) mod hostname;
+pub use hostname::{HostnameTxtResolver, TxtLookup};
 pub(crate) mod input;
 mod output;
 
@@ -56,6 +58,7 @@ pub(crate) struct State<S> {
     pub setup_slots: Arc<Semaphore>,
     pub watch_limits: watch::Admission,
     proposals: Arc<Semaphore>,
+    hostname_verifier: hostname::Verifier,
     pub rate: Arc<Mutex<RateLimit>>,
     pub shutdown: Option<tokio::sync::watch::Receiver<()>>,
     // Order watch snapshots with API mutations. Socket I/O never takes this permit.
@@ -131,6 +134,10 @@ impl<S: Store> State<S> {
 
 #[derive(Clone, Copy)]
 enum Endpoint {
+    HostnameLimits,
+    SharedWebListeners,
+    Hostname,
+    HostnameVerification,
     IngressLimits,
     IngressAddresses,
     IngressDelegation,
@@ -216,6 +223,14 @@ macro_rules! routes {
 }
 
 routes! {
+    GET "/installation/hostname-limits" => HostnameLimits,
+    PUT "/installation/hostname-limits" => HostnameLimits,
+    GET "/nodes/{nodeId}/shared-web-listeners" => SharedWebListeners,
+    PUT "/nodes/{nodeId}/shared-web-listeners" => SharedWebListeners,
+    GET "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/hostname" => Hostname,
+    PUT "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/hostname" => Hostname,
+    DELETE "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/hostname" => Hostname,
+    POST "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/hostname/verification" => HostnameVerification,
     GET "/installation/ingress-limits" => IngressLimits,
     PUT "/installation/ingress-limits" => IngressLimits,
     GET "/nodes/{nodeId}/ingress-addresses" => IngressAddresses,
@@ -331,6 +346,15 @@ pub async fn router<S: Store + 'static>(
     config: ApiConfig,
 ) -> Result<Router, ErrorCode> {
     router_with_shutdown(store, config, None, None).await
+}
+
+/// Build the API with the local control context supplied by the caller.
+pub async fn router_with_diagnostics<S: Store + 'static>(
+    store: Arc<S>,
+    config: ApiConfig,
+    diagnostics: Diagnostics<S>,
+) -> Result<Router, ErrorCode> {
+    router_with_shutdown(store, config, None, Some(diagnostics)).await
 }
 
 pub(crate) async fn router_with_shutdown<S: Store + 'static>(
@@ -460,6 +484,15 @@ async fn build_state_with_connector<S: Store + 'static>(
         .as_ref()
         .is_some_and(|client| client.has_data_route());
     let capabilities = Arc::new(crate::capability_host::remote::RoutingHop { local, remote });
+    let (node_id, resolver) = diagnostics.as_ref().map_or_else(
+        || {
+            (
+                crate::NodeIdentity::TRANSIENT_NODE_ID,
+                Arc::new(hostname::SystemResolver) as Arc<dyn HostnameTxtResolver>,
+            )
+        },
+        |local| (local.node_id, Arc::clone(&local.hostname_resolver)),
+    );
     Ok(Arc::new(State {
         archive_failure: std::sync::Mutex::new(None),
         store,
@@ -479,6 +512,7 @@ async fn build_state_with_connector<S: Store + 'static>(
         watch_limits: watch::Admission::new(limits),
         proposals: Arc::new(Semaphore::new(limits.connections)),
         changes: RwLock::default(),
+        hostname_verifier: hostname::Verifier::new(node_id, resolver),
     }))
 }
 
@@ -718,8 +752,10 @@ async fn dispatch<S: Store + 'static>(
         let request = self::body(Request::from_parts(parts, body)).await?;
         return diagnostics::membership(&state, id, request).await;
     }
-    let if_match = if matches!(endpoint, Endpoint::PermanentManagement(_))
-        || expected == Method::PATCH
+    let if_match = if matches!(
+        endpoint,
+        Endpoint::PermanentManagement(_) | Endpoint::HostnameVerification
+    ) || expected == Method::PATCH
         || (expected == Method::DELETE && !matches!(endpoint, Endpoint::Logout))
     {
         version(&parts.headers)?
@@ -753,7 +789,20 @@ async fn dispatch<S: Store + 'static>(
         let ip = source(&request);
         return auth::sign_in(&state, request, ip, required(ids.session_id)?, id).await;
     }
-    let (actor, mutation) = if matches!(endpoint, Endpoint::Setup) {
+    let (actor, mutation) = if matches!(endpoint, Endpoint::HostnameVerification) {
+        let route = Endpoint::PermanentItem(PermanentKind::Route).object(&ids)?;
+        let actor = credentials.actor;
+        let (verification, ownership_epoch) =
+            hostname::verification(&state, actor, route, if_match, id).await?;
+        (
+            actor,
+            Mutation::VerifyHostname {
+                route,
+                verification,
+                ownership_epoch,
+            },
+        )
+    } else if matches!(endpoint, Endpoint::Setup) {
         let ip = source(&request);
         input::redeem(&state, request, credentials.actor, ip).await?
     } else {
@@ -786,6 +835,7 @@ async fn dispatch<S: Store + 'static>(
         other => (other, None),
     };
     match outcome {
+        Applied::HostnameStatus(status) => Ok(hostname_status(*status)),
         Applied::IngressStatus(status) => {
             let mut response = Json(&status).into_response();
             if let Some(generation) = status.claim_generation {
@@ -980,6 +1030,13 @@ async fn get<S: Store>(
         Endpoint::PermanentItem(PermanentKind::Service) => {
             return output::get(state, actor, endpoint.object(ids)?, query).await;
         }
+        Endpoint::HostnameLimits => QueryKind::Hostname(HostnameQuery::Limits),
+        Endpoint::SharedWebListeners => QueryKind::Hostname(HostnameQuery::SharedListeners {
+            node_id: required(ids.node_id)?,
+        }),
+        Endpoint::Hostname => QueryKind::Hostname(HostnameQuery::Status {
+            route: Endpoint::PermanentItem(PermanentKind::Route).object(ids)?,
+        }),
         Endpoint::IngressLimits => QueryKind::Ingress(IngressQuery::Limits),
         Endpoint::IngressAddresses => QueryKind::Ingress(IngressQuery::Addresses {
             node_id: required(ids.node_id)?,
@@ -1042,6 +1099,9 @@ async fn get<S: Store>(
         View::Resource(resource) => {
             timed_resource_response(state, StatusCode::OK, resource, None).await
         }
+        View::HostnameLimits(limits) => Ok(Json(limits).into_response()),
+        View::SharedWebListeners(listeners) => Ok(Json(listeners).into_response()),
+        View::HostnameStatus(status) => Ok(hostname_status(*status)),
         View::IngressLimits(limits) => Ok(Json(limits).into_response()),
         View::IngressAddresses(addresses) => {
             Ok(Json(json!({ "addresses": addresses })).into_response())
@@ -1272,6 +1332,13 @@ async fn grant_candidates<S: Store>(
         })
         .transpose()?;
     Ok(Json(json!({"items": page.items, "nextCursor": next})).into_response())
+}
+
+fn hostname_status(status: HostnameStatus) -> Response {
+    let generation = status.generation;
+    let mut response = Json(status).into_response();
+    set_etag(&mut response, generation);
+    response
 }
 
 #[cfg(test)]

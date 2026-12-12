@@ -161,6 +161,7 @@ pins, endpoint updates and trust checkpoint archives to the control state.
 Schema and state 43, Raft 40 and `CNVSNP35` carry them forward and add
 leader-proven internal commands, renewal confirmations and the loss prefix
 hold. Schema and state 44, Raft 41 and `CNVSNP36` add protected executions.
+Schema and state 50, Raft 47 and `CNVSNP42` persist hostname claims and certificate orders.
 Schema and state 49, Raft 46 and `CNVSNP41` persist ingress delegations, claims and attachments.
 Schema and state 48, Raft 45 and `CNVSNP40` persist project network allocations.
 Schema and state 47, Raft 44 and `CNVSNP39` bound container admissions to the

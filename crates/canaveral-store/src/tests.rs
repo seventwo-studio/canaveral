@@ -532,6 +532,9 @@ async fn foreign_or_newer_store_refused() {
         (46, 43),
         (47, 44),
         (48, 45),
+        (49, 46),
+        (49, database::RAFT_FORMAT),
+        (database::SCHEMA_VERSION, 46),
         (48, database::RAFT_FORMAT),
         (database::SCHEMA_VERSION, 45),
         (47, database::RAFT_FORMAT),
@@ -564,7 +567,7 @@ async fn foreign_or_newer_store_refused() {
             }
         );
         assert_eq!(error.to_string(), format!(
-            "store has schema {schema} and Raft format {found}, expected schema 49 and Raft format 46. Recreate the store in a fresh state directory."
+            "store has schema {schema} and Raft format {found}, expected schema 50 and Raft format 47. Recreate the store in a fresh state directory."
         ));
         if [(22, 19), (23, 20)].contains(&(schema, found)) {
             use crate::replication::{MemoryNetwork, PeerIdentity, ReplicationOptions, TokioClock};
@@ -2168,7 +2171,7 @@ async fn current_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 49 is newer than supported schema 2"
+        "store schema 50 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();
@@ -3414,7 +3417,7 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!((version, database::SCHEMA_VERSION), (49, 49));
+    assert_eq!((version, database::SCHEMA_VERSION), (50, 50));
     // Schema 3 adds the epoch and schema 4 the bootstrap flag.
     let (epoch, bootstrap_pending, raft_format): (i64, bool, u32) = db
         .query_row(
@@ -3425,7 +3428,7 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
         .unwrap();
     assert_eq!(
         (epoch, bootstrap_pending, raft_format),
-        (database::sql_index(marker.epoch).unwrap(), false, 46)
+        (database::sql_index(marker.epoch).unwrap(), false, 47)
     );
     for table in [
         "identity",
@@ -3622,12 +3625,61 @@ async fn clock_proposals_are_local_to_standalone_until_term_provenance_exists() 
     member.shutdown().await.unwrap();
 }
 
+async fn assert_snapshot_restores(source: &SqliteStore, keys: impl IntoIterator<Item = RecordKey>) {
+    use std::io::{Read, Seek};
+    let marker = StoreMarker {
+        node_id: Uuid::new_v4(),
+        ..source.marker()
+    };
+    // Snapshot into an isolated receiver. Adding a learner here would
+    // revoke standalone clock authority for the rest of the scenario.
+    let mut image = snapshot::build(&source.database).await.unwrap();
+    image.snapshot.rewind().unwrap();
+    let mut magic = [0; 8];
+    image.snapshot.read_exact(&mut magic).unwrap();
+    assert_eq!(&magic, b"CNVSNP42");
+    let dir = tempdir().unwrap();
+    let restored = SqliteStore::create_empty_member(dir.path().join("restored.db"), marker)
+        .await
+        .unwrap();
+    snapshot::install(
+        &restored.database,
+        image.meta.clone(),
+        copy_snapshot(&mut image.snapshot),
+    )
+    .await
+    .unwrap();
+    for key in keys {
+        let expected = source
+            .database
+            .snapshot({
+                let key = key.clone();
+                move |rows| rows.get(&key)
+            })
+            .await
+            .unwrap();
+        assert!(
+            expected.is_some(),
+            "expected a committed record for {key:?}"
+        );
+        let actual = restored
+            .database
+            .snapshot(move |rows| rows.get(&key))
+            .await
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+    let mut rebuilt = snapshot::build(&restored.database).await.unwrap();
+    assert_same_snapshot(&mut image.snapshot, &mut rebuilt.snapshot);
+    restored.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn ingress_records_survive_snapshot_install() {
-    let directory = tempdir().unwrap();
+    let dir = tempdir().unwrap();
     let id = Uuid::from_u128(1);
     let source = SqliteStore::create(
-        directory.path().join("ingress-source.db"),
+        dir.path().join("store.db"),
         OpenOptions {
             installation_id: Some(id),
             node_id: Some(id),
@@ -3641,70 +3693,209 @@ async fn ingress_records_survive_snapshot_install() {
         AT,
         |route| async move {
             let project = route.collection.project().unwrap();
-            let marker = StoreMarker {
-                node_id: Uuid::new_v4(),
-                ..source_ref.marker()
-            };
-            source_ref
-                .raft
-                .add_learner(
-                    marker.node_id,
-                    crate::raft::Member::new(marker.node_id),
-                    false,
-                )
-                .await
-                .unwrap();
-            let mut image = snapshot::build(&source_ref.database).await.unwrap();
-            let receiver_dir = tempdir().unwrap();
-            let restored = SqliteStore::create_empty_member(
-                receiver_dir.path().join("ingress-restored.db"),
-                marker,
+            assert_snapshot_restores(
+                source_ref,
+                [
+                    RecordKey::IngressClaim(route),
+                    RecordKey::IngressNode(canaveral_domain::NodeActor {
+                        node_id: id,
+                        incarnation: 1,
+                    }),
+                    RecordKey::IngressPort(9000),
+                    RecordKey::IngressProject(project),
+                    RecordKey::IngressDelegation(project),
+                    RecordKey::ProjectNetwork(project),
+                ],
             )
-            .await
-            .unwrap();
-            snapshot::install(
-                &restored.database,
-                image.meta.clone(),
-                copy_snapshot(&mut image.snapshot),
-            )
-            .await
-            .unwrap();
-            let keys = [
-                RecordKey::IngressClaim(route),
-                RecordKey::IngressNode(canaveral_domain::NodeActor {
-                    node_id: id,
-                    incarnation: 1,
-                }),
-                RecordKey::IngressPort(9000),
-                RecordKey::IngressProject(project),
-                RecordKey::IngressDelegation(project),
-                RecordKey::ProjectNetwork(project),
-            ];
-            for key in keys {
-                let from_source = source_ref
-                    .database
-                    .snapshot({
-                        let key = key.clone();
-                        move |rows| rows.get(&key)
-                    })
-                    .await
-                    .unwrap();
-                assert!(
-                    from_source.is_some(),
-                    "expected an ingress record for {key:?}"
-                );
-                let from_snapshot = restored
-                    .database
-                    .snapshot(move |rows| rows.get(&key))
-                    .await
-                    .unwrap();
-                assert_eq!(from_snapshot, from_source);
-            }
-            let mut rebuilt = snapshot::build(&restored.database).await.unwrap();
-            assert_same_snapshot(&mut image.snapshot, &mut rebuilt.snapshot);
-            restored.shutdown().await.unwrap();
+            .await;
         },
     )
     .await;
+    source.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn hostname_records_survive_snapshot_install() {
+    let dir = tempdir().unwrap();
+    let id = Uuid::from_u128(1);
+    let source = SqliteStore::create(
+        dir.path().join("store.db"),
+        OpenOptions {
+            installation_id: Some(id),
+            node_id: Some(id),
+        },
+    )
+    .await
+    .unwrap();
+    canaveral_domain::testing::hostname_conformance(&source, AT, async |route, released| {
+        if released {
+            assert_snapshot_restores(
+                &source,
+                [
+                    RecordKey::HostnameClaim(route),
+                    RecordKey::HostnameEpoch("app.example.com".into()),
+                    RecordKey::HostnameEpochMaintenance,
+                    RecordKey::HostnameEpochPruneQueue(0),
+                ],
+            )
+            .await;
+            return;
+        }
+        let project = route.collection.project().unwrap();
+        let Some(Record::HostnameClaim(claim)) = source
+            .database
+            .snapshot(move |rows| rows.get(&RecordKey::HostnameClaim(route)))
+            .await
+            .unwrap()
+        else {
+            panic!("expected hostname claim before snapshot")
+        };
+        assert_snapshot_restores(
+            &source,
+            [
+                RecordKey::HostnameClaim(route),
+                RecordKey::HostnameOwner("app.example.com".into()),
+                RecordKey::HostnameOrder(route, claim.generation),
+                RecordKey::NodeHostnames(canaveral_domain::NodeActor {
+                    node_id: id,
+                    incarnation: 1,
+                }),
+                RecordKey::NodeHostnameRoutes(canaveral_domain::NodeActor {
+                    node_id: id,
+                    incarnation: 1,
+                }),
+                RecordKey::ProjectHostnames(project),
+                RecordKey::SharedWebListeners(id),
+                RecordKey::SharedWebPort(443),
+                RecordKey::HostnameOrders(Some(project)),
+                RecordKey::HostnameOrders(None),
+                RecordKey::HostnameLimits,
+            ],
+        )
+        .await;
+    })
+    .await;
+    source.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sealed_hostname_keys_survive_snapshot_without_plaintext() {
+    use canaveral_domain::{
+        AcmeEnvironment, HostnameAcmeAccountUpdate, HostnameCertificate,
+        HostnameCertificateLifetime, HostnameCertificateMaterial, HostnameWrappingKeyCheck,
+        HostnameWrappingKeyIssue, HostnameWrappingKeyStatus, Transaction, WrappedHostnameKey,
+    };
+    use std::io::{Read, Seek};
+
+    // Test vector under an all-4 key with zero nonce and AAD "fixture account".
+    const PLAINTEXT: &[u8] = b"fixture-only PKCS8 sentinel for snapshot checks";
+    let encrypted = WrappedHostnameKey {
+        version: 1,
+        nonce: [0; 12],
+        ciphertext: vec![
+            187, 1, 180, 118, 210, 230, 211, 58, 164, 230, 81, 96, 115, 250, 3, 210, 67, 73, 157,
+            37, 63, 7, 29, 174, 222, 81, 87, 202, 139, 223, 131, 84, 140, 69, 95, 186, 206, 32,
+            176, 230, 79, 196, 183, 40, 108, 48, 135, 98, 153, 8, 4, 112, 178, 161, 173, 74, 229,
+            229, 144, 72, 130, 67, 227,
+        ],
+    };
+    let directory = tempdir().unwrap();
+    let source = create(&directory.path().join("store.db")).await;
+    assert!(matches!(
+        source.propose(initialise(source.identity())).await.unwrap(),
+        Outcome::V1(Applied::Resource(_))
+    ));
+    for tag in [[6; 32], [7; 32]] {
+        assert_eq!(
+            source
+                .propose(command(
+                    Actor::Internal,
+                    1,
+                    None,
+                    Mutation::CheckHostnameWrappingKey {
+                        check: HostnameWrappingKeyCheck::Present(tag)
+                    },
+                ))
+                .await
+                .unwrap(),
+            Outcome::V1(Applied::Empty)
+        );
+    }
+    let check = RecordKey::HostnameWrappingKey;
+    assert_eq!(
+        source
+            .database
+            .snapshot(|rows| rows.get(&RecordKey::HostnameWrappingKey))
+            .await
+            .unwrap(),
+        Some(Record::HostnameWrappingKey(HostnameWrappingKeyStatus {
+            tag: Some([6; 32]),
+            issue: Some(HostnameWrappingKeyIssue::Mismatch),
+        }))
+    );
+    let account = RecordKey::HostnameAcmeAccount(AcmeEnvironment::Production);
+    assert_eq!(
+        source
+            .propose(command(
+                Actor::Internal,
+                1,
+                None,
+                Mutation::UpdateHostnameAcmeAccount {
+                    environment: AcmeEnvironment::Production,
+                    expected_revision: 0,
+                    update: HostnameAcmeAccountUpdate::Prepare {
+                        key: encrypted.clone()
+                    },
+                }
+            ))
+            .await
+            .unwrap(),
+        Outcome::V1(Applied::Empty)
+    );
+    let route = Object {
+        collection: Collection::Permanent {
+            project: ProjectScope {
+                organisation_id: Uuid::from_u128(2),
+                project_id: Uuid::from_u128(3),
+            },
+            resource_kind: PermanentKind::Route,
+        },
+        id: Uuid::from_u128(4),
+    };
+    let material = RecordKey::HostnameCertificateMaterial(route, 1);
+    source
+        .database
+        .run({
+            let material = material.clone();
+            move |handle| {
+                Rows::new(&handle.connection, None).put(
+                    material,
+                    Record::HostnameCertificateMaterial(Box::new(HostnameCertificateMaterial {
+                        certificate: HostnameCertificate {
+                            attempt_id: Uuid::from_u128(5),
+                            lifetime: HostnameCertificateLifetime {
+                                not_before: AT,
+                                expires_at: AT + 300,
+                            },
+                        },
+                        chain_pem: "fixture public chain".into(),
+                        key: encrypted,
+                    })),
+                )
+            }
+        })
+        .await
+        .unwrap();
+
+    let mut image = snapshot::build(&source.database).await.unwrap();
+    image.snapshot.rewind().unwrap();
+    let mut bytes = Vec::new();
+    image.snapshot.read_to_end(&mut bytes).unwrap();
+    let json = serde_json::to_vec(PLAINTEXT).unwrap();
+    assert!(!bytes
+        .windows(PLAINTEXT.len())
+        .any(|window| window == PLAINTEXT));
+    assert!(!bytes.windows(json.len()).any(|window| window == json));
+    assert_snapshot_restores(&source, [check, account, material]).await;
     source.shutdown().await.unwrap();
 }

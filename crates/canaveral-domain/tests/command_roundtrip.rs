@@ -134,7 +134,137 @@ fn samples() -> Golden {
     };
     let session = Actor::Session(verifier);
     let listener_address = "192.0.2.1".parse().unwrap();
+    let wrapped_key = WrappedHostnameKey {
+        version: 1,
+        nonce: [1; 12],
+        ciphertext: vec![5; 48],
+    };
+    let proof = HostnameVerification {
+        generation: 1,
+        result: HostnameProofResult::Matched,
+        observed_at: 99,
+        verifier: controller,
+    };
     let mutations = [
+        (
+            session,
+            Mutation::SetHostnameLimits {
+                limits: HostnameLimits::default(),
+            },
+        ),
+        (
+            session,
+            Mutation::SetSharedWebListeners {
+                node_id: remote_node.node_id,
+                listeners: SharedWebListeners {
+                    addresses: vec![listener_address],
+                    ports: vec![80, 443],
+                },
+            },
+        ),
+        (
+            session,
+            Mutation::ClaimHostname {
+                route,
+                route_generation: 1,
+                nodes: vec![remote_node.node_id],
+            },
+        ),
+        (
+            session,
+            Mutation::VerifyHostname {
+                route,
+                verification: Some(proof),
+                ownership_epoch: 1,
+            },
+        ),
+        (session, Mutation::WithdrawHostname { route }),
+        (
+            Actor::Node(remote_node),
+            Mutation::ObserveHostnameNode {
+                route,
+                generation: 1,
+                node: remote_node,
+                identity_revision: Some(3),
+                withdrawn: true,
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::RefreshHostnameProof {
+                route,
+                verification: proof,
+                ownership_epoch: 1,
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::AuthorizeHostnameServing {
+                route,
+                generation: 1,
+                node: remote_node,
+                deadline: 120,
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::BeginHostnameOrder {
+                route,
+                generation: 1,
+                attempt_id: id,
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::FinishHostnameOrder {
+                route,
+                generation: 1,
+                attempt_id: id,
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::CheckHostnameWrappingKey {
+                check: HostnameWrappingKeyCheck::Present([9; 32]),
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::UpdateHostnameAcmeAccount {
+                environment: AcmeEnvironment::Staging,
+                expected_revision: 0,
+                update: HostnameAcmeAccountUpdate::Prepare {
+                    key: wrapped_key.clone(),
+                },
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::UpdateHostnameOrder {
+                route,
+                generation: 1,
+                attempt_id: id,
+                expected_revision: 5,
+                update: HostnameOrderUpdate::DispatchFinalise { key: wrapped_key },
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::UpdateHostnameOrder {
+                route,
+                generation: 1,
+                attempt_id: id,
+                expected_revision: 2,
+                update: HostnameOrderUpdate::PublishChallenge {
+                    authority_order: "https://example.com/orders/1".into(),
+                    response: HostnameChallengeResponse::new(
+                        "A".repeat(22),
+                        format!("{}.{}", "A".repeat(22), "B".repeat(43)),
+                    )
+                    .unwrap(),
+                },
+            },
+        ),
         (
             session,
             Mutation::SetIngressLimits {
@@ -182,6 +312,7 @@ fn samples() -> Golden {
             Mutation::IssueIngressProjection {
                 node: remote_node,
                 identity_revision: 3,
+                challenge_ack: Some(1),
                 observations: vec![IngressObservation {
                     listener: IngressRetirement {
                         route,
@@ -1557,7 +1688,10 @@ fn samples() -> Golden {
             Applied::PermanentPermit(ReportPermit { id: 1, reservation_revision: Some(2), node, generation: 1, protection: PermanentProtection::Local }),
             Applied::PermanentReceipt { version: 1 },
             Applied::IngressProjection(Box::new(IngressProjection {
-                version: 1, node: remote_node, revision: 1, clock: at, grant_deadline: at + 35,
+                version: INGRESS_PROJECTION_VERSION, node: remote_node, revision: 1, clock: at, grant_deadline: at + 35,
+                hostname_challenges: Vec::new(),
+                hostname_http: Vec::new(),
+                hostname_https: Vec::new(),
                 limits: IngressLimits::default(), publications: Vec::new(), preparations: vec![IngressPreparation { listener: IngressRetirement { route, generation: 1 }, assignment_id: id, source: "10.128.0.2".parse().unwrap(), source_slice_generation: 1 }], withdrawals: vec![IngressRetirement { route, generation: 1 }],
             })),
             Applied::IngressStatus(IngressStatus {
@@ -1716,4 +1850,27 @@ enum PredecessorStep {
 enum PredecessorBinding {
     Vm,
     Container { work: serde_json::Value },
+}
+
+#[test]
+fn hostname_verification_command_golden() {
+    let json = concat!(
+        r#"{"version":"2","command":{"actor":{"kind":"internal"},"at":100,"operation":null,"ifMatch":null,"mutation":{"kind":"refresh_hostname_proof","route":{"collection":{"kind":"permanent","project":{"organisationId":"00000000-0000-0000-0000-000000000001","projectId":"00000000-0000-0000-0000-000000000002"},"resourceKind":"route"},"id":"00000000-0000-0000-0000-000000000003"},"#,
+        r#""verification":{"generation":7,"result":"matched","observedAt":99,"verifier":{"nodeId":"00000000-0000-0000-0000-000000000004","incarnation":2}},"ownershipEpoch":5}}}"#,
+    );
+    let command: Command = serde_json::from_str(json).unwrap();
+    let Command::V2(ref envelope) = command;
+    assert!(matches!(
+        envelope.mutation,
+        Mutation::RefreshHostnameProof {
+            verification: HostnameVerification {
+                result: HostnameProofResult::Matched,
+                generation: 7,
+                ..
+            },
+            ownership_epoch: 5,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_string(&command).unwrap(), json);
 }

@@ -2,8 +2,8 @@ use super::*;
 use canaverald::ingress::{Clock, Platform, Refusal, Report};
 use std::collections::{BTreeMap, BTreeSet};
 
-// 512 publications with up to 32 backend permits and explicit addresses.
-pub(super) const REPLY_BYTES: usize = 6 * 1024 * 1024;
+// Up to 512 TCP publications plus bounded HTTP-01 grants with explicit addresses.
+pub(super) const REPLY_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -11,6 +11,12 @@ pub(super) enum Request {
     Snapshot {
         nonce: Uuid,
         observations: IngressObservations,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        challenge_ack: Option<Version>,
+    },
+    Certificate {
+        nonce: Uuid,
+        listener: IngressRetirement,
     },
     Withdrawn {
         nonce: Uuid,
@@ -21,7 +27,9 @@ pub(super) enum Request {
 impl Request {
     pub(super) fn nonce(&self) -> Uuid {
         match self {
-            Self::Snapshot { nonce, .. } | Self::Withdrawn { nonce, .. } => *nonce,
+            Self::Snapshot { nonce, .. }
+            | Self::Certificate { nonce, .. }
+            | Self::Withdrawn { nonce, .. } => *nonce,
         }
     }
 }
@@ -33,9 +41,63 @@ pub(super) struct Reply {
     pub recipient: SubjectId,
     pub controller: NodeActor,
     pub projection: Option<Box<IngressProjection>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<CertificateDelivery>,
+}
+
+/// The only serializable plaintext key is carried in this mutually
+/// authenticated node reply. Never include it in diagnostic formatting.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct CertificateDelivery {
+    pub listener: IngressRetirement,
+    pub hostname: String,
+    pub certificate: HostnameCertificate,
+    pub chain_pem: String,
+    #[serde(with = "private_der")]
+    pub private_key: zeroize::Zeroizing<Vec<u8>>,
+}
+
+mod private_der {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use zeroize::Zeroizing;
+
+    pub(super) fn serialize<S: Serializer>(
+        bytes: &Zeroizing<Vec<u8>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        bytes.as_slice().serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Zeroizing<Vec<u8>>, D::Error> {
+        let bytes = Zeroizing::new(Vec::<u8>::deserialize(d)?);
+        if bytes.is_empty() || bytes.len() > canaveral_domain::MAX_HOSTNAME_PRIVATE_KEY_BYTES {
+            return Err(serde::de::Error::custom("invalid certificate key length"));
+        }
+        Ok(bytes)
+    }
 }
 
 impl Reply {
+    pub(super) fn matches_certificate(
+        &self,
+        nonce: Uuid,
+        recipient: SubjectId,
+        controller: NodeActor,
+        listener: IngressRetirement,
+    ) -> bool {
+        self.nonce == nonce
+            && self.recipient == recipient
+            && self.controller == controller
+            && self.projection.is_none()
+            && self
+                .certificate
+                .as_ref()
+                .is_some_and(|certificate| certificate.listener == listener)
+    }
+
     pub(super) fn matches(
         &self,
         nonce: Uuid,
@@ -46,6 +108,7 @@ impl Reply {
         self.nonce == nonce
             && self.recipient == recipient
             && self.controller == controller
+            && self.certificate.is_none()
             && self.projection.is_some() == snapshot
             && self.projection.as_ref().is_none_or(|projection| {
                 projection.version == INGRESS_PROJECTION_VERSION
@@ -254,6 +317,10 @@ where
         let request = Request::Snapshot {
             nonce: Uuid::new_v4(),
             observations: std::mem::take(&mut observations),
+            challenge_ack: engine
+                .challenge_acknowledgement()
+                .await
+                .map_err(|_| local("ingress forwarding reactor stopped"))?,
         };
         let reply = match contact(request).await {
             Ok(reply) => reply,
@@ -298,7 +365,7 @@ where
                 continue;
             }
             if journal.pending.len() >= usize::from(MAX_INGRESS_LISTENERS_PER_NODE) {
-                return Err(crypto_error());
+                break;
             }
             if platform.withdrawn(withdrawal).await.is_ok() {
                 journal.pending.push(withdrawal);
@@ -430,6 +497,7 @@ mod tests {
             request: Request::Snapshot {
                 nonce: Uuid::from_u128(1),
                 observations: listener_observations(report, BTreeSet::new()),
+                challenge_ack: Some(u64::MAX),
             },
         };
         let frame = serde_json::to_vec(&request).unwrap();
@@ -442,6 +510,7 @@ mod tests {
             request:
                 Request::Snapshot {
                     observations: IngressObservations::Complete(states),
+                    challenge_ack: Some(u64::MAX),
                     ..
                 },
         } = serde_json::from_slice(&frame).unwrap()
@@ -593,7 +662,9 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    // Snapshot requests await a challenge acknowledgement from a separate
+    // reactor thread. A paused runtime can skip to the timeout before it replies.
+    #[tokio::test]
     async fn ingress_driver_retries_after_a_withdrawal_journal_io_error() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("ingress-withdrawals.json");
@@ -641,6 +712,7 @@ mod tests {
         let request = Request::Snapshot {
             nonce: Uuid::from_u128(1),
             observations: IngressObservations::default(),
+            challenge_ack: None,
         };
         let invalid_frames: &[(&[u8], &str)] = &[
             (b"", "could not read ingress reply length"),
@@ -673,8 +745,9 @@ mod tests {
             nonce,
             recipient: subject,
             controller,
+            certificate: None,
             projection: Some(Box::new(IngressProjection {
-                version: 1,
+                version: INGRESS_PROJECTION_VERSION,
                 node: subject.actor(),
                 revision: 1,
                 clock: 10,
@@ -683,6 +756,9 @@ mod tests {
                 preparations: Vec::new(),
                 publications: Vec::new(),
                 withdrawals: Vec::new(),
+                hostname_challenges: Vec::new(),
+                hostname_http: Vec::new(),
+                hostname_https: Vec::new(),
             })),
         };
         assert!(reply.matches(nonce, subject, controller, true));
@@ -709,12 +785,13 @@ mod tests {
         reply.projection.as_mut().unwrap().node.incarnation += 1;
         assert!(!reply.matches(nonce, subject, controller, true));
         reply.projection.as_mut().unwrap().node = subject.actor();
-        reply.projection.as_mut().unwrap().version = 2;
+        reply.projection.as_mut().unwrap().version = 1;
         assert!(!reply.matches(nonce, subject, controller, true));
         let body = serde_json::to_value(super::super::Request::IngressV1 {
             request: Request::Snapshot {
                 nonce,
                 observations: IngressObservations::default(),
+                challenge_ack: None,
             },
         })
         .unwrap();
