@@ -320,6 +320,9 @@ pub(super) fn verified_grant(reply: Reply, checkpoint: &Checkpoint) -> RenewalGr
         signature,
     } = reply
     else {
+        if let Reply::RenewalRefused { reason, .. } = reply {
+            panic!("renewal refused: {reason:?}");
+        }
         panic!("grant missing");
     };
     let roster = roster_from_verified_checkpoint(checkpoint).unwrap();
@@ -1196,7 +1199,9 @@ async fn fifty_enrolled_hosts_share_the_fifo_renewal_lane() {
         50,
     )
     .await;
-    let lane = Arc::new(renewal::Lane::new(OrdinaryRenewal::FixedEpoch));
+    let lane = Arc::new(renewal::Lane::for_integration_test(
+        OrdinaryRenewal::FixedEpoch,
+    ));
     let attempt = Some(first_attempt(&fixture.store).await);
     let mut calls = JoinSet::new();
     let blocked = lane.pause().await;
