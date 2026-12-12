@@ -79,5 +79,8 @@ wave 1 has landed. #207, #209, #215, #222, #223 and #231 have failing checks.
 3. GitHub deletes the merged branch and retargets each child pull request to
    `main`. In each child, merge `main` into the branch rather than rebasing,
    so nothing is force-pushed; the squash merge of the child removes the
-   merge commit again. Resolve conflicts there and push.
+   merge commit again. Give the merge a Conventional message, such as
+   `chore: merge main into <branch>`, because the PR message check reads every
+   commit ([commits and pull requests](../CONTRIBUTING.md#commits-and-pull-requests)).
+   Resolve conflicts there and push.
 4. Wait for the child's checks before it lands in turn.
