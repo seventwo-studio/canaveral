@@ -672,7 +672,7 @@ coverage:
   - capabilities:
       - feature:embedded-dashboard
     checks:
-      - job: core/foundation
+      - job: core/foundation-embedded
         tests:
           - canaverald-embedded::dashboard::tests::embedded_dashboard_obeys_hosting_rules_and_negotiates_gzip
   - capabilities:

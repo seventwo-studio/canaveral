@@ -36,7 +36,7 @@ const rustRuns = [
     collectCli: true,
   },
   {
-    job: foundation,
+    job: 'core/foundation-embedded',
     command: 'cargo test -p canaverald --features embedded-dashboard --locked',
     targets: ['canaverald'],
     suffix: '-embedded',
@@ -66,7 +66,9 @@ const nodeRuns = [
   ...packages.flatMap(pkg => pkg.nodeRuns ?? []),
 ];
 const swiftRuns = packages.flatMap(pkg => pkg.swiftRuns ?? []);
-export const registeredRunners = Object.assign({}, ...packages.map(pkg => pkg.runners ?? {}));
+export const registeredRunners = Object.assign({
+  'core/foundation-embedded': ['ubuntu-24.04', 'macos-15'],
+}, ...packages.map(pkg => pkg.runners ?? {}));
 
 export function checkRunners(core, runners) {
   const issues = [];
