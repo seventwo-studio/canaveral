@@ -196,6 +196,9 @@ fn node_bound(actor: NodeActor, command: &CommandV2) -> Option<Relay> {
 /// An inventory report that names its own actor, as the domain requires.
 fn reports_itself(actor: NodeActor, command: &CommandV2) -> bool {
     match command.mutation {
+        Mutation::RotateNodeIdentity { node, ref identity } => {
+            node == actor && command.if_match.is_some() && identity.mesh_endpoint().is_some()
+        }
         Mutation::ReportInventory {
             node_id,
             incarnation,
@@ -246,9 +249,9 @@ fn credential_authorized(mutation: &Mutation) -> bool {
         | Mutation::SetPlacementHold { .. }
         | Mutation::Unassign { .. }
         | Mutation::SignIn { .. }
-        // Clock ticks are never forwarded, and no replicated member proposes
-        // one in this release (#198).
+        // Clock ticks and remote placement require leader authority.
         | Mutation::AdvanceClock { .. }
+        | Mutation::RemotePlacement { .. }
         | Mutation::AdmitEphemeral { .. }
         | Mutation::ReadyEphemeral { .. }
         | Mutation::ExpireEphemeral { .. }
@@ -346,7 +349,7 @@ mod tests {
             | "report_service_probe"
             | "refresh_service_readiness"
             | "report_permanent" => Some(Relay::OwnNode),
-            "advance_clock" => None,
+            "advance_clock" | "remote_placement" => None,
             // The fixture wraps an internal sign-in.
             "relative_time" => Some(Relay::Voter),
             "allocate_volume"
@@ -681,7 +684,7 @@ mod tests {
         let learner = peer(3, 1);
         let commands = fixtures();
         let kinds: BTreeSet<_> = commands.iter().map(|(kind, _)| kind.as_str()).collect();
-        assert_eq!(kinds.len(), 80, "the fixture names every mutation kind");
+        assert_eq!(kinds.len(), 81, "the fixture names every mutation kind");
         for (kind, command) in &commands {
             let rule = table(kind);
             // The originator's own command follows the table.
@@ -876,6 +879,27 @@ mod tests {
                 "{kind} relayed by a removed voter"
             );
         }
+        let (_, rotation) = fixtures()
+            .into_iter()
+            .find(|(kind, _)| kind == "rotate_node_identity")
+            .unwrap();
+        let Command::V2(mut body) = with_actor(&with_node(&rotation, worker), Actor::Node(worker));
+        let Mutation::RotateNodeIdentity { identity, .. } = &mut body.mutation else {
+            unreachable!()
+        };
+        identity.mesh_public_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into();
+        identity.endpoints = vec!["wg://192.0.2.7:51820".into()];
+        body.if_match = Some(1);
+        let publication = Command::V2(body.clone());
+        assert!(permitted(&publication, peer(1, 1), &voters));
+        assert!(!permitted(&publication, peer(3, 1), &voters));
+        assert!(!permitted(
+            &publication,
+            peer(1, 1),
+            &membership(&[&[1, 2]], &[3, 7])
+        ));
+        body.if_match = None;
+        assert!(!permitted(&Command::V2(body), peer(1, 1), &voters));
         let report = fixtures()
             .into_iter()
             .find(|(kind, _)| kind == "report_inventory")

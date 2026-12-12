@@ -33,7 +33,7 @@ pub struct Revision {
 }
 
 impl Revision {
-    pub(super) fn from_log_id(log: LogId) -> Self {
+    pub(crate) fn from_log_id(log: LogId) -> Self {
         Self {
             term: log.committed_leader_id().term(),
             leader: *log.committed_leader_id().node_id(),

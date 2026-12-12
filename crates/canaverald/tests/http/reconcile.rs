@@ -4891,7 +4891,7 @@ async fn service_probes_withdraw_endpoints_without_lifecycle_effects() {
     };
     f.fake
         .change(work, |engine| engine.probe_reports.push(report(8, false)));
-    for elapsed in [10, 20, 31] {
+    for elapsed in [10, 20, 31, 41] {
         testing::tick_to(&f.store, at + elapsed).await;
         f.passes(&mut controller, 12).await;
         let View::ServiceEndpoints(page) = f.read(query.clone()).await.unwrap() else {
@@ -4902,9 +4902,9 @@ async fn service_probes_withdraw_endpoints_without_lifecycle_effects() {
             1,
             "probe should stay current at {elapsed} s"
         );
-        assert_eq!(page.items[0].valid_until, (at + elapsed + 15).min(at + 32));
+        assert_eq!(page.items[0].valid_until, (at + elapsed + 25).min(at + 42));
     }
-    testing::tick_to(&f.store, at + 32).await;
+    testing::tick_to(&f.store, at + 42).await;
     let View::ServiceEndpoints(page) = f.read(query.clone()).await.unwrap() else {
         panic!("no endpoint view")
     };
@@ -4918,7 +4918,7 @@ async fn service_probes_withdraw_endpoints_without_lifecycle_effects() {
         f.view().await.unwrap().resource.observed[0].state,
         ReplicaState::NotReady
     );
-    for (sequence, elapsed) in [(9, 32), (10, 33)] {
+    for (sequence, elapsed) in [(9, 42), (10, 43)] {
         testing::tick_to(&f.store, at + elapsed).await;
         f.fake.change(work, |engine| {
             engine.probe_reports.push(report(sequence, true))
@@ -4935,7 +4935,7 @@ async fn service_probes_withdraw_endpoints_without_lifecycle_effects() {
         );
     }
 
-    testing::tick_to(&f.store, at + 33 + SERVICE_OBSERVATION_STALE_SECONDS).await;
+    testing::tick_to(&f.store, at + 43 + SERVICE_OBSERVATION_STALE_SECONDS + 10).await;
     let View::ServiceEndpoints(page) = f.read(query.clone()).await.unwrap() else {
         panic!("no endpoint view")
     };
@@ -5054,7 +5054,7 @@ async fn assert_resumed_service_evidence_advances_revision(with_probe: bool) {
         panic!("no endpoint view");
     };
     assert_eq!(ready.items.len(), 1);
-    assert_eq!(ready.items[0].valid_until, ready.clock + lifetime);
+    assert_eq!(ready.items[0].valid_until, ready.clock + lifetime + 10);
     testing::tick_to(&f.store, ready.items[0].valid_until).await;
     let View::ServiceEndpoints(expired) = f.read(query.clone()).await.unwrap() else {
         panic!("no endpoint view");
@@ -5085,7 +5085,13 @@ async fn assert_resumed_service_evidence_advances_revision(with_probe: bool) {
         resumed.revision > expired.revision,
         "with probe: {with_probe}"
     );
-    assert_eq!(resumed.items[0].valid_until, resumed.clock + lifetime);
+    // A fresh probe does not refresh the original running observation.
+    let expected_deadline = if with_probe {
+        ready.clock + 25
+    } else {
+        resumed.clock + 25
+    };
+    assert_eq!(resumed.items[0].valid_until, expected_deadline);
 }
 
 #[tokio::test]
@@ -5128,11 +5134,11 @@ async fn assert_service_endpoint_projection(seed: u64) {
     };
     assert_eq!(initial.items.len(), 2);
 
-    // Oracle uses only the inputs we send and a literal 15-second lifetime.
+    // Oracle uses only the inputs we send and a literal 25-second deadline window (15 plus the issuer margin).
     // These services have no checks, so a ready sample starts the deadline
     // and a hold or unready sample removes it.
     let mut now = initial.clock;
-    let mut deadlines = [Some(now + 15); 2];
+    let mut deadlines = [Some(now + 25); 2];
     for step in 0..32 {
         rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
         let slot = (rng >> 63) as usize;
@@ -5150,7 +5156,7 @@ async fn assert_service_endpoint_projection(seed: u64) {
             }
             2 | 3 => {
                 let ready = action == 3;
-                deadlines[slot] = ready.then_some(now + 15);
+                deadlines[slot] = ready.then_some(now + 25);
                 sequences[slot] += 1;
                 Some(PermanentRunUpdate::Observe(PermanentObservation {
                     sequence: sequences[slot],

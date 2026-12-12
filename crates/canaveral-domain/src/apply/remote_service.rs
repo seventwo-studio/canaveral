@@ -1,0 +1,584 @@
+use super::*;
+
+const ADMISSION_SECONDS: u64 = 5;
+const ADMISSION_NANOS: u64 = ADMISSION_SECONDS * 1_000_000_000;
+
+fn service(reader: &impl Reader, object: Object) -> Decision<(PermanentResource, ServiceSpec)> {
+    let value = permanent::row(reader, object)?;
+    let PermanentConfig::Service(spec) = value.spec.workload.clone() else {
+        return Err(ErrorCode::InvalidRequest.into());
+    };
+    Ok((value, spec))
+}
+
+fn admitted(
+    reader: &impl Reader,
+    node: &Node,
+    clock: u64,
+    controller: NodeActor,
+    time: PlacementTime,
+) -> StorageResult<bool> {
+    Ok(matches!(
+        reader.get(&RecordKey::MeshPlacementAdmission(node.id))?,
+        Some(Record::MeshPlacementAdmission(grant))
+            if grant.node.incarnation == node.cluster.incarnation
+                && grant.identity_revision == node.cluster.identity.revision
+                && grant.controller == controller
+                && time.elapsed_since(grant.observed).is_some_and(|age| age < ADMISSION_NANOS)
+                && clock < grant.expires_at
+    ))
+}
+
+fn eligible(node: &Node, project: ProjectScope) -> bool {
+    node.inventory.platform == HostPlatform::Linux
+        && node.cluster.tenancy
+            == NodeTenancy::Dedicated {
+                organisation_id: project.organisation_id,
+            }
+        && node.cluster.roles.host.contains(&HostRole::Container)
+        && node.cluster.state == NodeState::Active
+        && node.cluster.identity.enrolment_public_key.is_some()
+        && !node.cluster.placement.draining
+        && !node.cluster.placement.fenced
+}
+
+fn pinned(
+    reader: &impl Reader,
+    object: Object,
+    generation: Version,
+) -> StorageResult<Option<ServiceImages>> {
+    match reader.get(&RecordKey::PinnedServiceImages(object))? {
+        Some(Record::PinnedServiceImages(value)) if value.generation == generation => {
+            Ok(Some(value.images))
+        }
+        Some(Record::PinnedServiceImages(_)) | None => Ok(None),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn registry_allowed(reader: &impl Reader, project: ProjectScope) -> Decision<bool> {
+    Ok(
+        ephemeral::policy(reader, EphemeralScope::Project { project })?
+            .image_sources
+            .contains(&ImageSource::Registry),
+    )
+}
+
+fn choose(
+    reader: &impl Reader,
+    controller: NodeActor,
+    object: Object,
+    replica: u16,
+    value: &PermanentResource,
+    time: PlacementTime,
+) -> Decision<PlacementDecision> {
+    let blocked = |reason| PlacementDecision::Blocked {
+        reason,
+        preemption: None,
+    };
+    if value.state != PermanentState::Desired
+        || replica >= value.spec.replica_count()
+        || permanent::protection(reader, object)? != PermanentProtection::Local
+        || permanent::restart_blocked(reader, object, replica, value.generation)?
+    {
+        return Ok(blocked(ErrorCode::PermanentBusy));
+    }
+    let clock = maintenance::clock(reader)?.at;
+    let assignment = permanent_assignment(object, replica);
+    let VolumesPlacement {
+        required,
+        blocked: volume_block,
+    } = volume_target(reader, value, replica)?;
+    if let Some(reason) = volume_block {
+        return Ok(blocked(reason));
+    }
+    let mut candidates = Vec::new();
+    let mut after = None;
+    loop {
+        let page = reader.objects(Collection::Nodes, after, 128)?;
+        if page.is_empty() {
+            break;
+        }
+        for (index, record) in page {
+            after = Some(index.id);
+            let Record::Resource(Resource::Node(node)) = record else {
+                continue;
+            };
+            let actor = NodeActor {
+                node_id: node.id,
+                incarnation: node.cluster.incarnation,
+            };
+            if node.id == controller.node_id
+                || !eligible(&node, value.project)
+                || required.is_some_and(|required| required != actor)
+                || !admitted(reader, &node, clock, controller, time)?
+            {
+                continue;
+            }
+            let request = value
+                .spec
+                .placement_for(value.project, &node)
+                .ok_or(StoreError::Corrupt)?;
+            if !ephemeral::placement_allowed(reader, node.id, clock, assignment, &request)? {
+                continue;
+            }
+            let ledger = mutation::node_ledger(reader, node.id)?;
+            candidates.push(scheduler::explain_node(
+                &request,
+                PlacementNode {
+                    node: &node,
+                    ledger: &ledger,
+                },
+            ));
+        }
+    }
+    Ok(scheduler::summarize(candidates.into_iter()))
+}
+
+struct VolumesPlacement {
+    required: Option<NodeActor>,
+    blocked: Option<ErrorCode>,
+}
+
+fn volume_target(
+    reader: &impl Reader,
+    value: &PermanentResource,
+    replica: u16,
+) -> Decision<VolumesPlacement> {
+    let requirements = storage::requirements(reader, value, replica, None)?;
+    Ok(VolumesPlacement {
+        required: requirements.node,
+        blocked: match requirements.access {
+            VolumeAccess::Blocked(code) => Some(code),
+            _ => None,
+        },
+    })
+}
+
+pub(super) fn placement(
+    reader: &impl Reader,
+    identity: Identity,
+    object: Object,
+    replica: u16,
+    time: PlacementTime,
+) -> Decision<View> {
+    scheduler_control(reader, identity)?;
+    let Identity::Node(controller) = identity else {
+        return Err(StoreError::Corrupt.into());
+    };
+    let (value, _) = service(reader, object)?;
+    Ok(View::ServicePlacement {
+        images_pinned: pinned(reader, object, value.generation)?.is_some(),
+        registry_allowed: registry_allowed(reader, value.project)?,
+        decision: choose(reader, controller, object, replica, &value, time)?,
+    })
+}
+
+fn standing(reader: &impl Reader, node: NodeActor) -> Decision<Node> {
+    let node = mutation::current_node(reader, node)?;
+    if node.cluster.state != NodeState::Active || node.cluster.placement.fenced {
+        return Err(ErrorCode::PermanentReportAuthority.into());
+    }
+    Ok(node)
+}
+
+fn progress(reader: &impl Reader, work: PermanentWork) -> StorageResult<Option<RemoteProgress>> {
+    match reader.get(&RecordKey::RemoteProgress(work.object, work.replica))? {
+        Some(Record::RemoteProgress(progress)) => Ok((progress.work == work).then_some(progress)),
+        None => Ok(None),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+pub(super) fn dispatch(
+    reader: &impl Reader,
+    identity: Identity,
+    after: Option<Uuid>,
+    enrolment_key: &str,
+    controller: NodeActor,
+    time: PlacementTime,
+) -> Decision<View> {
+    scheduler_control(reader, Identity::Node(controller))?;
+    let Identity::Node(actor) = identity else {
+        return Err(ErrorCode::Unauthenticated.into());
+    };
+    let node = standing(reader, actor)?;
+    if node.cluster.identity.enrolment_public_key.as_deref() != Some(enrolment_key) {
+        return Err(ErrorCode::PermanentReportAuthority.into());
+    }
+    let collection = Collection::PermanentRuns { node: actor };
+    let page = reader.objects(collection, after, 1)?;
+    let Some((index, record)) = page.into_iter().next() else {
+        return Ok(View::RemoteDispatch {
+            dispatch: None,
+            next_after: None,
+        });
+    };
+    let Record::PermanentWork(work) = record else {
+        return Err(StoreError::Corrupt.into());
+    };
+    let view = permanent::execution(reader, identity, work.object, work.replica)?;
+    let dispatch = if view.runnable
+        && view.permit == Some(work.permit)
+        && view.volumes.access == VolumeAccess::Ready
+        && eligible(&node, view.resource.project)
+        && admitted(
+            reader,
+            &node,
+            maintenance::clock(reader)?.at,
+            controller,
+            time,
+        )?
+        && registry_allowed(reader, view.resource.project)?
+    {
+        pinned(reader, work.object, work.generation())?
+            .map(|images| {
+                Ok::<_, StoreError>(Box::new(RemoteDispatch {
+                    work,
+                    assignment_id: permanent_assignment(work.object, work.replica),
+                    spec: view.resource.spec,
+                    images,
+                    progress: progress(reader, work)?,
+                }))
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    Ok(View::RemoteDispatch {
+        dispatch,
+        next_after: Some(index.id),
+    })
+}
+
+fn nested(command: &CommandV2, mutation: Mutation) -> CommandV2 {
+    CommandV2 {
+        mutation,
+        ..command.clone()
+    }
+}
+
+pub(super) fn prepare(
+    reader: &impl Reader,
+    identity: Identity,
+    command: &CommandV2,
+    controller: NodeActor,
+    time: PlacementTime,
+    action: &RemotePlacement,
+) -> Decision<Plan> {
+    use RemotePlacement::*;
+    if !matches!(identity, Identity::Internal) {
+        return Err(ErrorCode::Forbidden.into());
+    }
+    let identity = Identity::Node(controller);
+    scheduler_control(reader, identity)?;
+    if let Report {
+        progress,
+        enrolment_key,
+    } = action
+    {
+        return report(reader, command, *progress, enrolment_key, controller, time);
+    }
+    let clock = maintenance::clock(reader)?.at;
+    let mut plan = Plan::new(Applied::Empty);
+    match *action {
+        AttestMesh {
+            node,
+            identity_revision,
+            expires_at,
+            observed,
+        } => {
+            let target = standing(reader, node)?;
+            if node == controller
+                || target.cluster.identity.mesh_endpoint().is_none()
+                || target.cluster.identity.revision != identity_revision
+                || time
+                    .elapsed_since(observed)
+                    .is_none_or(|age| age >= ADMISSION_NANOS)
+                || expires_at <= clock
+                || expires_at > clock.saturating_add(ADMISSION_SECONDS)
+            {
+                return Err(ErrorCode::InvalidRequest.into());
+            }
+            plan.put(
+                RecordKey::MeshPlacementAdmission(node.node_id),
+                Record::MeshPlacementAdmission(MeshPlacementAdmission {
+                    node,
+                    identity_revision,
+                    expires_at,
+                    controller,
+                    observed,
+                }),
+            );
+        }
+        ResolveImages {
+            object,
+            generation,
+            ref images,
+        } => {
+            let (mut value, spec) = service(reader, object)?;
+            if value.generation != generation || value.state != PermanentState::Desired {
+                return Err(ErrorCode::PermanentReportStale.into());
+            }
+            let before = pinned(reader, object, generation)?;
+            if let Some(known) = before {
+                if images.as_ref() != Some(&known) {
+                    return Err(ErrorCode::OperationConflict.into());
+                }
+                return Ok(plan);
+            }
+            let reason = "registry_resolution_unconfirmed";
+            if let Some(images) = images {
+                let ids: std::collections::BTreeSet<_> = spec
+                    .containers
+                    .iter()
+                    .map(|container| container.image.id)
+                    .collect();
+                if !registry_allowed(reader, value.project)?
+                    || !images.keys().copied().eq(ids)
+                    || images
+                        .values()
+                        .any(|image| !image.valid(&spec.architecture))
+                {
+                    return Err(ErrorCode::InvalidRequest.into());
+                }
+                plan.put(
+                    RecordKey::PinnedServiceImages(object),
+                    Record::PinnedServiceImages(PinnedServiceImages {
+                        generation,
+                        images: images.clone(),
+                    }),
+                );
+                value
+                    .conditions
+                    .retain(|condition| condition.reason != reason);
+                permanent::publish(&mut plan, object, value)?;
+            } else if !value
+                .conditions
+                .iter()
+                .any(|condition| condition.reason == reason)
+            {
+                value.conditions.push(PermanentCondition {
+                    reason: reason.into(),
+                    ..PermanentConditionType::ReferenceUnresolved.condition()
+                });
+                permanent::publish(&mut plan, object, value)?;
+            }
+        }
+        Reserve {
+            object,
+            replica,
+            generation,
+            node,
+            ledger_revision,
+        } => {
+            let (value, _) = service(reader, object)?;
+            if value.generation != generation
+                || pinned(reader, object, generation)?.is_none()
+                || !registry_allowed(reader, value.project)?
+            {
+                return Err(ErrorCode::PermanentReportAuthority.into());
+            }
+            if !matches!(
+                choose(reader, controller, object, replica, &value, time)?,
+                PlacementDecision::Place { node: selected, expected_revision, .. }
+                    if selected == node && expected_revision == ledger_revision
+            ) {
+                return Err(ErrorCode::NoEligibleNode.into());
+            }
+            return mutation::prepare(
+                reader,
+                identity,
+                &nested(
+                    command,
+                    Mutation::AssignPermanent {
+                        object,
+                        replica,
+                        generation,
+                        node,
+                        expected_revision: ledger_revision,
+                    },
+                ),
+            );
+        }
+        Offer {
+            object,
+            replica,
+            generation,
+            node,
+        } => {
+            let (value, _) = service(reader, object)?;
+            let target = standing(reader, node)?;
+            if node == controller
+                || value.generation != generation
+                || !eligible(&target, value.project)
+                || pinned(reader, object, generation)?.is_none()
+                || !admitted(reader, &target, clock, controller, time)?
+                || !registry_allowed(reader, value.project)?
+            {
+                return Err(ErrorCode::PermanentReportAuthority.into());
+            }
+            if permanent::report_permit(reader, object, replica)?.is_some() {
+                return Ok(plan);
+            }
+            plan = permanent::prepare(
+                reader,
+                identity,
+                &nested(
+                    command,
+                    Mutation::PermitPermanentReport {
+                        object,
+                        replica,
+                        generation,
+                        node,
+                    },
+                ),
+            )?;
+            let Applied::PermanentPermit(permit) = plan.outcome else {
+                return Err(StoreError::Corrupt.into());
+            };
+            let work = PermanentWork {
+                object,
+                replica,
+                permit,
+            };
+            permanent::track_offer(&mut plan, reader, work)?;
+        }
+        Report { .. } => unreachable!(),
+    }
+    Ok(plan)
+}
+
+fn report(
+    reader: &impl Reader,
+    command: &CommandV2,
+    next: RemoteProgress,
+    enrolment_key: &str,
+    controller: NodeActor,
+    time: PlacementTime,
+) -> Decision<Plan> {
+    let work = next.work;
+    let node = standing(reader, work.node())?;
+    if node.cluster.identity.enrolment_public_key.as_deref() != Some(enrolment_key) {
+        return Err(ErrorCode::PermanentReportAuthority.into());
+    }
+    let identity = Identity::Node(work.node());
+    let view = permanent::execution(reader, identity, work.object, work.replica)?;
+    if view.permit != Some(work.permit)
+        || view.resource.generation != work.generation()
+        || reader
+            .get(&RecordKey::PermanentExecutionFence(work.permit.id))?
+            .is_some()
+        || pinned(reader, work.object, work.generation())?.is_none()
+        || !eligible(&node, view.resource.project)
+    {
+        return Err(ErrorCode::PermanentReportAuthority.into());
+    }
+    let previous = progress(reader, work)?;
+    if previous == Some(next) && matches!(next.result, RemoteResult::Exited { .. }) {
+        // A terminal report can itself end runnable standing. Replaying the
+        // exact receipt cannot perform a new transition.
+        return Ok(Plan::new(Applied::Empty));
+    }
+    if !view.runnable {
+        return Err(ErrorCode::PermanentReportAuthority.into());
+    }
+    if previous == Some(next) {
+        return Ok(Plan::new(Applied::Empty));
+    }
+    if next.sequence != previous.map_or(1, |previous| previous.sequence.saturating_add(1))
+        || next.sequence > MAX_API_INTEGER
+    {
+        return Err(ErrorCode::PermanentReportStale.into());
+    }
+    use RemoteResult::*;
+    let update = |update| Mutation::UpdatePermanentRun { work, update };
+    let mutation = match (previous.map(|previous| previous.result), next.result) {
+        (None, Accepted)
+            if view.volumes.access == VolumeAccess::Ready
+                && admitted(
+                    reader,
+                    &node,
+                    maintenance::clock(reader)?.at,
+                    controller,
+                    time,
+                )?
+                && registry_allowed(reader, view.resource.project)? =>
+        {
+            update(PermanentRunUpdate::MarkDispatched {
+                operation_id: Uuid::from_u128(work.permit.id.into()),
+                unstarted: true,
+            })
+        }
+        (Some(Accepted | Started | Probe { .. } | Unknown), Started) => {
+            update(PermanentRunUpdate::Observe(PermanentObservation {
+                sequence: next.sequence,
+                exits: 0,
+                restarts: 0,
+                uncertain_if_live: true,
+                state: PermanentObservationState::Running { ready: true },
+            }))
+        }
+        (Some(Started | Probe { .. }), Probe { sample }) => Mutation::ReportServiceProbe {
+            work,
+            report: sample,
+        },
+        (
+            Some(Accepted | Started | Probe { .. } | Unknown),
+            Exited {
+                container,
+                exit_status,
+            },
+        ) => {
+            let PermanentConfig::Service(spec) = &view.resource.spec.workload else {
+                return Err(StoreError::Corrupt.into());
+            };
+            if usize::from(container) >= spec.containers.len() {
+                return Err(ErrorCode::InvalidRequest.into());
+            }
+            update(PermanentRunUpdate::Observe(PermanentObservation {
+                sequence: next.sequence,
+                exits: 1,
+                restarts: 0,
+                uncertain_if_live: true,
+                state: PermanentObservationState::Exited {
+                    container: Some(container),
+                    failed: exit_status != 0,
+                    pending_hold: None,
+                },
+            }))
+        }
+        (Some(Accepted | Started | Probe { .. }), Unknown) => {
+            update(PermanentRunUpdate::Hold(PermanentHold::Start))
+        }
+        (Some(Accepted), Refused { reason }) => {
+            let mut value = view.resource;
+            value.conditions.push(PermanentCondition {
+                reason: match reason {
+                    RemoteRefusal::NoExecutor => "no_executor",
+                    RemoteRefusal::ExecutorRefused => "remote_executor_refused",
+                }
+                .into(),
+                message: Some(format!(
+                    "Replica {}, permit {}",
+                    work.replica, work.permit.id
+                )),
+                ..PermanentConditionType::HostUncertain.condition()
+            });
+            let mut plan = Plan::new(Applied::Empty);
+            permanent::publish(&mut plan, work.object, value)?;
+            plan.put(
+                RecordKey::RemoteProgress(work.object, work.replica),
+                Record::RemoteProgress(next),
+            );
+            return Ok(plan);
+        }
+        _ => return Err(ErrorCode::PermanentReportStale.into()),
+    };
+    let mut plan = permanent::prepare(reader, identity, &nested(command, mutation))?;
+    plan.put(
+        RecordKey::RemoteProgress(work.object, work.replica),
+        Record::RemoteProgress(next),
+    );
+    Ok(plan)
+}

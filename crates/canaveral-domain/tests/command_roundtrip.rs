@@ -48,6 +48,60 @@ fn samples() -> Golden {
     };
     let password: PasswordHash =
         serde_json::from_value(serde_json::json!("fixture-phc-placeholder")).unwrap();
+    let remote_service = Object {
+        collection: Collection::Permanent {
+            project,
+            resource_kind: PermanentKind::Service,
+        },
+        id,
+    };
+    let controller = NodeActor {
+        node_id: id,
+        incarnation: 1,
+    };
+    let remote_node = NodeActor {
+        node_id: Uuid::from_u128(2),
+        incarnation: 2,
+    };
+    let image = RegistryBlob {
+        digest: format!("sha256:{}", "ab".repeat(32)),
+        size: 1337,
+        media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+    };
+    let time = PlacementTime {
+        boot: id,
+        elapsed_nanos: 1_500,
+    };
+    let remote = |action| {
+        (
+            Actor::Internal,
+            Mutation::RemotePlacement {
+                controller,
+                time,
+                action: Box::new(action),
+            },
+        )
+    };
+    let remote_report = |result| {
+        remote(RemotePlacement::Report {
+            progress: RemoteProgress {
+                work: PermanentWork {
+                    object: remote_service,
+                    replica: 0,
+                    permit: ReportPermit {
+                        id: 9,
+                        generation: 1,
+                        reservation_revision: Some(5),
+                        node: remote_node,
+                        protection: PermanentProtection::Local,
+                    },
+                },
+                sequence: 3,
+                result,
+            },
+            enrolment_key: "fixture-enrolled-public-key".into(),
+        })
+    };
     let position = LeasePosition {
         term: 1,
         index: 2,
@@ -67,6 +121,56 @@ fn samples() -> Golden {
         supervisor_origin: 1,
     };
     let mutations = [
+        remote(RemotePlacement::AttestMesh {
+            node: remote_node,
+            identity_revision: 3,
+            expires_at: 105,
+            observed: time,
+        }),
+        remote(RemotePlacement::ResolveImages {
+            object: remote_service,
+            generation: 1,
+            images: Some(
+                [(
+                    id,
+                    RegistryImageDescriptor {
+                        name: RegistryRepository {
+                            registry: "registry.example".into(),
+                            repository: "fixture/hello".into(),
+                        },
+                        root: image.clone(),
+                        manifest: image,
+                        platform: RegistryPlatform::Arm64,
+                    },
+                )]
+                .into(),
+            ),
+        }),
+        remote(RemotePlacement::Reserve {
+            object: remote_service,
+            replica: 0,
+            generation: 1,
+            node: remote_node,
+            ledger_revision: 4,
+        }),
+        remote(RemotePlacement::Offer {
+            object: remote_service,
+            replica: 0,
+            generation: 1,
+            node: remote_node,
+        }),
+        remote_report(RemoteResult::Exited {
+            container: 0,
+            exit_status: 2,
+        }),
+        remote_report(RemoteResult::Probe {
+            sample: ServiceProbeReport {
+                version: 1,
+                container: 0,
+                sequence: 1,
+                passed: true,
+            },
+        }),
         (
             Actor::ProjectKey(verifier),
             Mutation::IssueLeaseKey {
@@ -1266,8 +1370,8 @@ fn samples() -> Golden {
         .chain([EphemeralState::Waiting, EphemeralState::Admitted, EphemeralState::Ready, EphemeralState::Released, EphemeralState::Expired, EphemeralState::PreemptionNotice, EphemeralState::Preempted, EphemeralState::Destroyed, EphemeralState::Cancelled, EphemeralState::DeadlinePassed, EphemeralState::Refused].into_iter().map(|state| {
             let lease = match state {
                 EphemeralState::Waiting | EphemeralState::Cancelled | EphemeralState::DeadlinePassed | EphemeralState::Refused => None,
-                _ => Some(EphemeralLease { id, node, admitted_at: at, deadline: at+600, max_deadline: at+3600,
-                    notice_deadline: (state == EphemeralState::PreemptionNotice).then_some(at+15),
+                _ => Some(EphemeralLease { id, node, admitted_at: at, deadline: issuer_deadline(at, 600).unwrap(), max_deadline: issuer_deadline(at, 3600).unwrap(),
+                    notice_deadline: (state == EphemeralState::PreemptionNotice).then_some(issuer_deadline(at, 15).unwrap()),
                     ended_as: match state { EphemeralState::Released | EphemeralState::Expired | EphemeralState::Preempted => Some(state), EphemeralState::Destroyed => Some(EphemeralState::Released), _ => None },
                     notice_from: None,
                     notice_hold: (state == EphemeralState::PreemptionNotice).then_some(id),
@@ -1283,7 +1387,7 @@ fn samples() -> Golden {
                 created_at: at,
                 expires_at,
             }),
-            Applied::EphemeralHold(Some(EphemeralHoldGrant { node_id: id, hold_id: id, expires_at: at + 60, notices: vec![EphemeralNotice { project, request_id: id, generation: 7, lease_id: id, node, hold_id: id, deadline: at + 15 }] })),
+            Applied::EphemeralHold(Some(EphemeralHoldGrant { node_id: id, hold_id: id, expires_at: issuer_deadline(at, 60).unwrap(), notices: vec![EphemeralNotice { project, request_id: id, generation: 7, lease_id: id, node, hold_id: id, deadline: issuer_deadline(at, 15).unwrap() }] })),
             Applied::EphemeralHold(None),
             Applied::PermanentPermit(ReportPermit { id: 1, reservation_revision: Some(2), node, generation: 1, protection: PermanentProtection::Local }),
             Applied::PermanentReceipt { version: 1 },
@@ -1291,7 +1395,7 @@ fn samples() -> Golden {
             Applied::Recorded { version: 4 },
             Applied::PermanentVersionConflict { version: 2 },
             Applied::EphemeralPolicyChanged { waiting: 1, held: 2 },
-            Applied::Timed { outcome: Box::new(Applied::Empty), expires_at },
+            Applied::Timed { outcome: Box::new(Applied::Empty), expires_at: issuer_deadline(at, 900).unwrap() },
             Applied::Empty,
         ])
         .chain(

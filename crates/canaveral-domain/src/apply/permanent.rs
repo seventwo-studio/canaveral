@@ -136,7 +136,7 @@ pub(super) fn row(reader: &impl Reader, object: Object) -> Decision<PermanentRes
     }
 }
 
-fn report_permit(
+pub(super) fn report_permit(
     reader: &impl Reader,
     object: Object,
     replica: u16,
@@ -270,6 +270,7 @@ fn ensure_unbound(
             );
         }
         plan.put(RecordKey::PermanentPermit(object, replica), Record::Pruned);
+        plan.put(RecordKey::RemoteProgress(object, replica), Record::Pruned);
         plan.put(RecordKey::PermanentRestart(object, replica), Record::Pruned);
         plan.put(
             RecordKey::ServiceRestartStreak(object, replica),
@@ -325,6 +326,10 @@ fn reservation_for_permit(
         if !ledger.reservations.get(&id).is_some_and(|reservation| {
             reservation.bucket == Bucket::Permanent
                 && reservation.organisation_id == request.organisation_id
+                && node
+                    .cluster
+                    .tenancy
+                    .permits(reservation.organisation_id, reservation.workload_kind)
                 && reservation.role == request.role
                 && reservation.architecture == request.architecture
                 && reservation.workload_kind == request.workload_kind
@@ -435,6 +440,37 @@ fn runs(reader: &impl Reader, object: Object) -> StorageResult<BTreeMap<Version,
         }
         _ => Err(StoreError::Corrupt),
     }
+}
+
+pub(super) fn track_offer(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    work: PermanentWork,
+) -> Decision<()> {
+    let mut tracked = runs(reader, work.object)?;
+    if tracked.len() >= MAX_TRACKED_RUNS
+        || tracked.values().any(|run| run.work.replica == work.replica)
+    {
+        return Err(ErrorCode::PermanentBusy.into());
+    }
+    tracked.insert(
+        work.permit.id,
+        PermanentRun {
+            work,
+            retiring: false,
+            first_dispatch: None,
+            hold: None,
+            resolution: None,
+            sample: None,
+            exit: None,
+        },
+    );
+    plan.put(run_key(work), Record::PermanentWork(work));
+    plan.put(
+        RecordKey::PermanentRuns(work.object),
+        Record::PermanentRuns(tracked.into_values().collect()),
+    );
+    Ok(())
 }
 
 fn run_key(work: PermanentWork) -> RecordKey {
@@ -1312,26 +1348,42 @@ pub(super) fn refresh_volumes(
 }
 
 fn is_run_condition(condition: &PermanentCondition) -> bool {
-    condition.reason == "exit_evidence_missing"
-        || [
-            PermanentHold::Create,
-            PermanentHold::Start,
-            PermanentHold::Stop,
-            PermanentHold::Destroy,
-            PermanentHold::Observe,
-        ]
-        .iter()
-        .any(|hold| condition.reason == hold.reason())
+    matches!(
+        condition.reason.as_str(),
+        "exit_evidence_missing" | "registry_resolution_unconfirmed"
+    ) || [
+        PermanentHold::Create,
+        PermanentHold::Start,
+        PermanentHold::Stop,
+        PermanentHold::Destroy,
+        PermanentHold::Observe,
+    ]
+    .iter()
+    .any(|hold| condition.reason == hold.reason())
 }
 
-fn publish(plan: &mut Plan, object: Object, mut value: PermanentResource) -> Decision<()> {
+pub(super) fn publish(
+    plan: &mut Plan,
+    object: Object,
+    mut value: PermanentResource,
+) -> Decision<()> {
     value.version = value.version.checked_add(1).ok_or(StoreError::Corrupt)?;
     let mut projected = conditions(&value);
     projected.extend(value.conditions.into_iter().filter(|condition| {
         is_run_condition(condition)
             || is_volume_condition(condition)
             || condition.kind == PermanentConditionType::ScalingDown
+            || matches!(
+                condition.reason.as_str(),
+                "no_executor" | "remote_executor_refused"
+            )
     }));
+    if projected
+        .iter()
+        .any(|condition| condition.reason == "registry_resolution_unconfirmed")
+    {
+        projected.retain(|condition| condition.reason != "resolver_pending");
+    }
     value.conditions = projected;
     let list_key = RecordKey::Subject(Subject::Object(obj(
         Collection::PermanentLive {
@@ -1900,6 +1952,7 @@ pub(super) fn prepare(
             );
             plan.put(reconcile_key(object), Record::Pruned);
             plan.put(RecordKey::PermanentProtection(object), Record::Pruned);
+            plan.put(RecordKey::PinnedServiceImages(object), Record::Pruned);
             plan.delete(object, value.version)?;
             return Ok(plan);
         }

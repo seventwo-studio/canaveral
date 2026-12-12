@@ -34,16 +34,22 @@ fn probe_lifetime(check: &HealthCheck) -> Timestamp {
     3 * Timestamp::from(check.interval_seconds) + Timestamp::from(check.timeout_seconds)
 }
 
+fn observation_deadline(at: Timestamp) -> Option<Timestamp> {
+    issuer_deadline(at, SERVICE_OBSERVATION_STALE_SECONDS)
+}
+
+fn probe_deadline(at: Timestamp, check: &HealthCheck) -> Option<Timestamp> {
+    issuer_deadline(at, probe_lifetime(check))
+}
+
 fn valid_until(service: &ServiceSpec, health: &Health, now: Timestamp) -> Option<Timestamp> {
-    let mut deadline = health
-        .observed_at
-        .saturating_add(SERVICE_OBSERVATION_STALE_SECONDS);
+    let mut deadline = observation_deadline(health.observed_at)?;
     for (container, probe) in service.containers.iter().zip(&health.probes) {
         if let Some(check) = &container.health_check {
             if !probe.ready {
                 return None;
             }
-            deadline = deadline.min(probe.at.saturating_add(probe_lifetime(check)));
+            deadline = deadline.min(probe_deadline(probe.at, check)?);
         }
     }
     (deadline > now).then_some(deadline)
@@ -107,7 +113,7 @@ pub(super) fn observe(
         return Ok(Some((running && value.is_some(), false)));
     };
     let before = ready(service, &state, now);
-    if !running || now.saturating_sub(state.observed_at) >= SERVICE_OBSERVATION_STALE_SECONDS {
+    if !running || observation_deadline(state.observed_at).is_none_or(|deadline| now >= deadline) {
         reset_probes(&mut state);
     }
     state.observed_at = now;
@@ -186,7 +192,7 @@ pub(super) fn report(
     }
     let now = maintenance::clock(reader)?.at;
     let mut state = health(reader, work.permit)?;
-    if now.saturating_sub(state.observed_at) >= SERVICE_OBSERVATION_STALE_SECONDS {
+    if observation_deadline(state.observed_at).is_none_or(|deadline| now >= deadline) {
         return Err(ErrorCode::PermanentReportStale.into());
     }
     let before = ready(service, &state, now);
@@ -198,7 +204,7 @@ pub(super) fn report(
     {
         return Err(ErrorCode::PermanentReportStale.into());
     }
-    if now.saturating_sub(probe.at) >= probe_lifetime(check) {
+    if probe_deadline(probe.at, check).is_none_or(|deadline| now >= deadline) {
         *probe = Probe::default();
     }
     probe.sequence = report.sequence;

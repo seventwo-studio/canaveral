@@ -36,7 +36,7 @@ Project owners set policy within the organisation's effective limits. Each polic
 separate waiting and held quotas for count, CPU, memory, disk and GPU memory.
 Both policies must allow size, lifetime, image source and network access.
 The default count limits are 100,000 waiting and 1,024 held per scope, with
-each resource dimension bounded by the largest exact JSON integer. The maximum lifetime and the maximum queue horizon each default to 24 hours
+each resource dimension bounded by the largest exact JSON integer. The nominal maximum lifetime and queue horizon each default to 24 hours
 and may be set lower. Changes to image, access and size rules apply to new requests
 and admission of queued requests. Changes to lifetime also constrain
 renewal. Existing lease deadlines remain valid.
@@ -103,14 +103,18 @@ check makes delayed or duplicate proposals harmless. These delays extend
 wall time to expiry, with no finite bound during an unbounded outage. A bad wall
 clock after bootstrap cannot change elapsed lifetime. Absolute timestamps
 are anchored to bootstrap time and can drift from UTC. Lease deadline and
-renewal checks use logical time, with zero grace and no timeout reads inside
-apply. A later host supervisor must enforce its own deadline while control is
+renewal checks use logical time, with no timeout reads inside apply. Each new deadline adds ten committed seconds to the requested or configured
+duration, allowing for an in-flight tick and the next accumulating interval.
+With timely, exact-rate ticks, physical time to the computed deadline ranges
+from the nominal duration to that duration plus ten seconds. Lost intervals
+and delayed apply can extend it further. Existing lease or queue deadlines
+can shorten a dependent hold or notice. A later host supervisor must enforce its own deadline while control is
 unavailable.
 
-With multiple voters the clock stands still until the store can prove an
-internal proposal came from the leader of the committing term. Leases,
+The replicated clock advances only on a stable single voter with a
+confirmed command in the same term. With multiple voters it stands still. Leases,
 sessions, setup credentials, join tokens, preemption holds and notices do not
-expire during that interval. Refusal windows do not reopen. The daemon
+expire during that interval. Receipt retention also stops. Refusal windows do not reopen. The daemon
 returns `ephemeral_clock_unavailable` (503) for new submissions, renewals and
 placement explanations while the store cannot advance time. A submission or
 renewal is checked against its operation receipt first, with the same
@@ -136,7 +140,8 @@ submission. A refusal keeps that ID refused while the record is retained.
 A clock sweep visits at most 32 waiting entries per tick and ends stranded
 requests after a policy or node change. It also clears expired terminal
 records, up to 32 per tick. The newest 1,024 terminal records per project are
-retained for up to 24 logical hours plus bounded-batch sweep lag. This count
+retained for up to 24 logical hours plus the issuer margin and bounded-batch
+sweep lag. This count
 also caps stored refusals. An organisation can retain up to 1,024 terminal
 records per existing project. There is no organisation project-count limit,
 so the per-project bound gives no fixed organisation-wide history limit.
@@ -241,7 +246,7 @@ cannot prove the minimum in 16,384 trials, the command refuses with
 `unavailable` and issues no notice. A successful command returns the hold it
 took: its node, its hold ID, its expiry and the selected leases with project,
 request, generation, lease, node and hold identities and notice deadlines. It
-holds the node for at most 60 logical seconds, bounded by the
+holds the node for 60 logical seconds plus the issuer margin, bounded by the
 request's queue deadline. Failover identifies the workload, placement shape
 and ledger revision. During the hold, only that trigger may reserve on the
 node. Confirmed destruction still precedes capacity reuse. A retry of the
@@ -306,7 +311,7 @@ for, a scope is ranked exactly while it has waiting requests and its waiting
 usage counts them, and a lease under notice names a hold recorded on its node
 that lists it. The domain tests run the check after each command, and the
 in-memory store runs it after every proposal in test and fixture builds,
-which covers the daemon's HTTP tests. Notices last 15 seconds
+which covers the daemon's HTTP tests. Notices last 15 seconds plus the issuer margin
 or until the original lease deadline, whichever comes first. The assignment
 must still pass revision, quota and capacity checks.
 
@@ -411,5 +416,7 @@ Schema and state 42, Raft 39 and `CNVSNP34` add leaf pins, endpoint updates,
 departing-voter dispositions, domain-effect versions and trust archives.
 Schema and state 43, Raft 40 and `CNVSNP35` add leader-proven internal
 commands, renewal confirmations and the loss prefix hold.
+Schema and state 44, Raft 41 and `CNVSNP36` add protected executions.
+Schema and state 45, Raft 42 and `CNVSNP37` add remote placement and issuer margins.
 Earlier markers are refused. The command envelope stays
 at 2 and the outcome envelope at 1.

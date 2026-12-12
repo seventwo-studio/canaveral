@@ -649,9 +649,45 @@ async fn forwarded_write_replays_after_lost_raft_reply() {
         follower.propose(command.clone()).await,
         Err(StoreError::Unavailable)
     ));
+    let Outcome::V1(Applied::Resource(Resource::Node(rotated))) =
+        leader.propose(command).await.unwrap()
+    else {
+        panic!("owning node could not edit its identity");
+    };
+    let publish_mesh = |change_control_address: bool| {
+        let mut public = rotated.cluster.identity.clone();
+        public.mesh_public_key =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7; 32]);
+        public.endpoints.push("wg://192.0.2.7:51820".into());
+        if change_control_address {
+            public.endpoints.push("192.0.2.7:443".into());
+        }
+        Command::V2(CommandV2 {
+            actor: Actor::Node(actor),
+            at: time(),
+            operation: Some(Operation {
+                id: Uuid::new_v4(),
+                fingerprint: Fingerprint::of(b"fixture scoped mesh publication"),
+            }),
+            if_match: Some(rotated.version),
+            mutation: Mutation::RotateNodeIdentity {
+                node: actor,
+                identity: public,
+            },
+        })
+    };
     assert!(matches!(
-        leader.propose(command).await.unwrap(),
-        Outcome::V1(Applied::Resource(_))
+        follower.propose(publish_mesh(false)).await,
+        Err(StoreError::Unavailable)
+    ));
+    // This identity is a voting member. Only its owner can publish the mesh endpoint.
+    assert!(matches!(
+        leader.propose(publish_mesh(true)).await.unwrap(),
+        Outcome::V1(Applied::Rejected(ErrorCode::Forbidden))
+    ));
+    assert!(matches!(
+        leader.propose(publish_mesh(false)).await.unwrap(),
+        Outcome::V1(Applied::Resource(Resource::Node(_)))
     ));
     let follower = Arc::new(follower);
     let remote = start_replicated_http(Arc::clone(&follower)).await;
@@ -1117,7 +1153,7 @@ impl Fixture {
         identity.endpoints = vec!["127.0.0.1:8000".into()];
         let outcome = proposal(
             &s,
-            Actor::Node(node_actor),
+            operator.actor,
             Mutation::RotateNodeIdentity {
                 node: node_actor,
                 identity,
@@ -4652,6 +4688,9 @@ async fn relative_lifetimes_after_downtime() {
         };
     }
     let assert_timing = |reply: &Reply, issued: u64, lifetime: u64| {
+        // Two capped ticks may have accrued before issuance. The exact
+        // upper bound also covers the case where neither was outstanding.
+        let lifetime = lifetime + 10;
         assert_eq!(reply.headers["canaveral-logical-time"], issued.to_string());
         assert_eq!(
             reply.headers["canaveral-expires-at"],
@@ -4670,6 +4709,7 @@ async fn relative_lifetimes_after_downtime() {
     )
     .await;
     assert_timing(&session, at, MAX_SESSION_LIFETIME);
+    let issued_session = Auth::bearer(session.json()["token"].as_str().unwrap());
 
     let work = tempfile::tempdir().unwrap();
     let session_path = work.path().join("operator");
@@ -4791,7 +4831,7 @@ async fn relative_lifetimes_after_downtime() {
         .code(ErrorCode::InvalidRequest);
     let waiting = put!(&path, &key_auth, request).await;
     assert_eq!(waiting.json()["state"], "waiting");
-    assert_eq!(waiting.json()["spec"]["queueDeadline"], at + 720);
+    assert_eq!(waiting.json()["spec"]["queueDeadline"], at + 730);
     assert_timing(&waiting, at, 720);
 
     let View::EphemeralAdmission(Some(expected)) = store
@@ -4843,7 +4883,43 @@ async fn relative_lifetimes_after_downtime() {
     .await;
     assert_eq!(renewed.status, 200);
     assert_timing(&renewed, at + 5, 900);
-    assert_eq!(renewed.json()["lease"]["deadline"], at + 905);
+    assert_eq!(renewed.json()["lease"]["deadline"], at + 915);
+
+    for (elapsed, expected) in [(99, "available"), (100, "expired")] {
+        testing::tick_to(&*store, at + elapsed).await;
+        let list = server
+            .send(Method::GET, "/join-tokens", &operator.auth, None, None)
+            .await;
+        assert_eq!(list.json()["items"][0]["state"], expected);
+    }
+    for (elapsed, status) in [(43_209, 200), (43_210, 401)] {
+        testing::advance_memory_fixture_clock(&store, at + elapsed);
+        assert_eq!(
+            server
+                .send(Method::GET, "/me", &issued_session, None, None)
+                .await
+                .status,
+            status
+        );
+    }
+    let verifier = CredentialKind::Setup.verifier(&new_token).unwrap();
+    let check_setup = || {
+        store.read(Query {
+            actor: Actor::Setup(verifier),
+            at: time(),
+            kind: QueryKind::CheckSetup,
+        })
+    };
+    testing::advance_memory_fixture_clock(&store, at + 86_409);
+    assert_eq!(
+        check_setup().await.unwrap().unwrap().value,
+        View::SetupUsable
+    );
+    testing::tick_to(&*store, at + 86_410).await;
+    assert!(matches!(
+        check_setup().await,
+        Ok(Err(ErrorCode::InvalidCredentials))
+    ));
     server.stop().await;
 }
 

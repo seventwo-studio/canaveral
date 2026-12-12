@@ -43,6 +43,17 @@ pub struct Settings {
     pub node_certificate_seconds: Option<u64>,
     #[arg(long, env = "CANAVERAL_CORE_NODE_RENEW_BEFORE_SECONDS")]
     pub node_renew_before_seconds: Option<u64>,
+    /// WireGuard UDP address other members can reach. Its absence disables the mesh.
+    #[arg(long, env = "CANAVERAL_CORE_MESH_ADVERTISE")]
+    pub mesh_advertise: Option<SocketAddr>,
+    #[arg(long, env = "CANAVERAL_CORE_MESH_LISTEN_PORT")]
+    pub mesh_listen_port: Option<u16>,
+    #[arg(long, env = "CANAVERAL_CORE_MESH_INTERFACE")]
+    pub mesh_interface: Option<String>,
+    #[arg(long, env = "CANAVERAL_CORE_MESH_SOCKET")]
+    pub mesh_socket: Option<PathBuf>,
+    #[arg(long, env = "CANAVERAL_CORE_REGISTRY_IMPORTS")]
+    pub registry_imports: Option<PathBuf>,
     #[arg(long, env = "CANAVERAL_CORE_ORIGIN")]
     pub origin: Option<String>,
     #[arg(long, env = "CANAVERAL_CORE_TLS_CERT")]
@@ -210,6 +221,27 @@ impl Serve {
         let host = flags.host.or(file.host).unwrap_or(true);
         let state = flags.state_dir.or(file.state_dir).unwrap_or(paths.state);
         let _state_lock = node_enrolment::lock_state(&state)?;
+        let runtime = flags
+            .runtime_dir
+            .or(file.runtime_dir)
+            .or(paths.runtime)
+            .unwrap_or_else(|| state.join("runtime"));
+        let mesh = node_enrolment::mesh::Config {
+            advertise: flags.mesh_advertise.or(file.mesh_advertise),
+            listen_port: flags
+                .mesh_listen_port
+                .or(file.mesh_listen_port)
+                .unwrap_or(51820),
+            interface: flags
+                .mesh_interface
+                .or(file.mesh_interface)
+                .unwrap_or_else(|| "cnvwg0".into()),
+            socket: flags
+                .mesh_socket
+                .or(file.mesh_socket)
+                .unwrap_or_else(|| runtime.join("mesh.sock")),
+        };
+        mesh.validate()?;
         let replication_bind = flags.replication_bind.or(file.replication_bind);
         let renewal = flags
             .node_renew_before_seconds
@@ -223,8 +255,11 @@ impl Serve {
             if replication_bind.is_none()
                 && !node_enrolment::BootstrapReplica::has_provision(&state)?
             {
-                return node_enrolment::run_member(member, &state, renewal, None, signals.wait())
-                    .await;
+                let monitor = Monitor::start(&state, &runtime)?;
+                return tokio::select! {
+                    result = node_enrolment::run_member(member, &state, &runtime, renewal, mesh, None, signals.wait()) => result,
+                    _ = monitor.run_member() => Err(local("local status monitor stopped")),
+                };
             }
             Some(member)
         } else {
@@ -233,6 +268,11 @@ impl Serve {
         if !control {
             return Err(local("a host-only daemon must enrol before starting"));
         }
+        let imports = flags
+            .registry_imports
+            .or(file.registry_imports)
+            .map(|path| crate::remote_placement::ImportCatalogue::open(&path, &state))
+            .transpose()?;
         let defaults = Limits::default();
         let listen = ListenConfig {
             bind: flags
@@ -300,11 +340,6 @@ impl Serve {
         if !(60..=86_400).contains(&certificate_seconds) {
             return Err(local("invalid node certificate lifetime"));
         }
-        let runtime = flags
-            .runtime_dir
-            .or(file.runtime_dir)
-            .or(paths.runtime)
-            .unwrap_or_else(|| state.join("runtime"));
         private_file::private_dir(&runtime)
             .map_err(|_| local("could not create runtime directory"))?;
         let monitor = Monitor::start(&state, &runtime)?;
@@ -457,7 +492,9 @@ impl Serve {
                     result = control_plane => result,
                     _ = replica_transport => Err(local("replication trust refresh stopped")),
                     _ = inventory => Err(local("host role stopped")),
-                    () = drive_clock(&*store, change_signal.as_ref()), if replica.is_none() => Err(local("clock driver stopped")),
+                    _ = crate::remote_placement::run(&store, bootstrap.node.actor(), replication.is_some(), imports, change_signal.as_ref()), if control => Err(local("remote placement controller stopped")),
+                    _ = node_enrolment::run_local_mesh(&store, &state, &runtime, mesh, replication.is_some(), change_signal.as_ref()) => Err(local("local mesh supervision stopped")),
+                    () = drive_clock(&store, replication.is_some(), change_signal.as_ref()), if control => Err(local("clock driver stopped")),
                 };
                 let _ = stop_enrolment.send(());
                 result
@@ -476,54 +513,77 @@ impl Serve {
     }
 }
 
-async fn drive_clock(store: &impl Store, signal: Option<&canaverald::ChangeSignal>) {
-    // Standalone stores can advance the clock without term-bound leader evidence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClockAuthority {
+    Local,
+    Replicated(canaveral_store::replication::LeaderCommandAuthority),
+}
+
+async fn clock_authority(store: &SqliteStore, replicated: bool) -> Option<ClockAuthority> {
+    if replicated {
+        let permit = canaverald::control_features::require_ephemeral_clock(store)
+            .await
+            .ok()?;
+        return permit
+            .authority(store)
+            .await
+            .ok()
+            .map(ClockAuthority::Replicated);
+    }
+    matches!(store.ephemeral_clock_available().await, Ok(true)).then_some(ClockAuthority::Local)
+}
+
+async fn drive_clock(
+    store: &SqliteStore,
+    replicated: bool,
+    signal: Option<&canaverald::ChangeSignal>,
+) {
+    let mut authority = clock_authority(store, replicated).await;
     let mut previous = tokio::time::Instant::now();
     loop {
         tokio::time::sleep_until(previous + std::time::Duration::from_secs(1)).await;
+        let observed = clock_authority(store, replicated).await;
+        if observed != authority {
+            authority = observed;
+            previous = tokio::time::Instant::now();
+            continue;
+        }
         let Some(elapsed_seconds) = clock_step(&mut previous, tokio::time::Instant::now()) else {
             continue;
         };
-        if !matches!(store.ephemeral_clock_available().await, Ok(true)) {
+        let Some(authority) = authority else { continue };
+        let query = Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::Clock,
+        };
+        let Ok(Ok(reply)) = store.read(query.clone()).await else {
             continue;
+        };
+        let View::Clock(expected_at) = reply.value else {
+            continue;
+        };
+        let command = Command::V2(CommandV2 {
+            actor: Actor::Internal,
+            at: 0,
+            if_match: None,
+            operation: None,
+            mutation: Mutation::AdvanceClock {
+                expected_at,
+                elapsed_seconds,
+            },
+        });
+        match authority {
+            ClockAuthority::Local => {
+                let _ = store.propose(command).await;
+            }
+            ClockAuthority::Replicated(authority) => {
+                let _ = store.propose_leader_command(authority, command).await;
+            }
         }
-        if let Ok(Ok(reply)) = store
-            .read(Query {
-                actor: Actor::Internal,
-                at: 0,
-                kind: QueryKind::Clock,
-            })
-            .await
-        {
-            if let View::Clock(expected_at) = reply.value {
-                let result = store
-                    .propose(Command::V2(CommandV2 {
-                        actor: Actor::Internal,
-                        at: 0,
-                        if_match: None,
-                        operation: None,
-                        mutation: Mutation::AdvanceClock {
-                            expected_at,
-                            elapsed_seconds,
-                        },
-                    }))
-                    .await;
-                if result.is_ok() {
-                    if let Ok(Ok(after)) = store
-                        .read(Query {
-                            actor: Actor::Internal,
-                            at: 0,
-                            kind: QueryKind::Clock,
-                        })
-                        .await
-                    {
-                        if after.cursor != reply.cursor {
-                            if let Some(signal) = signal {
-                                signal.notify();
-                            }
-                        }
-                    }
-                }
+        if let (Some(signal), Ok(Ok(after))) = (signal, store.read(query).await) {
+            if after.cursor != reply.cursor {
+                signal.notify();
             }
         }
     }
@@ -536,7 +596,7 @@ fn clock_step(previous: &mut tokio::time::Instant, observed: tokio::time::Instan
     }
     // Consume this interval even if the caller cannot commit the tick.
     *previous += std::time::Duration::from_secs(elapsed);
-    Some(elapsed.min(5) as u8)
+    Some(elapsed.min(u64::from(canaveral_domain::CLOCK_TICK_CAP)) as u8)
 }
 
 fn read_settings(path: Option<PathBuf>, default: &Path) -> Result<Settings, Failure> {

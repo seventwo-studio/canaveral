@@ -1,0 +1,485 @@
+use super::*;
+use canaveral_mesh::{
+    memory::{Fault, MemoryAdapter, MemoryHandle, OverlayPacket},
+    FileRevisionStore, InterfaceConfig, RevisionState,
+};
+use std::{cell::Cell, io, os::unix::fs::MetadataExt};
+
+#[derive(Clone, Copy)]
+struct Clock<'a>(&'a Cell<Duration>);
+
+impl ContinuousClock for Clock<'_> {
+    fn now(&self) -> Duration {
+        self.0.get()
+    }
+
+    fn boot_id(&self) -> Uuid {
+        Uuid::from_u128(77)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    AfterReserve,
+    NativeInstall,
+    ReadBack,
+    AfterAcknowledge,
+}
+
+struct Journal {
+    disk: FileRevisionStore,
+    cut: Option<Cut>,
+}
+
+impl RevisionStore for Journal {
+    fn load(&mut self) -> io::Result<RevisionState> {
+        self.disk.load()
+    }
+
+    fn save(&mut self, state: RevisionState) -> io::Result<()> {
+        let ack = state.applied == state.floor;
+        self.disk.save(state)?;
+        if self.cut
+            == Some(if ack {
+                Cut::AfterAcknowledge
+            } else {
+                Cut::AfterReserve
+            })
+        {
+            return Err(io::Error::other("test crash after journal commit"));
+        }
+        Ok(())
+    }
+}
+
+pub(in crate::node_enrolment) struct Machine<'a> {
+    running: Running<MemoryAdapter<Clock<'a>>, Clock<'a>, Journal>,
+    data: MemoryHandle<Clock<'a>>,
+}
+
+impl<'a> Machine<'a> {
+    pub(in crate::node_enrolment) fn fresh(
+        directory: &Path,
+        subject: SubjectId,
+        time: &'a Cell<Duration>,
+    ) -> Self {
+        let (adapter, data) = MemoryAdapter::new(Clock(time));
+        Self::open(directory, subject, time, data, adapter, true, None)
+    }
+
+    fn open(
+        directory: &Path,
+        subject: SubjectId,
+        time: &'a Cell<Duration>,
+        data: MemoryHandle<Clock<'a>>,
+        adapter: MemoryAdapter<Clock<'a>>,
+        first: bool,
+        cut: Option<Cut>,
+    ) -> Self {
+        let scope = Scope {
+            installation: subject.installation_id,
+            epoch: EPOCH,
+        };
+        let mut disk = if first {
+            FileRevisionStore::initialize(directory, scope, subject.node_id)
+        } else {
+            FileRevisionStore::open(directory)
+        }
+        .unwrap();
+        let state = disk.load().unwrap();
+        let clock = Clock(time);
+        let mesh = Mesh::new(
+            adapter,
+            clock,
+            || Ok(Journal { disk, cut }),
+            InterfaceConfig {
+                scope,
+                node: subject.node_id,
+                private_key: canaveral_mesh::PrivateKey::new([6; 32]),
+                overlay_addresses: [overlay_address(subject.installation_id, subject.node_id)]
+                    .into(),
+                listen: "0.0.0.0:51820".parse().unwrap(),
+            },
+        )
+        .unwrap();
+        Self {
+            data,
+            running: Running {
+                mesh,
+                clock,
+                subject,
+                floor: state.floor,
+                applied: state.applied,
+                verified: None,
+                observed_revision: None,
+                deadline: None,
+                challenge: None,
+            },
+        }
+    }
+
+    pub(in crate::node_enrolment) fn request(
+        &mut self,
+        key: [u8; 32],
+        endpoint: SocketAddr,
+    ) -> Request {
+        Request {
+            nonce: self.running.challenge(),
+            public_key: key,
+            endpoint,
+            publish_new_key: true,
+            previous_public: None,
+            floor: self.running.floor,
+            applied: self.running.applied,
+        }
+    }
+
+    pub(in crate::node_enrolment) fn receive(
+        &mut self,
+        plan: Plan,
+    ) -> Result<AppliedRevision, Failure> {
+        self.running.receive(plan)
+    }
+
+    pub(in crate::node_enrolment) fn peers(&self) -> BTreeSet<Uuid> {
+        self.running.peers()
+    }
+
+    pub(in crate::node_enrolment) fn packet(
+        &self,
+        node: Uuid,
+        key: [u8; 32],
+        incarnation: u64,
+    ) -> bool {
+        self.data.snapshot().is_some_and(|snapshot| {
+            self.data.release_overlay(OverlayPacket {
+                revision: snapshot.stamp,
+                peer: PeerIdentity {
+                    node,
+                    public_key: key,
+                    incarnation,
+                },
+                address: overlay_address(self.running.subject.installation_id, node),
+                bytes: 42,
+                ingress: true,
+            })
+        })
+    }
+}
+
+fn subject() -> SubjectId {
+    SubjectId {
+        installation_id: Uuid::from_u128(1),
+        node_id: Uuid::from_u128(2),
+        incarnation: 1,
+    }
+}
+
+fn plan(subject: SubjectId, revision: u64, nonce: Uuid) -> Plan {
+    Plan {
+        recipient: subject,
+        scope: Scope {
+            installation: subject.installation_id,
+            epoch: EPOCH,
+        },
+        revision,
+        nonce,
+        peers: vec![PlannedPeer {
+            node: Uuid::from_u128(3),
+            incarnation: 9,
+            public_key: STANDARD.encode([31; 32]),
+            endpoint: "192.0.2.3:51820".parse().unwrap(),
+        }],
+    }
+}
+
+#[test]
+fn plan_binding_replay_and_deadline_keep_the_gate_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let time = Cell::new(Duration::from_secs(3));
+    let local = subject();
+    let mut machine = Machine::fresh(temp.path(), local, &time);
+    let peer = Uuid::from_u128(3);
+    assert!(!machine.packet(peer, [31; 32], 9));
+    for (field, invalid_plan) in [
+        (
+            "recipient",
+            (|plan: &mut Plan| plan.recipient.node_id = Uuid::from_u128(8)) as fn(&mut Plan),
+        ),
+        ("incarnation", |plan: &mut Plan| {
+            plan.recipient.incarnation += 1
+        }),
+        ("installation", |plan: &mut Plan| {
+            plan.scope.installation = Uuid::from_u128(8)
+        }),
+        ("epoch", |plan: &mut Plan| plan.scope.epoch += 1),
+        ("nonce", |plan: &mut Plan| plan.nonce = Uuid::from_u128(8)),
+    ] {
+        let mut candidate = plan(local, 10, machine.running.challenge());
+        invalid_plan(&mut candidate);
+        assert!(machine.receive(candidate).is_err(), "{field}");
+        assert!(!machine.packet(peer, [31; 32], 9), "{field}");
+    }
+    let first = plan(local, 10, machine.running.challenge());
+    time.set(Duration::from_secs(9));
+    assert_eq!(machine.receive(first.clone()).unwrap().revision, 10);
+    assert!(machine.packet(peer, [31; 32], 9));
+    assert!(machine.receive(first.clone()).is_err());
+    let _ = machine.running.challenge();
+    assert!(machine.receive(first).is_err());
+    let old = plan(local, 9, machine.running.challenge());
+    assert!(machine.receive(old).is_err());
+    time.set(Duration::from_secs(22));
+    assert!(machine.packet(peer, [31; 32], 9));
+    time.set(Duration::from_secs(23));
+    assert!(!machine.packet(peer, [31; 32], 9));
+    let delayed = plan(local, 11, machine.running.challenge());
+    time.set(Duration::from_secs(43));
+    assert!(machine.receive(delayed).is_err());
+    assert!(!machine.packet(peer, [31; 32], 9));
+    let fresh = plan(local, 11, machine.running.challenge());
+    machine.receive(fresh).unwrap();
+    assert!(machine.packet(peer, [31; 32], 9));
+}
+
+#[test]
+fn journal_cuts_require_a_new_revision_before_reopening() {
+    for cut in [
+        Cut::AfterReserve,
+        Cut::NativeInstall,
+        Cut::ReadBack,
+        Cut::AfterAcknowledge,
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let time = Cell::new(Duration::from_secs(3));
+        let local = subject();
+        let (adapter, data) = MemoryAdapter::new(Clock(&time));
+        let mut first = Machine::open(
+            temp.path(),
+            local,
+            &time,
+            data.clone(),
+            adapter,
+            true,
+            Some(cut),
+        );
+        match cut {
+            Cut::NativeInstall => data.inject(Fault::CrashBetweenPeers),
+            Cut::ReadBack => data.inject(Fault::ReadBackMismatch),
+            _ => {}
+        }
+        let candidate = plan(local, 10, first.running.challenge());
+        assert!(first.receive(candidate).is_err());
+        assert!(!first.packet(Uuid::from_u128(3), [31; 32], 9));
+        drop(first);
+        let mut recovered = Machine::open(
+            temp.path(),
+            local,
+            &time,
+            data.clone(),
+            data.reconnect(),
+            false,
+            None,
+        );
+        assert_eq!(recovered.running.floor, Some(10));
+        assert_eq!(
+            recovered.running.applied,
+            (cut == Cut::AfterAcknowledge).then_some(10)
+        );
+        for revision in [9, 10] {
+            let stale = plan(local, revision, recovered.running.challenge());
+            assert!(recovered.receive(stale).is_err());
+            assert!(!recovered.packet(Uuid::from_u128(3), [31; 32], 9));
+        }
+        let fresh = plan(local, 11, recovered.running.challenge());
+        recovered.receive(fresh).unwrap();
+        assert!(recovered.packet(Uuid::from_u128(3), [31; 32], 9));
+    }
+}
+
+#[test]
+fn mesh_public_key_matches_rfc7748() {
+    // Alice's public-key derivation in the RFC 7748 X25519 example.
+    let private = STANDARD
+        .decode("dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let key = LocalKey {
+        private,
+        pending: true,
+        first_use: true,
+        previous_public: None,
+    };
+    assert_eq!(
+        key.public_string(),
+        "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo="
+    );
+}
+
+#[test]
+fn durable_mesh_identity_rotates_without_disclosing_the_private_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("state");
+    private_file::private_state_dir(&directory).unwrap();
+    let local = subject();
+    let mut first = IdentityFile::open_or_create(&directory, local, None).unwrap();
+    let public = first.key.public();
+    assert_ne!(public, first.key.private);
+    assert_eq!(
+        directory.join(KEY_FILE).metadata().unwrap().mode() & 0o777,
+        0o600
+    );
+    let reopened = IdentityFile::open_or_create(&directory, local, None).unwrap();
+    assert_eq!(reopened.key.public(), public);
+    first.published(&directory).unwrap();
+    IdentityFile::rotate(&directory).unwrap();
+    let rotated = IdentityFile::open_or_create(&directory, local, None).unwrap();
+    assert_ne!(rotated.key.public(), public);
+    assert_eq!(rotated.key.previous_public, Some(public));
+    assert!(!rotated.key.first_use && rotated.key.pending);
+    assert!(IdentityFile::open_or_create(
+        &directory,
+        SubjectId {
+            incarnation: 2,
+            ..local
+        },
+        None
+    )
+    .is_err());
+}
+
+#[test]
+fn mesh_settings_refuse_invalid_names_and_endpoints() {
+    let mut config = Config {
+        advertise: None,
+        listen_port: 51820,
+        interface: "cnvwg0".into(),
+        socket: "mesh.sock".into(),
+    };
+    config.validate().unwrap();
+    config.advertise = Some("192.0.2.1:51820".parse().unwrap());
+    config.validate().unwrap();
+    for endpoint in [
+        "0.0.0.0:51820",
+        "127.0.0.1:51820",
+        "192.0.2.1:0",
+        "[::ffff:192.0.2.1]:51820",
+    ] {
+        config.advertise = Some(endpoint.parse().unwrap());
+        assert!(config.validate().is_err(), "{endpoint}");
+    }
+    config.advertise = None;
+    for interface in ["", "wireguard-toolong-name", "cnv/mesh", "cnv mesh"] {
+        config.interface = interface.into();
+        assert!(config.validate().is_err(), "{interface}");
+    }
+    config.interface = "cnvwg0".into();
+    for port in [0, 51821] {
+        config.listen_port = port;
+        assert!(config.validate().is_err());
+    }
+}
+
+fn plan_node(identity: SubjectId, public_key: [u8; 32], endpoint: &str) -> Node {
+    Node {
+        id: identity.node_id,
+        name: "Fixture node".into(),
+        created_at: 1,
+        version: 1,
+        inventory: NodeInventory {
+            platform: HostPlatform::Linux,
+            architecture: "aarch64".into(),
+            logical_cpus: 1,
+            memory_bytes: 1024,
+            gpu_memory_bytes: None,
+            reported_at: 1,
+            disk: None,
+            os_name: None,
+            os_version: None,
+            virtualisation: None,
+            health: None,
+        },
+        cluster: Box::new(NodeCluster {
+            incarnation: identity.incarnation,
+            identity: PublicNodeIdentity {
+                mesh_public_key: STANDARD.encode(public_key),
+                endpoints: vec![format!("wg://{endpoint}")],
+                ..PublicNodeIdentity::default()
+            },
+            ..NodeCluster::default()
+        }),
+    }
+}
+
+#[test]
+fn malformed_legacy_peer_cannot_withdraw_other_nodes_plans() {
+    let own = subject();
+    let peer = SubjectId {
+        node_id: Uuid::from_u128(3),
+        ..own
+    };
+    let invalid = SubjectId {
+        node_id: Uuid::from_u128(4),
+        ..own
+    };
+    let scope = Scope {
+        installation: own.installation_id,
+        epoch: EPOCH,
+    };
+    let nodes = [
+        plan_node(own, [16; 32], "192.0.2.2:51820"),
+        plan_node(peer, [17; 32], "192.0.2.3:51820"),
+        plan_node(invalid, [18; 32], "127.0.0.1:51820"),
+    ];
+    let request = Request {
+        nonce: Uuid::new_v4(),
+        public_key: [16; 32],
+        endpoint: "192.0.2.2:51820".parse().unwrap(),
+        publish_new_key: false,
+        previous_public: None,
+        floor: None,
+        applied: None,
+    };
+    let plan = Plan::project(own, scope, 1, &nodes, &request).unwrap();
+    assert_eq!(
+        plan.peers.iter().map(|peer| peer.node).collect::<Vec<_>>(),
+        [peer.node_id]
+    );
+    let previous = SubjectId {
+        incarnation: own.incarnation + 1,
+        ..own
+    };
+    assert!(Plan::project(previous, scope, 1, &nodes, &request).is_err());
+}
+
+#[test]
+fn mesh_key_replacement_requires_exact_predecessor() {
+    let own = subject();
+    let endpoint = "192.0.2.2:51820";
+    let node = plan_node(own, [16; 32], endpoint);
+    let mut request = Request {
+        nonce: Uuid::new_v4(),
+        public_key: [17; 32],
+        endpoint: endpoint.parse().unwrap(),
+        publish_new_key: true,
+        previous_public: None,
+        floor: None,
+        applied: None,
+    };
+    for previous in [None, Some([17; 32]), Some([18; 32])] {
+        request.previous_public = previous;
+        assert!(matches!(
+            replacement(&node, &request),
+            Err(Failure::Api(ErrorCode::InvalidCredentials))
+        ));
+    }
+    request.previous_public = Some([16; 32]);
+    assert_eq!(
+        replacement(&node, &request)
+            .unwrap()
+            .unwrap()
+            .mesh_public_key,
+        STANDARD.encode([17; 32])
+    );
+}

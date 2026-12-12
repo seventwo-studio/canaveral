@@ -306,13 +306,15 @@ and a loss log prefix that holds until all pinned voters apply the resolving
 slot. Schema and state 44, Raft 41 and `CNVSNP36` add protected execution
 admissions, renewal identities and retirement records. Control checkpoints
 sign committed HTTP API endpoints alongside enrolment endpoints and peer pins.
+Schema and state 45, Raft 42 and `CNVSNP37` add remote placement progress
+and committed-clock issuer margins. Wire v25 uses `CNVQ` and ALPN `canaveral-store/25`.
 The store exposes applied trust evidence
 for the last 16 membership positions.
 `CNVSNP29` added permanent reconcile records to `CNVSNP28`. Open checks the
 exact SQLite schema and Raft markers before
 replay, and snapshot install checks the exact image marker.
 For development, use a fresh state directory. A fresh control daemon
-provisions one replicated voter. SQLite records the store mode before
+starts standalone unless a replication bind provisions the first voter. SQLite records the store mode before
 Raft starts and refuses to open a replica in standalone mode.
 
 Operators can read `GET /nodes/{nodeId}/usage` for configured, reserved,
@@ -341,11 +343,11 @@ The final step of a joint change waits until every retained checkpoint edge
 through the joint step holds archived quorum signatures, so a member can
 verify the control set after the voters that signed an anchor have left.
 `leader_barrier` returns the producing leader and, once committed, its API address
-for request forwarding. The daemon does not yet drive these interfaces, and
-the TLS transport does not yet bind each peer to its own issuer and pin.
+for request forwarding. Enrolled peers use the committed issuer and leaf pins.
 
 Replicated clock commands can use the store's leader-proven command path. A
 confirmation in the intent's originating term establishes that the leader
-observed that intent committed and applied. Queue integration must register
-clock commands and reset the clock baseline when leadership changes. Until
-then, a bare clock tick in a replicated log moves nothing.
+observed that intent committed and applied. The clock driver resets its elapsed-time
+baseline whenever authority changes. Only a stable single voter can confirm
+ticks. Bare ticks, joint configurations and multi-voter configurations
+leave the replicated clock unchanged.

@@ -40,6 +40,8 @@ pub(crate) struct MemberState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     checkpoint: Option<Checkpoint>,
     private_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_mesh_key: Option<mesh::LocalKey>,
     phase: Phase,
 }
 
@@ -59,6 +61,25 @@ enum Phase {
 }
 
 impl MemberState {
+    #[cfg(test)]
+    pub(super) fn placement_fixture(
+        endpoint: SocketAddr,
+        ca: PublicControlCa,
+        certificate: Issued,
+    ) -> Self {
+        Self {
+            installation_id: certificate.subject.installation_id,
+            node_id: certificate.subject.node_id,
+            endpoints: vec![endpoint],
+            authorities: vec![ca],
+            _bundle_revision: 0,
+            checkpoint: None,
+            private_key: String::new(),
+            pending_mesh_key: None,
+            phase: Phase::Active { certificate },
+        }
+    }
+
     pub fn read(directory: &Path) -> Result<Option<Self>, Failure> {
         load(&directory.join(FILE))
     }
@@ -156,13 +177,8 @@ pub(crate) async fn join(args: Join) -> Result<serde_json::Value, Failure> {
             state
         }
         None => {
-            let random = ring::rand::SystemRandom::new();
-            // The mesh package will rotate this provisional public key when
-            // it configures the actual mesh. This package never joins WireGuard.
-            let mesh =
-                ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::X25519, &random)
-                    .and_then(|key| key.compute_public_key())
-                    .map_err(|_| crypto_error())?;
+            let mesh = mesh::LocalKey::generate()?;
+            let mesh_public_key = mesh.public_string();
             let state = MemberState {
                 installation_id: offer.installation_id,
                 node_id: args.node_id.unwrap_or_else(Uuid::new_v4),
@@ -171,6 +187,7 @@ pub(crate) async fn join(args: Join) -> Result<serde_json::Value, Failure> {
                 _bundle_revision: 0,
                 checkpoint: None,
                 private_key: STANDARD.encode(key()?.serialize_der()),
+                pending_mesh_key: Some(mesh),
                 phase: Phase::Pending {
                     operation_id: Uuid::new_v4(),
                     previous_incarnation: args.previous_incarnation,
@@ -178,7 +195,7 @@ pub(crate) async fn join(args: Join) -> Result<serde_json::Value, Failure> {
                     inventory: canaverald::inventory(&directory, true)
                         .await
                         .map_err(Failure::Api)?,
-                    mesh_public_key: STANDARD.encode(mesh),
+                    mesh_public_key,
                 },
             };
             state.write(&directory, false)?;
@@ -224,6 +241,7 @@ pub(crate) async fn join(args: Join) -> Result<serde_json::Value, Failure> {
     state.endpoints = offer.endpoints;
     state.authorities = offer.authorities;
     state.update_trust(trust, Some(&certificate))?;
+    mesh::IdentityFile::open_or_create(&directory, subject, state.pending_mesh_key.take())?;
     state.phase = Phase::Active { certificate };
     state.write(&directory, true)?;
     #[cfg(test)]
@@ -546,7 +564,9 @@ async fn contact(
 pub(crate) async fn run_member(
     mut state: MemberState,
     directory: &Path,
+    runtime: &Path,
     renew_before: u64,
+    mesh_config: mesh::Config,
     protected_execution: Option<HostHeartbeats>,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), Failure> {
@@ -556,20 +576,52 @@ pub(crate) async fn run_member(
         ));
     }
     let key = key_from_base64(&state.private_key)?;
-    let active = protected_execution
-        .as_ref()
-        .map(|_| tokio::sync::watch::channel(state.clone()));
-    let (observed, latest) = active.unzip();
+    let subject = state.local_identity()?.0;
+    let (observed, latest) = tokio::sync::watch::channel(state.clone());
+    let mesh_latest = latest.clone();
+    let placement_latest = latest.clone();
+    let (mesh_probe, probe_requests) = mesh::probe_channel();
+    let key = &key;
     tokio::select! {
         _ = shutdown => Ok(()),
-        _ = report_inventory(&mut state, directory, &key, renew_before, observed) => Ok(()),
+        _ = report_inventory(&mut state, directory, key, renew_before, observed) => Ok(()),
+        _ = mesh::drive(mesh_config, directory, runtime, subject, Some(probe_requests), |request| {
+            let state = mesh_latest.borrow().clone();
+            async move { contact_mesh(&state, key, request).await }
+        }) => Ok(()),
+        _ = super::placement::run_member(directory, subject, mesh_probe, None, |request, probe| {
+            let state = placement_latest.borrow().clone();
+            async move { contact_placement(&state, key, request, probe).await }
+        }) => Ok(()),
         _ = async {
-            if let Some((execution, latest)) = protected_execution.zip(latest) {
-                drive_heartbeats(execution, latest, &key).await;
+            if let Some(execution) = protected_execution {
+                drive_heartbeats(execution, latest, key).await;
             } else {
                 std::future::pending::<()>().await;
             }
         } => Ok(()),
+    }
+}
+
+pub(super) async fn contact_mesh(
+    state: &MemberState,
+    key: &KeyPair,
+    request: mesh::Request,
+) -> Result<mesh::Plan, Failure> {
+    let Phase::Active { certificate } = &state.phase else {
+        return Err(crypto_error());
+    };
+    let mut stream = connect(
+        &state.endpoints,
+        &state.authorities,
+        Some((key, certificate)),
+    )
+    .await?;
+    write_frame(&mut stream, &Request::MeshV1 { request }, REQUEST_LIMIT).await?;
+    match read_frame(&mut stream, mesh::REPLY_BYTES).await? {
+        Reply::MeshV1 { plan } => Ok(plan),
+        Reply::Rejected { code } => Err(Failure::Api(code)),
+        _ => Err(crypto_error()),
     }
 }
 
@@ -578,7 +630,7 @@ async fn report_inventory(
     directory: &Path,
     key: &KeyPair,
     renew_before: u64,
-    observed: Option<tokio::sync::watch::Sender<MemberState>>,
+    observed: tokio::sync::watch::Sender<MemberState>,
 ) {
     let mut interval = tokio::time::interval(REPORT_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -604,7 +656,7 @@ async fn report_inventory(
         } else if success && failed {
             tracing::info!("node inventory contact restored");
         }
-        if let Some(observed) = observed.as_ref().filter(|_| success) {
+        if success {
             observed.send_replace(state.clone());
         }
         failed = !success;
@@ -1064,11 +1116,172 @@ pub(super) async fn exchange(
             Reply::Checkpoint { .. }
             | Reply::Renewal { .. }
             | Reply::RenewalReady { .. }
-            | Reply::RenewalRefused { .. } => Err(crypto_error()),
+            | Reply::RenewalRefused { .. }
+            | Reply::MeshV1 { .. }
+            | Reply::PlacementV1 { .. } => Err(crypto_error()),
         }
     })
     .await
     .map_err(|_| Failure::Network)?
+}
+
+fn placement_server(
+    stream: &Connection,
+    installation: Uuid,
+    authorities: &[PublicControlCa],
+    checkpoint: Option<&Checkpoint>,
+) -> Result<NodeActor, Failure> {
+    use rustls::client::{danger::ServerCertVerifier, WebPkiServerVerifier};
+    use x509_parser::{extensions::GeneralName, parse_x509_certificate};
+
+    let (leaf, intermediates) = stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(<[_]>::split_first)
+        .ok_or_else(crypto_error)?;
+    let (tail, cert) = parse_x509_certificate(leaf.as_ref()).map_err(|_| crypto_error())?;
+    let san = cert
+        .subject_alternative_name()
+        .map_err(|_| crypto_error())?
+        .ok_or_else(crypto_error)?;
+    let [GeneralName::DNSName(name), GeneralName::URI(uri)] = san.value.general_names.as_slice()
+    else {
+        return Err(crypto_error());
+    };
+    let subject = SubjectId::from_uri(uri)?;
+    if !tail.is_empty() || *name != SERVER_NAME || subject.installation_id != installation {
+        return Err(crypto_error());
+    }
+    let authority = if let Some(checkpoint) = checkpoint {
+        if !matches!(checkpoint.voter_sets.as_slice(), [sole] if sole.len() == 1 && sole.contains(&subject.node_id))
+        {
+            return Err(Failure::Api(ErrorCode::Unavailable));
+        }
+        checkpoint
+            .authorities
+            .get(&subject.node_id)
+            .ok_or_else(crypto_error)?
+    } else {
+        let [authority] = authorities else {
+            return Err(crypto_error());
+        };
+        let der = leaf_der(authority.certificate())?;
+        let (_, ca) = parse_x509_certificate(der.as_ref()).map_err(|_| crypto_error())?;
+        let expected = format!(
+            "Canaveral {installation}/{}/{}",
+            subject.node_id, subject.incarnation
+        );
+        if !ca
+            .subject()
+            .iter_common_name()
+            .any(|name| name.as_str().ok() == Some(expected.as_str()))
+        {
+            return Err(crypto_error());
+        }
+        authority
+    };
+    WebPkiServerVerifier::builder_with_provider(
+        Arc::new(roots(std::slice::from_ref(authority))?),
+        provider(),
+    )
+    .build()
+    .map_err(|_| crypto_error())?
+    .verify_server_cert(
+        leaf,
+        intermediates,
+        &ServerName::try_from(SERVER_NAME).map_err(|_| crypto_error())?,
+        &[],
+        rustls::pki_types::UnixTime::now(),
+    )
+    .map_err(|_| crypto_error())?;
+    Ok(subject.actor())
+}
+
+pub(super) async fn contact_placement(
+    state: &MemberState,
+    key: &KeyPair,
+    request: placement::Request,
+    probe: mesh::Probe,
+) -> Result<placement::Reply, Failure> {
+    let Phase::Active { certificate } = &state.phase else {
+        return Err(crypto_error());
+    };
+    let result = tokio::time::timeout(DEADLINE, async {
+        let mut stream = connect(
+            &state.endpoints,
+            &state.authorities,
+            Some((key, certificate)),
+        )
+        .await?;
+        let serving = placement_server(
+            &stream,
+            state.installation_id,
+            &state.authorities,
+            state.checkpoint.as_ref(),
+        )?;
+        let poll = match request {
+            placement::Request::Poll { nonce, .. } => Some(nonce),
+            _ => None,
+        };
+        write_frame(
+            &mut stream,
+            &Request::PlacementV1 { request },
+            REQUEST_LIMIT,
+        )
+        .await?;
+        let controller = if let Some(nonce) = poll {
+            let frame = read_frame(&mut stream, REPLY_LIMIT).await?;
+            let Reply::PlacementV1 {
+                reply:
+                    placement::Reply::Challenge {
+                        nonce: echoed,
+                        challenge,
+                        controller,
+                        recipient,
+                    },
+            } = frame
+            else {
+                return Err(crypto_error());
+            };
+            if nonce != echoed
+                || recipient != certificate.subject
+                || challenge.is_nil()
+                || controller != serving
+            {
+                return Err(crypto_error());
+            }
+            let remaining_ms = mesh::probe_grant(&probe, controller.node_id)
+                .await
+                .filter(|remaining| *remaining >= 10_000)
+                .ok_or(Failure::Api(ErrorCode::Unavailable))?;
+            write_frame(
+                &mut stream,
+                &placement::Proof {
+                    challenge,
+                    remaining_ms,
+                },
+                REQUEST_LIMIT,
+            )
+            .await?;
+            Some(controller)
+        } else {
+            None
+        };
+        match read_frame(&mut stream, placement::REPLY_BYTES).await? {
+            Reply::PlacementV1 {
+                reply:
+                    placement::Reply::Dispatch {
+                        controller: member, ..
+                    },
+            } if controller != Some(member) => Err(crypto_error()),
+            Reply::PlacementV1 { reply } => Ok(reply),
+            Reply::Rejected { code } => Err(Failure::Api(code)),
+            _ => Err(crypto_error()),
+        }
+    })
+    .await;
+    result.map_err(|_| Failure::Network)?
 }
 
 #[cfg(test)]
@@ -1088,6 +1301,7 @@ pub(super) async fn recover_fixture(
         _bundle_revision: 0,
         checkpoint: None,
         private_key: STANDARD.encode(key.serialize_der()),
+        pending_mesh_key: None,
         phase: Phase::Active { certificate },
     };
     state.write(directory, false).unwrap();
@@ -1144,6 +1358,7 @@ mod tests {
             _bundle_revision: 0,
             checkpoint: Some(checkpoint),
             private_key: String::new(),
+            pending_mesh_key: None,
             phase: Phase::Active {
                 certificate: issued,
             },
@@ -1345,6 +1560,7 @@ mod tests {
             _bundle_revision: 0,
             checkpoint: None,
             private_key: String::new(),
+            pending_mesh_key: None,
             phase: Phase::Pending {
                 operation_id: Uuid::nil(),
                 previous_incarnation: None,

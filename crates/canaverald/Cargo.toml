@@ -20,8 +20,11 @@ axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 canaveral-agent-protocol = { path = "../canaveral-agent-protocol" }
 canaveral-capability = { path = "../canaveral-capability" }
+canaveral-container = { path = "../canaveral-container" }
 canaveral-domain = { path = "../canaveral-domain" }
+canaveral-mesh = { path = "../canaveral-mesh" }
 canaveral-store = { path = "../canaveral-store" }
+curve25519-dalek = { version = "5.1.0", default-features = false }
 futures-util = "0.3"
 canaveral-supervisor = { path = "../canaveral-supervisor" }
 getrandom = "0.4"
@@ -49,6 +52,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json"] }
 uuid = { workspace = true, features = ["v4"] }
 zeroize = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2 = { version = "0.6", features = ["all"] }
 
 [build-dependencies]
 flate2 = { version = "1", optional = true }

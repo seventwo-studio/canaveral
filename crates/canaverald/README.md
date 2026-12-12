@@ -467,6 +467,155 @@ Workload recovery, WireGuard and the proof-authorized TLS key replacement
 exchange are separate. The domain supports deliberate replacement of the
 enrolled TLS key independently from ordinary renewal.
 
+### Linux mesh
+
+Give each participating node a concrete UDP address with
+`serve --mesh-advertise ADDRESS:PORT`. The local WireGuard interface defaults
+to `cnvwg0` and its listen port to `51820`. Set `--mesh-interface` and
+`--mesh-listen-port` to change them. The corresponding configuration keys
+are `mesh_advertise`, `mesh_interface`, `mesh_listen_port` and `mesh_socket`.
+Environment overrides use the `CANAVERAL_CORE_MESH_` prefix and the uppercase
+field suffix. An unset advertised address leaves the mesh unavailable.
+An enrolled member also needs a committed host or control role.
+The worker reserves UDP 51821 on the overlay for direct-path probes.
+
+Run `canaverald mesh-worker` as the same service user in the provisioned
+mesh network namespace. Set `--socket` to the daemon's runtime
+`mesh.sock`, or specify the same path with `serve --mesh-socket`. Use a
+private directory shared between the two processes. The worker checks its
+caller by operating-system UID. Configure `--inside`, `--outside`,
+`--underlay`, `--bpffs` and `--adapter-runtime` for the
+[managed topology](../../docs/core/mesh.md#linux-adapter). Name owned links
+with the `canaveral/<installation-id>/<node-id>` alias, keep the gate pair
+down until first open, and provision a private bpffs mount and lock directory.
+The host needs Linux 6.6 or later with WireGuard, TCX and BPF, including
+`BPF_PROG_RUN`, and the worker needs `CAP_NET_ADMIN` and `CAP_BPF`.
+Provisioning uses `ip` and `mount` with the corresponding system privileges.
+The worker configures WireGuard through netlink. Start the regular daemon in the
+authority namespace so enrolment and renewal remain reachable during fencing.
+
+#### Provision a routed namespace on each Linux host
+
+Keep the existing interface, addresses and default route in the host
+namespace. The daemon, its enrolment and Raft listeners, and SSH stay
+there. A newly created veth connects the host to the mesh namespace's
+outside bridge. That bridge carries no IP address. The worker attaches
+the permanent local-ingress deny hook before raising the gate veth pair.
+The routed WireGuard address lives on the inside bridge. Advertise the
+dedicated address and port.
+
+The three-guest example assumes the management addresses are on-link.
+Use the guests' actual management IPs for the three `LAN` values. Reserve
+`198.18.124.1` through `198.18.124.3` for the isolated lab and
+`169.254.241.1` for the local transit gateway on each host. On a routed
+deployment, reserve routable endpoint addresses and pass an existing
+on-link router as the next hop where needed. That router needs reciprocal
+host routes to the three endpoint addresses.
+
+The host operator owns IPv4 forwarding and the host firewall. Enable
+forwarding only after the firewall limits this topology to WireGuard UDP
+51820 between the owned host veth and the uplink, with the reserved local
+and peer addresses in each direction. With forwarding enabled and a
+permissive firewall, the host can forward other routable IPv4 transit.
+The mesh gate fences overlay traffic. The host firewall controls transit
+in the host namespace.
+
+The dry run reports the forwarding setting and visible nftables and
+legacy iptables forward-chain policies. Review the complete rules with
+`sudo nft list ruleset` and `sudo iptables-legacy-save` where available. Pass
+`--acknowledge-host-forwarding` after reviewing the policy.
+The script leaves sysctls and firewall rules as configured.
+
+~~~bash
+# Use 1 for the control, 2 and 3 for the joined hosts.
+THIS=1
+LAN=(unused 192.0.2.11 192.0.2.12 192.0.2.13)
+: "${INSTALLATION:?set the installation UUID}"
+: "${NODE:?set this node UUID}"
+: "${STATE:?set the existing daemon state directory}"
+: "${RUNTIME:?set the existing daemon runtime directory}"
+
+endpoint="198.18.124.$THIS"
+provision=(
+  --namespace cnv-mesh --host-link cnv-mesh-host
+  --installation "$INSTALLATION" --node "$NODE"
+  --endpoint "$endpoint" --gateway 169.254.241.1
+)
+for peer in 1 2 3; do
+  if [[ $peer != "$THIS" ]]; then
+    provision+=(--peer "198.18.124.$peer=${LAN[$peer]}")
+  fi
+done
+sudo bash script/provision_mesh_linux.sh prepare --dry-run "${provision[@]}"
+sudo bash script/provision_mesh_linux.sh prepare --acknowledge-host-forwarding "${provision[@]}"
+~~~
+
+Use the installation and node UUIDs from the enrolment output or operator
+node list. The provisioner adds only mesh-specific /32s outside existing
+non-default routes and active socket peers. A rerun verifies ownership and
+the host routes before returning. It refuses to use an existing namespace
+or host link without a matching ownership marker.
+
+For a lab where the daemons run as root, run the following in a separate
+session on each guest. For a service-account daemon, run the worker under
+that same UID with the mesh capabilities and private paths described above.
+
+~~~bash
+sudo install -d -m 0700 "$STATE/mesh-adapter" "$RUNTIME/mesh-bpffs"
+mountpoint -q "$RUNTIME/mesh-bpffs" ||
+  sudo mount -t bpf -o mode=0700 bpf "$RUNTIME/mesh-bpffs"
+sudo ip netns exec cnv-mesh canaverald mesh-worker \
+  --socket "$RUNTIME/mesh.sock" --bpffs "$RUNTIME/mesh-bpffs" \
+  --adapter-runtime "$STATE/mesh-adapter" \
+  --inside g-in --outside g-out --underlay mesh-lan
+~~~
+
+Start or restart the existing daemon in the host namespace with its
+usual arguments plus `--mesh-advertise "$endpoint:51820"`. Use the same
+API, Raft and enrolment addresses. Inspect each host with
+`canaverald --output json status --local --state-dir "$STATE" --runtime-dir "$RUNTIME"`.
+Wait for the gate to open and both other members to show
+`directPathVerified: true`. Test overlay traffic with
+`sudo ip netns exec cnv-mesh ping -6 PEER_OVERLAY_ADDRESS`, using the
+peer address from local status.
+
+The hosted `core/foundation` job tests plan fetches over mTLS in
+[`mesh_plans_follow_committed_rotation_and_removal_over_mtls`](src/node_enrolment/control.rs).
+It also sends a plan request through the visitor TLS lane without an
+enrolled client certificate and expects `invalid_credentials`.
+
+To remove the topology, stop the worker and any other process inside
+`cnv-mesh`, then run on the same host.
+
+~~~bash
+sudo bash script/provision_mesh_linux.sh teardown "${provision[@]}"
+sudo umount "$RUNTIME/mesh-bpffs"
+~~~
+
+Keep the node's state and mesh journal across a topology teardown or a
+reboot. Provision the same topology again before restarting the worker.
+This provisioning is an operator step. The daemon configures WireGuard
+and attaches its hooks after the network namespace exists. Managed
+installation of the namespace, routes, firewall and worker lifecycle
+still needs service and installer wiring.
+
+The private key lives in the node's mode-0600 `mesh-key.json`. Enrol again
+with a new state directory for a new incarnation. To rotate the current
+incarnation's WireGuard key, stop its daemon and run
+`canaverald mesh-rotate-local --state-dir PATH`. The next start commits the
+replacement and peers apply it with zero receive grace. A key pending
+publication survives a daemon restart. Keep the per-incarnation
+`mesh-journal-*` directory with the key. An already provisioned daemon
+requires an intact journal and a newer committed revision on restart.
+
+`canaverald status --local` reports the gate, the last read-back revision per
+peer, the most recent WireGuard handshake age where known, the overlay
+address and whether a direct probe has verified the path. It omits keys.
+`mesh_unavailable` also covers non-Linux hosts and unqualified workers.
+The lab uses committed direct endpoints. A bound encrypted probe selects
+the path before a workload may use it. Opaque relay and NAT discovery
+integration remain later steps.
+
 ### Protected execution heartbeats
 
 Ordinary renewal is disabled in production. It requires a fixed epoch and
@@ -521,3 +670,13 @@ observation, proposal delivery and confirmation held across a leadership
 change. It also checks that a roster edit cannot take effect between pin
 and signing. Native controller clock jumps and reboot during signing
 remain untested.
+
+## Remote service placement
+
+Pass `serve --registry-imports PATH` on control.
+The file is owner-only JSON. Each entry has a `project` object with
+`organisationId` and `projectId`, an `imageId` matching the service spec, and
+a `reference` of the form `registry.example/repository@sha256:<digest>`.
+Control resolves the reference only for that project and only when its
+effective policy permits registry images. This path uses anonymous registry
+access.

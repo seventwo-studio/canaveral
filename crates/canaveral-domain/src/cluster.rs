@@ -4,7 +4,10 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::{IpAddr, SocketAddr},
+};
 use uuid::Uuid;
 use x509_parser::parse_x509_certificate;
 
@@ -366,6 +369,50 @@ pub struct PublicNodeIdentity {
     pub enrolment_public_key: Option<String>,
     pub endpoints: Vec<String>,
     pub revision: Version,
+}
+
+pub const MESH_ENDPOINT_PREFIX: &str = "wg://";
+
+pub fn valid_mesh_endpoint(endpoint: SocketAddr) -> bool {
+    let ip = endpoint.ip();
+    endpoint.port() != 0
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !ip.is_loopback()
+        && !matches!(ip, IpAddr::V4(ip) if ip.is_broadcast() || ip.is_link_local())
+        && !matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local() || ip.to_ipv4_mapped().is_some())
+}
+
+impl PublicNodeIdentity {
+    /// Mesh publication uses exactly one tagged endpoint and a WireGuard key.
+    pub fn mesh_endpoint(&self) -> Option<SocketAddr> {
+        let mut endpoints = self
+            .endpoints
+            .iter()
+            .filter_map(|value| value.strip_prefix(MESH_ENDPOINT_PREFIX));
+        let endpoint = endpoints
+            .next()?
+            .parse()
+            .ok()
+            .filter(|&address| valid_mesh_endpoint(address))?;
+        if endpoints.next().is_some() {
+            return None;
+        }
+        let key: [u8; 32] = STANDARD
+            .decode(&self.mesh_public_key)
+            .ok()?
+            .try_into()
+            .ok()?;
+        (key != [0; 32]).then_some(endpoint)
+    }
+
+    pub(crate) fn unchanged_non_mesh_endpoints(&self, before: &Self) -> bool {
+        let is_non_mesh = |endpoint: &&String| !endpoint.starts_with(MESH_ENDPOINT_PREFIX);
+        self.endpoints
+            .iter()
+            .filter(is_non_mesh)
+            .eq(before.endpoints.iter().filter(is_non_mesh))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

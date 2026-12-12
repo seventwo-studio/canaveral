@@ -1843,7 +1843,7 @@ async fn verify_cluster(
     assert!(
         matches!(send(store, at, operator, 30_002, None, issue).await,
         Applied::Resource(Resource::JoinToken(JoinToken { expires_at, state: JoinTokenState::Available, .. }))
-        if expires_at == at + 900)
+        if expires_at == at + 910)
     );
     let enrol = Mutation::EnrolNode {
         node_id: host.node_id,
@@ -1928,12 +1928,30 @@ async fn verify_cluster(
     let Applied::Resource(Resource::Node(active_node)) = active else {
         unreachable!()
     };
+    assert_eq!(
+        send(
+            store,
+            at,
+            Actor::Node(host),
+            30_016,
+            Some(active_node.version),
+            Mutation::RotateNodeIdentity {
+                node: host,
+                identity: PublicNodeIdentity {
+                    endpoints: vec!["updated-endpoint".into()],
+                    ..active_node.cluster.identity.clone()
+                },
+            },
+        )
+        .await,
+        Applied::Rejected(ErrorCode::Forbidden)
+    );
+    let mut identity = active_node.cluster.identity.clone();
+    identity.mesh_public_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into();
+    identity.endpoints.push("wg://192.0.2.15:51820".into());
     let rotate = Mutation::RotateNodeIdentity {
         node: host,
-        identity: PublicNodeIdentity {
-            endpoints: vec!["updated-endpoint".into()],
-            ..active_node.cluster.identity.clone()
-        },
+        identity,
     };
     let rotated = send(
         store,
@@ -2237,7 +2255,7 @@ async fn verify_cluster(
         .await,
         Applied::Resource(Resource::JoinToken(_))
     ));
-    tick_to(store, at + 60).await;
+    tick_to(store, at + 70).await;
     let View::Page(expired) = read(
         store,
         at + 60,

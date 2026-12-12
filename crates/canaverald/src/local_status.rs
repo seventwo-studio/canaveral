@@ -25,6 +25,8 @@ struct Report {
     snapshot_build_failures: Option<u32>,
     snapshot_last_index: Option<u64>,
     raft_running: Option<bool>,
+    #[serde(default)]
+    member: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     installation_name: Option<String>,
 }
@@ -40,6 +42,8 @@ impl Monitor {
         let state_directory = state_directory
             .canonicalize()
             .map_err(|_| local("could not resolve the state directory"))?;
+        private_file::private_dir(runtime)
+            .map_err(|_| local("could not create runtime directory"))?;
         let lock = private_file::open_private(&runtime.join(LOCK_FILE), true)
             .map_err(|_| local("could not open the local diagnostic status lock"))?;
         lock.try_lock()
@@ -47,6 +51,7 @@ impl Monitor {
         let report_file = runtime.join(REPORT_FILE);
         private_file::remove(&report_file)
             .map_err(|_| local("could not clear the previous daemon status report"))?;
+        crate::node_enrolment::mesh::clear_status(runtime)?;
         Ok(Self {
             state_directory,
             report_file,
@@ -82,18 +87,40 @@ impl Monitor {
                     .map(|health| health.snapshot_build_failures),
                 snapshot_last_index: health.and_then(|health| health.snapshot_last_index),
                 raft_running: running,
+                member: false,
                 installation_name,
             };
-            let result = serde_json::to_vec(&report)
-                .map_err(|_| ())
-                .and_then(|bytes| {
-                    private_file::write(&self.report_file, &bytes, true).map_err(|_| ())
-                });
-            if result.is_err() && !failed_logged {
+            if self.write_report(&report).is_err() && !failed_logged {
                 tracing::warn!("could not update the local store status report");
                 failed_logged = true;
             }
         }
+    }
+
+    pub async fn run_member(&self) {
+        let mut timer = tokio::time::interval(Duration::from_secs(2));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut report = Report {
+            state_directory: self.state_directory.clone(),
+            reported_at: 0,
+            schema_version: None,
+            last_applied: None,
+            snapshot_build_failures: None,
+            snapshot_last_index: None,
+            raft_running: None,
+            member: true,
+            installation_name: None,
+        };
+        loop {
+            timer.tick().await;
+            report.reported_at = now();
+            let _ = self.write_report(&report);
+        }
+    }
+
+    fn write_report(&self, report: &Report) -> Result<(), ()> {
+        let bytes = serde_json::to_vec(report).map_err(|_| ())?;
+        private_file::write(&self.report_file, &bytes, true).map_err(|_| ())
     }
 }
 
@@ -163,7 +190,7 @@ pub(crate) fn inspect(state: &Path, runtime: &Path) -> Result<Value, Failure> {
             let matches = state
                 .canonicalize()
                 .is_ok_and(|state| report.state_directory == state);
-            (matches && main_size.is_some()).then_some(report)
+            (matches && (main_size.is_some() || report.member)).then_some(report)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(_) => return Err(local("could not read local store status report")),
@@ -195,6 +222,7 @@ pub(crate) fn inspect(state: &Path, runtime: &Path) -> Result<Value, Failure> {
         "observedAt": report.as_ref().map(|report| report.reported_at),
         "daemonRunning": daemon_running,
         "raftRunning": report.as_ref().filter(|_| live).and_then(|report| report.raft_running),
+        "mesh": crate::node_enrolment::mesh::status(runtime, state, live),
     });
     if let Some(name) = report
         .filter(|_| live)

@@ -4,19 +4,17 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[cfg(any(target_os = "linux", test))]
-mod image;
-#[cfg(any(target_os = "linux", test))]
 mod journal;
 #[cfg(target_os = "linux")]
 mod native;
 #[cfg(any(target_os = "linux", test))]
 #[path = "native/oci.rs"]
 mod oci;
+pub mod registry;
 #[cfg(any(target_os = "linux", test))]
 mod runtime;
 mod spec;
 mod stop_proof;
-#[cfg(any(target_os = "linux", test))]
 mod unpack;
 
 #[cfg(target_os = "linux")]
@@ -102,6 +100,7 @@ pub enum Refusal {
     Capacity,
     PruneInFlight,
     ExclusionVisible,
+    ImageNotPrepared,
 }
 
 #[derive(Debug)]

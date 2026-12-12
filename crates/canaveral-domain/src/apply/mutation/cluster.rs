@@ -318,6 +318,54 @@ fn validate_endpoints(values: &[String]) -> Decision<()> {
     Ok(())
 }
 
+fn validate_mesh_publication(
+    reader: &impl Reader,
+    node: Uuid,
+    identity: &PublicNodeIdentity,
+) -> Decision<()> {
+    use std::net::SocketAddr;
+
+    let ordinary = |endpoint: &str| endpoint.parse::<SocketAddr>().ok();
+    let addresses: Vec<_> = identity
+        .endpoints
+        .iter()
+        .filter_map(|endpoint| ordinary(endpoint))
+        .collect();
+    let has_mesh = identity
+        .endpoints
+        .iter()
+        .any(|endpoint| endpoint.starts_with(MESH_ENDPOINT_PREFIX));
+    let mesh = identity.mesh_endpoint();
+    if has_mesh && mesh.is_none_or(|address| addresses.contains(&address)) {
+        return Err(ErrorCode::InvalidRequest.into());
+    }
+    let collision = any_object(reader, Collection::Nodes, |object, resource| {
+        let Resource::Node(other) = resource else {
+            return Ok(false);
+        };
+        if object.id == node || other.cluster.state != NodeState::Active {
+            return Ok(false);
+        }
+        let other = &other.cluster.identity;
+        Ok(mesh.is_some_and(|address| {
+            other.endpoints.iter().any(|endpoint| {
+                endpoint
+                    .strip_prefix(MESH_ENDPOINT_PREFIX)
+                    .unwrap_or(endpoint)
+                    .parse::<SocketAddr>()
+                    .ok()
+                    == Some(address)
+            })
+        }) || other
+            .mesh_endpoint()
+            .is_some_and(|address| addresses.contains(&address)))
+    })?;
+    if collision {
+        return Err(ErrorCode::NodeIdentityInUse.into());
+    }
+    Ok(())
+}
+
 fn protect_control(reader: &impl Reader, node: &Node) -> Decision<()> {
     if node.cluster.state != NodeState::Active || !node.cluster.roles.control {
         return Ok(());
@@ -496,9 +544,7 @@ pub(super) fn prepare(
                 state: JoinTokenState::Available,
                 used_by: None,
                 created_at: at,
-                expires_at: at
-                    .checked_add(u64::from(ttl))
-                    .ok_or(ErrorCode::InvalidRequest)?,
+                expires_at: issuer_deadline(at, u64::from(ttl)).ok_or(ErrorCode::InvalidRequest)?,
                 version: 1,
             });
             let mut plan = Plan::new(Applied::Resource(value.clone()));
@@ -754,6 +800,11 @@ pub(super) fn prepare(
             {
                 return Err(ErrorCode::CertificateChangeForbidden.into());
             }
+            if matches!(identity, Identity::Node(_))
+                && !replacement.unchanged_non_mesh_endpoints(&value.cluster.identity)
+            {
+                return Err(ErrorCode::Forbidden.into());
+            }
             unique_identity(
                 reader,
                 node.node_id,
@@ -762,6 +813,7 @@ pub(super) fn prepare(
             )?;
             validate_public(&replacement.mesh_public_key)?;
             validate_endpoints(&replacement.endpoints)?;
+            validate_mesh_publication(reader, node.node_id, replacement)?;
             let revision = value
                 .cluster
                 .identity

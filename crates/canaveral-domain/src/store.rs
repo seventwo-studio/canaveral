@@ -98,6 +98,17 @@ pub struct Query {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QueryKind {
+    ServicePlacement {
+        object: Object,
+        replica: u16,
+        time: crate::PlacementTime,
+    },
+    RemoteDispatch {
+        after: Option<Uuid>,
+        enrolment_key: String,
+        controller: crate::NodeActor,
+        time: crate::PlacementTime,
+    },
     PlanVolume {
         object: Object,
     },
@@ -242,6 +253,15 @@ pub struct GrantCandidatePage {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum View {
+    ServicePlacement {
+        images_pinned: bool,
+        registry_allowed: bool,
+        decision: crate::PlacementDecision,
+    },
+    RemoteDispatch {
+        dispatch: Option<Box<crate::RemoteDispatch>>,
+        next_after: Option<Uuid>,
+    },
     VolumeAllocation(Option<crate::VolumeAllocation>),
     VolumeRecovery(crate::VolumeRecovery),
     VolumeEngineFloor(Option<crate::VolumeEngineFloor>),

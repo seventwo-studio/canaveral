@@ -231,13 +231,14 @@ impl Replication {
         if self.database.gate().is_none()
             || body.actor != Actor::Internal
             || !bounded_command(&command)
-            || !crate::matches_identity(
-                &command,
-                crate::Identity {
-                    installation_id: self.local.installation_id,
-                    node_id: self.local.node_id,
-                },
-            )
+            || !(crate::raft::is_tick(&command)
+                || crate::matches_identity(
+                    &command,
+                    crate::Identity {
+                        installation_id: self.local.installation_id,
+                        node_id: self.local.node_id,
+                    },
+                ))
             || !self.requires_leader_proof(&command)
         {
             return Err(LeaderCommandError::Unavailable);
@@ -271,7 +272,7 @@ impl Replication {
         let loss = self.options.gate.loss_subject(&command).is_some();
         let _membership = if loss {
             if renewal
-                || self.options.gate.requires_single_voter(&command)
+                || super::single_voter_command(self.options.gate.as_ref(), &command)
                 || !super::loss_history::has_operation(&command)
             {
                 return Err(refused());

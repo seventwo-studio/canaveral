@@ -12,6 +12,8 @@ mod local_status;
 mod node_enrolment;
 #[cfg(unix)]
 mod private_file;
+#[cfg(unix)]
+mod remote_placement;
 
 #[cfg(unix)]
 use clap::{CommandFactory, Parser};

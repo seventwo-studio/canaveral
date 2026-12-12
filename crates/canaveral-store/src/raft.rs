@@ -985,15 +985,8 @@ impl RaftStateMachine<Types> for Backend {
                     let outcome = match entry.payload {
                         Payload::Normal(Prepared::Command { command, forwarded_by }) => {
                             let admitted = match forwarded_by {
-                                // A bare clock tick applies only where main's
-                                // standalone clock runs: a membership of one
-                                // voter and nothing else. Every replica
-                                // judges it from the membership applied
-                                // before it, so they agree. Replicated
-                                // ticking needs same-term evidence and a
-                                // baseline reset first (#198); until then a
-                                // tick inherited in a replicated log moves
-                                // nothing.
+                                // Replicated ticks require a confirmed leader command.
+                                None if is_tick(&command) && database.is_replicated() => false,
                                 None if is_tick(&command) => {
                                     let membership: Option<Membership> =
                                         raft_state(&tx, MEMBERSHIP)?;
@@ -1048,10 +1041,11 @@ impl RaftStateMachine<Types> for Backend {
                                 let (_, gate) = database.gate().ok_or(StoreError::Unavailable)?;
                                 let renewal = gate.is_renewal(&request.command);
                                 let loss = gate.loss_subject(&request.command);
-                                if !gate.requires_leader_proof(&request.command) && !gate.requires_single_voter(&request.command) && !renewal && loss.is_none() {
+                                let single_voter = crate::replication::single_voter_command(gate.as_ref(), &request.command);
+                                if !gate.requires_leader_proof(&request.command) && !single_voter && !renewal && loss.is_none() {
                                     return Err(StoreError::Unavailable);
                                 }
-                                if gate.requires_single_voter(&request.command) {
+                                if single_voter {
                                     let membership: Membership = raft_state(&tx, MEMBERSHIP)?.ok_or(StoreError::Corrupt)?;
                                     if !matches!(membership.get_joint_config().as_slice(), [voters] if voters.len() == 1) {
                                         previous = Some(entry.log_id);
@@ -1074,7 +1068,7 @@ impl RaftStateMachine<Types> for Backend {
                                     outcome
                                 } else if let Some(subject) = loss {
                                     if !loss_operation || renewal
-                                        || gate.requires_single_voter(&request.command)
+                                        || single_voter
                                         || !crate::replication::loss_history::apply_eligible(&tx, subject)?
                                         || !gate.validate_loss_target(subject, &request.command, &rows)
                                     {

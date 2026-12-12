@@ -589,6 +589,39 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         Ok(())
     }
 
+    /// Stage an exact committed candidate to send an authenticated direct
+    /// probe. The caller must keep workloads out until it verifies the path.
+    /// This does not select a path or supply evidence for one.
+    pub fn stage_direct_probe(
+        &mut self,
+        node: NodeId,
+        endpoint: SocketAddr,
+    ) -> Result<(), MeshError> {
+        let plan = self.verified.as_ref().ok_or(MeshError::InvalidEvidence)?;
+        let peer = plan.peers.get(&node).ok_or(MeshError::InvalidEvidence)?;
+        if !admits(self.clock.now(), Some(plan.stamp()), self.gate)
+            || !peer.candidate_endpoints.contains(&endpoint)
+        {
+            return Err(MeshError::InvalidEvidence);
+        }
+        let path = Path::Direct(endpoint);
+        match self.paths.get(&node).and_then(path::Selection::current) {
+            Some(current) if current == path => Ok(()),
+            Some(_) => Err(MeshError::InvalidEvidence),
+            None => {
+                if let Err(error) = self.adapter.set_path(peer.identity, Some(path)) {
+                    self.invalidate()?;
+                    return Err(MeshError::Adapter(error));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn selected_path(&self, node: NodeId) -> Option<Path> {
+        self.paths.get(&node).and_then(path::Selection::current)
+    }
+
     pub fn refresh_path(&mut self, node: NodeId) -> Result<Option<Path>, MeshError> {
         let identity = self.peer(node).ok_or(MeshError::InvalidEvidence)?.identity;
         let selection = self.paths.entry(node).or_default();

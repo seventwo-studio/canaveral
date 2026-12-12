@@ -472,6 +472,11 @@ test('container registration derives its contract and requires a real native fix
   assert.ok(sources['container-limit'].includes('container-limit:processes'));
   const native = containerRuns.find(run =>
     run.job === 'core/container-native' && run.targets.includes('containerd_native'));
+  assert.ok(sources['registry-operation'].includes('registry-operation:RegistryClient.resolve'));
+  assert.ok(sources['registry-operation'].includes('registry-operation:Runtime.create_with_registry_images'));
+  assert.ok(sources['registry-error'].includes('registry-error:DigestMismatch'));
+  assert.ok(sources['registry-error'].includes('registry-error:UnpackBudget'));
+  assert.ok(sources['registry-limit'].includes('registry-limit:total_bytes'));
   assert.deepEqual(native.requiredSetup, { containerd_native: ['CNV_CONTAINER_FIXTURE'] });
   const data = fixture();
   data.sources = { ...data.sources, ...sources };

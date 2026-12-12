@@ -1847,7 +1847,7 @@ export interface components {
             fenced: boolean;
         };
         EphemeralRenew: {
-            /** @description New remaining lease duration at apply time. Must extend the deadline within its lifetime limit. */
+            /** @description Nominal remaining lease duration at apply time. With the issuer margin, it must extend the deadline within its lifetime limit. */
             ttlSeconds: number;
             generation: components["schemas"]["EphemeralGenerationNumber"];
         };
@@ -2330,7 +2330,7 @@ export interface components {
             id: components["schemas"]["Id"];
             accountId: components["schemas"]["Id"];
             createdAt: components["schemas"]["Timestamp"];
-            /** @description Expires at most 12 hours after creation. */
+            /** @description Expires after 12 hours plus the ten-second issuer margin on the installation clock. */
             expiresAt: components["schemas"]["Timestamp"];
         };
         /** @description Unpadded base64url of 32 CSPRNG bytes with the indicated prefix. */

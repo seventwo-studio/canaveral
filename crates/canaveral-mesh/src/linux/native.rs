@@ -101,6 +101,7 @@ pub struct LinuxAdapter {
     family: u16,
     clock: LinuxClock,
     device: Option<(u16, PublicKey)>,
+    overlay_addresses: BTreeSet<IpAddr>,
     grant: Option<Gate>,
     expected: Option<Enforcement>,
     needs_flush: bool,
@@ -225,6 +226,7 @@ impl LinuxAdapter {
             family,
             clock,
             device: None,
+            overlay_addresses: BTreeSet::new(),
             grant: None,
             expected: None,
             needs_flush: false,
@@ -553,26 +555,34 @@ impl LinuxAdapter {
     }
 
     fn reconcile_addresses(&self, index: u32, desired: &BTreeSet<IpAddr>) -> io::Result<()> {
-        let current = addresses(index)?;
-        for address in current.difference(desired) {
+        let current = interface_addresses(index)?;
+        // Previous daemon versions may have installed these IPv6 addresses
+        // with automatic prefix routes. Re-add them under the closed gate.
+        for (&address, &length) in &current {
+            if address.is_ipv4() && desired.contains(&address) {
+                continue;
+            }
             netlink::route()?.command(
                 wire::DEL_ADDR,
                 0,
-                &wire::address_request(index, *address),
+                &wire::address_request(index, address, length),
             )?;
         }
-        for address in desired.difference(&current) {
+        for &address in desired {
+            if address.is_ipv4() && current.contains_key(&address) {
+                continue;
+            }
             netlink::route()?.command(
                 wire::NEW_ADDR,
                 wire::CREATE_EXCLUSIVE,
-                &wire::address_request(index, *address),
+                &wire::overlay_address_request(index, address),
             )?;
         }
         Ok(())
     }
 
     fn reconcile_routes(&self, index: u32, desired: &BTreeSet<IpAddr>) -> io::Result<()> {
-        let current = overlay_routes(index)?;
+        let current = overlay_routes(index, &self.overlay_addresses)?;
         let frames: Vec<_> = current
             .difference(desired)
             .map(|destination| (wire::DEL_ROUTE, 0, wire::route_request(index, *destination)))
@@ -659,11 +669,17 @@ impl Adapter for LinuxAdapter {
                 config.private_key.expose(),
                 config.listen.port(),
             ))?;
+            netlink::route()?.command(
+                wire::NEW_LINK,
+                0,
+                &wire::disable_ipv6_autoconfiguration(index),
+            )?;
             self.reconcile_addresses(index, &config.overlay_addresses)?;
             set_link_state(index, true)?;
             let frames =
                 netlink::generic()?.request(self.family, wire::DUMP, &wire::get_peers(index))?;
             let device = wire::device(index, &frames)?;
+            self.overlay_addresses = config.overlay_addresses.clone();
             self.device = Some((
                 config.listen.port(),
                 device.public_key.ok_or_else(wire::malformed)?,
@@ -764,7 +780,7 @@ impl Adapter for LinuxAdapter {
             .values()
             .flat_map(|peer| peer.allowed_addresses.iter().copied())
             .collect();
-        if overlay_routes(index)? != desired {
+        if overlay_routes(index, &self.overlay_addresses)? != desired {
             return Err(io::Error::other(
                 "Linux WireGuard host routes differ from allowed addresses",
             ));
@@ -1191,7 +1207,11 @@ fn check_routes(underlay: u32, overlay: Option<u32>) -> io::Result<()> {
 }
 
 fn addresses(index: u32) -> io::Result<BTreeSet<IpAddr>> {
-    let mut addresses = BTreeSet::new();
+    Ok(interface_addresses(index)?.into_keys().collect())
+}
+
+fn interface_addresses(index: u32) -> io::Result<BTreeMap<IpAddr, u8>> {
+    let mut addresses = BTreeMap::new();
     for data in netlink::route()?
         .request(wire::GET_ADDR, wire::DUMP, &[0; 8])?
         .iter()
@@ -1201,21 +1221,13 @@ fn addresses(index: u32) -> io::Result<BTreeSet<IpAddr>> {
     Ok(addresses)
 }
 
-fn overlay_routes(index: u32) -> io::Result<BTreeSet<IpAddr>> {
+fn overlay_routes(index: u32, addresses: &BTreeSet<IpAddr>) -> io::Result<BTreeSet<IpAddr>> {
     let mut routes = BTreeSet::new();
     for data in netlink::route()?
         .request(wire::GET_ROUTE, wire::DUMP, &[0; 12])?
         .iter()
     {
-        let attrs = wire::attrs(data.get(12..).ok_or_else(wire::malformed)?)?;
-        if data[7] == 1
-            && attrs
-                .iter()
-                .any(|attr| attr.0 == 4 && wire::u32_at(attr.1, 0).ok() == Some(index))
-        {
-            let address = wire::route(data, index)?.ok_or_else(|| {
-                invalid("unmanaged unicast route through Linux WireGuard interface")
-            })?;
+        if let Some(address) = wire::overlay_route(data, index, addresses)? {
             if !routes.insert(address) {
                 return Err(invalid("duplicate Linux WireGuard host route"));
             }

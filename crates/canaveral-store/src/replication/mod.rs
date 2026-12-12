@@ -27,9 +27,9 @@
 //!   needs a voter of every set of both the committed and effective
 //!   configurations, read from this replica's own log. Vouching never grants
 //!   it. Learners serve no client API. A command's own time moves nothing:
-//!   apply judges it at committed time. Replicated clock ticks are closed in
-//!   this release: no member proposes one, no rule forwards one, and apply
-//!   refuses a bare tick under any membership but a sole voter (#198).
+//!   apply judges it at committed time. Replicated ticks require leader
+//!   confirmation in the same term and a stable single voter. No member
+//!   forwards a tick, and a bare tick never advances a replicated clock.
 //!
 //! **Liveness.** Whenever a majority of the old set and a majority of the
 //! target set are online and mutually connected, a leader is elected and the
@@ -908,7 +908,7 @@ impl Replication {
 
     pub(crate) fn requires_leader_proof(&self, command: &Command) -> bool {
         self.options.gate.requires_leader_proof(command)
-            || self.options.gate.requires_single_voter(command)
+            || single_voter_command(self.options.gate.as_ref(), command)
             || self.options.gate.is_renewal(command)
             || self.options.gate.loss_subject(command).is_some()
     }
@@ -1036,7 +1036,7 @@ impl Replication {
         });
         let single_voter = commands_for_policy
             .clone()
-            .any(|command| self.options.gate.requires_single_voter(command));
+            .any(|command| single_voter_command(self.options.gate.as_ref(), command));
         let renewal = commands_for_policy
             .clone()
             .any(|command| self.options.gate.is_renewal(command));
@@ -1963,6 +1963,10 @@ fn append_match_in_request(
     matched: Option<crate::raft::LogId>,
 ) -> bool {
     matched == previous || matched.is_some_and(|id| sent.contains(&id))
+}
+
+pub(crate) fn single_voter_command(gate: &dyn ConsensusGate, command: &Command) -> bool {
+    crate::raft::is_tick(command) || gate.requires_single_voter(command)
 }
 
 pub(crate) fn bounded_command(command: &Command) -> bool {

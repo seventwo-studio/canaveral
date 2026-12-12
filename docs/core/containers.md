@@ -97,15 +97,13 @@ and engine must see the same host cgroup hierarchy. A separate supervisor
 verifies the installed containerd. The adapter verifies its API version and
 the pinned ctr, shim and runc binaries against the trusted receipt.
 
-The pinned client fetches metadata and content by digest. The adapter checks
-declared sizes and streams the selected gzip or plain tar layers through an
-expanded-byte budget before unpack. The budget charges for filesystem entries
-and possible overlay hardlink copy-up. It rejects sparse and extended
-headers that can override raw tar sizes, including per-entry PAX `x` headers
-commonly present in BuildKit layers. An installation puts containerd's entire
-root on a bounded local filesystem
-and the journal on a distinct filesystem. The adapter checks free bytes and inode availability before and
-during bounded fetch and unpack. Low space refuses admission or holds the
+The registry client verifies image bytes before handing an OCI archive to the
+adapter. The adapter imports and unpacks locally through the pinned ctr
+binary. It uses containerd's content-addressed store and overlayfs
+snapshotter. Containerd never contacts a registry during create. The adapter
+checks free bytes and inodes before and during the bounded import and unpack.
+The installation puts containerd's root on a bounded local filesystem and
+the journal on a distinct filesystem. Low space refuses admission or holds the
 in-progress effect. Cache pruning removes only owned image references with
 no active journal or engine references and requests synchronous engine cleanup.
 The runtime checks for journal headroom before effects. The installer must
@@ -152,9 +150,95 @@ attachment is an isolated placeholder.
 Compatibility reference for the independently maintained syscall list is the
 [Moby default seccomp profile](https://github.com/moby/profiles/blob/main/seccomp/default.json),
 licensed under [Apache-2.0](https://github.com/moby/profiles/blob/main/LICENSE).
-The required Linux job runs an ordinary image and an in-task denial probe,
-and reads back resource and isolation settings from the kernel.
+The required Linux job pulls an image from a loopback HTTPS registry using a
+fixture CA, starts it in containerd, and checks its running state and cleanup.
+The job also runs the ordinary image and in-task denial probe and reads back
+resource and isolation settings from the kernel. A separate comparison
+shows that Go classifies the ambiguous entry as a directory and the
+scanner refuses the layer before containerd receives it. This comparison
+ends at the scanner and leaves containerd’s unpack behavior untested.
 
 A shared host needs one Linux execution VM per organisation (A4). Every Mac
 needs that Linux kernel, including a dedicated Mac. Shared-host isolation,
 the Mac execution path and physical recovery require authorized native trials.
+
+## Registry resolution and pull
+
+The lead's reading of the architecture is that the registry is an import
+source for a project image. The daemon must enforce the project's allowed
+image sources before resolving or pulling. The authenticated reconciler
+supplies a locally applied project, its private staging directory with
+reserved capacity, and an implementation of `RegistryCredentials`.
+
+1. Parse the explicit DNS or IPv4 registry authority, repository, and tag or
+   SHA-256 digest with `RegistryReference::parse`. Ports use HTTPS.
+2. Resolve with the project's `RegistryClient`. A tag selects the root
+   manifest or index once. Resolution verifies the selected native Linux
+   manifest and its image configuration. Control must commit the serialized
+   `ResolvedImage` with the project image revision behind `ImageRef` before
+   issuing placement permits. For a multi-platform image, commit the same
+   root digest across platforms and each admitted platform's manifest
+   descriptor. Republishing a tag requires a new committed revision.
+3. Pull the committed descriptor by digest with the same project identity.
+   The node proves access by fetching the root, selected manifest, config and
+   each layer under that project's authorization, even when containerd has
+   the digest already. The bearer exchange requests only repository pull.
+   It can be anonymous or use a project login explicitly approved for the
+   source and exact token endpoint. HTTPS loads OS trust roots directly.
+   `SSL_CERT_FILE` and `SSL_CERT_DIR` have no effect. Every endpoint uses
+   the same IP policy, including DNS answers passed to the connector. The
+   default accepts public addresses. Operators can allow exact RFC1918 or
+   IPv6 ULA addresses through `RegistryClient::with_private_addresses`.
+   Keep node API and cluster endpoints outside this operator allow-list.
+   Redirects have a fixed limit and drop Basic authorization on every hop
+   and bearer authorization on origin changes. The test-only plain HTTP
+   mode accepts only IPv4 loopback.
+4. Pass the `PulledImage` bundles to
+   `Runtime::create_with_registry_images(project, request, spec, images, floors)`.
+   Set each member's `ImageDigest` to the selected manifest digest. The caller
+   checks that the project and execution mapping came from the same
+   committed placement. The wrapper checks every supplied project and
+   digest and invokes the ordinary create path. A missing or mismatched
+   bundle returns `ImageNotPrepared` before dispatch and leaves the operation
+   ID available. A successful create still needs a separate start command.
+
+Pull enforces a deadline and per-project concurrency for transfers and
+staged archives. The client reserves `staging_bytes` for the whole OCI
+archive before writing it and holds the reservation until it closes the
+archive. Pull caps manifest and config bodies, the layer count, each layer,
+the total transfer and the expanded archive. It verifies compressed digests
+and declared sizes, then checks each uncompressed layer digest against the
+verified config. Accepted layers use plain tar or gzip tar. Pull refuses
+foreign URLs, inline descriptors, ambiguous platforms and JSON field aliases
+that containerd could interpret differently. Pull also refuses Docker’s
+`application/vnd.docker.image.rootfs.diff.tar` media type because containerd
+detects its compression by magic bytes, which could send a different tar to
+the unpacker than the scanner validated.
+
+Tar entries must have one unambiguous reading or the whole layer is refused.
+The scanner checks the unsigned checksum, framing and format before it
+interprets names and sizes. It accepts V7, USTAR and GNU headers with octal
+sizes. It applies bounded local PAX path, linkpath, size, mtime, uid and gid,
+and bounded GNU long names and links, to a single following entry. Sparse
+records, unknown PAX keys and all xattrs are refused. Xattrs can change file
+capabilities or overlay semantics. A non-directory name ending in a slash
+is refused after accounting for USTAR prefixes and name overrides. Hardlinks
+to a regular file proved fresh in the same layer incur the entry charge.
+Other hardlinks retain the conservative lower-layer copy-up charge. The
+scanner discards this proof when an unresolved path, whiteout or directory
+replacement could invalidate it. An `UnpackBudget` error includes the
+refused rule and a bounded, escaped entry name.
+
+A partial pull leaves no usable archive. The next attempt fetches the same
+digests into new anonymous files. The archive is flushed and synced before
+the client returns its handle. Create journals its intent before importing
+the archive. If import is interrupted, content already in containerd is
+cache state. An uncertain create follows the ordinary observation and
+cleanup protocol and can authorize start only after the prepared replica
+is confirmed.
+
+The node uses containerd for content and garbage collection in this
+milestone. A shared storage image cache can reduce later transfers once
+it can establish an equivalent project access proof and supply verified,
+immutable bytes for local import. The daemon still needs per-project
+staging reservations and admission within the engine's shared disk budget.

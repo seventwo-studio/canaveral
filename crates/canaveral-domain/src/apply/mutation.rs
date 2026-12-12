@@ -59,6 +59,14 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
     use crate::routes::*;
     use Mutation::*;
     let (route, target, ids): (HttpRoute, Target, &[Uuid]) = match *mutation {
+        RemotePlacement { .. } => {
+            return Ok(Access {
+                action: Action::Internal,
+                target: Target::Public,
+                method: None,
+                path: String::new(),
+            })
+        }
         CreateVolume { object, .. } => return storage::access(object, CREATE_VOLUME, true),
         GrowVolume { object, .. } => return storage::access(object, GROW_VOLUME, false),
         DeleteVolume { object } => return storage::access(object, DELETE_VOLUME, false),
@@ -390,6 +398,11 @@ pub(super) fn prepare(
     let at = command.at;
     let version = command.if_match;
     match &command.mutation {
+        Mutation::RemotePlacement {
+            controller,
+            time,
+            action,
+        } => remote_service::prepare(reader, identity, command, *controller, *time, action),
         Mutation::CreateVolume { .. }
         | Mutation::GrowVolume { .. }
         | Mutation::DeleteVolume { .. }
@@ -1042,7 +1055,8 @@ pub(super) fn name(name: &str) -> Decision<()> {
 }
 
 fn expiry(at: Timestamp, expires_at: Timestamp, max_lifetime: u64) -> Decision<()> {
-    if expires_at <= at || expires_at - at > max_lifetime {
+    if expires_at <= at || issuer_deadline(at, max_lifetime).is_some_and(|upper| expires_at > upper)
+    {
         return Err(ErrorCode::InvalidRequest.into());
     }
     Ok(())

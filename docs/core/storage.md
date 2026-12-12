@@ -160,7 +160,9 @@ Schema and state 42, Raft 39 and `CNVSNP34` carry them forward and add leaf
 pins, endpoint updates and trust checkpoint archives to the control state.
 Schema and state 43, Raft 40 and `CNVSNP35` carry them forward and add
 leader-proven internal commands, renewal confirmations and the loss prefix
-hold.
+hold. Schema and state 44, Raft 41 and `CNVSNP36` add protected executions.
+Schema and state 45, Raft 42 and `CNVSNP37` add remote placement progress
+and committed-clock issuer margins.
 
 This package defines the domain and host exchange. The local adapter owns
 actual provision, I/O and attach. The local engine's raw sparse binding and

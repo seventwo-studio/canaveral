@@ -3018,7 +3018,11 @@ fn node_receipt_conflicts_ignore_every_pair_of_accounting_classes() {
                 run(&mut tx, caller),
                 Applied::Rejected(ErrorCode::OperationConflict)
             );
-            maintenance::advance(&mut tx, AT + maintenance::RECEIPT_REPLAY_WINDOW).unwrap();
+            maintenance::advance(
+                &mut tx,
+                issuer_deadline(AT, maintenance::RECEIPT_REPLAY_WINDOW).unwrap(),
+            )
+            .unwrap();
             assert!(tx.get(&RecordKey::Receipt(key)).unwrap().is_none());
             assert_eq!(maintenance::count(&tx, prior).unwrap(), 0);
         }
@@ -3574,7 +3578,10 @@ fn terminal_reports_record_each_fact_once_and_leave_budgets_free() {
     assert!(matches!(
         run(
             &mut tx,
-            place(op + 2, now + maintenance::SCHEDULER_RECEIPT_WINDOW)
+            place(
+                op + 2,
+                issuer_deadline(now, maintenance::SCHEDULER_RECEIPT_WINDOW).unwrap()
+            )
         ),
         Applied::Resource(Resource::Node(_))
     ));
@@ -4317,11 +4324,13 @@ fn service_without_probes_requires_a_fresh_running_sample_before_ready() {
         run(&mut tx, command(host, 8, None, ready(2))),
         Applied::Resource(_)
     ));
+    let deadline = issuer_deadline(7, SERVICE_OBSERVATION_STALE_SECONDS).unwrap();
+    assert!(!matches!(
+        run(&mut tx, command(host, deadline - 1, None, ready(3))),
+        Applied::Rejected(_)
+    ));
     assert_eq!(
-        run(
-            &mut tx,
-            command(host, 7 + SERVICE_OBSERVATION_STALE_SECONDS, None, ready(3))
-        ),
+        run(&mut tx, command(host, deadline, None, ready(4))),
         Applied::Rejected(ErrorCode::PermanentReportStale)
     );
 }
@@ -4400,6 +4409,7 @@ fn service_heartbeat_extends_expiry_without_changing_edit_version() {
         .unwrap_or_else(|_| panic!("missing service"))
         .version;
     let before = service_endpoint_page(&tx, work.object);
+    assert_eq!(before.items[0].valid_until, before.clock + 25);
     maintenance::advance(&mut tx, before.clock + 1).unwrap();
     let pinned = service_endpoint_page(&tx, work.object);
     report_without_receipt(
@@ -4429,6 +4439,64 @@ fn service_heartbeat_extends_expiry_without_changing_edit_version() {
             },
         ),
     ));
+}
+
+#[test]
+fn service_freshness_keeps_the_issuer_margin_and_expires_at_the_boundary() {
+    let (mut tx, _, work) = observed_service(Some(HealthCheck {
+        port: "status".into(),
+        interval_seconds: 1,
+        timeout_seconds: 1,
+        success_threshold: 2,
+        failure_threshold: 1,
+    }));
+    let at = maintenance::clock(&tx).unwrap().at;
+    let probe = |tx: &mut MemoryTransaction, sequence| {
+        for container in 0..2 {
+            let result = report_without_receipt(
+                tx,
+                Mutation::ReportServiceProbe {
+                    work,
+                    report: ServiceProbeReport {
+                        version: 1,
+                        container,
+                        sequence,
+                        passed: true,
+                    },
+                },
+            );
+            assert!(!matches!(result, Applied::Rejected(_)), "{result:?}");
+        }
+    };
+    probe(&mut tx, 1);
+    assert!(service_endpoint_page(&tx, work.object).items.is_empty());
+    let mut at_boundary = tx.clone();
+
+    // Four nominal seconds plus ten seconds for two pre-issuance ticks.
+    maintenance::advance(&mut tx, at + 13).unwrap();
+    probe(&mut tx, 2);
+    let page = service_endpoint_page(&tx, work.object);
+    assert_eq!(page.items.len(), 1);
+    // The running sample, not the refreshed probes, expires first.
+    assert_eq!(page.items[0].valid_until, at + 25);
+    maintenance::advance(&mut tx, at + 24).unwrap();
+    assert_eq!(service_endpoint_page(&tx, work.object).items.len(), 1);
+    maintenance::advance(&mut tx, at + 25).unwrap();
+    assert!(service_endpoint_page(&tx, work.object).items.is_empty());
+
+    // Exactly at the probe deadline, the old success cannot count toward
+    // the two successes required for readiness.
+    maintenance::advance(&mut at_boundary, at + 14).unwrap();
+    probe(&mut at_boundary, 2);
+    assert!(service_endpoint_page(&at_boundary, work.object)
+        .items
+        .is_empty());
+    maintenance::advance(&mut at_boundary, at + 15).unwrap();
+    probe(&mut at_boundary, 3);
+    assert_eq!(
+        service_endpoint_page(&at_boundary, work.object).items.len(),
+        1
+    );
 }
 
 #[test]
@@ -4719,3 +4787,5 @@ fn cleanup_run_samples_are_paced_by_the_committed_clock() {
         Some(sequence + 3)
     );
 }
+#[path = "remote_service_tests.rs"]
+mod remote_service_tests;

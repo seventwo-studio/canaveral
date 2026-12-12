@@ -159,9 +159,10 @@ failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
-The store requires schema and state format 44 and Raft format 41 at open
-before replay, and `CNVSNP36` at snapshot install. These add protected execution
-records. Formats 43, 40 and `CNVSNP35` added leader-proven
+The store requires schema and state format 45 and Raft format 42 at open
+before replay, and `CNVSNP37` at snapshot install. These add remote placement
+progress and issuer margins to formats 44, 41 and `CNVSNP36`, which added
+protected execution records. Formats 43, 40 and `CNVSNP35` added leader-proven
 internal commands, renewal confirmations and the loss prefix hold to formats
 42, 39 and `CNVSNP34`, which added leaf pins,
 endpoint updates, departing-voter dispositions, domain-effect versions and
@@ -513,8 +514,9 @@ A service without probes still requires a fresh running observation.
 Readiness needs a fresh running sample and all configured probes ready.
 The implementation default is two consecutive passes to recover readiness.
 The configured failure threshold counts consecutive failures. A running
-sample expires at 15 seconds of committed clock time. An individual probe
-expires at three intervals plus its timeout. Expired samples withdraw
+sample has a nominal lifetime of 15 seconds. An individual probe has a nominal
+lifetime of three intervals plus its timeout. Both are measured from commit
+with the ten-second issuer margin. Expired samples withdraw
 endpoints immediately and reconciliation refreshes the resource status.
 Probe failures and expiry leave lifecycle effects unchanged.
 
@@ -547,7 +549,7 @@ A committed fence or retirement that withdraws an endpoint also advances it.
 
 Consumers must re-read on revision or clock changes. For cached traffic
 decisions, start with `validUntil - clock` at the read. Subtract one second
-for clock granularity. Also subtract bounds for delayed clock ticks,
+for clock granularity. Also subtract the ten-second issuer margin and bounds for delayed clock ticks,
 sampling through commit, and reading through applying the endpoint page.
 Freshness starts at commit time, so report delivery delay adds to the age
 of the evidence.

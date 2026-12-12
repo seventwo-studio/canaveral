@@ -9,6 +9,18 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub type Timestamp = u64;
+
+/// Maximum elapsed seconds represented by one committed clock tick.
+pub const CLOCK_TICK_CAP: u8 = 5;
+
+/// The clock may charge one in-flight tick and one accumulating interval
+/// measured before issuance. Allow for both at every relative deadline.
+pub const fn issuer_deadline(at: Timestamp, duration: u64) -> Option<Timestamp> {
+    match at.checked_add(duration) {
+        Some(nominal) => nominal.checked_add(2 * CLOCK_TICK_CAP as u64),
+        None => None,
+    }
+}
 pub type Version = u64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -480,6 +492,11 @@ pub struct SetupGrant {
     rename_all_fields = "camelCase"
 )]
 pub enum Mutation {
+    RemotePlacement {
+        controller: NodeActor,
+        time: crate::PlacementTime,
+        action: Box<crate::RemotePlacement>,
+    },
     CreateVolume {
         object: Object,
         spec: crate::VolumeSpec,

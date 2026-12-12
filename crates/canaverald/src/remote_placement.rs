@@ -1,0 +1,403 @@
+use crate::{cli::Failure, local, private_file};
+use canaveral_container::registry::{
+    PullError, PullLimits, RegistryClient, RegistryCredentials, RegistryLogin, RegistryProject,
+    RegistryReference,
+};
+use canaveral_domain::*;
+use canaveral_store::SqliteStore;
+use canaverald::ChangeSignal;
+use serde::Deserialize;
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use uuid::Uuid;
+
+const SCAN_INTERVAL: Duration = Duration::from_secs(2);
+
+pub(crate) fn boot_time() -> Result<PlacementTime, Failure> {
+    let (boot, elapsed) = canaveral_supervisor::BootClock::open()
+        .and_then(|clock| clock.sample_non_decreasing())
+        .ok_or(Failure::Api(ErrorCode::Unavailable))?;
+    Ok(PlacementTime {
+        boot,
+        elapsed_nanos: elapsed.0,
+    })
+}
+
+pub(crate) async fn submit(
+    store: &SqliteStore,
+    replicated: bool,
+    controller: NodeActor,
+    action: RemotePlacement,
+    signal: Option<&ChangeSignal>,
+) -> Result<Applied, Failure> {
+    let command = Command::V2(CommandV2 {
+        actor: Actor::Internal,
+        at: 0,
+        operation: None,
+        if_match: None,
+        mutation: Mutation::RemotePlacement {
+            controller,
+            time: boot_time()?,
+            action: Box::new(action),
+        },
+    });
+    let outcome = if replicated {
+        canaverald::control_features::require_ephemeral_clock(store)
+            .await
+            .map_err(|_| Failure::Api(ErrorCode::Unavailable))?
+            .propose(store, command)
+            .await
+            .map_err(|_| Failure::Api(ErrorCode::Unavailable))?
+            .outcome
+    } else {
+        store
+            .propose(command)
+            .await
+            .map_err(|_| Failure::Api(ErrorCode::Unavailable))?
+    };
+    let Outcome::V1(applied) = outcome;
+    if let Applied::Rejected(code) = applied {
+        return Err(Failure::Api(code));
+    }
+    if let Some(signal) = signal {
+        signal.notify();
+    }
+    Ok(applied)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Import {
+    project: ProjectScope,
+    image_id: Uuid,
+    reference: String,
+}
+
+struct Anonymous(RegistryProject);
+
+impl RegistryCredentials for Anonymous {
+    fn bearer_login(
+        &self,
+        project: RegistryProject,
+        _: &str,
+        _: &str,
+        _: &reqwest::Url,
+    ) -> Result<Option<RegistryLogin>, PullError> {
+        if project != self.0 {
+            return Err(PullError::Authentication);
+        }
+        Ok(None)
+    }
+}
+
+/// A project-scoped import catalogue supplied on the control process.
+pub(crate) struct ImportCatalogue {
+    imports: BTreeMap<(ProjectScope, Uuid), RegistryReference>,
+    staging: PathBuf,
+}
+
+impl ImportCatalogue {
+    pub(crate) fn open(path: &Path, state: &Path) -> Result<Self, Failure> {
+        let mut bytes = Vec::new();
+        const LIMIT: u64 = 512 * 1024;
+        let file = private_file::open_private(path, false)
+            .map_err(|_| local("could not open private registry import catalogue"))?;
+        if file.metadata().map_or(true, |metadata| {
+            metadata.uid() != rustix::process::geteuid().as_raw()
+        }) {
+            return Err(local(
+                "registry import catalogue must belong to the daemon user",
+            ));
+        }
+        file.take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| local("could not read registry import catalogue"))?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(local("registry import catalogue exceeds its limit"));
+        }
+        let rows: Vec<Import> = serde_json::from_slice(&bytes)
+            .map_err(|_| local("invalid registry import catalogue"))?;
+        let mut imports = BTreeMap::new();
+        for row in rows {
+            if !row.reference.contains("@sha256:")
+                || row.project.organisation_id.is_nil()
+                || row.project.project_id.is_nil()
+            {
+                return Err(local(
+                    "registry import requires a project and digest-pinned reference",
+                ));
+            }
+            let reference = RegistryReference::parse(&row.reference)
+                .map_err(|_| local("invalid registry import reference"))?;
+            if row.image_id.is_nil()
+                || imports
+                    .insert((row.project, row.image_id), reference)
+                    .is_some()
+            {
+                return Err(local("invalid or duplicate registry import binding"));
+            }
+        }
+        let staging = state.join("registry-resolution");
+        private_file::private_state_dir(&staging)
+            .map_err(|_| local("could not open private registry resolution directory"))?;
+        Ok(Self { imports, staging })
+    }
+
+    async fn resolve(
+        &self,
+        project: ProjectScope,
+        spec: &ServiceSpec,
+    ) -> Result<ServiceImages, Failure> {
+        let scope = RegistryProject {
+            organisation: project
+                .organisation_id
+                .try_into()
+                .map_err(|_| local("invalid registry project identity"))?,
+            project: project
+                .project_id
+                .try_into()
+                .map_err(|_| local("invalid registry project identity"))?,
+        };
+        let client = RegistryClient::new(
+            scope,
+            std::sync::Arc::new(Anonymous(scope)),
+            self.staging.clone(),
+            PullLimits::default(),
+        )
+        .map_err(|_| local("registry resolver is unavailable"))?;
+        let mut pinned = BTreeMap::new();
+        for container in &spec.containers {
+            if pinned.contains_key(&container.image.id) {
+                continue;
+            }
+            let reference = self
+                .imports
+                .get(&(project, container.image.id))
+                .ok_or_else(|| local("service image has no project import binding"))?;
+            let resolved = client
+                .resolve_for_architecture(reference, &spec.architecture)
+                .await
+                .map_err(|_| local("registry resolution unconfirmed"))?;
+            let descriptor = serde_json::to_value(resolved)
+                .and_then(serde_json::from_value)
+                .map_err(|_| local("could not encode resolved image descriptor"))?;
+            pinned.insert(container.image.id, descriptor);
+        }
+        Ok(pinned)
+    }
+}
+
+pub(crate) struct PlacementReconciler {
+    controller: NodeActor,
+    after: Option<Uuid>,
+    current: Option<(Object, u16, u16)>,
+}
+
+impl PlacementReconciler {
+    pub(crate) fn new(controller: NodeActor) -> Self {
+        Self {
+            controller,
+            after: None,
+            current: None,
+        }
+    }
+
+    async fn read(&self, store: &SqliteStore, kind: QueryKind) -> Result<View, Failure> {
+        Ok(store
+            .read(Query {
+                actor: Actor::Node(self.controller),
+                at: 0,
+                kind,
+            })
+            .await
+            .map_err(|_| Failure::Api(ErrorCode::Unavailable))?
+            .map_err(Failure::Api)?
+            .value)
+    }
+
+    pub(crate) async fn step(
+        &mut self,
+        store: &SqliteStore,
+        replicated: bool,
+        imports: Option<&ImportCatalogue>,
+        signal: Option<&ChangeSignal>,
+    ) -> Result<bool, Failure> {
+        if self.current.is_none() {
+            let View::PermanentReconcile { items, next_after } = self
+                .read(
+                    store,
+                    QueryKind::PermanentReconcile {
+                        after: self.after,
+                        limit: 1,
+                    },
+                )
+                .await?
+            else {
+                return Err(local("unexpected service reconciliation page"));
+            };
+            self.after = next_after;
+            self.current = items.first().and_then(|item| {
+                matches!(
+                    item.object.collection,
+                    Collection::Permanent {
+                        resource_kind: PermanentKind::Service,
+                        ..
+                    }
+                )
+                .then_some((item.object, 0, item.replicas))
+            });
+            if items.is_empty() {
+                return Ok(false);
+            }
+        }
+        let Some((object, replica, count)) = self.current else {
+            return Ok(true);
+        };
+        self.current = (replica + 1 < count).then_some((object, replica + 1, count));
+        let View::PermanentExecution(view) = self
+            .read(store, QueryKind::PermanentExecution { object, replica })
+            .await?
+        else {
+            return Err(local("unexpected service execution state"));
+        };
+        let resource = &view.resource;
+        if resource.state != PermanentState::Desired || view.permit.is_some() {
+            return Ok(true);
+        }
+        let View::ServicePlacement {
+            images_pinned,
+            registry_allowed,
+            decision,
+        } = self
+            .read(
+                store,
+                QueryKind::ServicePlacement {
+                    object,
+                    replica,
+                    time: boot_time()?,
+                },
+            )
+            .await?
+        else {
+            return Err(local("unexpected service placement state"));
+        };
+        let generation = resource.generation;
+        let action = if !images_pinned {
+            // Resolve once per service generation. Other replicas will read
+            // the same committed pin on their own passes.
+            if replica != 0 {
+                return Ok(true);
+            }
+            let images = if let (true, Some(imports), PermanentConfig::Service(spec)) =
+                (registry_allowed, imports, &resource.spec.workload)
+            {
+                tokio::time::timeout(
+                    Duration::from_secs(8),
+                    imports.resolve(resource.project, spec),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+            } else {
+                None
+            };
+            RemotePlacement::ResolveImages {
+                object,
+                generation,
+                images,
+            }
+        } else if let Some(reservation) = view
+            .reservation
+            .filter(|reservation| reservation.generation == generation)
+        {
+            RemotePlacement::Offer {
+                object,
+                replica,
+                generation,
+                node: reservation.node,
+            }
+        } else if let PlacementDecision::Place {
+            node,
+            expected_revision,
+            ..
+        } = decision
+        {
+            RemotePlacement::Reserve {
+                object,
+                replica,
+                generation,
+                node,
+                ledger_revision: expected_revision,
+            }
+        } else {
+            return Ok(true);
+        };
+        submit(store, replicated, self.controller, action, signal).await?;
+        Ok(true)
+    }
+}
+
+pub(crate) async fn run(
+    store: &SqliteStore,
+    controller: NodeActor,
+    replicated: bool,
+    catalogue: Option<ImportCatalogue>,
+    signal: Option<&ChangeSignal>,
+) {
+    let mut reconciler = PlacementReconciler::new(controller);
+    let mut ticks = tokio::time::interval(SCAN_INTERVAL);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        for _ in 0..64 {
+            if !matches!(
+                reconciler
+                    .step(store, replicated, catalogue.as_ref(), signal)
+                    .await,
+                Ok(true)
+            ) {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn imports_are_private_scoped_and_digest_pinned() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("imports.json");
+        let project = ProjectScope {
+            organisation_id: Uuid::from_u128(5),
+            project_id: Uuid::from_u128(6),
+        };
+        let other = ProjectScope {
+            project_id: Uuid::from_u128(7),
+            ..project
+        };
+        let image = Uuid::from_u128(8);
+        let row = |reference: &str| serde_json::json!({ "project": project, "imageId": image, "reference": reference });
+        let digest = format!("registry.example/hello@sha256:{}", "ab".repeat(32));
+        let write =
+            |rows| private_file::write(&file, &serde_json::to_vec(&rows).unwrap(), true).unwrap();
+        write(vec![row(&digest)]);
+        let imports = ImportCatalogue::open(&file, directory.path()).unwrap();
+        assert!(imports.imports.contains_key(&(project, image)));
+        assert!(!imports.imports.contains_key(&(other, image)));
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(ImportCatalogue::open(&file, directory.path()).is_err());
+        write(vec![row(&digest), row(&digest)]);
+        assert!(ImportCatalogue::open(&file, directory.path()).is_err());
+        write(vec![row("registry.example/hello:latest")]);
+        assert!(ImportCatalogue::open(&file, directory.path()).is_err());
+    }
+}

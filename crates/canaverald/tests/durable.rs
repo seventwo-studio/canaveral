@@ -203,6 +203,10 @@ impl Daemon {
 
     async fn login(&mut self, work: &WorkingDirectory) {
         let setup = self.setup_path().await;
+        self.login_with_setup(work, &setup).await;
+    }
+
+    async fn login_with_setup(&self, work: &WorkingDirectory, setup: &Path) {
         let redeemed = self
             .cli(
                 work,
@@ -604,6 +608,7 @@ async fn system_install_contract() {
             "formatVersion",
             "installationName",
             "lastApplied",
+            "mesh",
             "observedAt",
             "raftRunning",
             "schemaVersion",
@@ -616,6 +621,7 @@ async fn system_install_contract() {
         .collect()
     );
     assert_eq!(status["daemonRunning"], true);
+    assert_eq!(status["mesh"]["condition"], "mesh_unavailable");
     assert_eq!(status["raftRunning"], true);
     assert_eq!(status["snapshotBuildFailures"], 0);
     assert!(status["snapshotLastIndex"].is_null());
@@ -837,9 +843,9 @@ fn state_format_version_is_a_standalone_probe() {
         canaveral_store::STATE_FORMAT_VERSION,
         canaveral_store::RAFT_FORMAT_VERSION,
     );
-    assert_eq!((schema, raft), (44, 41));
+    assert_eq!((schema, raft), (45, 42));
     let snapshot = canaveral_store::SNAPSHOT_FORMAT;
-    assert_eq!(snapshot, "CNVSNP36");
+    assert_eq!(snapshot, "CNVSNP37");
     assert_eq!(
         output.stdout,
         format!("schema={schema} raft={raft} snapshot={snapshot}\n").as_bytes()
@@ -1128,8 +1134,7 @@ async fn addressless_leader_can_commit_its_api_address() {
     let work = WorkingDirectory::new();
     let mut daemon =
         Daemon::from_child(Daemon::replicated_command(&work, 0).spawn().unwrap()).await;
-    daemon.login(&work).await;
-    let address = daemon.address;
+    let setup = daemon.setup_path().await;
     daemon.stop("-TERM").await;
     let store = open_fixture_replica(&work).await;
     let identity = PeerIdentity::from_marker(store.marker(), 1);
@@ -1154,7 +1159,11 @@ async fn addressless_leader_can_commit_its_api_address() {
     assert_eq!(store.leader_barrier().await.unwrap().api_address, None);
     store.shutdown().await.unwrap();
 
-    let daemon = Daemon::start(&work, address.port()).await;
+    // The old API port can be taken while the offline store is open.
+    // Authenticate on the restarted listener because sessions bind to an origin.
+    let daemon = Daemon::start(&work, 0).await;
+    let address = daemon.address;
+    daemon.login_with_setup(&work, &setup).await;
     let status = daemon.cli(&work, &["node", "control-set"]).await;
     let current = &status["current"];
     let expected =

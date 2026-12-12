@@ -26,12 +26,16 @@ struct Fixture {
     start_preflight_unavailable: bool,
     interrupt_start_after_prepare: bool,
     replica_groups: BTreeSet<Execution>,
+    require_registry: bool,
 }
 
 #[derive(Clone, Default)]
 struct Fake(Arc<Mutex<Fixture>>);
 
 impl Engine for Fake {
+    fn needs_registry_images(&self) -> bool {
+        self.0.lock().unwrap().require_registry
+    }
     fn probe(&mut self, target: &Target<'_>) -> Result<Probe, Error> {
         let fixture = self.0.lock().unwrap();
         if fixture.unavailable {
@@ -1517,4 +1521,117 @@ fn seal_refuses_to_retire_an_id_beyond_committed_authority() {
         Outcome::Applied(Effect::Create)
     );
     assert_eq!(fake.0.lock().unwrap().calls, [Effect::Create]);
+}
+
+#[test]
+fn verified_project_images_are_required_and_effect_follows_durable_intent() {
+    use crate::registry::fixture_image;
+    use Boundary::*;
+
+    let project = RegistryProject {
+        organisation: req(1).execution.organisation,
+        project: Uuid::from_u128(22).try_into().unwrap(),
+    };
+    let other = RegistryProject {
+        project: Uuid::from_u128(23).try_into().unwrap(),
+        ..project
+    };
+    let spec = replica();
+    let digest = spec.containers[0].image.clone();
+    let floors = AuthorityFloors::empty();
+    let (_dir, fake, mut driver) = fixture();
+    fake.0.lock().unwrap().require_registry = true;
+    for (caller, images) in [
+        (project, vec![]),
+        (project, vec![fixture_image(other, digest.clone())]),
+        (other, vec![fixture_image(project, digest.clone())]),
+        (
+            project,
+            vec![fixture_image(
+                project,
+                format!("registry.example/test/image@sha256:{}", "b".repeat(64))
+                    .try_into()
+                    .unwrap(),
+            )],
+        ),
+    ] {
+        assert_eq!(
+            driver
+                .create_with_registry_images(caller, req(1), spec.clone(), images, &floors)
+                .unwrap(),
+            Outcome::Refused(Refusal::ImageNotPrepared)
+        );
+    }
+    assert_eq!(
+        driver.create(req(1), spec.clone(), &floors).unwrap(),
+        Outcome::Refused(Refusal::ImageNotPrepared)
+    );
+    assert!(fake.0.lock().unwrap().calls.is_empty());
+
+    driver.journal.trace.clear();
+    assert_eq!(
+        driver
+            .create_with_registry_images(
+                project,
+                req(1),
+                spec.clone(),
+                vec![fixture_image(project, digest.clone())],
+                &floors
+            )
+            .unwrap(),
+        Outcome::Applied(Effect::Create)
+    );
+    let before = [
+        FileFlushed,
+        StageDirectoryFlushed,
+        WatermarkFlushed,
+        Renamed,
+        PublicationFlushed,
+        Dispatch,
+    ];
+    assert_eq!(driver.journal.trace[..before.len()], before);
+    assert_eq!(fake.0.lock().unwrap().calls, [Effect::Create]);
+
+    for cut in 0..11 {
+        let (dir, fake, mut driver) = fixture();
+        fake.0.lock().unwrap().require_registry = true;
+        driver.journal.cut = Some(cut);
+        let result = driver.create_with_registry_images(
+            project,
+            req(1),
+            spec.clone(),
+            vec![fixture_image(project, digest.clone())],
+            &floors,
+        );
+        assert!(
+            matches!(result, Err(Error::Io(ref err)) if err.kind() == std::io::ErrorKind::Interrupted)
+        );
+        drop(driver);
+        let mut reopened = reopen(&dir, &fake);
+        assert_eq!(
+            fake.0.lock().unwrap().calls.len(),
+            usize::from(cut >= 6),
+            "cut {cut}"
+        );
+        observe(&mut reopened, 100, Readiness::Unknown);
+        let attempt = reopened
+            .create_with_registry_images(
+                project,
+                req(1),
+                spec.clone(),
+                vec![fixture_image(project, digest.clone())],
+                &floors,
+            )
+            .unwrap();
+        assert_eq!(
+            attempt,
+            if (2..6).contains(&cut) {
+                Outcome::Held
+            } else {
+                Outcome::Applied(Effect::Create)
+            },
+            "cut {cut}"
+        );
+        assert!(fake.0.lock().unwrap().calls.len() <= 1, "cut {cut}");
+    }
 }

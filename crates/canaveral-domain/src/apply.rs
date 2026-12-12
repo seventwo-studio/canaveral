@@ -8,6 +8,7 @@ pub use lease_key::LeaseCredential;
 mod maintenance;
 mod mutation;
 mod permanent;
+mod remote_service;
 mod storage;
 pub use maintenance::{
     Maintenance, PruneTarget, ReceiptQueue, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
@@ -19,6 +20,9 @@ use mutation::{mutation_access, prepare, Plan};
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum RecordKey {
+    MeshPlacementAdmission(Uuid),
+    PinnedServiceImages(Object),
+    RemoteProgress(Object, u16),
     CapacityLedger(Uuid),
     AssignmentNode(Uuid),
     EphemeralAssignment(Uuid),
@@ -228,6 +232,9 @@ pub struct SetupRecord {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Record {
+    MeshPlacementAdmission(MeshPlacementAdmission),
+    PinnedServiceImages(PinnedServiceImages),
+    RemoteProgress(RemoteProgress),
     CapacityLedger(CapacityLedger),
     AssignmentNode(Uuid),
     EphemeralObject(Object),
@@ -933,7 +940,7 @@ pub fn apply(
     {
         let result = if command.actor != Actor::Internal {
             Applied::Rejected(ErrorCode::Forbidden)
-        } else if !(1..=5).contains(&elapsed_seconds) {
+        } else if !(1..=CLOCK_TICK_CAP).contains(&elapsed_seconds) {
             Applied::Rejected(ErrorCode::InvalidRequest)
         } else {
             if at == expected_at
@@ -1282,7 +1289,7 @@ fn relative_time(
         if duration == 0 {
             return Err(ErrorCode::InvalidRequest.into());
         }
-        Ok(at.checked_add(duration).ok_or(ErrorCode::InvalidRequest)?)
+        Ok(issuer_deadline(at, duration).ok_or(ErrorCode::InvalidRequest)?)
     };
     let expiry = match &mut normalised.mutation {
         Mutation::CreateOrganisation {
@@ -1405,6 +1412,17 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
             request.validate()?;
             View::Placement(placement_explanation(reader, &request, at, None)?)
         }
+        QueryKind::ServicePlacement {
+            object,
+            replica,
+            time,
+        } => remote_service::placement(reader, identity, object, replica, time)?,
+        QueryKind::RemoteDispatch {
+            after,
+            ref enrolment_key,
+            controller,
+            time,
+        } => remote_service::dispatch(reader, identity, after, enrolment_key, controller, time)?,
         QueryKind::PlanPlacement {
             workload_id,
             request,

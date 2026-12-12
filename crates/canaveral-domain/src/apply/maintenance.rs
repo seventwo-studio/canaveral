@@ -131,7 +131,7 @@ fn drain(
         let Some(Record::BudgetReceipt { at: issued, key }) = tx.get(&entry)? else {
             return Err(StoreError::Corrupt);
         };
-        if at.saturating_sub(issued) < window(budget) {
+        if issuer_deadline(issued, window(budget)).is_none_or(|deadline| at < deadline) {
             break;
         }
         if pruned == limit {
@@ -272,7 +272,7 @@ fn advance_queue(
         let Some(Record::PruneEntry { at: issued, target }) = tx.get(&key)? else {
             return Err(StoreError::Corrupt);
         };
-        if at.saturating_sub(issued) < window {
+        if issuer_deadline(issued, window).is_none_or(|deadline| at < deadline) {
             break;
         }
         match target {

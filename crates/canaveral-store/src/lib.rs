@@ -646,13 +646,24 @@ impl SqliteStore {
 }
 
 impl Store for SqliteStore {
-    /// Only main's standalone store, as its sole voter, drives the clock. A
-    /// replicated store never does in this release: replicated ticking needs
-    /// durable same-term evidence and a baseline reset after a leader change
-    /// (#198), so it stays closed here whatever this member's role.
+    /// Replicated time advances only with same-term evidence on a stable
+    /// single voter. Ordinary proposals may tick only on a standalone store.
     async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
-        if self.replication.is_some() {
-            return Ok(false);
+        if let Some(lane) = &self.replication {
+            if self.database.gate().is_none() {
+                return Ok(false);
+            }
+            let Some(applied) = self.read_control_snapshot().await? else {
+                return Ok(false);
+            };
+            let (committed, effective) = lane
+                .memberships(true)
+                .await
+                .map_err(|_| StoreError::Unavailable)?;
+            let revision = (*effective.log_id()).map(replication::Revision::from_log_id);
+            return Ok(revision == Some(applied.membership)
+                && effective.log_id() == committed.log_id()
+                && matches!(effective.get_joint_config().as_slice(), [voters] if voters.len() == 1));
         }
         raft::is_only_voter(&self.raft, self.marker.node_id)
             .await
@@ -660,13 +671,9 @@ impl Store for SqliteStore {
     }
 
     async fn propose(&self, command: Command) -> StorageResult<Outcome> {
-        // Clock advancement has no authenticated proposer and accepting term
-        // in the replicated command yet. Only the single-voter store may
-        // submit an internal tick, directly to its local Raft; a replicated
-        // store refuses one here, before Raft, and apply refuses a bare tick
-        // under any membership but a sole voter.
-        let internal_tick = raft::is_tick(&command);
-        let local_clock = internal_tick && self.ephemeral_clock_available().await?;
+        let local_clock = raft::is_tick(&command)
+            && self.replication.is_none()
+            && self.ephemeral_clock_available().await?;
         if !local_clock && !matches_identity(&command, self.identity()) {
             return Ok(Applied::Rejected(ErrorCode::InvalidRequest).into());
         }
@@ -721,6 +728,9 @@ fn matches_identity(Command::V2(command): &Command, identity: Identity) -> bool 
     match (command.actor, &command.mutation) {
         // Forwarded proposals use the same identity check.
         (_, Mutation::AdvanceClock { .. }) => false,
+        (Actor::Internal, Mutation::RemotePlacement { controller, .. }) => {
+            controller.node_id == identity.node_id
+        }
         (
             Actor::Internal,
             Mutation::Initialise {

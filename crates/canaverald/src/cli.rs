@@ -131,6 +131,15 @@ enum Operation {
     },
     Logout,
     Whoami,
+    #[command(about = "Run the native mesh worker inside its provisioned Linux network namespace")]
+    MeshWorker(crate::node_enrolment::mesh::Worker),
+    #[command(about = "Replace this node's local mesh key while the daemon is stopped")]
+    MeshRotateLocal {
+        #[arg(long, env = "CANAVERAL_CORE_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        system: bool,
+    },
     Status {
         #[arg(long)]
         local: bool,
@@ -471,7 +480,7 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
             .map_err(|error| Failure::Startup(error.to_string()));
     }
     if let Operation::Serve(serve) = command {
-        serve.run(args.output).await?;
+        Box::pin(serve.run(args.output)).await?;
         return Ok(None);
     }
     if let Operation::Status {
@@ -493,6 +502,15 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
         mcp::run(api, options).await?;
         return Ok(None);
     }
+    if let Operation::MeshWorker(worker) = command {
+        worker.run().await?;
+        return Ok(None);
+    }
+    if let Operation::MeshRotateLocal { state_dir, system } = command {
+        let state = config::state_path(system, state_dir)?;
+        crate::node_enrolment::mesh::IdentityFile::rotate(&state)?;
+        return Ok(Some(json!({})));
+    }
     let file = match args.session_file {
         Some(file) => file,
         None => config::session_path()?,
@@ -502,6 +520,8 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
         Operation::Serve(_)
         | Operation::Join(_)
         | Operation::Mcp(_)
+        | Operation::MeshWorker(_)
+        | Operation::MeshRotateLocal { .. }
         | Operation::SetupCredential { .. }
         | Operation::ControlRequest { .. } => {
             unreachable!()

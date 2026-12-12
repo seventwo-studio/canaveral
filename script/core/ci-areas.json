@@ -286,7 +286,8 @@
       "mesh"
     ],
     "core/linux-mesh-wire": [
-      "mesh"
+      "mesh",
+      "foundation"
     ],
     "core/apple-helper": [
       "vm",
@@ -477,6 +478,7 @@
     "crates/canaveral-vm/tests/apple-control-transitions.json",
     "crates/canaveral-vm/tests/apple-protocol-v1.json",
     "crates/canaveral-vm/tests/macos-restore-spec.json",
+    "crates/canaverald/tests/mesh_linux_wire.rs",
     "crates/guest-agent/worker.test.ts",
     "crates/guest-protocol/fixtures/canonical.json",
     "crates/guest-protocol/fixtures/launch-v2.json",
@@ -698,6 +700,18 @@
         "container"
       ],
       "reason": "Sourced by core/container-native. Runs the containerd, ctr and runc release binaries it downloads and checks against the digests pinned in crates/host-installer/src/pins.json, and an isolation probe it compiles from crates/canaveral-container/tests/fixtures/isolation.c. It starts no Cargo command; the job step runs cargo test itself."
+    },
+    "script/provision_mesh_linux.sh": {
+      "areas": [
+        "mesh"
+      ],
+      "reason": "Sources script/lib/mesh_linux_links.sh beside it through \"$(dirname \"$0\")\". It runs ip, jq, nft and sysctl, and starts no Cargo command."
+    },
+    "script/lib/mesh_linux_links.sh": {
+      "areas": [
+        "mesh"
+      ],
+      "reason": "mesh_run runs the command it is given; every caller passes ip. It starts no Cargo command."
     }
   }
 }

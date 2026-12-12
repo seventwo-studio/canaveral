@@ -485,11 +485,15 @@ dependencies = [
  "hyper",
  "hyper-util",
  "prost",
+ "reqwest",
  "ring",
  "rustix",
+ "rustls",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "tempfile",
  "tokio",
  "uuid",
@@ -741,11 +745,14 @@ dependencies = [
  "base64 0.22.1",
  "canaveral-agent-protocol",
  "canaveral-capability",
+ "canaveral-container",
  "canaveral-domain",
  "canaveral-install",
+ "canaveral-mesh",
  "canaveral-store",
  "canaveral-supervisor",
  "clap",
+ "curve25519-dalek 5.1.0",
  "flate2",
  "futures-util",
  "getrandom 0.4.3",
@@ -767,6 +774,7 @@ dependencies = [
  "serde_urlencoded",
  "serde_yaml_ng",
  "sha2 0.10.9",
+ "socket2",
  "tempfile",
  "time",
  "tokio",
@@ -933,6 +941,22 @@ checksum = "633458d4ef8c78b72454de2d54fd6ab2e60f9e02be22f3c6104cdc8a4e0fceb9"
 dependencies = [
  "unicode-segmentation",
 ]
+
+[[package]]
+name = "core-foundation"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
+]
+
+[[package]]
+name = "core-foundation-sys"
+version = "0.8.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "cpubits"
@@ -3151,6 +3175,29 @@ checksum = "d56d437c2f19203ce5f7122e507831de96f3d2d4d3be5af44a0b0a09d8a80e4d"
 dependencies = [
  "base16ct",
  "hybrid-array",
+]
+
+[[package]]
+name = "security-framework"
+version = "3.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
+dependencies = [
+ "bitflags",
+ "core-foundation",
+ "core-foundation-sys",
+ "libc",
+ "security-framework-sys",
+]
+
+[[package]]
+name = "security-framework-sys"
+version = "2.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
 ]
 
 [[package]]

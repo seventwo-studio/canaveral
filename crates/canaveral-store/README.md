@@ -25,7 +25,8 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 The SQLite application ID identifies Canaveral. Open requires SQLite schema
-and state format 44 and Raft format 41 before replay. These markers add
+and state format 45 and Raft format 42 before replay. These markers add
+remote placement progress and issuer margins to format 44 and Raft 41, which added
 protected execution admission, renewal ledgers and retirement to format 43
 and Raft 40. Those markers added
 leader-proven internal commands, retained loss positions and pins, the loss
@@ -92,8 +93,9 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-Snapshot install requires the exact marker `CNVSNP36` and Raft format 41.
-The header includes committed control membership state. `CNVSNP36` adds
+Snapshot install requires the exact marker `CNVSNP37` and Raft format 42.
+The header includes committed control membership state. `CNVSNP37` adds
+remote placement progress. `CNVSNP36` adds
 protected execution ledgers to `CNVSNP35`, which added
 the identity of the boundary entry, a pending leader-command intent and
 retained renewal history to `CNVSNP34`, which added
@@ -201,7 +203,7 @@ socket's existing address, so a port can be handed over without a
 release-and-rebind gap.
 
 Each TLS connection uses TLS 1.3, client and server certificate validation,
-and ALPN `canaveral-store/15`. Version 2 carried the membership entries and
+and ALPN `canaveral-store/25`. Version 2 carried the membership entries and
 reports applied positions in append replies. Version 3 adds leaf pins,
 endpoint updates, trust archives and the `ActiveLeafPin` query. Its single leaf needs the URI SAN
 `urn:canaveral:store:<installation>:<node>:<incarnation>:<epoch>` and the
@@ -227,7 +229,7 @@ and write races that deadline, so a peer that stalls inside a frame or
 stops reading cannot hold the channel past it. Renew a node's certificate
 before it expires and bind a new transport with it.
 
-On TLS, a four-byte network-order length prefixes each wire v15 `CNVF` frame. The
+On TLS, a four-byte network-order length prefixes each wire v25 `CNVQ` frame. The
 frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
 64-bit correlation ID and the sender and destination identities. Control
 bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.
@@ -287,6 +289,7 @@ encoding; forwarded entries wrap it with the member's identity.
 | `EnrolNode`, `ConfigureNode`, `SetNodeDefaults`, `SetEphemeralCeiling`, `SetEphemeralPolicy`, `SubmitEphemeral`, `CancelEphemeral`, `RenewEphemeral`, `ReleaseEphemeral`, `IssueLeaseKey`, `CreateJoinToken`, `RevokeJoinToken`, `RemoveNode`, `EditInstallation`, `EditNode`, `CreateOrganisation`, `EditOrganisation`, `CreateOrganisationMember`, `EditOrganisationMember`, `IssueSetup`, `IssueFirstOwnerSetup`, `CreateProject`, `EditProject`, `CreateProjectMember`, `EditProjectMember`, `CreateProjectKey`, `Delete`, `EditMe`, `RedeemSetup`, `AcceptSetup`, `SignOut` | A voter, with a session, project key, setup or join credential | The member is a voter; the domain checks the credential | Nothing: refused, because its replica holds every verifier |
 | `RotateNodeIdentity` with an operator session | A voter | The member is a voter; the domain checks the session | Nothing: refused |
 | `RotateNodeIdentity` as a node | The member's own node | The node and incarnation are the member's own | Rotate its own node's identity |
+| Conditional mesh publication relayed | A voter for a nonmember | Exact node and incarnation, version and mesh endpoint required. The domain preserves other endpoints and certificate identity. | Nothing: refused |
 | `ReportInventory` or `ConfirmControlSet` for itself | The member's own node | The node and incarnation are the member's own | Report or confirm only for itself |
 | `ReportInventory` or `ConfirmControlSet` relayed | A voter, for a node outside the replication membership | The member is a voter; the reported node is no member when the entry applies | Nothing: refused |
 | `ActivateNode`, `ReplaceNodeEnrolmentKey` | A voter acting as its own node | The member is a voter; the domain checks its control role and, for activation, that the issuer is its CA | Nothing: refused |
@@ -300,7 +303,7 @@ encoding; forwarded entries wrap it with the member's identity.
 | `PublishControlCa` | A voter, for its own node | The member is a voter; the domain checks its control role | Nothing: refused, because a CA is a trust anchor for every node |
 | `Initialise` | A member, internal, for its own installation and node | The installation and node are the member's own | Initialise only an empty store as itself |
 | `SignIn` | A voter, internal | The member is a voter; the domain checks the account version the voter verified the password against | Nothing: refused |
-| `RefreshOperatorSetup`, `AdvanceClock` | Nobody | — | Nothing: refused |
+| `RefreshOperatorSetup`, `AdvanceClock`, `RemotePlacement` | Nobody | — | Nothing: refused |
 | `CreateVolume`, `GrowVolume`, `DeleteVolume`, `ClearVolumeHold`, `DiscardVolumeCopy` | Voter | Client credential checked by the domain | None |
 | `AllocateVolume` | Voter | The domain checks the actor's active control role | None |
 | `BeginVolumeOperation`, `ReportVolume`, `GrantVolumeAttachments`, `RefreshPermanentVolumes` | Current member | Authenticated node and incarnation, with copy or execution authority checked by the domain | Own node only |
@@ -374,8 +377,8 @@ and the union of the voter sets for eligibility.
 | `leader_barrier` | Control voter | Leader ReadIndex or a forwarded barrier, then the producing leader's committed API endpoint from applied trust | `committed_endpoint_update_supplies_the_leader_api_address` |
 | `applied_trust` | Local process, including learners | Reads only the committed trust view this replica applied | `committed_endpoint_update_supplies_the_leader_api_address` |
 | `transition` | Leader with control voter authority. Any Raft leader of a committed joint configuration can finish the pending change or re-target it. | Exact revision, target, progress of joining voters, a re-target naming only voters of the joint configuration, the leader's confirmation that every other target voter stores the joint entry before the final configuration, and Raft leadership in `membership`. A failure after the joint configuration commits returns `Interrupted` with its revision, or `InProgress` while a target voter lacks the joint entry | `joint_leader_in_only_one_set_cannot_serve_clients`, `rejects_lagging_promotion_and_serializes_leader_removal`, `interrupted_transition_resumes_on_the_old_leader`, `interrupted_transition_resumes_after_a_leader_change`, `interrupted_leader_removal_resumes_and_service_returns`, `disjoint_transition_resumes_after_an_interruption_at_each_step`, `disjoint_transition_resumes_after_a_leader_change`, `manual_retry_finishes_a_disjoint_transition_after_the_leader_stops_before_followers_learn_the_joint_commit`, `a_failed_joint_append_reports_a_committed_joint_configuration`, `a_joint_append_whose_reply_outlasts_the_deadline_reports_interrupted`, `final_configuration_waits_for_a_joining_voter_that_missed_the_joint_entry`, `final_configuration_waits_for_a_continuing_voter_that_missed_the_joint_entry`, `a_new_leader_confirms_every_joining_voter_before_the_final_configuration`, `an_operator_retargets_a_joint_configuration_without_a_stranded_voter`, `a_retarget_keeps_every_member_that_stored_the_joint_entry_able_to_follow`, `membership_transitions_stay_live_under_random_faults` |
-| `ephemeral_clock_available` | Local clock driver, including learners | Always false on a replicated store in this release (see [command time](#command-time)); on a store without replication, true only for its sole voter, as on main | `replicated_clock_ticks_stay_closed_until_term_evidence_exists`, `clock_proposals_are_local_to_standalone_until_term_provenance_exists` |
-| `propose` | Control voter, or an enrolled member acting for its own node as listed above. An internal clock tick only from a store without replication, as its sole voter | `proposal_route`, leader admission and deterministic apply check for forwarded commands; a replicated store refuses a tick before Raft, and apply refuses a bare tick under any membership but a sole voter | `learner_refuses_what_needs_a_voter_before_forwarding`, `forwarded_control_authority_needs_a_committed_voter`, `replicated_clock_ticks_stay_closed_until_term_evidence_exists` |
+| `ephemeral_clock_available` | Local clock driver, including learners | Requires stable single-voter membership and a current applied revision on a replica, or the sole voter on a standalone store (see [command time](#command-time)) | `replicated_clock_ticks_stay_closed_until_term_evidence_exists`, `clock_proposals_are_local_to_standalone_until_term_provenance_exists` |
+| `propose` | Control voter, or an enrolled member acting for its own node as listed above. An internal clock tick only from a store without replication, as its sole voter | `proposal_route`, leader admission and deterministic apply check for forwarded commands; replicas refuse ordinary clock proposals before Raft and reject inherited bare ticks at apply | `learner_refuses_what_needs_a_voter_before_forwarding`, `forwarded_control_authority_needs_a_committed_voter`, `replicated_clock_ticks_stay_closed_until_term_evidence_exists` |
 | `read` | Control voter | Shared `barrier` before the SQLite snapshot, then domain authorization | `learner_transport_admits_only_its_own_proposals`, `elect_forward_and_restart_three` |
 | `changes` | Control voter | Shared `barrier` before each watch/change scan, then domain authorization | `learner_transport_admits_only_its_own_proposals`, `domain_conformance` |
 | `barrier` (internal) | Control voter | `require_voter` and leader ReadIndex, with the boundary applied locally before reading | `learner_transport_admits_only_its_own_proposals`, `joint_leader_in_only_one_set_cannot_serve_clients` |
@@ -701,30 +704,17 @@ state. A store therefore needs no bound on command time.
   its sole voter, `ephemeral_clock_available` is true, and the daemon's
   driver proposes one tick per elapsed second (at most five at once) from
   the committed time it read.
-- Replicated ticking is not live in this release. A replicated store
-  reports `ephemeral_clock_available` false on every member, leader
-  included, and refuses a tick before Raft; forwarded admission has no rule
-  for one, so no peer can forward it. Apply refuses a bare tick, with
-  `forbidden` and no change, unless the membership applied before it is a
-  sole voter with no other member, so a tick inherited in a replicated log
-  moves nothing, and every replica decides it the same way from the log.
-  Committed time on a replicated store stands still; wall time and a
-  command's own time never move it
-  (`replicated_clock_ticks_stay_closed_until_term_evidence_exists`).
+- A replicated store accepts a tick only as a leader command under a stable
+  single voter. Intent and confirmation must belong to the same term and
+  membership revision. The driver resets its elapsed-time baseline when
+  authority changes. Forwarded or bare ticks cannot advance replicated time.
 - A tick carries the committed time it expects and does nothing unless the
   clock is still there, so a duplicate cannot move time twice and time
   never runs back.
 
-**Deferred to #198.** Live replicated ticking needs durable evidence that a
-tick was proposed by the leader of the term that commits it, and a baseline
-reset after a leader change, so a late tick from an earlier term and the
-gap while no leader held voter authority cannot move or skew time. #198
-also separates two questions that `ephemeral_clock_available` answers
-together today: whether this member is eligible to drive the clock (the
-driver's question, true on at most one member) and whether the cluster has
-a clock at all (the ephemeral API's question, which a follower must answer
-from the cluster, not from its own role). Until then the ephemeral API on a
-replicated store reports `ephemeral_clock_unavailable`.
+Joint and multi-voter configurations keep committed time frozen. New work
+that needs elapsed time remains unavailable until stable single-voter
+authority returns. Reads and receipt replays retain their usual checks.
 
 ### Consensus gate
 

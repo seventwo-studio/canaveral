@@ -288,7 +288,8 @@ impl MembershipDomainEffect for ControlDomainEffect {
 }
 
 /// A control voter may relay an authenticated host's report and the
-/// checkpoint confirmation from the enrolment connection. The store binds
+/// checkpoint confirmation or mesh identity rotation from the enrolment
+/// connection. The store binds
 /// the sender to a committed voter before it consults this gate.
 pub struct ControlRelayGate;
 
@@ -309,6 +310,9 @@ impl ConsensusGate for ControlRelayGate {
                 ..
             } => *node_id == actor.node_id && *incarnation == actor.incarnation,
             Mutation::ConfirmControlSet { node, .. } => *node == actor,
+            Mutation::RotateNodeIdentity { node, identity } => {
+                *node == actor && command.if_match.is_some() && identity.mesh_endpoint().is_some()
+            }
             _ => false,
         }
     }
@@ -326,6 +330,50 @@ mod tests {
             incarnation: 1,
             epoch: 1,
         }
+    }
+
+    #[test]
+    fn mesh_relay_is_bound_to_the_node_and_conditional_version() {
+        let sender = identity(42);
+        let actor = NodeActor {
+            node_id: identity(43).node_id,
+            incarnation: 2,
+        };
+        let rotate = |target, if_match| {
+            Command::V2(CommandV2 {
+                actor: Actor::Node(actor),
+                at: 1,
+                mutation: Mutation::RotateNodeIdentity {
+                    node: target,
+                    identity: canaveral_domain::PublicNodeIdentity {
+                        mesh_public_key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into(),
+                        endpoints: vec!["wg://192.0.2.1:51820".into()],
+                        ..Default::default()
+                    },
+                },
+                operation: None,
+                if_match,
+            })
+        };
+        let eligible = |target, version| {
+            ControlRelayGate.allow_node_relay(sender, actor, &rotate(target, version))
+        };
+        assert!(eligible(actor, Some(1)));
+        assert!(!eligible(actor, None));
+        assert!(!eligible(
+            NodeActor {
+                node_id: sender.node_id,
+                ..actor
+            },
+            Some(1)
+        ));
+        assert!(!eligible(
+            NodeActor {
+                incarnation: 1,
+                ..actor
+            },
+            Some(1)
+        ));
     }
 
     #[test]

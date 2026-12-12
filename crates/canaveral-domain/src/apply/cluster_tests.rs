@@ -1811,6 +1811,7 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::FinishEphemeralPreemption { .. }
         | Mutation::FailEphemeral { .. }
         | Mutation::IssueLeaseKey { .. }
+        | Mutation::RemotePlacement { .. }
         | Mutation::DestroyEphemeral { .. } => return None,
     })
 }
@@ -2980,7 +2981,10 @@ fn placement_revisions_and_scheduler_receipts_survive_interleaved_commands() {
     }
     assert_eq!(run(&mut tx, original.clone()), recorded);
     let mut expired = original;
-    expired.at += super::maintenance::SCHEDULER_RECEIPT_WINDOW;
+    expired.at += 309;
+    let mut before_expiry = tx.clone();
+    assert_eq!(run(&mut before_expiry, expired.clone()), recorded);
+    expired.at += 1;
     // The bounded scheduler queue prunes independently of the unexpired hold receipts.
     assert_eq!(
         run(&mut tx, expired),
@@ -3864,7 +3868,7 @@ fn assignment_lookup_and_fencing_reconcile_pruned_receipts() {
         run(&mut tx, retry.clone()),
         Applied::Rejected(ErrorCode::AssignmentAlreadyReserved)
     );
-    retry.at += super::maintenance::SCHEDULER_RECEIPT_WINDOW;
+    retry.at += 310;
     assert!(matches!(run(&mut tx, retry), Applied::Resource(_)));
     assert_eq!(
         read_as(&tx, actor, lookup),
@@ -3902,7 +3906,7 @@ fn one_principal_cannot_hold_back_another_principals_budget() {
     // One window later the shared queue has pruned at most one tick's worth
     // of SECOND's receipts, yet control's own oldest receipt has left its
     // window, so control is admitted.
-    let at = AT + 1 + maintenance::SCHEDULER_RECEIPT_WINDOW;
+    let at = issuer_deadline(AT + 1, maintenance::SCHEDULER_RECEIPT_WINDOW).unwrap();
     assert!(matches!(
         run(&mut tx, assign(2, at)),
         Applied::Resource(Resource::Node(_))
@@ -3914,7 +3918,7 @@ fn one_principal_cannot_hold_back_another_principals_budget() {
     // Background pruning still reaches an idle budget and removes all of it.
     let idle = ReceiptBudget::Ordinary(ReceiptPrincipal::Node(SECOND));
     fill_budget(&mut tx, idle, at);
-    let mut tick = at + maintenance::RECEIPT_REPLAY_WINDOW;
+    let mut tick = issuer_deadline(at, maintenance::RECEIPT_REPLAY_WINDOW).unwrap();
     while maintenance::count(&tx, idle).unwrap() > 0 {
         maintenance::advance(&mut tx, tick).unwrap();
         tick += 1;
@@ -4338,3 +4342,131 @@ mod permanent_tests;
 
 #[path = "storage_tests.rs"]
 mod storage_tests;
+
+#[test]
+fn operator_cannot_commit_a_malformed_or_conflicting_mesh_endpoint() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let (mut tx, operator) = fixture();
+    let original = fixture_node(&tx, HOST);
+    let common = "192.0.2.90:51820";
+    let key = STANDARD.encode([96; 32]);
+    let first = PublicNodeIdentity {
+        endpoints: vec![format!("wg://{common}")],
+        mesh_public_key: key.clone(),
+        ..original.cluster.identity.clone()
+    };
+    for (serial, invalid) in [
+        (
+            31,
+            PublicNodeIdentity {
+                endpoints: vec!["wg://127.0.0.1:51820".into()],
+                ..first.clone()
+            },
+        ),
+        (
+            32,
+            PublicNodeIdentity {
+                endpoints: vec![format!("wg://{common}"), "wg://192.0.2.91:51820".into()],
+                ..first.clone()
+            },
+        ),
+        (
+            33,
+            PublicNodeIdentity {
+                mesh_public_key: "not-a-wireguard-key".into(),
+                ..first.clone()
+            },
+        ),
+        (
+            34,
+            PublicNodeIdentity {
+                mesh_public_key: STANDARD.encode([0; 32]),
+                ..first.clone()
+            },
+        ),
+        (
+            35,
+            PublicNodeIdentity {
+                endpoints: vec![format!("wg://{common}"), common.into()],
+                ..first.clone()
+            },
+        ),
+    ] {
+        assert_eq!(
+            run(
+                &mut tx,
+                command(
+                    operator,
+                    serial,
+                    Some(original.version),
+                    Mutation::RotateNodeIdentity {
+                        node: HOST,
+                        identity: invalid,
+                    }
+                )
+            ),
+            Applied::Rejected(ErrorCode::InvalidRequest),
+            "malformed identity {serial}"
+        );
+        assert_eq!(fixture_node(&tx, HOST), original);
+    }
+    let replacement = PublicNodeIdentity {
+        endpoints: vec!["192.0.2.92:51820".into()],
+        ..original.cluster.identity.clone()
+    };
+    assert_eq!(
+        run(
+            &mut tx,
+            command(
+                Actor::Node(HOST),
+                36,
+                Some(original.version),
+                Mutation::RotateNodeIdentity {
+                    node: HOST,
+                    identity: replacement
+                }
+            )
+        ),
+        Applied::Rejected(ErrorCode::Forbidden)
+    );
+
+    let mut other = fixture_node(&tx, SECOND);
+    for (serial, endpoint) in [(37, format!("wg://{common}")), (38, common.to_string())] {
+        other.cluster.identity.endpoints = vec![endpoint];
+        other.cluster.identity.mesh_public_key = STANDARD.encode([97; 32]);
+        put_node(&mut tx, other.clone());
+        assert_eq!(
+            run(
+                &mut tx,
+                command(
+                    operator,
+                    serial,
+                    Some(original.version),
+                    Mutation::RotateNodeIdentity {
+                        node: HOST,
+                        identity: first.clone()
+                    },
+                ),
+            ),
+            Applied::Rejected(ErrorCode::NodeIdentityInUse)
+        );
+    }
+
+    other.cluster.state = NodeState::Removed;
+    put_node(&mut tx, other);
+    assert!(matches!(
+        run(
+            &mut tx,
+            command(
+                operator,
+                39,
+                Some(original.version),
+                Mutation::RotateNodeIdentity {
+                    node: HOST,
+                    identity: first
+                }
+            )
+        ),
+        Applied::Resource(Resource::Node(_))
+    ));
+}
