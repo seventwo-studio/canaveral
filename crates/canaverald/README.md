@@ -504,6 +504,83 @@ the permanent local-ingress deny hook before raising the gate veth pair.
 The routed WireGuard address lives on the inside bridge. Advertise the
 dedicated address and port.
 
+Configure the host network manager to leave Canaveral's mesh and project
+interfaces and their foreign routes and routing rules under Canaveral ownership.
+For systemd-networkd, exclude those interfaces from matching `.network` files
+or match them with `Unmanaged=yes` in the `[Link]` section. Set these
+manager-wide options in a `networkd.conf.d` drop-in wherever networkd runs
+in a namespace with Canaveral-managed routes or rules.
+
+~~~ini
+[Network]
+ManageForeignRoutes=no
+ManageForeignRoutingPolicyRules=no
+~~~
+
+These settings stop networkd from removing foreign routes and rules when it
+starts. They are not enough on a DHCP uplink. A restart drops the uplink's
+DHCP address and adds it back, and the kernel deletes every route through
+an interface that loses its last IPv4 address, without a route
+notification. The provisioner's host routes to the other hosts' mesh
+endpoints go with it. Also keep the DHCP address across restarts in the
+uplink's own network file, with a drop-in such as
+`/etc/systemd/network/10-netplan-eth0.network.d/keep-dhcp.conf` for a
+netplan-generated `10-netplan-eth0.network`:
+
+~~~ini
+[Network]
+KeepConfiguration=dhcp
+~~~
+
+In a two-host test, a networkd restart with both settings did not interrupt
+traffic. With only one of them, the endpoint routes were gone until they
+were added again by hand.
+
+Without them, the routes can still disappear, for example on a lease
+loss. The daemon looks up the host route to each mesh endpoint on every
+status refresh, every 500 ms. When one is missing it logs
+`mesh_underlay_route_missing` with the affected endpoints and peers, at
+most once a minute while it lasts, sets `needsOperator` in local status,
+marks those peers `underlayRouteMissing` with no verified path, and stops
+answering their project names. Paths to the other peers stay open. Rerun
+the provisioner's `prepare` command with the same arguments: it adds each
+owned route whose exact /32 is absent, and then the daemon logs
+`mesh_underlay_route_restored`. The daemon does not add routes itself,
+because it may lack the privilege and the provisioner's record holds the
+routes' next hops. The check runs only in a namespace that holds the
+provisioned route to the local endpoint.
+Deletion of the worker's own routes in the mesh namespace fences the mesh
+while the worker repairs them and obtains a fresh grant.
+[networkd.conf](https://www.freedesktop.org/software/systemd/man/latest/networkd.conf.html)
+[systemd.network](https://www.freedesktop.org/software/systemd/man/latest/systemd.network.html)
+
+For NetworkManager, mark the same interfaces unmanaged in a
+`NetworkManager.conf.d` drop-in in each namespace it runs in. Project
+bridges are named `cb` and their ports `cv`, each followed by 12 hex
+digits. Add the mesh WireGuard interface and the host veth to the outside
+bridge by the names you provisioned.
+
+~~~ini
+[keyfile]
+unmanaged-devices=interface-name:cb*;interface-name:cv*;interface-name:<wireguard>;interface-name:<host-veth>
+~~~
+
+[NetworkManager.conf](https://networkmanager.dev/docs/api/latest/NetworkManager.conf.html)
+
+The worker checks the installed WireGuard peers and routes against its
+journal every three seconds and soon after a route change on its WireGuard
+interface. Watch for these warning conditions:
+
+| Condition | Meaning |
+| --- | --- |
+| `mesh_enforcement_diverged` | Installed peers or routes differ from the journal; admission is fenced. |
+| `mesh_enforcement_repair_failed` | Reinstalling the journaled projection failed; admission stays fenced and retries back off from 2 s to 30 s; a newer plan ends the repair. Logged once per episode, then at most once a minute while it keeps failing. |
+| `mesh_enforcement_needs_operator` | The WireGuard device identity, listen port or fwmark changed, or an unrecognised route goes through the tunnel. The worker rewrites nothing; admission stays fenced until an operator restores the host, then the next check repairs it. Logged once per episode. |
+| `mesh_enforcement_repaired` | The journaled projection is back and verified; admission resumes on the next fresh grant. |
+| `mesh_route_notifications_unavailable` | Route change notifications stopped; checks continue every three seconds. |
+| `mesh_underlay_route_missing` | Logged by the daemon: a host route to a mesh endpoint is missing in its namespace. The affected peers have no verified path until the provisioner restores the route. Logged once per episode, then at most once a minute. |
+| `mesh_underlay_route_restored` | Logged by the daemon: the host routes to the mesh endpoints are back. |
+
 The three-guest example assumes the management addresses are on-link.
 Use the guests' actual management IPs for the three `LAN` values. Reserve
 `198.18.124.1` through `198.18.124.3` for the isolated lab and
@@ -524,7 +601,8 @@ The dry run reports the forwarding setting and visible nftables and
 legacy iptables forward-chain policies. Review the complete rules with
 `sudo nft list ruleset` and `sudo iptables-legacy-save` where available. Pass
 `--acknowledge-host-forwarding` after reviewing the policy.
-The script leaves sysctls and firewall rules as configured.
+The provisioner creates the named network namespace and its links. It
+leaves sysctls and firewall rules as configured.
 
 ~~~bash
 # Use 1 for the control, 2 and 3 for the joined hosts.
@@ -535,9 +613,11 @@ LAN=(unused 192.0.2.11 192.0.2.12 192.0.2.13)
 : "${STATE:?set the existing daemon state directory}"
 : "${RUNTIME:?set the existing daemon runtime directory}"
 
+MESH_NS=cnv-mesh
+PROJECT_GUARD="$RUNTIME/mesh-project/ready.json"
 endpoint="198.18.124.$THIS"
 provision=(
-  --namespace cnv-mesh --host-link cnv-mesh-host
+  --namespace "$MESH_NS" --host-link cnv-mesh-host
   --installation "$INSTALLATION" --node "$NODE"
   --endpoint "$endpoint" --gateway 169.254.241.1
 )
@@ -546,27 +626,46 @@ for peer in 1 2 3; do
     provision+=(--peer "198.18.124.$peer=${LAN[$peer]}")
   fi
 done
+# Run after installing the host forwarding policy described above.
+sudo sysctl -w net.ipv4.ip_forward=1
 sudo bash script/provision_mesh_linux.sh prepare --dry-run "${provision[@]}"
 sudo bash script/provision_mesh_linux.sh prepare --acknowledge-host-forwarding "${provision[@]}"
+sudo ip netns exec "$MESH_NS" sh -eu -c '
+  sysctl -w net.ipv4.ip_forward=1
+  if [ -e /proc/sys/net/bridge/bridge-nf-call-iptables ]; then
+    sysctl -w net.bridge.bridge-nf-call-iptables=0
+  fi
+'
 ~~~
 
 Use the installation and node UUIDs from the enrolment output or operator
 node list. The provisioner adds only mesh-specific /32s outside existing
-non-default routes and active socket peers. A rerun verifies ownership and
-the host routes before returning. It refuses to use an existing namespace
+non-default routes and active socket peers. A rerun of `prepare` adds back
+an owned host route whose exact /32 is absent, then verifies ownership
+and the host routes; with `--dry-run` it prints the routes it would add.
+It accepts the project bridges and ports a routed host executor adds to
+the mesh namespace, and refuses any other link. It refuses to use an existing namespace
 or host link without a matching ownership marker.
 
 For a lab where the daemons run as root, run the following in a separate
 session on each guest. For a service-account daemon, run the worker under
 that same UID with the mesh capabilities and private paths described above.
+Use absolute state and runtime paths. The mesh worker and routed host
+executor share the same UID and guard path. The executor creates the
+mode-0600 guard file after it verifies the routed boundary, with the current
+boot and network namespace identity. Create only its mode-0700 parent
+directory. A mesh worker started without `--project-guard` cannot accept
+project prefixes.
 
 ~~~bash
-sudo install -d -m 0700 "$STATE/mesh-adapter" "$RUNTIME/mesh-bpffs"
+sudo install -d -m 0700 "$STATE/mesh-adapter" "$RUNTIME/mesh-bpffs" \
+  "$(dirname "$PROJECT_GUARD")"
 mountpoint -q "$RUNTIME/mesh-bpffs" ||
   sudo mount -t bpf -o mode=0700 bpf "$RUNTIME/mesh-bpffs"
-sudo ip netns exec cnv-mesh canaverald mesh-worker \
+sudo ip netns exec "$MESH_NS" canaverald mesh-worker \
   --socket "$RUNTIME/mesh.sock" --bpffs "$RUNTIME/mesh-bpffs" \
   --adapter-runtime "$STATE/mesh-adapter" \
+  --project-guard "$PROJECT_GUARD" \
   --inside g-in --outside g-out --underlay mesh-lan
 ~~~
 
@@ -578,6 +677,38 @@ Wait for the gate to open and both other members to show
 `directPathVerified: true`. Test overlay traffic with
 `sudo ip netns exec cnv-mesh ping -6 PEER_OVERLAY_ADDRESS`, using the
 peer address from local status.
+
+On a routed container host, add the following object to the existing host
+executor configuration before starting the executor. Add or remove it
+only on a host without project networks; see
+[changing a host's network mode](../../docs/core/workload-networks.md).
+The executor refuses to start otherwise. Keep the executor
+process in the host namespace. The `namespace` path tells its networking
+tools which namespace to enter. The commands below use the root-owned lab
+configuration. If `--mesh-interface` is set, set `MESH_INTERFACE` to that name.
+
+~~~bash
+: "${EXECUTOR_CONFIG:?set the existing executor configuration path}"
+: "${QUEUE:?set the existing executor queue directory}"
+MESH_INTERFACE=cnvwg0
+sudo bash -eu -s -- "$EXECUTOR_CONFIG" "/run/netns/$MESH_NS" \
+  "$MESH_INTERFACE" "$RUNTIME" "$PROJECT_GUARD" <<'SH'
+umask 077
+config=$1
+next=$(mktemp "$(dirname "$config")/.executor.XXXXXXXX")
+trap 'rm -f -- "$next"' EXIT
+jq --arg ns "$2" --arg interface "$3" --arg runtime "$4" --arg guard "$5" \
+  '.routedNetwork = {namespace:$ns,interface:$interface,meshRuntime:$runtime,projectGuard:$guard}' \
+  "$config" > "$next"
+mv -T -- "$next" "$config"
+SH
+
+sudo canaverald host-executor --state-dir "$STATE" --queue "$QUEUE" \
+  --config "$EXECUTOR_CONFIG"
+~~~
+
+For an executor managed by a service, restart its existing unit in place
+of the foreground `host-executor` command.
 
 The hosted `core/foundation` job tests plan fetches over mTLS in
 [`mesh_plans_follow_committed_rotation_and_removal_over_mtls`](src/node_enrolment/control.rs).

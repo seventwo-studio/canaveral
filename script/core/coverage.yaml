@@ -8380,7 +8380,7 @@ coverage:
       - feature:project-network-local-range-disjointness
     checks:
       - job: core/project-network
-        tests: [canaveral_network::range::rejects_denied_addresses_routes_and_uplink_subnets]
+        tests: [canaveral_network::range::tests::rejects_denied_addresses_routes_and_uplink_subnets]
       - job: core/project-network-native
         tests: [project_network_native::single_node_project_packets]
   - capabilities:
@@ -10492,6 +10492,436 @@ coverage:
       - job: core/project-network-native
         tests:
           - project_network_native::single_node_project_packets
+
+  - capabilities:
+      - feature:committed-project-network-prefixes
+      - feature:service-placement-reason-prefers-hosts-that-could-place
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::placement_status_names_the_host_and_clears_once_placed
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::every_placement_block_reason_is_reachable_and_shown
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::routed_prefixes_follow_committed_reservations_and_exact_cleanup
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::returning_host_must_fence_or_clean_its_old_networks_before_reenrolment
+          - canaveral_domain::apply::project_network::tests::all_project_host_slices_are_disjoint_and_inside_the_pool
+          - canaveral_domain::apply::project_network::tests::retired_address_is_quarantined_until_exact_acknowledgement
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::the_shown_reason_is_the_furthest_progress_and_other_tenants_stay_hidden
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::placement_status_is_a_pure_function_of_committed_state
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::resolver_pending_is_gone_from_new_and_stored_services
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_lifecycle_matrix_uses_real_apply_and_observation_authority
+          - command_roundtrip::command_roundtrip
+          - http::service_read_shows_derived_placement_steps_to_project_readers
+          - http::permanent_cli_and_project_watch_use_the_same_resource_versions
+          - http::permanent_partial_writes_require_versions_and_redact_write_only_receipts
+          - contract_lint::placement_block_reasons_and_steps_match_contract
+          - contract_lint::permanent_condition_types_match_contract
+          - canaverald-bin::cli::permanent::tests::service_show_prints_each_replica_placement_step_and_reason
+  - capabilities:
+      - feature:project-network-store-format-fence
+    checks:
+      - job: core/foundation
+        tests:
+          - command_roundtrip::command_roundtrip
+          - canaveral_store::tests::foreign_or_newer_store_refused
+          - canaveral_store::tests::current_format_refuses_earlier_stores_before_replay
+          - canaveral_store::snapshot::format_version_is_checked_independently_of_checksum
+          - canaveral_store::replication::wire::frame_parser_refuses_predecessor_magic_with_valid_header
+          - canaveral_store::replication::tests::tls_processes::obsolete_alpn_is_refused_as_a_version_mismatch
+  - capabilities:
+      - feature:committed-project-endpoint-snapshot
+      - feature:project-endpoint-read-budget
+      - feature:project-endpoint-caller-binding
+      - feature:project-member-address-caller-binding
+      - query:ProjectEndpoints
+      - membership-op:read_project_endpoints
+      - membership-op:host_project_networks
+      - membership-op:mesh_project_slices
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::project_endpoint_snapshot_reads_ready_remote_replicas_and_withdraws_only_the_fenced_member
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::project_evidence_never_extends_a_stalled_or_replayed_snapshot
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::a_replayed_snapshot_keeps_its_first_bound
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::budget_is_shared_across_execution_handover_and_project_churn
+          - canaveral_store::replication::tests::project_endpoint_read_checks_applied_single_voter_and_refuses_a_learner
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::duplicate_replicas_and_ambiguous_slices_fail_closed
+          - canaverald-bin::node_enrolment::control::renewal_tests::project_endpoint_reads_run_as_the_authenticated_host
+  - capabilities:
+      - feature:project-dns-local-first-rotation
+      - feature:project-dns-bounded-tcp-fallback
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::resolver::rotation::rotates_groups_independently_per_querier_and_name
+          - canaveral_network::resolver::tests::large_service_answers_use_tcp_for_all_32_addresses
+  - capabilities:
+      - feature:control-names-a-moved-mesh-plan-position-and-its-own-mesh-fetch
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::tests::a_moved_mesh_plan_position_is_named
+          - canaverald-bin::node_enrolment::control::tests::a_mesh_plan_is_rebuilt_when_an_entry_lands_between_its_reads
+          - canaverald-bin::node_enrolment::control::tests::the_local_mesh_plan_is_named_apart_from_hosts
+          - canaveral_store::replication::tests::project_endpoint_read_checks_applied_single_voter_and_refuses_a_learner
+  - capabilities:
+      - feature:control-names-why-its-store-answered-unavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::tests::a_store_cause_is_named_once_per_change_for_each_request_kind
+          - canaverald-bin::node_enrolment::control::tests::a_refused_service_clock_is_named_when_the_store_sees_nothing_else
+          - canaveral_store::replication::tests::unavailable_causes_are_named_and_shutdown_releases_its_own_lane_holds
+          - canaveral_store::database::writer_hold_tests::a_long_writer_hold_is_named_busy_while_held_and_for_five_seconds_after
+          - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
+  - capabilities:
+      - feature:daemon-logs-raft-from-warn
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::tests::raft_logs_from_warn_and_the_daemon_from_info
+  - capabilities:
+      - feature:raft-store-names-startup-timeout-and-tasks-outliving-shutdown
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::a_startup_timeout_is_named_apart_from_a_refusal
+          - canaveral_store::replication::tests::unavailable_causes_are_named_and_shutdown_releases_its_own_lane_holds
+          - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
+  - capabilities:
+      - feature:host-member-reports-executing-work-while-polls-are-withheld
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::placement::tests::a_withheld_poll_starts_nothing_but_executing_work_keeps_reporting
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::reports_of_executing_work_need_standing_not_a_mesh_grant
+          - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
+  - capabilities:
+      - feature:host-member-retries-an-unreached-report-at-the-next-scan-step
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::placement::tests::an_unreached_report_is_retried_at_the_next_scan_step
+  - capabilities:
+      - feature:host-member-resynchronises-an-out-of-sequence-report-without-a-mesh-grant
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::placement::tests::an_out_of_sequence_report_resynchronises_without_a_mesh_grant
+          - canaverald-bin::node_enrolment::executor::probes::tests::a_report_control_did_not_commit_is_followed_by_a_running_sample
+          - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
+  - capabilities:
+      - feature:control-offers-the-replacement-in-the-cleanup-pass
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::tests::a_cleanup_offer_and_its_start_offer_land_in_one_pass
+  - capabilities:
+      - feature:a-policy-suppressed-remote-slot-releases-its-reservation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::a_policy_suppressed_slot_releases_its_reservation
+  - capabilities:
+      - feature:control-names-the-restart-policy-hold-and-offer-purpose
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::remote_placement::tests::a_policy_hold_is_named_apart_from_the_restart_backoff
+          - canaverald-bin::remote_placement::tests::an_offer_names_its_purpose_and_reservation
+          - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
+  - capabilities:
+      - feature:replacement-milestones-are-named
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::remote_placement::tests::a_restart_backoff_hold_is_logged_once_when_held_and_once_when_released
+          - canaverald-bin::node_enrolment::placement::tests::launch_milestones_track_a_start_until_its_first_running_report
+          - canaverald-bin::node_enrolment::executor::recovery::tests::only_a_natural_exit_is_classified_as_an_exit
+          - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
+  - capabilities:
+      - feature:host-keeps-own-local-names-while-control-is-unreachable
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::a_cut_off_host_keeps_its_own_running_replica_and_no_remote_one
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::a_withdrawal_committed_during_the_cut_governs_on_the_first_read
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::the_attachment_deadline_ends_a_cut_off_name
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::a_dead_supervision_loop_ends_a_cut_off_name_within_three_seconds
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::a_read_control_never_answers_keeps_the_own_name_past_the_page_window
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::the_own_name_holds_until_the_first_read_into_a_blackhole_is_recorded
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::only_a_read_sent_while_the_page_was_current_holds_it
+          - canaverald-bin::node_enrolment::control::tests::an_unreachable_control_is_a_network_failure_not_an_untrusted_one
+          - canaverald-bin::node_enrolment::executor::threads::tests::endpoint_reads_complete_on_a_plain_thread_under_their_bound
+          - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
+  - capabilities:
+      - feature:host-names-the-attachment-deadline-ending-a-cut-off-name
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::the_attachment_deadline_ends_a_cut_off_name
+          - canaverald-bin::node_enrolment::executor::project_endpoints::tests::a_dead_supervision_loop_ends_a_cut_off_name_within_three_seconds
+          - canaverald-bin::node_enrolment::executor::liveness::tests::documented_condition_names_exist_in_the_executor
+  - capabilities:
+      - feature:daemon-mesh-repair-admission
+      - feature:daemon-mesh-repair-conditions
+      - feature:daemon-mesh-repair-retry-backoff
+      - feature:daemon-mesh-observed-revision-above-floor
+      - feature:daemon-mesh-refusal-reasons
+      - feature:daemon-mesh-needs-operator-reported-once
+      - feature:daemon-mesh-repair-failure-reported-once-with-reminder
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::mesh::tests::plan_binding_replay_and_deadline_keep_the_gate_closed
+          - canaverald-bin::node_enrolment::mesh::tests::journal_cuts_require_a_new_revision_before_reopening
+          - canaverald-bin::node_enrolment::mesh::tests::repaired_mesh_waits_for_a_fresh_grant_at_the_same_revision
+          - canaverald-bin::node_enrolment::mesh::tests::repair_retries_back_off_and_keep_the_challenge_for_a_newer_plan
+          - canaverald-bin::node_enrolment::mesh::tests::a_journal_fault_during_repair_admits_an_observed_revision_above_the_floor
+          - canaverald-bin::node_enrolment::mesh::tests::refused_plans_name_their_reason
+          - canaverald-bin::node_enrolment::mesh::tests::drift_needing_an_operator_is_reported_once_and_never_rewritten
+          - canaverald-bin::node_enrolment::mesh::tests::repair_failures_are_reported_once_per_episode_with_a_bounded_reminder
+  - capabilities:
+      - feature:daemon-mesh-worker-repairs-without-a-command
+    checks:
+      - job: core/linux-mesh-wire
+        tests:
+          - mesh_linux_wire::enrolled_daemons_enforce_mesh_on_the_wire
+  - capabilities:
+      - feature:daemon-mesh-underlay-route-check
+      - feature:mesh-host-route-fib-match
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::mesh::tests::a_missing_underlay_route_is_named_and_marks_its_paths_unverified
+      - job: core/mesh-control
+        tests:
+          - canaveral_mesh::linux::wire::tests::fib_match_reads_the_matched_route
+      - job: core/linux-mesh-wire
+        tests:
+          - mesh_linux_wire::enrolled_daemons_enforce_mesh_on_the_wire
+  - capabilities:
+      - feature:service-status-drops-refusals-of-retired-permits
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::a_service_shows_only_the_newest_refusal_and_none_once_a_later_permit_reports
+  - capabilities:
+      - feature:remote-start-hold-names-launch-or-supervision-loss
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::a_remote_start_hold_names_its_history_and_replaces_the_generic_reason
+  - capabilities:
+      - feature:host-executor-retires-an-emptied-namespace
+      - container-operation:Runtime.retire_empty_namespace
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::tests::a_retained_namespace_is_named_once_and_retried_after_a_pause
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::an_emptied_namespace_is_retired_only_after_the_last_destroy
+  - capabilities:
+      - feature:host-executor-keeps-an-emptied-namespace-for-a-replacement
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::tests::a_restart_keeps_the_images_for_a_replacement_dispatched_after_the_old_replicas_go
+          - canaverald-bin::node_enrolment::executor::tests::a_retained_namespace_is_named_once_and_retried_after_a_pause
+  - capabilities:
+      - cli:host-executor-clear-namespace
+      - feature:host-executor-operator-clears-a-foreign-namespace
+      - container-operation:Runtime.clear_foreign_namespace
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::cli::tests::subcommand_inventory
+          - canaverald-bin::node_enrolment::executor::tests::a_namespace_clear_needs_the_stopped_executor_and_names_each_refusal
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::an_operator_clears_only_an_empty_namespace_another_journal_labelled
+      - job: core/container-native
+        tests:
+          - containerd_native::pinned_containerd_replica_lifecycle
+  - capabilities:
+      - feature:host-executor-names-a-foreign-namespace
+      - container-operation:Runtime.namespace_claim
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::tests::an_ownership_refusal_names_a_namespace_left_by_another_journal
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::a_namespace_left_by_another_journal_is_named_and_refuses_create
+      - job: core/container-native
+        tests:
+          - containerd_native::pinned_containerd_replica_lifecycle
+  - capabilities:
+      - feature:linux-mesh-provisioning-restores-owned-routes
+      - feature:linux-mesh-provisioning-accepts-project-links
+    checks:
+      - job: core/linux-mesh-wire
+        tests:
+          - mesh_linux_wire::enrolled_daemons_enforce_mesh_on_the_wire
+  - capabilities:
+      - trait:Adapter.check_host
+      - error:MeshError.NeedsOperator
+      - feature:mesh-drift-needing-operator-not-rewritten
+      - feature:mesh-route-notification-close
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::drift_needing_an_operator_stays_fenced_without_rewrites
+          - canaveral_mesh::linux::wire::tests::keeps_mutated_owned_route_metric_for_exact_removal
+          - canaveral_mesh::linux::wire::tests::configures_only_explicit_ipv6_overlay_addresses_and_routes
+          - canaveral_mesh::linux::wire::tests::route_notifications_close_on_an_empty_receive
+  - capabilities:
+      - mesh-linux-operation:LinuxAdapter.check_host
+      - feature:linux-mesh-listen-port-drift-needs-operator
+      - feature:linux-mesh-project-prefix-repair-holds-packets
+    checks:
+      - job: core/linux-mesh-wire
+        tests:
+          - canaveral_mesh::linux::native::qualification::linux_wire_fixture
+  - capabilities:
+      - mesh-operation:Mesh.reconcile
+      - feature:mesh-journaled-projection-repair
+      - feature:mesh-repair-journal-markers-survive-reopen
+      - feature:mesh-journal-older-writer-leaves-reader-closed
+    checks:
+      - job: core/mesh-control
+        tests:
+          - mesh::repairs_only_the_confirmed_projection_and_requires_a_fresh_gate
+          - mesh::repair_journal_uncertainty_requires_new_authority
+          - mesh::an_older_writer_erasing_the_projection_leaves_the_newer_reader_closed
+          - canaveral_mesh::journal::tests::projection_is_fixed_per_floor_and_repair_needs_a_confirmed_floor
+          - canaveral_mesh::linux::wire::tests::keeps_mutated_owned_route_metric_for_exact_removal
+          - mesh::startup_fences_live_adapter_before_corrupt_journal_reopen
+      - job: core/linux-mesh-wire
+        tests:
+          - canaveral_mesh::linux::native::qualification::linux_wire_fixture
+  - capabilities:
+      - feature:cross-host-project-packets
+      - feature:cross-host-project-cleanup
+      - network-command:EnsureRouted
+      - network-command:AttachRouted
+    checks:
+      - job: core/project-network-native
+        tests:
+          - project_network_native::two_host_project_packets
+  - capabilities:
+      - feature:project-mesh-receive-policy
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::policy::tests::mesh_rules_bind_both_directions_to_the_project_and_local_slice
+      - job: core/project-network-native
+        tests:
+          - project_network_native::two_host_project_packets
+  - capabilities:
+      - feature:project-network-peers-keep-no-flow-state
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::policy::tests::mesh_path_rules_keep_no_connection_state_or_address_rewrite
+      - job: core/project-network-native
+        tests:
+          - project_network_native::two_host_project_packets
+  - capabilities:
+      - network-error:ModeChanged
+      - feature:project-network-mode-change-requires-drain
+      - feature:project-network-slice-generation-in-both-modes
+      - feature:project-network-journal-directed-slice-cleanup
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::tests::a_mode_change_is_refused_until_the_host_is_drained
+          - canaveral_network::tests::a_drained_host_switches_mode_and_takes_the_same_project_again
+          - canaveral_network::tests::a_local_removal_is_acknowledged_after_a_switch_to_routed
+  - capabilities:
+      - feature:host-executor-mesh-prefix-refresh-thread
+      - feature:host-executor-stale-mesh-prefixes-fail-closed
+      - feature:mesh-status-report-freshness-bound
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::threads::tests::refreshing_repeats_on_its_period_and_goes_stale_when_stopped
+          - canaverald-bin::node_enrolment::executor::threads::tests::a_failing_refresh_leaves_no_value
+          - canaverald-bin::node_enrolment::mesh::tests::installed_prefixes_need_a_fresh_report_with_an_open_gate
+  - capabilities:
+      - feature:project-network-routed-workload-project-route
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::policy::tests::routed_workloads_route_the_project_prefix_through_their_gateway
+      - job: core/project-network-native
+        tests:
+          - project_network_native::two_host_project_packets
+  - capabilities:
+      - feature:project-network-links-ipv4-only
+      - feature:project-network-routed-attach-keeps-mesh-route-check
+      - feature:project-network-routed-cross-project-forward-guard
+      - feature:project-network-routed-detach-removes-guest-routes
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::policy::tests::project_links_never_generate_ipv6_addresses
+      - job: core/project-network-native
+        tests:
+          - project_network_native::two_host_project_packets
+  - capabilities:
+      - feature:project-dns-per-source-limit
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::policy::tests::dns_limits_meter_each_source_before_the_resolver_accepts
+      - job: core/project-network-native
+        tests:
+          - project_network_native::single_node_project_packets
+  - capabilities:
+      - feature:project-dns-full-meter-set-refuses
+      - feature:project-dns-start-up-burst-admitted
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::policy::tests::dns_limits_meter_each_source_before_the_resolver_accepts
+      - job: core/project-network-native
+        tests:
+          - project_network_native::single_node_project_packets
+  - capabilities:
+      - feature:project-dns-tcp-share-matches-kernel
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::dns_tcp::tests::serves_every_connection_the_kernel_admits_from_one_client
+      - job: core/project-network-native
+        tests:
+          - project_network_native::single_node_project_packets
+  - capabilities:
+      - feature:project-route-authorization
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::routed_prefix_projection_requires_usable_same_project_slices
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::project_discovery_reads_a_different_service_on_another_host
+          - canaverald-bin::node_enrolment::mesh::tests::project_prefix_projection_is_versioned_and_binds_the_exact_incarnation
+          - command_roundtrip::command_roundtrip
+      - job: core/mesh-control
+        tests:
+          - mesh::routed_prefixes_follow_their_peer_key_and_mesh_gate
+          - canaveral_mesh::linux::wire::tests::project_route_accepts_only_the_owned_bridge_gateway_and_wire_prefix
+      - job: core/project-network
+        tests:
+          - canaveral_network::range::tests::routed_pool_accepts_owned_prefixes_and_rejects_foreign_routes_and_addresses
+  - capabilities:
+      - feature:project-network-numeric-route-read-back
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::range::tests::route_ownership_reads_numbers_and_never_trusts_host_aliases
+      - job: core/project-network-native
+        tests:
+          - project_network_native::two_host_project_packets
 
   # Cluster SDK operations and the operator dashboard.
   - capabilities: [feature:sdk.cluster.placement-filters]

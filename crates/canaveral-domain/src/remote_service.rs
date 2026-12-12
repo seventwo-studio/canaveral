@@ -199,10 +199,32 @@ pub enum RemotePlacement {
         progress: RemoteProgress,
         enrolment_key: String,
     },
-    /// Release a cleaned remote replica's reservation. For the highest
+    /// Release a cleaned remote replica's reservation: an older generation's,
+    /// or one the restart policy leaves unused at this generation. For the highest
     /// retiring slot, finish scale-down once it is unbound. For a deleting
     /// service, the last desired slot then confirms removal.
     Release { object: Object, replica: u16 },
+    /// Acknowledge installation of the local routing and containment policy.
+    ActivateNetwork {
+        project: crate::ProjectScope,
+        node: NodeActor,
+        generation: Version,
+        range_base: std::net::Ipv4Addr,
+        range_prefix: u8,
+    },
+    /// Acknowledge cleanup of a retired address in a still-owned slice.
+    ReleaseNetworkAddress {
+        project: crate::ProjectScope,
+        node: NodeActor,
+        generation: Version,
+        retirement: Version,
+    },
+    /// Acknowledge read-back of removal on the exact empty host slice.
+    ReleaseNetwork {
+        project: crate::ProjectScope,
+        node: NodeActor,
+        generation: Version,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

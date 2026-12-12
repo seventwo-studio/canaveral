@@ -124,6 +124,7 @@ fn configure(
 
 fn enforcement(revision: u64, addresses: &[IpAddr], private: u8) -> Enforcement {
     let host = EnforcedPeer {
+        project_prefixes: Default::default(),
         allowed_addresses: addresses.iter().copied().collect(),
         grace: None,
     };

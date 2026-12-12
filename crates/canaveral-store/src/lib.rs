@@ -21,6 +21,56 @@ use uuid::Uuid;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The store did not become ready within `STARTUP_TIMEOUT`.
+pub const STARTUP_TIMED_OUT: &str = "raft_store_startup_timed_out";
+/// The store's startup checks refused before `STARTUP_TIMEOUT`.
+pub const STARTUP_REFUSED: &str = "raft_store_startup_refused";
+/// Something still held the replication lane, and through it the Raft
+/// handle, when `shutdown` returned.
+pub const TASK_OUTLIVED_SHUTDOWN: &str = "raft_store_task_outlived_shutdown";
+
+/// What still holds the replication lane once the store has let go of it.
+fn lane_holders(lane: Option<std::sync::Weak<replication::Replication>>) -> Option<usize> {
+    lane.map(|lane| lane.strong_count())
+        .filter(|holders| *holders > 0)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Startup {
+    Ready,
+    Refused,
+    TimedOut,
+}
+
+/// Why the store most likely answered `Unavailable` just now, read from its
+/// state at the time of asking. Diagnostic only: nothing decides on it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnavailableCause {
+    /// A consensus gate refused at persistence; Raft is stopping.
+    GateFault,
+    /// Raft is not running.
+    RaftStopped,
+    /// The SQLite writer has been held for at least a second, now or within
+    /// the last five seconds.
+    WriterBusy,
+    /// Raft knows no leader.
+    NoLeader,
+    /// None of the above holds.
+    Unclassified,
+}
+
+impl UnavailableCause {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::GateFault => "gate_fault",
+            Self::RaftStopped => "raft_stopped",
+            Self::WriterBusy => "writer_busy",
+            Self::NoLeader => "no_leader",
+            Self::Unclassified => "unclassified",
+        }
+    }
+}
+
 /// IDs to assign to a fresh database and require on reopen. Absent IDs are
 /// generated on creation and read from SQLite on subsequent opens.
 #[derive(Clone, Copy, Debug, Default)]
@@ -452,14 +502,26 @@ impl SqliteStore {
                 replication,
                 replication_workers,
             };
-            let ready = if let Some(lane) = &store.replication {
+            let startup = if let Some(lane) = &store.replication {
                 replication::startup(lane, store.ready(mode)).await
             } else {
-                tokio::time::timeout(STARTUP_TIMEOUT, store.ready(mode))
-                    .await
-                    .is_ok_and(|ready| ready.is_ok())
+                match tokio::time::timeout(STARTUP_TIMEOUT, store.ready(mode)).await {
+                    Ok(Ok(())) => Startup::Ready,
+                    Ok(Err(_)) => Startup::Refused,
+                    Err(_) => Startup::TimedOut,
+                }
             };
-            if !ready {
+            if startup != Startup::Ready {
+                let condition = if startup == Startup::TimedOut {
+                    STARTUP_TIMED_OUT
+                } else {
+                    STARTUP_REFUSED
+                };
+                tracing::warn!(
+                    condition,
+                    limit_ms = STARTUP_TIMEOUT.as_millis() as u64,
+                    "Raft store did not start"
+                );
                 let _ = store.shutdown().await;
                 return Err(OpenError::RaftStartup);
             }
@@ -563,6 +625,22 @@ impl SqliteStore {
         self.database.gate_faulted()
     }
 
+    /// Names the most likely reason for an `Unavailable` answer given just
+    /// now. Diagnostic only; it takes no lock a write waits on.
+    pub fn unavailable_cause(&self) -> UnavailableCause {
+        if self.database.gate_faulted() {
+            UnavailableCause::GateFault
+        } else if !raft::running(&self.raft) {
+            UnavailableCause::RaftStopped
+        } else if self.database.writer_busy() {
+            UnavailableCause::WriterBusy
+        } else if !raft::has_leader(&self.raft) {
+            UnavailableCause::NoLeader
+        } else {
+            UnavailableCause::Unclassified
+        }
+    }
+
     /// Reports local persistence state. This is diagnostic and takes no Raft barrier.
     pub async fn health(&self) -> StorageResult<StoreHealth> {
         let (last_applied, schema_version, size_bytes, snapshot_size_bytes, snapshot_last_index) =
@@ -607,6 +685,7 @@ impl SqliteStore {
     /// Stop Raft, then close SQLite and release ownership of the file.
     pub async fn shutdown(mut self) -> StorageResult<()> {
         drop(self.compaction.take());
+        let lane = self.replication.as_ref().map(Arc::downgrade);
         if let Some(lane) = &self.replication {
             lane.stop();
         }
@@ -615,7 +694,17 @@ impl SqliteStore {
         }
         self.database.snapshot_build().stop();
         let result = self.raft.try_shutdown().await;
-        self.database.close().await?;
+        let closed = self.database.close().await;
+        // Only diagnostics follow; the outcome is already decided.
+        drop(self.replication.take());
+        if let Some(holders) = lane_holders(lane) {
+            tracing::warn!(
+                condition = TASK_OUTLIVED_SHUTDOWN,
+                holders,
+                "a task still holds the Raft store's replication lane after shutdown"
+            );
+        }
+        closed?;
         result.map_err(|_| StoreError::Unavailable)
     }
 

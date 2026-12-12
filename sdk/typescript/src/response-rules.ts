@@ -307,7 +307,7 @@ export const rules: readonly Rule[] = [
   {"t":"object","o":{"state":-305,"nodeId":-2}},
   {"c":"placed"},
   {"t":"object","o":{"state":-109,"reason":-307}},
-  {"e":["no_eligible_host","tenancy_not_dedicated","platform_unsupported","role_missing","host_joining","host_removed","host_fenced","host_draining","host_not_enrolled","mesh_admission_missing","volume_host_mismatch","capacity_held","architecture_mismatch","insufficient_budget","image_source_not_allowed","images_unresolved","volume_unavailable"]},
+  {"e":["no_eligible_host","tenancy_not_dedicated","platform_unsupported","role_missing","host_joining","host_removed","host_fenced","host_draining","host_not_enrolled","mesh_admission_missing","project_network_pool_exhausted","project_host_slices_exhausted","project_host_addresses_exhausted","host_project_network_limit","project_network_cleanup_pending","volume_host_mismatch","capacity_held","architecture_mismatch","insufficient_budget","image_source_not_allowed","images_unresolved","volume_unavailable"]},
   {"t":"object","o":{"id":-2,"project":-237,"spec":-309,"version":-4,"generation":-4,"state":-257,"managedBy":-258,"drift":-267,"observed":-268,"conditions":-275}},
   {"t":"object","o":{"schemaVersion":-239,"name":-240,"workload":-310}},
   {"t":"object","o":{"kind":-311,"config":-312}},

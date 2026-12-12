@@ -497,7 +497,9 @@ pub(super) fn prepare(
                 if let NodeTenancy::Dedicated { organisation_id } = *tenancy {
                     organisation(reader, organisation_id)?.ok_or(ErrorCode::NotFound)?;
                 }
-                if (!ledger.volume_copies.is_empty() && *tenancy != value.cluster.tenancy)
+                if (*tenancy != value.cluster.tenancy
+                    && (!ledger.volume_copies.is_empty()
+                        || !committed_host_networks(reader, node.node_id)?.is_empty()))
                     || ledger.reservations.values().any(|request| {
                         !tenancy.permits(request.organisation_id, request.workload_kind)
                     })
@@ -645,7 +647,10 @@ pub(super) fn prepare(
                 {
                     return Err(ErrorCode::InvalidCredentials.into());
                 }
-                if !ledger.reservations.is_empty() || !ledger.volume_copies.is_empty() {
+                if !ledger.reservations.is_empty()
+                    || !ledger.volume_copies.is_empty()
+                    || !committed_host_networks(reader, *node_id)?.is_empty()
+                {
                     return Err(ErrorCode::NodeHasReservations.into());
                 }
                 ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
@@ -1064,6 +1069,7 @@ pub(super) fn prepare(
             }
             if hold.fenced {
                 permanent::fence(&mut plan, reader, *node)?;
+                project_network::fence(&mut plan, reader, *node)?;
             }
             let mut returned = ephemeral::HeldReturn::default();
             for key in released {
@@ -1169,5 +1175,6 @@ fn unassign(
     plan.put(key, Record::Pruned);
     plan.put(RecordKey::AssignmentRevision(workload_id), Record::Pruned);
     plan.put(RecordKey::PermanentReservation(workload_id), Record::Pruned);
+    project_network::retire_member(&mut plan, reader, node, workload_id)?;
     Ok(plan)
 }

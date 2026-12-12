@@ -614,6 +614,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
  "uuid",
  "zeroize",
 ]
@@ -653,6 +654,7 @@ dependencies = [
 name = "canaveral-network"
 version = "0.1.0"
 dependencies = [
+ "canaveral-mesh",
  "rusqlite",
  "rustix",
  "serde",
@@ -704,6 +706,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "tracing",
  "uuid",
  "x509-parser",
 ]

@@ -135,6 +135,10 @@ enum Operation {
     MeshWorker(crate::node_enrolment::mesh::Worker),
     #[command(about = "Run the independent supervisor for dedicated Linux container executions")]
     HostExecutor(crate::node_enrolment::executor::Worker),
+    #[command(
+        about = "Remove the container namespace a previous executor journal left behind, with the executor stopped"
+    )]
+    HostExecutorClearNamespace(crate::node_enrolment::executor::ClearNamespace),
     #[command(about = "Replace this node's local mesh key while the daemon is stopped")]
     MeshRotateLocal {
         #[arg(long, env = "CANAVERAL_CORE_STATE_DIR")]
@@ -512,6 +516,9 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
         worker.run().await?;
         return Ok(None);
     }
+    if let Operation::HostExecutorClearNamespace(clear) = command {
+        return clear.run().map(Some);
+    }
     if let Operation::MeshRotateLocal { state_dir, system } = command {
         let state = config::state_path(system, state_dir)?;
         crate::node_enrolment::mesh::IdentityFile::rotate(&state)?;
@@ -525,6 +532,7 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
     let result = match command {
         Operation::Serve(_)
         | Operation::HostExecutor(_)
+        | Operation::HostExecutorClearNamespace(_)
         | Operation::Join(_)
         | Operation::Mcp(_)
         | Operation::MeshWorker(_)

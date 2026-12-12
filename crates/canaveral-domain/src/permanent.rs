@@ -475,6 +475,11 @@ pub enum PlacementBlockReason {
     HostDraining,
     HostNotEnrolled,
     MeshAdmissionMissing,
+    ProjectNetworkPoolExhausted,
+    ProjectHostSlicesExhausted,
+    ProjectHostAddressesExhausted,
+    HostProjectNetworkLimit,
+    ProjectNetworkCleanupPending,
     VolumeHostMismatch,
     CapacityHeld,
     ArchitectureMismatch,
@@ -485,7 +490,7 @@ pub enum PlacementBlockReason {
 }
 
 impl PlacementBlockReason {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 22] = [
         Self::NoEligibleHost,
         Self::TenancyNotDedicated,
         Self::PlatformUnsupported,
@@ -496,6 +501,11 @@ impl PlacementBlockReason {
         Self::HostDraining,
         Self::HostNotEnrolled,
         Self::MeshAdmissionMissing,
+        Self::ProjectNetworkPoolExhausted,
+        Self::ProjectHostSlicesExhausted,
+        Self::ProjectHostAddressesExhausted,
+        Self::HostProjectNetworkLimit,
+        Self::ProjectNetworkCleanupPending,
         Self::VolumeHostMismatch,
         Self::CapacityHeld,
         Self::ArchitectureMismatch,
@@ -519,6 +529,11 @@ impl PlacementBlockReason {
             Self::MeshAdmissionMissing => "mesh_admission_missing",
             Self::VolumeHostMismatch => "volume_host_mismatch",
             Self::CapacityHeld => "capacity_held",
+            Self::ProjectNetworkPoolExhausted => "project_network_pool_exhausted",
+            Self::ProjectHostSlicesExhausted => "project_host_slices_exhausted",
+            Self::ProjectHostAddressesExhausted => "project_host_addresses_exhausted",
+            Self::HostProjectNetworkLimit => "host_project_network_limit",
+            Self::ProjectNetworkCleanupPending => "project_network_cleanup_pending",
             Self::ArchitectureMismatch => "architecture_mismatch",
             Self::InsufficientBudget => "insufficient_budget",
             Self::ImageSourceNotAllowed => "image_source_not_allowed",
@@ -572,6 +587,25 @@ impl PermanentHold {
             Self::Destroy => "execution_destroy_indeterminate",
             Self::Observe => "execution_observation_indeterminate",
         }
+    }
+
+    /// A remote start hold whose host accepted the launch but never
+    /// confirmed a start.
+    pub const LAUNCH_UNCONFIRMED: &'static str = "execution_launch_unconfirmed";
+    /// A remote start hold whose host reported a start and then stopped
+    /// confirming that it still supervises the replica.
+    pub const SUPERVISION_LOST: &'static str = "execution_supervision_lost";
+
+    /// Whether a condition reason names a start hold. Remote start holds
+    /// stored before the two remote reasons existed carry the generic start
+    /// reason, which a local start hold still uses.
+    pub fn is_start_reason(reason: &str) -> bool {
+        [
+            Self::Start.reason(),
+            Self::LAUNCH_UNCONFIRMED,
+            Self::SUPERVISION_LOST,
+        ]
+        .contains(&reason)
     }
 }
 
@@ -1165,4 +1199,26 @@ mod process_tests {
             );
         }
     }
+}
+
+/// Bounded host discovery view, one row per ready replica regardless of port count.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectEndpointSnapshot {
+    pub version: u8,
+    pub project: ProjectScope,
+    pub revision: crate::Cursor,
+    pub clock: Timestamp,
+    pub slices: Vec<crate::ProjectNetworkSlice>,
+    pub endpoints: Vec<ProjectEndpoint>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectEndpoint {
+    pub service_id: Uuid,
+    pub replica: u16,
+    pub permit: Version,
+    pub address: std::net::Ipv4Addr,
+    pub valid_until: Timestamp,
 }

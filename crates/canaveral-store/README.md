@@ -25,7 +25,8 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 The SQLite application ID identifies Canaveral. Open requires SQLite schema
-and state format 47 and Raft format 44 before replay. These bind container admissions
+and state format 48 and Raft format 45 before replay. These persist project network
+allocations. Formats 47 and 44 bound container admissions
 to the launch digest and record proven absence. Formats 46 and 43 added host
 observations to format 45 and Raft 42. The previous markers added
 remote placement progress and issuer margins to format 44 and Raft 41, which added
@@ -95,7 +96,7 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-Snapshot install requires the exact marker `CNVSNP39` and Raft format 44.
+Snapshot install requires the exact marker `CNVSNP40` and Raft format 45.
 The header includes committed control membership state. `CNVSNP37` adds
 remote placement progress. `CNVSNP36` adds
 protected execution ledgers to `CNVSNP35`, which added
@@ -205,7 +206,7 @@ socket's existing address, so a port can be handed over without a
 release-and-rebind gap.
 
 Each TLS connection uses TLS 1.3, client and server certificate validation,
-and ALPN `canaveral-store/27`. Version 2 carried the membership entries and
+and ALPN `canaveral-store/28`. Version 2 carried the membership entries and
 reports applied positions in append replies. Version 3 adds leaf pins,
 endpoint updates, trust archives and the `ActiveLeafPin` query. Its single leaf needs the URI SAN
 `urn:canaveral:store:<installation>:<node>:<incarnation>:<epoch>` and the
@@ -231,7 +232,7 @@ and write races that deadline, so a peer that stalls inside a frame or
 stops reading cannot hold the channel past it. Renew a node's certificate
 before it expires and bind a new transport with it.
 
-On TLS, a four-byte network-order length prefixes each wire v27 `CNVS` frame. The
+On TLS, a four-byte network-order length prefixes each wire v28 `CNVT` frame. The
 frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
 64-bit correlation ID and the sender and destination identities. Control
 bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.
@@ -379,6 +380,10 @@ and the union of the voter sets for eligibility.
 | `leader_barrier` | Control voter | Leader ReadIndex or a forwarded barrier, then the producing leader's committed API endpoint from applied trust | `committed_endpoint_update_supplies_the_leader_api_address` |
 | `applied_trust` | Local process, including learners | Reads only the committed trust view this replica applied | `committed_endpoint_update_supplies_the_leader_api_address` |
 | `transition` | Leader with control voter authority. Any Raft leader of a committed joint configuration can finish the pending change or re-target it. | Exact revision, target, progress of joining voters, a re-target naming only voters of the joint configuration, the leader's confirmation that every other target voter stores the joint entry before the final configuration, and Raft leadership in `membership`. A failure after the joint configuration commits returns `Interrupted` with its revision, or `InProgress` while a target voter lacks the joint entry | `joint_leader_in_only_one_set_cannot_serve_clients`, `rejects_lagging_promotion_and_serializes_leader_removal`, `interrupted_transition_resumes_on_the_old_leader`, `interrupted_transition_resumes_after_a_leader_change`, `interrupted_leader_removal_resumes_and_service_returns`, `disjoint_transition_resumes_after_an_interruption_at_each_step`, `disjoint_transition_resumes_after_a_leader_change`, `manual_retry_finishes_a_disjoint_transition_after_the_leader_stops_before_followers_learn_the_joint_commit`, `a_failed_joint_append_reports_a_committed_joint_configuration`, `a_joint_append_whose_reply_outlasts_the_deadline_reports_interrupted`, `final_configuration_waits_for_a_joining_voter_that_missed_the_joint_entry`, `final_configuration_waits_for_a_continuing_voter_that_missed_the_joint_entry`, `a_new_leader_confirms_every_joining_voter_before_the_final_configuration`, `an_operator_retargets_a_joint_configuration_without_a_stranded_voter`, `a_retarget_keeps_every_member_that_stored_the_joint_entry_able_to_follow`, `membership_transitions_stay_live_under_random_faults` |
+| `unavailable_cause` | Local diagnostics | Describes the last observed failure. Does not authorize a read or lease | `unavailable_causes_are_named_and_shutdown_releases_its_own_lane_holds` |
+| `mesh_project_slices` | Local mesh planner | Snapshot must match the requested applied index and node incarnation | `project_endpoint_read_checks_applied_single_voter_and_refuses_a_learner` |
+| `host_project_networks` | Local host reconciliation | Reads committed networks and the optional exact work address from one snapshot | `project_endpoint_read_checks_applied_single_voter_and_refuses_a_learner` |
+| `read_project_endpoints` | Single-voter leader | Checks the membership revision, caller and consumer before returning endpoints | `project_endpoint_read_checks_applied_single_voter_and_refuses_a_learner` |
 | `ephemeral_clock_available` | Local clock driver, including learners | Requires stable single-voter membership and a current applied revision on a replica, or the sole voter on a standalone store (see [command time](#command-time)) | `replicated_clock_ticks_stay_closed_until_term_evidence_exists`, `clock_proposals_are_local_to_standalone_until_term_provenance_exists` |
 | `propose` | Control voter, or an enrolled member acting for its own node as listed above. An internal clock tick only from a store without replication, as its sole voter | `proposal_route`, leader admission and deterministic apply check for forwarded commands; replicas refuse ordinary clock proposals before Raft and reject inherited bare ticks at apply | `learner_refuses_what_needs_a_voter_before_forwarding`, `forwarded_control_authority_needs_a_committed_voter`, `replicated_clock_ticks_stay_closed_until_term_evidence_exists` |
 | `read` | Control voter | Shared `barrier` before the SQLite snapshot, then domain authorization | `learner_transport_admits_only_its_own_proposals`, `elect_forward_and_restart_three` |

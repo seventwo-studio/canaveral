@@ -3,6 +3,12 @@
 
 expect_reconnect() {
   local rebuilt_ns=$1 rebuilt_address=$2 peer_ns=$3 peer_address=$4
+  # Fixture 2 runs on one grant from its last start while later stages wait
+  # out fixture 1 deadlines. Renew it so a slow run cannot let it lapse and
+  # drop the replies this check needs.
+  if [[ -n ${renew_fixture_2:-} ]]; then
+    gate_applied 2 60000
+  fi
   # The rebuilt side has no session. The unchanged side can still send with
   # its old session until WireGuard's roughly 15-second new-handshake timer fires.
   expect_ping "$rebuilt_ns" "$peer_address" && expect_ping "$peer_ns" "$rebuilt_address"
@@ -608,17 +614,78 @@ start "$b" 2 33
 command_to 2 "apply 2 1 $key_a" '^OK apply 2$'
 command_to 2 'path 1' '^OK path$'
 command_to 2 'gate 2 60000' '^OK gate '
+renew_fixture_2=1
 expect_reconnect "$b" 10.123.42.2 "$a" 10.123.42.1
+
+if [[ -z ${MESH_FIXTURE_MUTATION:-} ]]; then
+  stage "deleted and re-metriced peer routes repair under a closed gate"
+  ip -n "$a" route del 10.123.42.2/32 dev mesh-wg proto 99
+  ip -n "$a" route del 10.123.42.3/32 dev mesh-wg proto 99
+  ip -n "$a" route add 10.123.42.3/32 dev mesh-wg proto 99 metric 47
+  command_to 1 'repair 4' '^OK repair 4$'
+  assert_closed_wire repaired-routes
+  command_to 1 'path 2' '^OK path$'
+  gate_applied 1 60000
+  expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
+fi
 
 stage "out-of-band widened native allowed prefix fails read-back"
 rotated_base64=$(printf '%s' "$key_rotated" | xxd -r -p | base64 -w0)
 ip netns exec "$a" wg set mesh-wg peer "$rotated_base64" allowed-ips 10.123.42.0/24
 # Check for leakage caused by a new probe after the live renewal has failed closed.
 assert_drift_fence
+if [[ -z ${MESH_FIXTURE_MUTATION:-} ]]; then
+  stage "widened AllowedIPs repair at the same revision"
+  command_to 1 'repair 4' '^OK repair 4$'
+  assert_closed_wire repaired-allowed-ips
+  command_to 1 'path 2' '^OK path$'
+  gate_applied 1 60000
+  expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
+fi
+# Revision 5 also routes a project /26 through B.
+command_to 1 'project 2 10.128.0.64' '^OK project$'
 command_to 1 "apply 5 2 $key_rotated 3 $key_spare" '^OK apply 5$'
 command_to 1 'path 2' '^OK path$'
 gate_applied 1 60000
 expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
+
+if [[ -z ${MESH_FIXTURE_MUTATION:-} ]]; then
+  stage "project /26 and host routes repair while the gate holds packets"
+  [[ -n $(ip -n "$a" route show exact 10.128.0.64/26 dev mesh-wg) ]]
+  ip -n "$a" route del 10.128.0.64/26 dev mesh-wg proto 99
+  ip -n "$a" route del 10.123.42.2/32 dev mesh-wg proto 99
+  offset=$(wc -l <"$scratch/1.log")
+  # The fixture pauses after the rewrite and before the stamp: every route
+  # is back, so only the closed gate keeps packets off the wire.
+  command_to 1 'hold-repair 5' '^INSTALLING$'
+  [[ -n $(ip -n "$a" route show exact 10.128.0.64/26 dev mesh-wg) ]]
+  [[ -n $(ip -n "$a" route show exact 10.123.42.2/32 dev mesh-wg) ]]
+  assert_closed_wire held-repair
+  : >"$scratch/1/continue-install"
+  poll_log "$scratch/1.log" "$offset" '^OK repair 5$'
+  [[ -n $(ip -n "$a" route show exact 10.128.0.64/26 dev mesh-wg) ]]
+  command_to 1 'path 2' '^OK path$'
+  gate_applied 1 60000
+  expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
+fi
+
+if [[ -z ${MESH_FIXTURE_MUTATION:-} ]]; then
+  stage "a changed listen port needs an operator and is never rewritten"
+  port=$(ip netns exec "$a" wg show mesh-wg listen-port)
+  ip netns exec "$a" wg set mesh-wg listen-port $((port + 1))
+  # The spare peer's deleted route is restorable drift. It stays deleted
+  # while the port drift holds, which shows no repair rewrote the projection.
+  ip -n "$a" route del 10.123.42.3/32 dev mesh-wg proto 99
+  command_to 1 'needs-operator' '^OK needs-operator$'
+  assert_closed_wire needs-operator
+  [[ -z $(ip -n "$a" route show exact 10.123.42.3/32 dev mesh-wg) ]]
+  ip netns exec "$a" wg set mesh-wg listen-port "$port"
+  command_to 1 'repair 5 reported' '^OK repair 5$'
+  [[ -n $(ip -n "$a" route show exact 10.123.42.3/32 dev mesh-wg) ]]
+  command_to 1 'path 2' '^OK path$'
+  gate_applied 1 60000
+  expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
+fi
 
 stage "expired grant drops A's egress while the daemon is stopped"
 gate_applied 1 5000

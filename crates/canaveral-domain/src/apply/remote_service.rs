@@ -64,7 +64,7 @@ fn admitted_by(reader: &impl Reader, node: &Node, clock: u64, gate: Gate) -> Sto
     ))
 }
 
-fn eligible(node: &Node, project: ProjectScope) -> bool {
+pub(super) fn eligible(node: &Node, project: ProjectScope) -> bool {
     node.inventory.platform == HostPlatform::Linux
         && node.cluster.tenancy
             == NodeTenancy::Dedicated {
@@ -229,6 +229,9 @@ pub(super) fn host_verdict(
     if let Some(reason) = refusal {
         return Ok(HostVerdict::Refused(reason));
     }
+    if let Some(reason) = project_network::refusal(reader, value.project, actor, assignment)? {
+        return Ok(HostVerdict::Refused(reason));
+    }
     let request = value
         .spec
         .placement_for(value.project, node)
@@ -329,6 +332,9 @@ fn host_step(
         });
     }
     let assignment = permanent_assignment(object, replica);
+    // Ranked by whether the host could ever take the replica, then by
+    // progress, so a host waiting on admission, a network slot, a hold or
+    // budget in use is shown over one that never could.
     let mut shown = None;
     for node in nodes {
         let reason = match host_verdict(
@@ -341,7 +347,19 @@ fn host_step(
             Gate::Committed,
         )? {
             HostVerdict::Hidden => continue,
-            HostVerdict::Refused(reason) => reason,
+            HostVerdict::Refused(reason) => {
+                use PlacementBlockReason::*;
+                let possible = match reason {
+                    ProjectNetworkPoolExhausted
+                    | ProjectHostSlicesExhausted
+                    | ProjectHostAddressesExhausted
+                    | HostProjectNetworkLimit
+                    | ProjectNetworkCleanupPending
+                    | CapacityHeld => fits_when_empty(value, node)?,
+                    _ => !never_eligible(reason),
+                };
+                (possible, reason)
+            }
             HostVerdict::Candidate(NodePlacementExplanation {
                 decision: PlacementDecision::Place { .. },
                 ..
@@ -349,13 +367,40 @@ fn host_step(
             HostVerdict::Candidate(NodePlacementExplanation {
                 decision: PlacementDecision::Blocked { reason, .. },
                 ..
-            }) => allocation_refusal(reason),
+            }) => (fits_when_empty(value, node)?, allocation_refusal(reason)),
         };
         shown = shown.max(Some(reason));
     }
     Ok(RemotePlacementStep::Blocked {
-        reason: shown.unwrap_or(PlacementBlockReason::NoEligibleHost),
+        reason: shown.map_or(PlacementBlockReason::NoEligibleHost, |(_, reason)| reason),
     })
+}
+
+/// Host refusals that no change of state, admission or use can lift.
+fn never_eligible(reason: PlacementBlockReason) -> bool {
+    use PlacementBlockReason::*;
+    matches!(
+        reason,
+        TenancyNotDedicated | PlatformUnsupported | RoleMissing | HostRemoved
+    )
+}
+
+/// Whether the host could take the replica with nothing reserved on it:
+/// false for an architecture mismatch or a budget below the replica.
+fn fits_when_empty(value: &PermanentResource, node: &Node) -> Decision<bool> {
+    let request = value
+        .spec
+        .placement_for(value.project, node)
+        .ok_or(StoreError::Corrupt)?;
+    let empty = CapacityLedger::default();
+    Ok(scheduler::allocation(
+        &request,
+        PlacementNode {
+            node,
+            ledger: &empty,
+        },
+    )
+    .is_ok())
 }
 
 /// Add the derived placement status to a service read. A blocked slot also
@@ -737,7 +782,7 @@ pub(super) fn prepare(
             ) {
                 return Err(ErrorCode::NoEligibleNode.into());
             }
-            return mutation::prepare(
+            plan = mutation::prepare(
                 reader,
                 identity,
                 &nested(
@@ -750,7 +795,14 @@ pub(super) fn prepare(
                         expected_revision: ledger_revision,
                     },
                 ),
-            );
+            )?;
+            project_network::reserve(
+                &mut plan,
+                reader,
+                value.project,
+                node,
+                permanent_assignment(object, replica),
+            )?;
         }
         Offer {
             object,
@@ -830,7 +882,15 @@ pub(super) fn prepare(
             let retiring = permanent::retiring_replica(reader, object, &value)? == Some(replica);
             let superseded = value.state == PermanentState::Desired
                 && reservation.is_some_and(|held| held.generation < value.generation);
-            if !retiring && (!(deleting || superseded) || replica >= value.spec.replica_count()) {
+            // The restart policy declined another execution at this
+            // generation, so nothing will reuse the host's reservation.
+            let suppressed = value.state == PermanentState::Desired
+                && reservation.is_some_and(|held| held.generation == value.generation)
+                && permanent::restart_suppressed(reader, object, replica, value.generation)?;
+            if !retiring
+                && (!(deleting || superseded || suppressed)
+                    || replica >= value.spec.replica_count())
+            {
                 return Err(ErrorCode::PermanentReportStale.into());
             }
             // Unassign can accept committed stop evidence with a permit
@@ -870,6 +930,40 @@ pub(super) fn prepare(
                     &nested(command, Mutation::ConfirmPermanentRemoval { object }),
                 );
             }
+        }
+        ActivateNetwork {
+            project,
+            node,
+            generation,
+            range_base,
+            range_prefix,
+        } => {
+            if !disjoint_workload_range(range_base, range_prefix) {
+                return Err(ErrorCode::InvalidRequest.into());
+            }
+            if !eligible(&standing(reader, node)?, project) {
+                return Err(ErrorCode::PermanentReportAuthority.into());
+            }
+            project_network::activate(&mut plan, reader, project, node, generation)?;
+        }
+        ReleaseNetworkAddress {
+            project,
+            node,
+            generation,
+            retirement,
+        } => {
+            mutation::current_node(reader, node)?;
+            project_network::release_address(
+                &mut plan, reader, project, node, generation, retirement,
+            )?;
+        }
+        ReleaseNetwork {
+            project,
+            node,
+            generation,
+        } => {
+            mutation::current_node(reader, node)?;
+            project_network::release(&mut plan, reader, project, node, generation)?;
         }
         Report { .. } => unreachable!(),
     }
@@ -1003,7 +1097,7 @@ fn report(
                 && registry_allowed(reader, view.resource.project)? =>
         {
             update(PermanentRunUpdate::MarkDispatched {
-                operation_id: Uuid::from_u128(work.permit.id.into()),
+                operation_id: permanent::remote_operation(work),
                 unstarted: true,
             })
         }
@@ -1088,10 +1182,7 @@ fn report(
                     RemoteRefusal::ExecutorRefused => "remote_executor_refused",
                 }
                 .into(),
-                message: Some(format!(
-                    "Replica {}, permit {}",
-                    work.replica, work.permit.id
-                )),
+                message: Some(permanent::refusal_message(work.replica, work.permit.id)),
                 ..PermanentConditionType::HostUncertain.condition()
             });
             let mut plan = Plan::new(Applied::Empty);

@@ -1654,3 +1654,109 @@ async fn signing_rechecks_retired_admission_after_confirmation() {
 #[cfg(all(target_os = "linux", feature = "native-host-fixture"))]
 #[path = "host_executor_native.rs"]
 mod host_executor_native;
+
+/// A project endpoint read runs as the host that authenticated it, on a
+/// stable single-voter store. A host naming another node's consumer is
+/// refused by the domain's caller binding; its own (here unknown) consumer
+/// gets past that binding and is refused later, so the refusal above is the
+/// binding and not an earlier gate.
+#[tokio::test]
+async fn project_endpoint_reads_run_as_the_authenticated_host() {
+    use canaveral_domain::{
+        Collection, NodeActor, Object, PermanentKind, PermanentProtection, PermanentWork,
+        ProjectScope, ReportPermit,
+    };
+    let fixture = RenewalFixture::start().await;
+    let RenewalFixture {
+        directory,
+        store,
+        listener,
+        authority,
+        key,
+        issued,
+        subject,
+        ..
+    } = fixture;
+    let endpoint = listener.local_addr().unwrap();
+    let (stop, server) = serve_renewal_listener(
+        listener,
+        store.clone(),
+        directory.path().to_owned(),
+        Arc::new(renewal::Lane::new(OrdinaryRenewal::FixedEpoch)),
+    );
+    let consumer = |node: NodeActor| PermanentWork {
+        object: Object {
+            id: Uuid::from_u128(85),
+            collection: Collection::Permanent {
+                project: ProjectScope {
+                    organisation_id: Uuid::from_u128(86),
+                    project_id: Uuid::from_u128(87),
+                },
+                resource_kind: PermanentKind::Service,
+            },
+        },
+        replica: 0,
+        permit: ReportPermit {
+            id: 1,
+            reservation_revision: Some(1),
+            protection: PermanentProtection::Local,
+            node,
+            generation: 1,
+        },
+    };
+    let read = async |consumer: PermanentWork| {
+        let mut stream = tokio::time::timeout(DEADLINE, async {
+            loop {
+                match connect(
+                    &[endpoint],
+                    std::slice::from_ref(&authority.certificate),
+                    Some((&key, &issued)),
+                )
+                .await
+                {
+                    Ok(stream) => break stream,
+                    Err(_) => tokio::task::yield_now().await,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        write_frame(
+            &mut stream,
+            &Request::PlacementV1 {
+                request: placement::Request::ProjectEndpoints {
+                    nonce: Uuid::new_v4(),
+                    consumer,
+                },
+            },
+            REQUEST_LIMIT,
+        )
+        .await
+        .unwrap();
+        match tokio::time::timeout(DEADLINE, read_frame::<Reply>(&mut stream, REPLY_LIMIT))
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Reply::Rejected { code } => code,
+            _ => panic!("project endpoint read was not refused"),
+        }
+    };
+    let other = NodeActor {
+        node_id: Uuid::from_u128(101),
+        incarnation: subject.incarnation,
+    };
+    assert_eq!(
+        read(consumer(other)).await,
+        ErrorCode::PermanentReportAuthority
+    );
+    assert_eq!(read(consumer(subject.actor())).await, ErrorCode::NotFound);
+    stop.send(()).unwrap();
+    server.await.unwrap();
+    Arc::try_unwrap(store)
+        .ok()
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+}

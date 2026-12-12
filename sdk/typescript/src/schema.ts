@@ -1588,7 +1588,7 @@ export interface components {
          * @description Why no host can take a service replica. See docs/core/containers.md.
          * @enum {unknown}
          */
-        PlacementBlockReason: "no_eligible_host" | "tenancy_not_dedicated" | "platform_unsupported" | "role_missing" | "host_joining" | "host_removed" | "host_fenced" | "host_draining" | "host_not_enrolled" | "mesh_admission_missing" | "volume_host_mismatch" | "capacity_held" | "architecture_mismatch" | "insufficient_budget" | "image_source_not_allowed" | "images_unresolved" | "volume_unavailable";
+        PlacementBlockReason: "no_eligible_host" | "tenancy_not_dedicated" | "platform_unsupported" | "role_missing" | "host_joining" | "host_removed" | "host_fenced" | "host_draining" | "host_not_enrolled" | "mesh_admission_missing" | "project_network_pool_exhausted" | "project_host_slices_exhausted" | "project_host_addresses_exhausted" | "host_project_network_limit" | "project_network_cleanup_pending" | "volume_host_mismatch" | "capacity_held" | "architecture_mismatch" | "insufficient_budget" | "image_source_not_allowed" | "images_unresolved" | "volume_unavailable";
         /** @description Derived from committed state when the service is read. */
         RemotePlacementStep: {
             /** @constant */

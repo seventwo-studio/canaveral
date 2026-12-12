@@ -8,12 +8,19 @@ pub use lease_key::LeaseCredential;
 mod maintenance;
 mod mutation;
 mod permanent;
+mod project_endpoints;
+mod project_network;
 mod remote_service;
 mod storage;
 pub use maintenance::{
     Maintenance, PruneTarget, ReceiptQueue, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
 use mutation::{mutation_access, prepare, Plan};
+pub use project_network::{
+    committed_host_networks, committed_project_network, disjoint_workload_range,
+    host_project_networks, project_member_address, routed_project_slices, HostProjectNetwork,
+    ProjectNetwork, ProjectNetworkSlice, RetiredProjectAddress, MAX_HOST_PROJECT_NETWORKS,
+};
 pub(crate) use remote_service::committed_container_work;
 
 /// Keys define the storage indexes. Scoped IDs are always looked up with their
@@ -22,6 +29,10 @@ pub(crate) use remote_service::committed_container_work;
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum RecordKey {
     MeshPlacementAdmission(Uuid),
+    ProjectNetworkSlots,
+    ProjectNetwork(ProjectScope),
+    ProjectNetworkHost(Uuid),
+    ProjectNetworkSequence,
     PinnedServiceImages(Object),
     RemoteProgress(Object, u16),
     CapacityLedger(Uuid),
@@ -235,6 +246,9 @@ pub struct SetupRecord {
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Record {
     MeshPlacementAdmission(MeshPlacementAdmission),
+    ProjectNetworkSlots(Vec<u8>),
+    ProjectNetwork(project_network::ProjectNetwork),
+    ProjectNetworkHost(Vec<ProjectScope>),
     PinnedServiceImages(PinnedServiceImages),
     RemoteProgress(RemoteProgress),
     CapacityLedger(CapacityLedger),
@@ -1573,6 +1587,9 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
                 Collection::PermanentReconcile
             };
             View::PermanentScanAfter(reader.next_object_id(collection, after)?)
+        }
+        QueryKind::ProjectEndpoints { consumer } => {
+            project_endpoints::read(reader, identity, consumer)?
         }
         QueryKind::ServiceEndpoints {
             object,

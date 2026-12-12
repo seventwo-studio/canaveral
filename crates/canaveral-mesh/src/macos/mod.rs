@@ -125,6 +125,12 @@ fn routes(
 ) -> io::Result<Routes> {
     let mut routes = BTreeMap::new();
     for (key, peer) in &enforcement.peers {
+        if !peer.project_prefixes.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "routed project networks require a Linux host",
+            ));
+        }
         if peer.grace.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -154,6 +160,7 @@ fn read_back(
             (
                 key,
                 EnforcedPeer {
+                    project_prefixes: Default::default(),
                     allowed_addresses: BTreeSet::new(),
                     grace: None,
                 },
@@ -229,6 +236,7 @@ mod tests {
         let address = "10.42.0.3".parse().unwrap();
         let ipv6 = "fd42::3".parse().unwrap();
         let peer = EnforcedPeer {
+            project_prefixes: Default::default(),
             allowed_addresses: [address, ipv6].into(),
             grace: None,
         };

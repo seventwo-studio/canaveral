@@ -173,8 +173,9 @@ failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
-The store requires schema and state format 47 and Raft format 44 at open
-before replay, and `CNVSNP39` at snapshot install. These bind container admissions
+The store requires schema and state format 48 and Raft format 45 at open
+before replay, and `CNVSNP40` at snapshot install. These persist project network
+allocations. Formats 47, 44 and `CNVSNP39` bound container admissions
 to the launch digest and record proven absence. Formats 46, 43 and `CNVSNP38`
 added host observations.
 Formats 45, 42 and `CNVSNP37` added remote placement
@@ -434,7 +435,10 @@ The host keeps observing holds with bounded backoff. An observation call
 that fails or times out is retried and does not by itself create operator
 work. An indeterminate or unknown driver state records a hold with the
 step for both live and retiring executions. The same condition is available
-while deleting or cleaning up a superseded grant. A definite observation
+while deleting or cleaning up a superseded grant. The condition names the
+step, such as `execution_start_indeterminate`. A remote start hold names
+what control saw instead, as described in
+[containers](containers.md#enrolled-linux-host-supervisor). A definite observation
 with a resolved pending operation clears the hold and records the evidence
 in the same commit that accepts the observation. A rejected observation
 leaves the hold in place.

@@ -751,6 +751,109 @@ impl SqliteStore {
             })
             .await
     }
+
+    /// The node's routed project slices at the applied position a mesh plan
+    /// was built from, or `None` when the store has applied another entry
+    /// since: the caller's plan no longer matches and must be built again.
+    pub async fn mesh_project_slices(
+        &self,
+        expected_applied: u64,
+        node: canaveral_domain::NodeActor,
+    ) -> StorageResult<Option<Vec<canaveral_domain::ProjectNetworkSlice>>> {
+        self.database
+            .snapshot(move |rows| {
+                if rows
+                    .applied_membership()?
+                    .is_none_or(|(applied, _)| applied.index != expected_applied)
+                {
+                    return Ok(None);
+                }
+                canaveral_domain::routed_project_slices(rows, node).map(Some)
+            })
+            .await
+    }
+
+    pub async fn host_project_networks(
+        &self,
+        node: canaveral_domain::NodeActor,
+        member: Option<canaveral_domain::PermanentWork>,
+    ) -> StorageResult<(
+        Vec<canaveral_domain::HostProjectNetwork>,
+        Option<std::net::Ipv4Addr>,
+    )> {
+        self.database
+            .snapshot(move |rows| {
+                let networks = canaveral_domain::host_project_networks(rows, node)?;
+                let address = match member {
+                    Some(work) => canaveral_domain::project_member_address(rows, node, work)?,
+                    None => None,
+                };
+                Ok((networks, address))
+            })
+            .await
+    }
+
+    /// One scoped local read for the stable, enrolled single-voter executor.
+    /// Regular Store::read follows ReadIndex on every membership.
+    pub async fn read_project_endpoints(
+        &self,
+        expected: Revision,
+        caller: canaveral_domain::NodeActor,
+        consumer: canaveral_domain::PermanentWork,
+    ) -> canaveral_domain::ReadResult<canaveral_domain::ProjectEndpointSnapshot> {
+        use canaveral_domain::ErrorCode;
+        let unavailable = ErrorCode::ServiceClockUnavailable;
+        let Some(lane) = &self.replication else {
+            return Ok(Err(unavailable));
+        };
+        let _authority = lane.authority.lock().await;
+        if !lane
+            .local_leader()
+            .await
+            .map_err(|_| StoreError::Unavailable)?
+            || lane.allow_local(&[]).await.is_err()
+        {
+            return Ok(Err(unavailable));
+        }
+        let (committed, effective) = lane
+            .memberships(true)
+            .await
+            .map_err(|_| StoreError::Unavailable)?;
+        let local = lane.local.node_id;
+        if committed != effective
+            || effective.log_id().map(Revision::from_log_id) != Some(expected)
+            || !matches!(effective.get_joint_config().as_slice(), [sole] if sole.len() == 1 && sole.contains(&local))
+            || effective.nodes().count() != 1
+        {
+            return Ok(Err(unavailable));
+        }
+        self.database
+            .snapshot(move |rows| {
+                let Some((_, applied)) = rows.applied_membership()? else {
+                    return Ok(Err(unavailable));
+                };
+                if applied != effective || rows.control_state()?.pending.is_some() {
+                    return Ok(Err(unavailable));
+                }
+                match read_view(
+                    rows,
+                    Query {
+                        actor: Actor::Node(caller),
+                        at: 0,
+                        kind: QueryKind::ProjectEndpoints { consumer },
+                    },
+                )? {
+                    Ok(page) => match page.value {
+                        View::ProjectEndpoints(snapshot) => Ok(Ok(snapshot)),
+                        _ => Err(StoreError::Corrupt),
+                    },
+                    Err(error) => Ok(Err(error)),
+                }
+            })
+            .await
+    }
+
+    /// A ReadIndex-backed observation for control API and trust proof signing.
     pub async fn read_control_snapshot(&self) -> StorageResult<Option<ControlSnapshot>> {
         self.barrier().await?;
         self.applied_control_snapshot().await

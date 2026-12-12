@@ -158,6 +158,9 @@ pub enum QueryKind {
         after: Option<crate::ServiceEndpointCursor>,
         limit: u16,
     },
+    ProjectEndpoints {
+        consumer: crate::PermanentWork,
+    },
     PermanentRunScan {
         after: Option<Uuid>,
     },
@@ -292,6 +295,7 @@ pub enum View {
     },
     PermanentScanAfter(Option<Uuid>),
     ServiceEndpoints(crate::ServiceEndpointPage),
+    ProjectEndpoints(crate::ProjectEndpointSnapshot),
     PermanentRunScan {
         work: Option<crate::PermanentWork>,
         next_after: Option<Uuid>,

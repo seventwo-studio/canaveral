@@ -240,6 +240,8 @@ fn linux_wire_fixture() {
     )
     .expect("initialize fenced adapter mesh-wg and its revision journal");
 
+    // Project prefixes for the next apply only, by remote node.
+    let mut projects: BTreeMap<u8, BTreeSet<crate::ProjectPrefix>> = BTreeMap::new();
     println!("OK ready");
     io::stdout().flush().unwrap();
     for line in io::stdin().lock().lines() {
@@ -249,6 +251,7 @@ fn linux_wire_fixture() {
             ["apply", revision, peers @ ..] => {
                 let revision = revision.parse().unwrap();
                 let mut plan = PeerPlan {
+                    project_prefixes: Default::default(),
                     installation: scope.installation,
                     epoch: scope.epoch,
                     revision,
@@ -274,9 +277,23 @@ fn linux_wire_fixture() {
                         },
                     );
                 }
+                for (remote, prefixes) in std::mem::take(&mut projects) {
+                    plan.project_prefixes
+                        .insert(Uuid::from_u128(remote.into()), prefixes);
+                }
                 mesh.apply(plan).unwrap();
                 print_gate_state(&mesh.adapter);
                 println!("OK apply {revision}");
+            }
+            ["project", remote, prefix] => {
+                let prefix =
+                    crate::ProjectPrefix::try_from(prefix.parse::<std::net::Ipv4Addr>().unwrap())
+                        .unwrap();
+                projects
+                    .entry(remote.parse().unwrap())
+                    .or_default()
+                    .insert(prefix);
+                println!("OK project");
             }
             ["path", remote] => {
                 let remote: u8 = remote.parse().unwrap();
@@ -402,6 +419,54 @@ fn linux_wire_fixture() {
             ["close"] => {
                 mesh.set_gate(None).unwrap();
                 println!("OK close");
+            }
+            [command @ ("repair" | "hold-repair"), revision, flags @ ..] => {
+                let revision: u64 = revision.parse().unwrap();
+                if *command == "hold-repair" {
+                    // Peers and routes are rewritten but the stamp is not yet
+                    // published: the driver probes the wire, then signals.
+                    let signal = dir.join("continue-install");
+                    mesh.adapter.before_stamp = Some(Box::new(move || {
+                        println!("INSTALLING");
+                        io::stdout().flush().unwrap();
+                        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                        while !signal.exists() {
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "install held too long"
+                            );
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        fs::remove_file(&signal).unwrap();
+                    }));
+                }
+                // After needs-operator, the divergence was already reported.
+                let reported = flags == ["reported"];
+                let mut detected = false;
+                assert!(mesh.reconcile(|_| detected = true).unwrap());
+                assert_eq!(detected, !reported);
+                assert_eq!(mesh.enforced().unwrap().revision, revision);
+                assert_eq!(mesh.adapter.gate.state().unwrap().deadline, 0);
+                assert!(!mesh.reconcile(|_| panic!("continued drift")).unwrap());
+                mesh.adapter.before_stamp = None;
+                println!("OK repair {revision}");
+            }
+            ["needs-operator"] => {
+                for attempt in 0..3 {
+                    let mut detected = false;
+                    let error = mesh
+                        .reconcile(|_| detected = true)
+                        .expect_err("drift needing an operator must not repair");
+                    assert!(
+                        matches!(&error, crate::MeshError::NeedsOperator(cause)
+                            if crate::NeedsOperator::is(cause)),
+                        "{error:?}"
+                    );
+                    assert_eq!(detected, attempt == 0);
+                    assert!(mesh.enforced().is_none());
+                    assert_eq!(mesh.adapter.gate.state().unwrap().deadline, 0);
+                }
+                println!("OK needs-operator");
             }
             ["pause-renewal"] => {
                 mesh.adapter.gate.pause_renewal.set(true);

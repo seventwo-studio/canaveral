@@ -1086,28 +1086,37 @@ pub(super) async fn connect(
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     tokio::time::timeout(DEADLINE, async {
         let mut diagnostic = None;
+        // Whether any endpoint completed TCP and then failed its handshake.
+        // Only then is the trust bundle a plausible cause: an endpoint that
+        // refused, dropped or never answered is unreachable, not untrusted.
+        let mut handshake_failed = false;
         for endpoint in endpoints {
             let result = tokio::time::timeout(Duration::from_secs(4), async {
-                let stream = TcpStream::connect(endpoint)
-                    .await
-                    .map_err(|_| Failure::Network)?;
+                let stream = TcpStream::connect(endpoint).await.map_err(|_| None)?;
                 connector
                     .connect(
-                        ServerName::try_from(SERVER_NAME).map_err(|_| crypto_error())?,
+                        ServerName::try_from(SERVER_NAME).map_err(|_| Some(crypto_error()))?,
                         stream,
                     )
                     .await
-                    .map_err(|error| handshake_error(&error).unwrap_or(Failure::Network))
+                    .map_err(|error| Some(handshake_error(&error).unwrap_or(Failure::Network)))
             })
             .await;
             match result {
                 Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(Failure::Local(message))) => diagnostic = Some(Failure::Local(message)),
-                _ => {}
+                Ok(Err(Some(Failure::Local(message)))) => {
+                    diagnostic = Some(Failure::Local(message));
+                }
+                Ok(Err(Some(_))) => handshake_failed = true,
+                Ok(Err(None)) | Err(_) => {}
             }
         }
         Err(diagnostic.unwrap_or_else(|| {
-            local("could not authenticate a control node with the configured trust bundle")
+            if handshake_failed {
+                local("could not authenticate a control node with the configured trust bundle")
+            } else {
+                Failure::Network
+            }
         }))
     })
     .await
@@ -1255,6 +1264,21 @@ pub(super) async fn contact_placement(
             placement::Request::ServiceEndpoints { nonce, object, .. } => Some((*nonce, *object)),
             _ => None,
         };
+        let project_endpoints = match &request {
+            placement::Request::ProjectEndpoints { nonce, consumer } => Some((
+                *nonce,
+                consumer
+                    .object
+                    .collection
+                    .project()
+                    .ok_or_else(crypto_error)?,
+            )),
+            _ => None,
+        };
+        let network_sync = match &request {
+            placement::Request::NetworkSync { nonce, .. } => Some(*nonce),
+            _ => None,
+        };
         let poll = match request {
             placement::Request::Poll { nonce, .. } => Some(nonce),
             _ => None,
@@ -1292,7 +1316,7 @@ pub(super) async fn contact_placement(
             let remaining_ms = mesh::probe_grant(&probe, controller.node_id)
                 .await
                 .filter(|remaining| *remaining >= 10_000)
-                .ok_or(Failure::Api(ErrorCode::Unavailable))?;
+                .ok_or(Failure::Local(placement::POLL_WITHHELD))?;
             write_frame(
                 &mut stream,
                 &placement::Proof {
@@ -1306,7 +1330,12 @@ pub(super) async fn contact_placement(
         } else {
             None
         };
-        match read_frame(&mut stream, placement::REPLY_BYTES).await? {
+        let reply_limit = if project_endpoints.is_some() {
+            placement::PROJECT_ENDPOINT_REPLY_BYTES
+        } else {
+            placement::REPLY_BYTES
+        };
+        match read_frame(&mut stream, reply_limit).await? {
             Reply::PlacementV1 {
                 reply:
                     placement::Reply::Dispatch {
@@ -1374,8 +1403,59 @@ pub(super) async fn contact_placement(
                     page,
                 })
             }
+            Reply::PlacementV1 {
+                reply:
+                    placement::Reply::NetworkSync {
+                        nonce,
+                        controller,
+                        recipient,
+                        networks,
+                        member_address,
+                    },
+            } if network_sync == Some(nonce)
+                && controller == serving
+                && recipient == certificate.subject
+                && networks.len() <= MAX_HOST_PROJECT_NETWORKS
+                && networks.iter().all(|network| {
+                    network.retired.len() <= 61 && network.slice.node == certificate.subject.actor()
+                }) =>
+            {
+                Ok(placement::Reply::NetworkSync {
+                    nonce,
+                    controller,
+                    recipient,
+                    networks,
+                    member_address,
+                })
+            }
+            Reply::PlacementV1 {
+                reply:
+                    placement::Reply::ProjectEndpoints {
+                        nonce,
+                        controller,
+                        recipient,
+                        snapshot,
+                    },
+            } if project_endpoints == Some((nonce, snapshot.project))
+                && controller == serving
+                && recipient == certificate.subject
+                && snapshot.version == 1
+                && snapshot.slices.len() <= 64
+                && snapshot.endpoints.len() <= 3_904 =>
+            {
+                Ok(placement::Reply::ProjectEndpoints {
+                    nonce,
+                    controller,
+                    recipient,
+                    snapshot,
+                })
+            }
             Reply::PlacementV1 { reply }
-                if claim.is_none() && floor.is_none() && endpoints.is_none() =>
+                if claim.is_none()
+                    && floor.is_none()
+                    && endpoints.is_none()
+                    && project_endpoints.is_none()
+                    && network_sync.is_none() =>
             {
                 Ok(reply)
             }

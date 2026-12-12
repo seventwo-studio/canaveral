@@ -1,6 +1,9 @@
 //! Single-node project network authority and platform interfaces.
 
 #[cfg(any(target_os = "linux", test))]
+#[path = "linux/dns_tcp.rs"]
+mod dns_tcp;
+#[cfg(any(target_os = "linux", test))]
 #[path = "linux/flows.rs"]
 mod flows;
 #[cfg(any(target_os = "linux", test))]
@@ -146,7 +149,31 @@ pub struct Subnet {
     pub prefix: u8,
 }
 
+pub const PROJECT_ROUTING_POOL: Subnet = Subnet {
+    base: Ipv4Addr::new(10, 128, 0, 0),
+    prefix: 12,
+};
+
 impl Subnet {
+    pub fn contains(self, address: Ipv4Addr) -> bool {
+        self.prefix == 0
+            || (self.prefix <= 32
+                && (u32::from(self.base) ^ u32::from(address)) >> (32 - self.prefix) == 0)
+    }
+
+    pub fn routed(self) -> bool {
+        self.prefix == 26
+            && PROJECT_ROUTING_POOL.contains(self.base)
+            && u32::from(self.base) & 63 == 0
+    }
+
+    pub fn usable(self, address: Ipv4Addr) -> bool {
+        self.contains(address)
+            && (1..31).contains(&self.prefix)
+            && (2..(1u32 << (32 - self.prefix)) - 1)
+                .contains(&u32::from(address).wrapping_sub(u32::from(self.base)))
+    }
+
     pub fn gateway(self) -> Ipv4Addr {
         Ipv4Addr::from(u32::from(self.base) + 1)
     }
@@ -216,7 +243,9 @@ pub struct DetachProof {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Command {
     Ensure(Network),
+    EnsureRouted(Network, Subnet),
     Attach(AttachmentSpec),
+    AttachRouted(AttachmentSpec, Ipv4Addr),
     Ready(AttachmentHandle, bool),
     Detach(AttachmentHandle, DetachProof),
     Remove(Network),
@@ -287,6 +316,11 @@ pub enum Error {
     Journal,
     Io(std::io::Error),
     Engine,
+    /// The journal holds networks of the other mode, local bridges for a
+    /// routed engine or routed slices for a local one. Their kernel state
+    /// lives where this engine does not look, so the host must be drained
+    /// before its mode changes.
+    ModeChanged(Vec<Network>),
 }
 
 impl From<std::io::Error> for Error {
@@ -364,6 +398,20 @@ pub trait Engine {
     fn gone(&mut self, root: Uuid, inventories: &[Inventory]) -> Result<bool, Error>;
     fn check_range(&self, root: Uuid, range: Range, inventories: &[Inventory])
         -> Result<(), Error>;
+    fn check_routed_range(
+        &self,
+        _root: Uuid,
+        _subnet: Subnet,
+        _inventories: &[Inventory],
+    ) -> Result<(), Error> {
+        Err(Error::InvalidRange)
+    }
+    /// Whether project slices are routed over the mesh namespace.
+    fn routed(&self) -> bool {
+        false
+    }
+    /// Remove tracked flows to or from one address before it is reused.
+    fn drain_address(&self, address: Ipv4Addr) -> Result<(), Error>;
 }
 
 /// A future mesh adapter can install current endpoints or withdraw an
@@ -523,7 +571,7 @@ impl<E: Engine> ProjectNetworks<E> {
         floors: &AuthorityFloors,
         engine: E,
     ) -> Result<Self, Error> {
-        if !range.valid() {
+        if !range.valid() || PROJECT_ROUTING_POOL.contains(range.base) {
             return Err(Error::InvalidRange);
         }
         let now = engine.now()?;
@@ -547,6 +595,20 @@ impl<E: Engine> ProjectNetworks<E> {
         )?;
         if state.range != range {
             return Err(Error::InvalidRange);
+        }
+        // Before recovery: an engine of the other mode would find these
+        // networks gone and retire them while their kernel state remains.
+        let routed = engine.routed();
+        let other_mode: BTreeSet<Network> = state
+            .projects
+            .values()
+            .filter(|project| !project.removed)
+            .chain(state.pending.values().map(|pending| &pending.committed))
+            .filter(|project| project.subnet.routed() != routed)
+            .map(|project| project.network)
+            .collect();
+        if !other_mode.is_empty() {
+            return Err(Error::ModeChanged(other_mode.into_iter().collect()));
         }
         let mut controller = Self {
             engine,
@@ -592,8 +654,10 @@ impl<E: Engine> ProjectNetworks<E> {
                 Command::Recover | Command::Fence(..) | Command::Seal(_)
             );
         let identity = match (&command, target) {
-            (Command::Attach(_), Some(target)) => Some(self.engine.target_identity(target)?),
-            (Command::Attach(_), None) | (_, Some(_)) => {
+            (Command::Attach(_) | Command::AttachRouted(..), Some(target)) => {
+                Some(self.engine.target_identity(target)?)
+            }
+            (Command::Attach(_) | Command::AttachRouted(..), None) | (_, Some(_)) => {
                 return Ok(Outcome::Refused(Refusal::InvalidTarget))
             }
             _ => None,
@@ -720,9 +784,11 @@ impl<E: Engine> ProjectNetworks<E> {
             return self.fence(id, fingerprint, network, assignment);
         }
         let project_id = match &command {
-            Command::Attach(spec) => spec.network.project,
+            Command::Attach(spec) | Command::AttachRouted(spec, _) => spec.network.project,
             Command::Ready(handle, _) | Command::Detach(handle, _) => handle.network.project,
-            Command::Ensure(network) | Command::Remove(network) => network.project,
+            Command::Ensure(network)
+            | Command::EnsureRouted(network, _)
+            | Command::Remove(network) => network.project,
             _ => unreachable!("commands without a project handled above"),
         };
         if self.state.pending.contains_key(&project_id)
@@ -734,8 +800,20 @@ impl<E: Engine> ProjectNetworks<E> {
         {
             return self.record(id, fingerprint, Outcome::Refused(Refusal::Held));
         }
-        if matches!(command, Command::Ensure(_)) {
-            self.check_range()?;
+        match command {
+            Command::Ensure(_) => self.check_range()?,
+            Command::EnsureRouted(_, subnet) => {
+                let inventories = self
+                    .state
+                    .projects
+                    .values()
+                    .filter(|project| !project.removed)
+                    .map(Project::installed)
+                    .collect::<Vec<_>>();
+                self.engine
+                    .check_routed_range(self.state.root, subnet, &inventories)?;
+            }
+            _ => {}
         }
         let planned = self.plan(&command, identity, target, now);
         let (effect, committed, success) = match planned {
@@ -1434,6 +1512,115 @@ impl<E: Engine> ProjectNetworks<E> {
         Ok(())
     }
 
+    /// Clean a quarantined address or retire the exact empty network of a
+    /// slice control has retired. Control commits only routed slices; the
+    /// journal decides how the host network behind one is cleaned:
+    ///
+    /// - a routed network must hold that exact slice;
+    /// - a local network of the same generation is the slice's local
+    ///   network and is cleaned by its own subnet, and the slice's routed
+    ///   address never backed it;
+    /// - a removed network of the other mode was confirmed gone by the
+    ///   engine that owned it, which this engine cannot observe;
+    /// - a removed or newer record of another generation means this
+    ///   generation is no longer installed.
+    ///
+    /// The operation has a journaled terminal state and needs no caller
+    /// receipt, so repeated confirmed sweep passes cost no receipt slots.
+    pub fn cleanup_slice(
+        &mut self,
+        network: Network,
+        subnet: Subnet,
+        address: Option<Ipv4Addr>,
+        floors: &AuthorityFloors,
+    ) -> Result<bool, Error> {
+        self.refresh(floors)?;
+        if self.authority_held || self.state.pending.contains_key(&network.project) {
+            return Ok(false);
+        }
+        let known = self
+            .state
+            .projects
+            .get(&network.project)
+            .filter(|known| {
+                known.network == network
+                    || !(known.removed || known.network.generation > network.generation)
+            })
+            .cloned();
+        if let Some(known) = &known {
+            if known.network != network
+                || known.held
+                || (known.subnet.routed() && known.subnet != subnet)
+            {
+                return Ok(false);
+            }
+        }
+        let local = known.as_ref().is_some_and(|known| !known.subnet.routed());
+        if let Some(address) = address {
+            if local {
+                return Ok(true);
+            }
+            if !subnet.usable(address)
+                || known.as_ref().is_some_and(|known| {
+                    known
+                        .endpoints
+                        .values()
+                        .any(|endpoint| endpoint.address == address)
+                })
+            {
+                return Ok(false);
+            }
+            self.engine.drain_address(address)?;
+            return Ok(true);
+        }
+        if let Some(project) = known.as_ref().filter(|project| !project.removed) {
+            if !project.endpoints.is_empty() {
+                return Ok(false);
+            }
+            let (effect, committed, success) = self
+                .plan(&Command::Remove(network), None, None, self.engine.now()?)
+                .map_err(|_| Error::Engine)?;
+            let before = self.before(network.project);
+            let after = committed.installed();
+            self.state.pending.insert(
+                network.project,
+                Pending {
+                    id: None,
+                    effect: effect.clone(),
+                    committed,
+                    success,
+                },
+            );
+            self.save()?;
+            self.dispatch()?;
+            if self
+                .engine
+                .apply(self.state.root, &effect, before.as_ref(), &after, None)?
+                != Confirmation::Confirmed
+            {
+                return Ok(false);
+            }
+            self.complete(network.project)?;
+            return Ok(true);
+        }
+        if known
+            .as_ref()
+            .is_some_and(|known| known.subnet.routed() != self.engine.routed())
+        {
+            return Ok(true);
+        }
+        let subnet = known.map_or(subnet, |known| known.subnet);
+        self.engine.gone(
+            self.state.root,
+            &[Inventory {
+                network,
+                subnet,
+                held: false,
+                endpoints: Vec::new(),
+            }],
+        )
+    }
+
     fn complete(&mut self, project: ProjectId) -> Result<Outcome, Error> {
         let mut pending = self.state.pending.remove(&project).ok_or(Error::Journal)?;
         if let Effect::Detach(endpoint) = &pending.effect {
@@ -1464,11 +1651,15 @@ impl<E: Engine> ProjectNetworks<E> {
         target: Option<&E::Target>,
         now: Deadline,
     ) -> Result<(Effect, Project, Outcome), Refusal> {
-        if let Command::Ensure(network) = command {
-            return self.plan_ensure(*network);
+        match command {
+            Command::Ensure(network) => return self.plan_ensure(*network, None),
+            Command::EnsureRouted(network, subnet) => {
+                return self.plan_ensure(*network, Some(*subnet))
+            }
+            _ => {}
         }
         let network = match command {
-            Command::Attach(spec) => spec.network,
+            Command::Attach(spec) | Command::AttachRouted(spec, _) => spec.network,
             Command::Ready(handle, _) | Command::Detach(handle, _) => handle.network,
             Command::Remove(network) | Command::Fence(network, _) => *network,
             _ => return Err(Refusal::Stale),
@@ -1484,7 +1675,7 @@ impl<E: Engine> ProjectNetworks<E> {
             return Err(Refusal::Held);
         }
         let (effect, outcome) = match command {
-            Command::Attach(spec) => {
+            Command::Attach(spec) | Command::AttachRouted(spec, _) => {
                 if self
                     .state
                     .projects
@@ -1569,10 +1760,31 @@ impl<E: Engine> ProjectNetworks<E> {
                 }
                 self.engine
                     .admit(spec, target.ok_or(Refusal::InvalidTarget)?)?;
-                let address = project
-                    .subnet
-                    .allocate(project.endpoints.values().map(|endpoint| endpoint.address))
-                    .ok_or(Refusal::Capacity)?;
+                let address = match command {
+                    Command::AttachRouted(_, address) => {
+                        if !project.subnet.routed()
+                            || !project.subnet.usable(*address)
+                            || spec.egress != Egress::None
+                            || spec.deadline.is_none()
+                            || project
+                                .endpoints
+                                .values()
+                                .any(|endpoint| endpoint.address == *address)
+                        {
+                            return Err(Refusal::Conflict);
+                        }
+                        *address
+                    }
+                    _ => {
+                        if project.subnet.routed() {
+                            return Err(Refusal::Conflict);
+                        }
+                        project
+                            .subnet
+                            .allocate(project.endpoints.values().map(|endpoint| endpoint.address))
+                            .ok_or(Refusal::Capacity)?
+                    }
+                };
                 let handle = AttachmentHandle {
                     network,
                     attachment: spec.attachment,
@@ -1632,7 +1844,11 @@ impl<E: Engine> ProjectNetworks<E> {
         Ok((effect, project, outcome))
     }
 
-    fn plan_ensure(&self, network: Network) -> Result<(Effect, Project, Outcome), Refusal> {
+    fn plan_ensure(
+        &self,
+        network: Network,
+        routed: Option<Subnet>,
+    ) -> Result<(Effect, Project, Outcome), Refusal> {
         if !self.current(network) {
             return Err(Refusal::Stale);
         }
@@ -1659,24 +1875,34 @@ impl<E: Engine> ProjectNetworks<E> {
         {
             return Err(Refusal::Capacity);
         }
-        let subnet = self
+        let mut occupied = self
             .state
-            .range
-            .plan(
-                network.project,
+            .projects
+            .values()
+            .chain(
                 self.state
-                    .projects
+                    .pending
                     .values()
-                    .chain(
-                        self.state
-                            .pending
-                            .values()
-                            .map(|pending| &pending.committed),
-                    )
-                    .filter(|project| !project.removed)
-                    .map(|project| u32::from(project.subnet.base)),
+                    .map(|pending| &pending.committed),
             )
-            .ok_or(Refusal::Capacity)?;
+            .filter(|project| !project.removed)
+            .map(|project| project.subnet);
+        let subnet = if let Some(subnet) = routed {
+            if !subnet.routed()
+                || occupied.any(|other| other.contains(subnet.base) || subnet.contains(other.base))
+            {
+                return Err(Refusal::Conflict);
+            }
+            subnet
+        } else {
+            self.state
+                .range
+                .plan(
+                    network.project,
+                    occupied.map(|subnet| u32::from(subnet.base)),
+                )
+                .ok_or(Refusal::Capacity)?
+        };
         Ok((
             Effect::Ensure(network, subnet),
             Project {
@@ -1891,14 +2117,18 @@ impl DnsView {
         now: Deadline,
         handles: &[AttachmentHandle],
     ) -> Option<Vec<Ipv4Addr>> {
-        let addresses: Vec<_> = self
-            .project(network, now)?
-            .endpoints
-            .values()
+        let project = self.project(network, now)?;
+        let addresses: Vec<_> = handles
+            .iter()
+            .filter_map(|handle| {
+                project
+                    .endpoints
+                    .get(&handle.attachment())
+                    .filter(|endpoint| endpoint.handle == *handle)
+            })
             .filter(|endpoint| {
                 endpoint.state != EndpointState::Fenced
                     && (&endpoint.spec.service == name || &endpoint.spec.replica == name)
-                    && handles.contains(&endpoint.handle)
                     && endpoint
                         .spec
                         .deadline

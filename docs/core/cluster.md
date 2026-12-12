@@ -306,11 +306,12 @@ and a loss log prefix that holds until all pinned voters apply the resolving
 slot. Schema and state 44, Raft 41 and `CNVSNP36` add protected execution
 admissions, renewal identities and retirement records. Control checkpoints
 sign committed HTTP API endpoints alongside enrolment endpoints and peer pins.
-Schema and state 47, Raft 44 and `CNVSNP39` bind container admissions to the
+Schema and state 48, Raft 45 and `CNVSNP40` persist project network allocations.
+Schema and state 47, Raft 44 and `CNVSNP39` bound container admissions to the
 launch digest and record proven absence. Schema and state 46, Raft 43 and
 `CNVSNP38` added host observations.
 Schema and state 45, Raft 42 and `CNVSNP37` added remote placement progress
-and committed-clock issuer margins. Wire v27 uses `CNVS` and ALPN `canaveral-store/27`.
+and committed-clock issuer margins. Wire v28 uses `CNVT` and ALPN `canaveral-store/28`.
 The store exposes applied trust evidence
 for the last 16 membership positions.
 `CNVSNP29` added permanent reconcile records to `CNVSNP28`. Open checks the
@@ -377,3 +378,32 @@ Resolution and release remain admissible. Restore connectivity to the
 original voter database so the store can prove every pinned voter's applied
 progress. Monitor disk use and preserve the database for operator recovery
 if the required history cannot be recovered.
+
+### Store diagnostics
+
+These log lines only name what happened; none changes an outcome.
+
+The daemon logs at INFO, but Raft (the `openraft` crate) logs only from WARN
+up: its INFO lines narrate every heartbeat and command, several a second on
+a control node.
+
+| Condition | When | Fields |
+|---|---|---|
+| `raft_store_startup_timed_out` | The store did not become ready within its 10 s startup bound. Opening fails as before. | `limit_ms` |
+| `raft_store_startup_refused` | A startup check refused before that bound. Opening fails as before. | `limit_ms` |
+| `raft_store_task_outlived_shutdown` | When `shutdown` returned, something other than the store still held its replication lane, through which it can reach the Raft handle. | `holders` |
+| `control_store_unavailable` | Control answered a host's report or mesh plan fetch `unavailable`, or its own in-process mesh worker's plan fetch failed. Logged once per change of cause for each request kind; any other answer ends the stretch. | `request` (`report`, `mesh_plan` or `local_mesh_plan`), `cause` |
+
+When control failed for a named local reason, that reason is the cause.
+A mesh plan and the node's project slices are read at one applied
+position. When the store applies another entry between the two reads,
+control reads the snapshot again and issues the plan again, up to two
+times within the same fetch. `mesh_plan_position_moved` means the store
+kept moving through every retry; the host then fetches again at its next
+contact. Any other local reason is logged under its own name. Otherwise
+the cause is read from the store's state when control answers, in this order:
+`gate_fault` (a consensus gate refused at persistence and Raft is stopping),
+`raft_stopped`, `writer_busy` (the SQLite writer has been held for at least
+1 s, now or within the last 5 s), `no_leader`, then `clock_unavailable`
+when a replicated control's service clock permit is refused, and otherwise
+`unclassified`.

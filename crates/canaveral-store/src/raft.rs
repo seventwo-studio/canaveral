@@ -229,6 +229,13 @@ pub(crate) async fn sole_voter(raft: &Node, id: Uuid) -> StorageResult<bool> {
     .map_err(|_| StoreError::Unavailable)
 }
 
+// Diagnostic only, like `running`: no decision reads it.
+pub(crate) fn has_leader(raft: &Node) -> bool {
+    let metrics = raft.metrics();
+    let leader = metrics.borrow_watched().current_leader;
+    leader.is_some()
+}
+
 pub(crate) fn running(raft: &Node) -> bool {
     let metrics = raft.metrics();
     let metrics = metrics.borrow_watched();

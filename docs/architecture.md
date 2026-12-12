@@ -10,7 +10,7 @@ It was written from an interview with the project owner after a survey of the
 repository. Four kinds of statement appear and are kept apart:
 
 - **Decided**: an answer the owner gave. Listed in the [decision log](#decision-log)
-  as D1 to D37 and cited where it is used.
+  as D1 to D42 and cited where it is used.
 - **Derived**: a consequence that follows from the decisions. Stated as plain
   design text. A derived point can be challenged without reopening a decision.
 - **Default**: a recommendation of this document, adopted as the working
@@ -554,7 +554,21 @@ offline since before the installation grew (D35).
 
 Each project gets a private network that spans the cluster. Workloads in a
 project reach each other by stable name on any node. Networks of different
-projects and organisations are separate by default.
+projects and organisations are separate by default. Control commits distinct
+IPv4 prefixes for projects and a separate slice within each prefix for each
+host incarnation. Hosts route those slices over the existing WireGuard mesh
+with project filtering on both ends (D38).
+
+Service names give all ready and reachable replica addresses in the project.
+The resolver lists local replicas first and rotates each group independently
+for each querying attachment and name (D39). Bounded DNS over TCP carries a
+full answer of up to 32 addresses when UDP would truncate it (D40).
+
+The single-voter executor reads committed project endpoint and prefix evidence
+from a dedicated snapshot path with no ReadIndex. It admits eight active
+projects per node, with one request per project every 700 ms and 64 accepted
+reads per node per five seconds (D42). Multi-voter reads need proof of current
+authority and applied clock freshness within the consumer margin.
 
 An ephemeral environment starts with no route to its node, to other
 environments or to the mesh. A request states the access it needs (public
@@ -1035,7 +1049,7 @@ so each stays a first candidate until its phase's trial passes.
 
 ## Open decisions
 
-None on 6 December 2026. A new question is added here with a recommendation,
+None on 9 December 2026. A new question is added here with a recommendation,
 and work does not build on it until it is settled.
 
 The earlier numbers are retired and not reused: O1 became D33, O4, O5, O7 and
@@ -1046,7 +1060,8 @@ O15 became D24 to D32, and the rest became A1 to A11 as listed above.
 Decisions from the owner interviews of 5 December 2026. D1 to D23 come from
 the first interview, D24 to D32 from the second, which settled the four
 decisions that blocked the cluster phase, and D33 from the third. The owner
-settled D34 to D37 on 6 December 2026. Quoted text is the owner's own wording where
+settled D34, D35, D36 and D37 on 6 December 2026 and D38 to D42 on
+9 December 2026. Quoted text is the owner's own wording where
 it differed from the offered options.
 
 | # | Topic | Decision |
@@ -1088,3 +1103,8 @@ it differed from the offered options.
 | D35 | Control trust growth (6 December 2026) | Asked whether a member with a single pinned control authority should advance automatically when the control set grows or require operator confirmation. Answered "Automatic". |
 | D36 | Service replica (6 December 2026) | Asked what one replica means for a service with several containers: "The whole service". Each replica places a complete copy of the containers together on one node. |
 | D37 | Failing health checks (6 December 2026) | Asked what happens when checks fail but the container has not exited: "Stop sending traffic only". Mark the replica unready. Restart only after a container exits, according to its restart policy with bounded backoff. |
+| D38 | Cross-host project networking (9 December 2026) | Control commits nonoverlapping per-project, per-host prefixes bound to the project and node incarnation. Hosts route them directly over the existing WireGuard mesh. Mesh authority and member policy both gate forwarding. Route and filter intents are journaled. Release an empty host slice after exact local cleanup or confirmed fencing. |
+| D39 | Service answer order (9 December 2026) | Put replicas on the querying host first, followed by replicas on other hosts. Rotate both groups on each lookup with state scoped to the resolver, querying attachment and name. |
+| D40 | Full replica answers (9 December 2026) | Provide bounded DNS over TCP fallback for answers with up to 32 ready replicas. Bound connections per network and per querier, request time and message size. |
+| D41 | Cross-host networking formats (9 December 2026) | On integration use SQLite schema and state 48, Raft format 45, snapshot magic `CNVSNP40`, frame magic `CNVT`, TLS ALPN `canaveral-store/28` and the network checkpoint to `CNVNET04`. Refuse incompatible formats in both directions. Add an authenticated versioned mesh prefix projection and extend the placement protocol with a separate request and reply. |
+| D42 | Project endpoint read authority and budget (9 December 2026) | Read from a dedicated single-voter committed snapshot with no leader barrier. Keep the generic read contract. Admit eight active projects per node and one read per project per 700 ms, for at most 64 admitted reads per node per five seconds. Report a placement refusal at the project limit and log endpoint rate limiting at warn level. |
