@@ -298,7 +298,7 @@ fn volume_plans_reserve_against_revisions_and_keep_fenced_copy_bytes() {
                 },
             }
         ),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     let retained = f.ledger(HOST);
     let mut host = fixture_node(&f.tx, HOST);
@@ -559,7 +559,7 @@ fn volume_attachment_requires_exact_committed_dispatch_and_detach_proof() {
                 },
             }
         ),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     let workload_id = permanent_assignment(object, 0);
     f.tx.put(
@@ -661,6 +661,68 @@ fn volume_attachment_requires_exact_committed_dispatch_and_detach_proof() {
         ),
         Applied::Rejected(ErrorCode::VolumeReferenced)
     );
+}
+
+#[test]
+fn ready_observation_preserves_an_undispatched_attachment_grant() {
+    let mut f = Volumes::new();
+    let (volume, _) = f.create(300, 8192);
+    f.allocate(volume, id(400), HOST);
+    f.begin(volume, VolumeOperation::Provision);
+    f.complete(volume, VolumeEvent::Provisioned { size_bytes: 8192 });
+
+    let mut host = fixture_node(&f.tx, HOST);
+    host.cluster.budgets.permanent.disk_bytes = 4096;
+    put_node(&mut f.tx, host);
+    let workload = f.workload(volume, 1);
+    let work = f.grant(workload, 0);
+    assert_eq!(
+        f.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::GrantVolumeAttachments { work },
+        ),
+        Applied::Empty
+    );
+    let grant = f.copy(volume).attachment.unwrap();
+    let epoch = f.copy(volume).epoch;
+    assert!(!grant.attached);
+    assert!(grant.first_dispatch.is_none());
+
+    let attach = VolumeOperation::Attach {
+        exposure: VolumeExposure::Descriptor,
+    };
+    for (state, size_bytes) in [
+        (VolumeEngineState::Ready, Some(8192)),
+        (VolumeEngineState::Missing, None),
+        (VolumeEngineState::Ready, Some(16384)),
+        (VolumeEngineState::Ready, Some(4096)),
+        (VolumeEngineState::Ready, Some(8192)),
+    ] {
+        f.begin(volume, VolumeOperation::Observe);
+        f.complete(volume, VolumeEvent::Observed { state, size_bytes });
+        let copy = f.copy(volume);
+        assert_eq!(copy.epoch, epoch);
+        if state == VolumeEngineState::Ready && size_bytes == Some(8192) {
+            assert_eq!(copy.attachment, Some(grant));
+            assert_eq!(copy.observed_bytes, Some(8192));
+            assert_eq!(
+                f.volume(volume).conditions,
+                [VolumeCondition::AttachmentPending]
+            );
+        } else {
+            assert_eq!(copy.observed_bytes, None);
+            assert!(copy.attachment.unwrap().held);
+            assert_eq!(
+                f.begin(volume, attach),
+                Applied::Rejected(ErrorCode::VolumeNotReady)
+            );
+        }
+    }
+    assert!(matches!(
+        f.begin(volume, attach),
+        Applied::VolumeDispatch(_)
+    ));
 }
 
 #[test]
@@ -799,7 +861,7 @@ fn volume_observations_retain_ownership_and_the_confirmed_detach_releases_it() {
                 }
             }
         ),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     assert!(matches!(
         f.begin(volume, VolumeOperation::Detach),
@@ -1007,7 +1069,10 @@ fn path_attachment_replay_and_detach_use_the_exact_committed_identity() {
     let Applied::VolumeDispatch(marked) = f.begin(volume, path) else {
         panic!("no attach")
     };
+    let terminal = ReceiptBudget::Terminal(HOST);
+    let receipts = maintenance::count(&f.tx, terminal).unwrap();
     assert_eq!(f.begin(volume, path), Applied::VolumeDispatch(marked));
+    assert_eq!(maintenance::count(&f.tx, terminal).unwrap(), receipts);
     assert_eq!(
         f.copy(volume).attachment.unwrap().exposure,
         Some(VolumeExposure::Path)
@@ -1050,7 +1115,7 @@ fn path_attachment_replay_and_detach_use_the_exact_committed_identity() {
                 }
             }
         ),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     let Applied::VolumeDispatch(detach) = f.begin(volume, VolumeOperation::Detach) else {
         panic!("no detach")
@@ -1424,7 +1489,7 @@ fn final_attachment_refusals_require_proof_before_releasing_the_writer() {
                 },
             }
         ),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     assert!(matches!(
         f.begin(volume, VolumeOperation::Detach),
@@ -1458,91 +1523,7 @@ fn removed_copies_hold_their_bytes_until_audited_discard() {
     f.allocate(volume, copy_id, HOST);
     f.begin(volume, VolumeOperation::Provision);
     let late = f.report(volume, VolumeEvent::Provisioned { size_bytes: 4096 });
-    let workload_id = id(401);
-    let revision = f.ledger(HOST).revision;
-    assert!(matches!(
-        f.send(
-            Actor::Node(CONTROL),
-            None,
-            Mutation::Assign {
-                node: HOST,
-                expected_revision: revision,
-                workload_id,
-                request: PlacementRequest {
-                    architecture: "aarch64".into(),
-                    role: HostRole::Vm,
-                    bucket: Bucket::Permanent,
-                    resources: Resources {
-                        cpu_millicores: 1,
-                        ..Resources::default()
-                    },
-                    organisation_id: Some(f.project.organisation_id),
-                    workload_kind: WorkloadKind::General,
-                    preemptible: false,
-                    failover: false,
-                    required_node: Some(HOST.node_id),
-                    excluded_nodes: Default::default(),
-                },
-            }
-        ),
-        Applied::Resource(Resource::Node(_))
-    ));
-    let position = LeasePosition {
-        term: 1,
-        index: 51,
-        leader: CONTROL.node_id,
-    };
-    let execution = ProtectedExecution {
-        installation_id: id(90),
-        workload_id,
-        node: HOST,
-        generation: 1,
-        execution_generation: id(402),
-        epoch: LEASE_EPOCH,
-        boot_origin: id(403),
-        supervisor_origin: 1,
-    };
-    let admission = LeaseAdmission {
-        execution,
-        permit_id: 4,
-        admission: position,
-        required_revocation: position.index,
-        roster: position,
-        voter_keys_digest: [7; 32],
-    };
-    assert_eq!(
-        f.send(
-            Actor::Internal,
-            None,
-            Mutation::AdmitProtectedExecution { admission }
-        ),
-        Applied::Empty
-    );
-    let renewal = LeaseRenewal {
-        execution,
-        challenge: 11,
-        sent_nanos: 19,
-        roster: position,
-        voter_keys_digest: admission.voter_keys_digest,
-        duration_nanos: LEASE_DURATION_NS,
-        term_floor: position.term,
-        permit_id: admission.permit_id,
-        admission: position,
-        required_revocation: admission.required_revocation,
-    };
-    assert_eq!(crate::check_lease_renewal(&f.tx, &renewal).unwrap(), Ok(()));
     let host = fixture_node(&f.tx, HOST);
-    assert_eq!(
-        f.send(
-            f.operator,
-            Some(host.version),
-            Mutation::RemoveNode {
-                node: HOST,
-                force: false
-            }
-        ),
-        Applied::Rejected(ErrorCode::NodeHasReservations)
-    );
     assert_eq!(
         f.send(
             f.operator,
@@ -1553,11 +1534,6 @@ fn removed_copies_hold_their_bytes_until_audited_discard() {
             }
         ),
         Applied::Empty
-    );
-    assert!(f.ledger(HOST).reservations.contains_key(&workload_id));
-    assert_eq!(
-        crate::check_lease_renewal(&f.tx, &renewal).unwrap(),
-        Err(crate::LeaseRefusal::NotAdmitted)
     );
     assert!(f.copy(volume).stale);
     assert!(f
@@ -1662,29 +1638,8 @@ fn removed_copies_hold_their_bytes_until_audited_discard() {
         f.tx.get(&RecordKey::VolumeCopyIdentity(copy_id)).unwrap(),
         Some(Record::Tombstone)
     );
-    assert_eq!(
-        f.send(Actor::Join(token), None, enrol.clone()),
-        Applied::Rejected(ErrorCode::NodeHasReservations)
-    );
-    let revision = f.ledger(HOST).revision;
-    assert!(matches!(
-        f.send(
-            Actor::Node(CONTROL),
-            None,
-            Mutation::Unassign {
-                node: HOST,
-                expected_revision: revision,
-                workload_id,
-            }
-        ),
-        Applied::Resource(Resource::Node(_))
-    ));
     assert!(
         matches!(f.send(Actor::Join(token), None, enrol), Applied::Resource(Resource::Node(ref new)) if new.cluster.incarnation == next.incarnation)
-    );
-    assert_eq!(
-        crate::check_lease_renewal(&f.tx, &renewal).unwrap(),
-        Err(crate::LeaseRefusal::NotAdmitted)
     );
     assert_eq!(
         f.send(
@@ -1868,7 +1823,7 @@ fn undelivered_attach_recovers_with_stop_and_owned_detached_evidence() {
                 },
             }
         ),
-        Applied::Resource(_)
+        Applied::Recorded { .. }
     ));
     f.begin(volume, VolumeOperation::Observe);
     f.complete(

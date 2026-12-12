@@ -14,7 +14,7 @@ use canaveral_store::{
     SqliteStore, StoreHealth,
 };
 use serde::Serialize;
-use std::{future::Future, pin::Pin, sync::Arc, time::Instant};
+use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Instant};
 use uuid::Uuid;
 
 type Probe<S, T> = for<'a> fn(&'a S) -> Pin<Box<dyn Future<Output = StorageResult<T>> + Send + 'a>>;
@@ -31,22 +31,31 @@ type Membership<S> = Arc<
 /// Local context supplied by the control process, separate from replicated state.
 pub struct Diagnostics<S> {
     pub node_id: Uuid,
+    pub incarnation: u64,
     pub started: Instant,
     pub host_enabled: bool,
     pub health: Probe<S, StoreHealth>,
     pub join_material: Option<Probe<S, JoinMaterial>>,
+    pub enrolment_address: Option<SocketAddr>,
     pub control_set: Option<Probe<S, ControlSetReport>>,
     pub membership: Option<Membership<S>>,
 }
 
 impl Diagnostics<SqliteStore> {
-    pub fn sqlite(store: &SqliteStore, host_enabled: bool, started: Instant) -> Self {
+    pub fn sqlite(
+        store: &SqliteStore,
+        host_enabled: bool,
+        started: Instant,
+        incarnation: u64,
+    ) -> Self {
         Self {
             node_id: store.identity().node_id,
+            incarnation,
             started,
             host_enabled,
             health: |store| Box::pin(store.health()),
             join_material: None,
+            enrolment_address: None,
             control_set: None,
             membership: None,
         }
@@ -119,7 +128,7 @@ async fn replicated_control_set(store: &SqliteStore) -> StorageResult<ControlSet
     {
         return Err(StoreError::Unavailable);
     }
-    let pending = view.pending.and_then(|pending| {
+    let pending = view.pending_intent.and_then(|pending| {
         if pending.position.index > snapshot.applied.index
             || pending.joint.unwrap_or(pending.intent.expected_revision) != snapshot.membership
         {

@@ -48,6 +48,22 @@ fn config(dir: &std::path::Path) -> Config {
         context_tokens: 8192,
     }
 }
+// The runtime launches this test binary with the single argument "serve".
+// Rust matches substrings, so a second match can start nested executors in
+// the child's temporary workspace and race its cleanup.
+#[test]
+fn runtime_filter_selects_only_the_http_fixture() {
+    let listing = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["serve", "--list", "--format", "terse"])
+        .output()
+        .unwrap();
+    assert!(listing.status.success());
+    assert_eq!(
+        String::from_utf8(listing.stdout).unwrap().trim(),
+        "serve: test"
+    );
+}
+
 // A disposable HTTP test process, selected by the Rust test harness's `serve` filter.
 // It never loads a model or invokes a shell.
 #[test]
@@ -393,7 +409,7 @@ fn tags_digest_mismatch_never_generates() {
 }
 
 #[test]
-fn unpublished_candidates_preserve_committed_identity() {
+fn unpublished_candidates_keep_committed_identity() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(dir.path());
     let mut e = Executor::open(cfg.clone()).unwrap();

@@ -24,12 +24,25 @@ pub(super) fn private_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn lock(root: &Path, id: Uuid, deadline: BootInstant) -> io::Result<File> {
+/// A held instance or pool lock, released on drop.
+#[derive(Debug)]
+pub(super) struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // A spawn holds a copy of the open file description between fork and exec,
+        // before close_range runs. Closing only this descriptor would leave the
+        // flock held.
+        let _ = flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
+pub(super) fn lock(root: &Path, id: Uuid, deadline: BootInstant) -> io::Result<Lock> {
     let path = root.join(format!(".lock-{:02x}", id.as_bytes()[0]));
     lock_path(&path, deadline)
 }
 
-pub(super) fn lock_path(path: &Path, deadline: BootInstant) -> io::Result<File> {
+pub(super) fn lock_path(path: &Path, deadline: BootInstant) -> io::Result<Lock> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -40,7 +53,7 @@ pub(super) fn lock_path(path: &Path, deadline: BootInstant) -> io::Result<File> 
         .open(path)?;
     loop {
         match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(Lock(file)),
             Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) if !deadline.expired() => {
                 deadline.sleep_slice();
             }
@@ -137,4 +150,28 @@ pub(super) fn open_base(
         file.rewind()?;
     }
     Ok((file, stamp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_a_lock_releases_an_inherited_description() {
+        let root = tempfile::tempdir().unwrap();
+        let id = Uuid::from_u128(7);
+        let held = lock(root.path(), id, BootInstant::now()).unwrap();
+        assert_eq!(
+            lock(root.path(), id, BootInstant::now())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        // Like a spawn before exec, a duplicate keeps the same open file
+        // description alive after the driver's descriptor is closed.
+        let inherited = held.0.try_clone().unwrap();
+        drop(held);
+        lock(root.path(), id, BootInstant::now()).unwrap();
+        drop(inherited);
+    }
 }

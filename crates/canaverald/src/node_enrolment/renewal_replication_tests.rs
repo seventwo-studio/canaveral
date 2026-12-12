@@ -121,6 +121,7 @@ impl TestVoter {
                     socket,
                     replicated: true,
                     renewal,
+                    test_renewal_lane: Some(Arc::new(renewal::Lane::for_integration_test(renewal))),
                     ..Listener::new(None)
                 },
                 store,

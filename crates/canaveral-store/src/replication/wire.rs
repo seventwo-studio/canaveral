@@ -16,7 +16,7 @@ use std::{io, time::Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
-const MAGIC: &[u8; 4] = crate::database::WIRE_MAGIC;
+const MAGIC: &[u8; 4] = b"CNVQ";
 const HEADER_BYTES: usize = 4 + 1 + 8 + 48 * 2;
 const REQUEST: u8 = 0;
 const RESPONSE: u8 = 1;
@@ -35,6 +35,9 @@ pub(super) enum Request {
     Progress,
     ActiveLeafPin,
     Propose(Command),
+    /// The Raft voters of the responder's committed and effective
+    /// configurations, asked of a voter the requester already trusts.
+    Voters,
     SnapshotBegin {
         vote: Vote,
         meta: Meta,
@@ -51,10 +54,16 @@ pub(super) enum Request {
 
 impl Request {
     pub fn is_snapshot(&self) -> bool {
-        matches!(
-            self,
-            Self::SnapshotBegin { .. } | Self::SnapshotChunk { .. } | Self::SnapshotFinish
-        )
+        match self {
+            Self::SnapshotBegin { .. } | Self::SnapshotChunk { .. } | Self::SnapshotFinish => true,
+            Self::Vote { .. }
+            | Self::Append(..)
+            | Self::Barrier
+            | Self::Progress
+            | Self::ActiveLeafPin
+            | Self::Propose(_)
+            | Self::Voters => false,
+        }
     }
 }
 
@@ -67,6 +76,12 @@ pub(super) enum Response {
     Progress(Option<LogId>),
     ActiveLeafPin(Option<Vec<u8>>),
     Outcome(Outcome),
+    /// The responder's committed configuration's log ID and its Raft voters.
+    /// Never an uncommitted proposal, which a later leader may abandon.
+    Voters {
+        basis: Option<LogId>,
+        voters: Vec<Peer>,
+    },
     Snapshot(SnapshotResponse<Types>),
     Unit,
     Refused,
@@ -372,7 +387,7 @@ pub(super) async fn send_snapshot(
         vote,
         meta: snapshot.meta,
         size,
-        admit_learner: lane.admits_learner(peer.identity).await?,
+        admit_learner: lane.admits_learner(peer.identity, vote).await?,
     };
     unit(session.call(lane, begin, RPC_TIMEOUT).await?)?;
     let mut offset = 0;
@@ -423,11 +438,12 @@ fn frame_parser_refuses_predecessor_magic_with_valid_header() {
         ..local
     };
     let current = Envelope::keepalive(local, peer);
-    assert_eq!(&current[..4], b"CNVJ");
+    assert_eq!(&current[..4], b"CNVQ");
     assert!(Envelope::parse(&current).unwrap().is_keepalive());
     for magic in [
-        b"CNV1", b"CNV2", b"CNV3", b"CNV4", b"CNV5", b"CNV6", b"CNV7", b"CNV8", b"CNV9", b"CNVA",
-        b"CNVB", b"CNVC", b"CNVD", b"CNVE", b"CNVF", b"CNVG", b"CNVH", b"CNVI",
+        b"CNV1", b"CNV2", b"CNV3", b"CNV5", b"CNVE", b"CNV4", b"CNV6", b"CNV7", b"CNV8", b"CNV9",
+        b"CNVA", b"CNVB", b"CNVC", b"CNVD", b"CNVF", b"CNVG", b"CNVH", b"CNVI", b"CNVJ", b"CNVK",
+        b"CNVL", b"CNVM", b"CNVN", b"CNVP",
     ] {
         let mut obsolete = current.clone();
         obsolete[..4].copy_from_slice(magic);

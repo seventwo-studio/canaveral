@@ -55,8 +55,10 @@ Switching a tagged variant requires clearing fields of the old variant.
 Readers ignore additive response fields and validate known fields. `PATCH`, `DELETE` and `PUT …/management` require
 `If-Match` on the current ETag. All writes take an operation ID and replay
 the recorded outcome. The resource version increments on writes and host
-observations. The desired generation changes only when the spec changes.
-Old observations stay visible with their own generation.
+observations. Every spec change advances the desired generation, including
+a rename. Generation-bound execution permits must be replaced even for
+cosmetic edits, so a running replica must stop before it can restart under
+the new permit. Old observations stay visible with their own generation.
 
 The resource records `direct` or a `stack` manager with an ID. GitOps and
 Terraform tags are reserved. A spec edit by a different manager takes
@@ -96,7 +98,8 @@ one ledger.
 replica on a candidate node. The resource dimensions sum across containers.
 On shared Linux and all Macs, placement includes a conservative per-replica
 runtime VM charge of 100 millicores and 128 MiB. Dedicated Linux uses direct
-container placement. Shared placement also needs the VM role and platform
+container placement, which a node keeps only while it stays dedicated (see
+[Execution and receipt invariants](#execution-and-receipt-invariants)). Shared placement also needs the VM role and platform
 capability. An unknown or unavailable Mac hypervisor makes isolated
 service placement ineligible. Node ledger overhead is separate from the tenant's declared
 compute quota. The replacement for the conservative charge belongs with
@@ -115,13 +118,27 @@ for a specific permit via `FencePermanentExecution`. The latter can record
 proof for an old incarnation after re-enrolment. Clearing a scheduling hold
 does not clear durable fence evidence.
 
+When control commits replacement, slot retirement or deletion, it removes
+fenced runs from the resource's tracked runs so they cannot block the slot.
+If the run's node is still current at the same incarnation, its host index
+keeps the retiring run until the host stops and destroys the engine objects
+and reports `Cleaned`. The host can finish this cleanup after the resource
+has been removed. Cleanup updates require the run's current revision.
+Node removal and re-enrolment discard detached cleanup rows for the outgoing
+incarnation in the same commit. Resource retirement also discards tracked
+runs and their index rows on removed, missing or superseded incarnations.
+Releasing a permit still requires stop or
+fence proof, and a current, unfenced host must finish cleanup for its tracked
+run. Engine objects left by an earlier incarnation are outside this cleanup.
+
 A running reservation prevents quota release even with a stop report. An
 unpermitted slot with no reservation counts as stopped. Reconciliation must
 make the permit a prerequisite to execution, including ingress, and must
 prove stop or fencing before releasing a reservation. Routine observations
 have their own five-minute receipt budget. Terminal commands for stops,
 fencing, unassignment and removal use the same replay window with no
-receipt quota. Operation identity is independent of receipt accounting. A replica-count-only edit keeps the execution generation and grants for
+receipt quota, under the rules in
+[Execution and receipt invariants](#execution-and-receipt-invariants). Operation identity is independent of receipt accounting. A replica-count-only edit keeps the execution generation and grants for
 retained slots. Scale-up adds ordinals and checks quota and placement.
 Scale-down commits the lower desired count and retires the highest removed
 ordinal first. It keeps charges and evidence until that ordinal is cleaned
@@ -142,14 +159,151 @@ failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
-The store uses schema and state format 29 and Raft format 26. Open refuses
-earlier stores before replay. Snapshots include intent, observations, report
-permits, execution runs and restart deadlines, quota totals, live-list indexes
-and final tombstones. This format also includes incomplete service retirements,
-per-permit probe watermarks and per-slot restart counters.
+The store requires schema and state format 45 and Raft format 42 at open
+before replay, and `CNVSNP37` at snapshot install. These add remote placement
+progress and issuer margins to formats 44, 41 and `CNVSNP36`, which added
+protected execution records. Formats 43, 40 and `CNVSNP35` added leader-proven
+internal commands, renewal confirmations and the loss prefix hold to formats
+42, 39 and `CNVSNP34`, which added leaf pins,
+endpoint updates, departing-voter dispositions, domain-effect versions and
+trust checkpoint archives to formats 41, 38 and `CNVSNP33`, which added service replica
+health, retiring replica spans and restart streaks to formats 40, 37 and
+`CNVSNP32`, which added control membership intents, effects, receipts and
+trust evidence. Formats 39, 36 and `CNVSNP31`
+added volume records to 38, 35 and `CNVSNP30`, which carried forward the
+lease-key and permanent reconcile records for control replication.
+Formats 37, 34 and `CNVSNP29` added permanent reconcile records to formats
+36, 33 and `CNVSNP28`, which introduced lease-key records and one-time claim
+receipts. The store refuses all earlier markers. Snapshots include intent,
+observations, report permits, tracked and detached execution runs,
+restart deadlines, quota totals, live-list indexes and final tombstones,
+incomplete service retirements, per-permit probe watermarks and per-slot
+restart counters.
+Tests check the permanent state after every applied command, with the
+ephemeral queue's check: the live-list copy and quota totals match the
+intent, the per-node run index matches tracked and detached cleanup runs,
+permits, observations and execution fences name live slots and
+issued permit IDs, retired and removed slots hold no assignment, and every
+assignment records the ledger revision it was placed at, no shared node
+holds a direct reservation, and every receipt sits in exactly one budget
+queue within that budget's quota.
 
 Conditions are objects with a type, stable reason code, and optional message
 and choices. Reconcilers can supply detail as they learn more.
+
+## Execution and receipt invariants
+
+Apply enforces each rule below. In tests, `check_invariants` in
+`apply/permanent.rs` and `check_receipts` in `apply/maintenance.rs` assert
+the state properties after every applied command.
+
+**Direct containers need a dedicated node (A4).** A reservation is direct
+when it holds the container role for a general workload, so the container
+runs outside an organisation VM. The scheduler refuses a direct reservation
+on a shared node with `node_tenancy_mismatch`. A node may change from
+dedicated to shared only when no direct reservation, permanent or ephemeral,
+remains on it. Otherwise the change is refused with
+`node_has_direct_reservations` (409) and the operator drains the node first.
+State property: no shared node holds a direct reservation. The reverse
+change, shared to dedicated for the organisation whose VMs it hosts, keeps
+those VM-isolated reservations, so isolation never weakens. A new permit
+for such a replica is refused until the reconciler places it again, because
+the permit compares the reservation with the placement for the node as it
+is now. That affects liveness only. A change of the dedicated organisation
+is refused with `node_has_reservations` while a reservation names another
+organisation. Ephemeral work never reserves directly: it uses the VM,
+device and browser roles, and iOS simulators require a dedicated Mac.
+
+**Placement binds to a live slot.** A permanent `Assign` names its slot: the
+resource, replica and desired generation. The workload ID must be the
+slot's assignment ID (a UUID version 8 derived from the resource and
+replica). At commit the architecture, role, bucket, resources, organisation,
+workload kind, preemptibility and required node must match the spec's
+placement for that node. The scheduler evaluates the failover flag and
+excluded nodes independently. A replacement execution permit still requires
+proof that the previous execution stopped or was fenced. At commit the
+assignment is refused with `permanent_placement_stale` (409) if these
+spec-derived fields differ, the resource is no longer live and desired at
+that generation, or the replica is outside the current count. An assignment
+with a version 8 workload UUID and no slot is refused with `invalid_request`.
+Deletion moves the resource to `deleting`, confirmation tombstones it and a spec edit
+moves the generation, so each of them invalidates placements still in
+flight. State property, already checked: retired and removed slots hold no
+assignment.
+
+**Each terminal fact is recorded once.** Terminal commands only return
+capacity or record that execution ended: a stop report, unassignment,
+removal confirmation, execution fencing, a first fenced hold on a node,
+ephemeral destroy and fail, and cancelling a preemption notice. From a node
+principal they use that node's terminal budget, which has no quota. The
+quota-free path is available once per resource, slot, desired generation and
+terminal fact. The first completion writes one receipt. Its reply and
+receipt carry `recorded`, the version its write produced, instead of the
+resource, so every terminal receipt has a fixed size. A redundant report
+(the same permit already stopped, the execution already fenced, the node
+already fenced) and a rejected one write no receipt and no state; they are
+answered from existing state. A retry of the first completion with its
+operation ID still replays while that receipt lasts.
+
+**Capacity returns are always admitted.** No other command class can fill
+the terminal budget, so no volume of scheduler, observation or ordinary
+commands can refuse a terminal command. The budget is still bounded,
+because each terminal fact ends an object or moves it forward through a
+finite lifecycle, at most once: unassignment ends a reservation that a
+metered assignment created, a stop or fence ends a permit that a metered
+permit command issued, removal confirmation ends a resource that a metered
+write created, destroy and fail end a lease, cancellation ends one
+preemption notice, and a node's fenced hold follows its enrolment or an
+unfence. Terminal facts in any period are therefore at most the objects
+live at its start plus the objects metered commands created during it.
+A principal's own HTTP deletes and cancellations use its ordinary budget,
+which only that principal fills; the capacity itself returns through the
+terminal commands of control and the hosts.
+
+**Receipt budgets and the admission property.** Each metered budget keeps
+its own receipt queue, oldest first: one ordinary budget per principal and,
+for each node incarnation, a scheduler and an observation budget. When a
+budget is full, admission first prunes that budget's own oldest receipt if
+it has left the window. Recording prunes up to two of the budget's own
+expired receipts before appending, so a budget that keeps recording cannot
+build an expired backlog. The shared maintenance queue holds one visit per
+budget that holds receipts, plus session and setup entries, and each tick
+prunes at most 32 rows.
+
+No principal can, by any volume of valid or invalid commands, prevent
+another principal's commands or any capacity-returning command from being
+admitted:
+
+1. Admission reads only the command's own budget. Another principal's
+   commands write receipts only to their own budgets.
+2. A quota refusal takes no receipt. A committed rejection takes a slot in
+   the sender's own budget only, and a rejected terminal command takes none.
+3. A full budget recovers on its own clock, because admission prunes its own
+   expired head. No backlog elsewhere, including in the shared queue,
+   delays it, and a principal's volume adds at most one shared-queue entry.
+4. Capacity-returning commands use the unmetered terminal budget.
+
+The receipt rows held at any time are bounded by:
+
+| Budget | Bound |
+| --- | --- |
+| Ordinary, per principal | 256 receipts (24-hour window) |
+| Scheduler, per node incarnation | 60,000 receipts (five-minute window) |
+| Observation, per node incarnation | 60,000 receipts (five-minute window) |
+| Terminal, per node incarnation | terminal facts in the last five minutes, plus expired receipts not yet pruned |
+
+So total receipt storage is at most 256 × principals + 120,000 × node
+incarnations + terminal receipts not yet pruned. The terminal receipts
+recorded in any window are at most the reservations, permits, leases,
+notices and permanent resources live at its start plus those created by
+metered commands during it. Each receipt
+adds one queue entry, and the budget one queue row. A terminal receipt with
+its key, queue entry and queue row stays under 2 KiB encoded. Ordinary,
+scheduler and observation receipts keep their recorded outcome as before.
+Expired receipts leave a budget two at a time as it records and through the
+background, 32 rows a tick shared across listed budgets, so a budget that
+stops recording is emptied within its share of ticks. The tick interval of
+a running cluster sets how long that takes; it has not been measured.
 
 ## Additive extensions
 
@@ -222,8 +376,7 @@ of indeterminate samples that the engine attributes to the execution. A
 sample without an established identity carries no sequence authority. The
 container's restart policy applies after an observed exit. VM exits use
 the always policy. The domain records the logical time of the first accepted
-exit observation and waits an exponential backoff of up to 64 seconds plus
-the ten-second issuer margin.
+exit observation and waits an exponential backoff of up to 64 seconds.
 
 `serve_with_workloads` runs the injected driver and control API in one
 process. It refuses to start when the store cannot advance the committed
@@ -256,8 +409,9 @@ permit and reservation instance. The desired revision can remain the same.
 A separate per-incarnation index keeps dispatched grants visible after
 supersession. The host can stop and destroy those grants, and records
 confirmed cleanup. The resource remains readable until tracked cleanup is
-complete. A replacement local grant stays blocked while an older grant for
-its slot has outstanding cleanup.
+complete or the tracked run is obsolete. A replacement local grant stays
+blocked while a current, unfenced host owes cleanup for an older grant in
+its slot.
 
 The host keeps observing holds with bounded backoff. An observation call
 that fails or times out is retried and does not by itself create operator
@@ -290,17 +444,18 @@ committed observation of the exit. Control then releases the reservation
 through normal cleanup. If the restart policy allows it, control
 places the replica with a new reservation and permit when that deadline
 passes. A policy that declines the restart suppresses replacement at the
-same desired generation. The old permit stays retired. Restart deadlines use
-the committed observation time, bounded backoff and the issuer margin. In a multi-voter cluster the committed clock is frozen, so
-pending restart deadlines cannot pass and timed holds cannot expire.
-A hold requiring positive engine evidence or an authorized recovery action
-keeps that requirement regardless of the clock.
+same desired generation. Exit attempts accumulate across replacement permits
+at that generation, with the backoff capped at 64 seconds. The old permit
+stays retired. Restart-deadline behavior across leadership changes awaits
+the multi-voter committed clock.
 The engine never restarts work on its own. It seals an operation ID forever when reporting
 final non-application. The reconciler
 can issue a fresh attempt ID after that proof. It observes before deciding
 and never reuses a completed or sealed ID for another effect. Control
 proposals with an operation ID still replay it after a lost commit reply.
 Internal engine samples use the execution sequence as their replay watermark.
+Run control commands use the five-minute scheduler receipt budget. The
+terminal budget stays reserved for one-time facts such as a stop or fence.
 
 A failover-protected class is committed alongside the resource and captured
 by every permit. Changing that class advances desired generation. Ordinary
@@ -326,8 +481,7 @@ stay in place. The lead's reading uses `always`, `on_failure` and `never` for
 a container's confirmed exit. The whole replica is stopped and cleaned
 before an allowed restart uses a fresh permit on the same live reservation.
 Restart deadlines are 2, 4, 8, 16, 32 and 64 seconds apart, capped at 64
-seconds across confirmed exits at the same slot and generation, before the ten-second
-issuer margin. A lifecycle
+seconds across confirmed exits at the same slot and generation. A lifecycle
 generation change or retirement resets this count. Restart deadlines use
 committed logical time.
 An absence without matching exit evidence keeps `exit_evidence_missing`.
@@ -350,7 +504,8 @@ A ready probe can also accept consecutive failures within that second,
 up to its failure threshold. Recovery waits for the clock to advance.
 Loss of running evidence resets probe readiness and preserves the probe
 sequence and pacing watermark.
-Each execution accepts a lifecycle sample once per committed second
+Each execution, including a cleanup run that outlives its resource,
+accepts a lifecycle sample once per committed second
 unless the evidence changes its observed state, hold or resolution.
 Repeated sequence-only samples within that second write nothing and
 leave the last accepted sequence in place.
@@ -416,43 +571,3 @@ The engine must never restart an individual component on its own.
 A service with any writable volume reference accepts a single desired
 replica. The stable refusal is `volume_writer_busy`. Actual volume
 attachment remains a prerequisite to replica dispatch.
-
-## Remote service dispatch
-
-The control daemon reconciles remote service replicas on enrolled Linux
-container hosts dedicated to the service's organisation. It reads the
-committed host roles, incarnation, tenancy, capacity ledger, holds and mesh
-admission. It prefers a fit that uses no failover reserve, then the lowest
-node UUID. An enrolled host cannot issue assignments or permits.
-
-Before reserving a replica, control resolves every image ID under that
-service's project and commits the immutable descriptors for its generation.
-The control daemon's private `--registry-imports` file binds a project and
-image ID to a digest-pinned repository reference. The lookup is exact and
-registry access must also be allowed by the effective project policy. This
-path uses anonymous reads of public repositories. A missing binding or
-uncertain resolution leaves `registry_resolution_unconfirmed` and issues
-no permit. Later replicas of the same generation reuse the committed pins.
-
-The host pulls one current offer over enrolment mTLS. The request proves
-that the host's local mesh worker still has a verified direct path to the
-answering control node and a live gate. Control commits a short admission
-bound to the host's exact mesh identity revision and the answering control
-node's boot clock. The admission expires after five committed seconds or
-five seconds on the same suspend-counting boot clock, whichever comes first.
-A multi-voter cluster refuses these writes while the committed clock is
-frozen. A permit and its reservation identify the replica, exact node
-incarnation and service generation. The host checks both before accepting.
-It records intent durably before reporting acceptance and records the
-execution boundary before calling the executor. A lost response retries the
-same result. After crossing the execution boundary, a restart only observes
-that execution. A confirmed exit carries the container index and exit
-status. Uncertainty holds the execution until observation can establish the
-result. The same lane carries readiness probes for the current permit.
-Observations of running tasks refresh the committed service health watermark.
-
-The current host reports `no_executor` when no supervised service executor
-is configured. The executor receives the exact dispatch, including project
-scope, spec, permit and immutable image descriptors. It is responsible for
-launching under the permit and for obtaining observations through its own
-runtime journal. It does not choose placement or modify the offer.

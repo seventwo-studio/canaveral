@@ -132,9 +132,6 @@ the same epoch and invalidates earlier Attach replay, while detached
 metadata operations continue using that epoch. Deleted IDs remain retired
 across inventory changes, node incarnation changes and snapshots.
 
-Volume attachment exposure, dispatch proofs and engine floor records first used
-SQLite schema and state format 20 and Raft format 17.
-
 ## Operator recovery
 
 The operator can read `GET …/volumes/{resourceId}/recovery` or
@@ -150,8 +147,22 @@ quota charge until a tenant finishes deleting the volume. A stale copy
 cannot receive reports from the former or replacement incarnation.
 
 Recovery audit records, terminal report reasons, dispatch sizes and
-the updated engine floor records use SQLite schema and state format 29
-and Raft format 26.
+the updated engine floor records were introduced in schema and state format 39,
+Raft format 36 and snapshot marker `CNVSNP31`. These add volume records to
+38, 35, and `CNVSNP30`, which carry forward the permanent reconcile records
+of 37, 34, and `CNVSNP29` for control replication. The store refuses
+older or mixed markers before replay or snapshot install. Schema and state
+40, Raft 37 and snapshot marker `CNVSNP32` carry the volume records forward
+and add control membership intents, effects, receipts and trust evidence.
+Schema and state 41, Raft 38 and `CNVSNP33` carry these records forward
+and add service replica health, retiring replica spans and restart streaks.
+Schema and state 42, Raft 39 and `CNVSNP34` carry them forward and add leaf
+pins, endpoint updates and trust checkpoint archives to the control state.
+Schema and state 43, Raft 40 and `CNVSNP35` carry them forward and add
+leader-proven internal commands, renewal confirmations and the loss prefix
+hold. Schema and state 44, Raft 41 and `CNVSNP36` add protected executions.
+Schema and state 45, Raft 42 and `CNVSNP37` add remote placement progress
+and committed-clock issuer margins.
 
 This package defines the domain and host exchange. The local adapter owns
 actual provision, I/O and attach. The local engine's raw sparse binding and

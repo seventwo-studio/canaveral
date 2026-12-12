@@ -1,22 +1,36 @@
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
 mod cli;
+#[cfg(unix)]
 mod config;
-#[cfg(any(feature = "installer", test))]
+#[cfg(any(feature = "installer", all(unix, test)))]
 mod install_cli;
+#[cfg(unix)]
 mod local_status;
+#[cfg(unix)]
 mod node_enrolment;
+#[cfg(unix)]
 mod private_file;
+#[cfg(unix)]
 mod remote_placement;
 
+#[cfg(unix)]
 use clap::{CommandFactory, Parser};
+#[cfg(unix)]
 use cli::{Args, Failure, Output};
 use std::process::ExitCode;
 
+#[cfg(unix)]
 fn main() -> ExitCode {
     // This installer probe must bypass CLI environment and config parsing.
     if std::env::args_os().skip(1).eq(["--state-format-version"]) {
-        println!("{}", canaveral_store::STATE_FORMAT_VERSION);
+        println!(
+            "schema={} raft={} snapshot={}",
+            canaveral_store::STATE_FORMAT_VERSION,
+            canaveral_store::RAFT_FORMAT_VERSION,
+            canaveral_store::SNAPSHOT_FORMAT,
+        );
         return ExitCode::SUCCESS;
     }
     let options = || std::env::args_os().skip(1);
@@ -40,6 +54,7 @@ fn main() -> ExitCode {
     run(args)
 }
 
+#[cfg(unix)]
 #[tokio::main]
 async fn run(args: Args) -> ExitCode {
     let subscriber = tracing_subscriber::fmt()
@@ -72,6 +87,46 @@ async fn run(args: Args) -> ExitCode {
     }
 }
 
+#[cfg(unix)]
 fn local(message: &'static str) -> Failure {
     Failure::Local(message)
+}
+
+#[cfg(all(not(unix), feature = "installer"))]
+fn main() -> ExitCode {
+    use clap::Parser;
+    #[derive(Parser)]
+    #[command(version)]
+    struct Args {
+        #[arg(long, global = true, value_enum, default_value = "text")]
+        output: Output,
+        #[command(subcommand)]
+        command: install_cli::ServiceCommand,
+    }
+    #[derive(Clone, clap::ValueEnum)]
+    enum Output {
+        Text,
+        Json,
+    }
+
+    let args = Args::parse();
+    match args.command.run() {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(error) => {
+            match args.output {
+                Output::Text => eprintln!("{error}"),
+                Output::Json => eprintln!(
+                    "{}",
+                    serde_json::json!({"code": "local_error", "title": error.to_string()})
+                ),
+            }
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(all(not(unix), not(feature = "installer")))]
+fn main() -> ExitCode {
+    eprintln!("the Canaveral daemon requires Unix");
+    ExitCode::from(2)
 }

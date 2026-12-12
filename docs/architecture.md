@@ -306,17 +306,44 @@ cases, each of which a review raised:
 [lease model](../models/lease/README.md) checks the following under its stated
 finite bounds. D30 and D31 remain the timing and cut-off decisions.
 
+- **Only a leader with a current majority renews.** Design requirement:
+  a control node that loses its majority stops renewing leases. It signs
+  a grant only for a renewal entry it appended in its own term, that a
+  majority stored and that it committed and applied, and only with
+  contact to a majority confirmed after the renewal's heartbeat arrived
+  and within a freshness bound. Checked on bounded schedules: the leader
+  never signs an inherited grant entry (signing one breaks the check),
+  and it signs only when a majority acknowledged a round sent at its
+  current clock reading, so a leader whose contact predates that reading
+  sends no grant and removing the guard sends one. The model sends a
+  grant only on applying a committed entry whose stamp is a heartbeat
+  the leader received; that ordering is part of the model's structure,
+  not a separate mutation check. The ordinary-renewal model checks the
+  own-term rule exhaustively within its bounds, with commit and apply as
+  inputs. **Not checked:** freshness finer than one clock reading (a cut
+  within that reading is not distinguished, and a witness shows the
+  isolated leader signing), the freshness bound itself, discarding
+  acknowledgements after an observed loss of contact, and freshness in
+  the ordinary-renewal model. The signing contract makes these
+  implementation requirements with tests. The guarantee is shown not to
+  rest on freshness in two checked cases only: the stale-contact
+  schedule with the guard removed, where the isolated grant is
+  delivered, and the same-reading cut, where the guard passes despite
+  isolation. In both, deadlines run from the heartbeat's send time.
+- **Armed only where it matters.** Self-stop applies only to
+  failover-protected workloads in an installation with at least one other
+  node. A single machine never stops its workloads because its daemon restarted.
 - **Pending Raft refinement.** Renewal and loss are immutable log entries.
   A renewal binds a heartbeat the leader has already received. The host
   uses the original send time and rejects authority for a previous
   incarnation or epoch. An inherited entry applies with the committed log
-  prefix.
+  prefix; an inherited grant records its cut-off but is never signed.
 - **No majority, no stopping (D31).** A voter without fresh proof of
   majority contact can promise to a host. Half the voters in one list
   must answer the same challenge for that host to continue an already
   running workload. One promise suffices with two voters and is
-  insufficient with three. A promise cannot start a stopped workload
-  (A11). Before replying, the voter durably reserves the host through the
+  insufficient with three. A promise cannot start a stopped workload.
+  Before replying, the voter durably reserves the host through the
   promised deadline and forced-stop tail. It cannot store a loss for
   that host while the reservation is live.
 - **Durable pins.** A voter storing a loss pins its log index and the host
@@ -362,6 +389,26 @@ finite bounds. D30 and D31 remain the timing and cut-off decisions.
   schedule and still needs a refinement for actual Raft admission.
   Native storage exclusion, mesh enforcement and wake behaviour still
   need acceptance on real machines.
+
+In practice, subject to the model and native acceptance gates:
+
+- **One control node.** If it goes down unexpectedly, hosts cannot distinguish
+  its failure from their own isolation. They stop protected workloads about
+  90 seconds after their last renewal and can start them again when the
+  control node returns. An installation that protects workloads should run
+  three control nodes.
+- **Two control nodes.** If they lose contact or one goes down, a host can
+  keep an already-running protected workload running with a valid promise
+  from either voter. A host that reaches neither stops at its deadline.
+  The pending-loss case follows the durable-pin rule above.
+- **Three or more control nodes.** Hosts that can renew through the majority
+  carry on. A host on an isolated minority side stops its protected workloads
+  when it can obtain neither a renewal nor the required set of promises.
+  The majority can replace them after the loss and fencing requirements are met.
+
+A host that reaches no control node follows its own lease deadline. The
+alternative of relying on what peer hosts can see is deferred until after
+the phase 1 proofs (A11).
 
 ### Recovery by approval
 
@@ -598,7 +645,9 @@ memory.
   pools. The operator may let permanent workloads that are failing over take
   a stated part of a node's ephemeral budget, which is what preemptible
   environments make room for. Without a reserve, a failover needs free
-  permanent budget on the target node.
+  permanent budget on the target node. Only preemptible environments may
+  occupy the reserve, so a failover is never blocked until a non-preemptible
+  environment's deadline.
 
 CPU architecture is a hard placement constraint: a workload runs only on a
 node whose architecture matches its image. GPU and unified memory are
@@ -997,7 +1046,7 @@ O15 became D24 to D32, and the rest became A1 to A11 as listed above.
 Decisions from the owner interviews of 5 December 2026. D1 to D23 come from
 the first interview, D24 to D32 from the second, which settled the four
 decisions that blocked the cluster phase, and D33 from the third. The owner
-settled D34, D35, D36 and D37 on 6 December 2026. Quoted text is the owner's own wording where
+settled D34 to D37 on 6 December 2026. Quoted text is the owner's own wording where
 it differed from the offered options.
 
 | # | Topic | Decision |

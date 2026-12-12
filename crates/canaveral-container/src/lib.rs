@@ -76,9 +76,15 @@ pub enum Outcome {
     Superseded,
     ExclusionRecorded,
     CachePruned,
+    PruneFailed(PruneFailure),
     Observed(Observation),
     Held,
     Refused(Refusal),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum PruneFailure {
+    ImageReferenced,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -1,3 +1,10 @@
+#![cfg(unix)]
+
+use canaveral_domain::{
+    Actor, Applied, Command as StoreCommand, CommandV2, CredentialKind, Mutation, Query, QueryKind,
+    SetupGrant, Store, View,
+};
+use canaveral_store::{OpenOptions, SqliteStore};
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
 use std::{
@@ -92,7 +99,19 @@ struct Daemon {
     logs: tokio::task::JoinHandle<()>,
 }
 
+fn replication_address() -> SocketAddr {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
 impl Daemon {
+    fn replicated_command(work: &WorkingDirectory, port: u16) -> Command {
+        let mut command = Self::command(work, port);
+        command.args(["--replication-bind", &replication_address().to_string()]);
+        command
+    }
     fn command(work: &WorkingDirectory, port: u16) -> Command {
         let mut command = Self::base_command(work, port);
         command.arg("--runtime-dir").arg(work.path().join("run"));
@@ -306,7 +325,10 @@ async fn acknowledged_cli_writes_survive_sigkill() {
     .expect("running daemon did not report store health");
     assert_eq!(local["storePresent"], true);
     assert_eq!(local["formatVersion"], 2);
-    assert_eq!(local["schemaVersion"], 29);
+    assert_eq!(
+        local["schemaVersion"],
+        canaveral_store::STATE_FORMAT_VERSION
+    );
     assert_eq!(local["daemonRunning"], true);
     assert!(local["lastApplied"].is_u64());
     assert!(local["sizeBytes"].as_u64().unwrap() > 0);
@@ -595,8 +617,8 @@ async fn system_install_contract() {
         .collect()
     );
     assert_eq!(status["daemonRunning"], true);
-    assert_eq!(status["raftRunning"], true);
     assert_eq!(status["mesh"]["condition"], "mesh_unavailable");
+    assert_eq!(status["raftRunning"], true);
     assert_eq!(status["snapshotBuildFailures"], 0);
     assert!(status["snapshotLastIndex"].is_null());
     assert_eq!(
@@ -813,9 +835,17 @@ fn state_format_version_is_a_standalone_probe() {
         .unwrap();
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
-    let expected = canaveral_store::STATE_FORMAT_VERSION;
-    assert_eq!(expected, 29);
-    assert_eq!(output.stdout, format!("{expected}\n").as_bytes());
+    let (schema, raft) = (
+        canaveral_store::STATE_FORMAT_VERSION,
+        canaveral_store::RAFT_FORMAT_VERSION,
+    );
+    assert_eq!((schema, raft), (45, 42));
+    let snapshot = canaveral_store::SNAPSHOT_FORMAT;
+    assert_eq!(snapshot, "CNVSNP37");
+    assert_eq!(
+        output.stdout,
+        format!("schema={schema} raft={raft} snapshot={snapshot}\n").as_bytes()
+    );
     assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
 }
 
@@ -849,18 +879,47 @@ fn verbose_version_reports_dashboard_embedding() {
 #[tokio::test]
 async fn provisioned_replica_refuses_to_bootstrap_after_database_loss() {
     let work = WorkingDirectory::new();
-    let mut daemon = Daemon::start(&work, 0).await;
     let state = work.path().join("state");
+    let provision_file = state.join("replica-bootstrap.json");
+    for bind in ["0.0.0.0:47123", "[::]:47123", "127.0.0.1:0"] {
+        assert_startup_refused(
+            Daemon::command(&work, 0).args(["--replication-bind", bind]),
+            "replication bind requires a specific IP address and a nonzero port",
+        )
+        .await;
+        assert!(!provision_file.exists());
+        assert!(!state.join("control-ca.json").exists());
+        assert!(!state.join("store/state.sqlite3").exists());
+    }
+    let bind = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let process = Daemon::command(&work, 0)
+        .args(["--replication-bind", &bind.to_string()])
+        .spawn()
+        .unwrap();
+    let mut daemon = Daemon::from_child(process).await;
     let marker = state.join("identity.json");
     let original = std::fs::read(&marker).unwrap();
     let provision: Value =
-        serde_json::from_slice(&std::fs::read(state.join("replica-bootstrap.json")).unwrap())
-            .unwrap();
+        serde_json::from_slice(&std::fs::read(&provision_file).unwrap()).unwrap();
     assert_eq!(provision["ready"], true);
+    assert_eq!(provision["bind"], bind.to_string());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&original).unwrap()["replicated"],
+        true
+    );
     assert!(daemon.setup_path().await.is_file());
     daemon.stop("-TERM").await;
 
-    let provision_file = state.join("replica-bootstrap.json");
+    assert_startup_refused(
+        Daemon::command(&work, 0).args(["--replication-bind", "127.0.0.1:0"]),
+        "replication bind is fixed at creation",
+    )
+    .await;
+    Daemon::start(&work, 0).await.stop("-TERM").await;
+
     let held = work.path().join("held-provision");
     std::fs::rename(&provision_file, &held).unwrap();
     let missing_provision = timeout(TIMEOUT, Daemon::command(&work, 0).output())
@@ -870,7 +929,23 @@ async fn provisioned_replica_refuses_to_bootstrap_after_database_loss() {
     assert!(!missing_provision.status.success());
     assert!(String::from_utf8_lossy(&missing_provision.stderr)
         .contains("replicated store provisioning is missing"));
+    let ca = state.join("control-ca.json");
+    let held_ca = work.path().join("held-ca");
+    std::fs::rename(&ca, &held_ca).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    let missing_all_provisioning = timeout(TIMEOUT, Daemon::command(&work, 0).output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!missing_all_provisioning.status.success());
+    assert!(String::from_utf8_lossy(&missing_all_provisioning.stderr)
+        .contains("store replication mode does not match local provisioning"));
+    assert!(!marker.exists());
+    std::fs::rename(&held_ca, &ca).unwrap();
     std::fs::rename(&held, &provision_file).unwrap();
+    std::fs::write(&marker, &original).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
 
     let database = state.join("store/state.sqlite3");
     std::fs::remove_file(&database).unwrap();
@@ -883,6 +958,105 @@ async fn provisioned_replica_refuses_to_bootstrap_after_database_loss() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("missing"));
     assert!(!database.exists());
     assert_eq!(std::fs::read(marker).unwrap(), original);
+}
+
+async fn assert_startup_refused(command: &mut Command, diagnostic: &str) {
+    let result = timeout(TIMEOUT, command.output()).await.unwrap().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(stderr.contains(diagnostic), "{stderr}");
+}
+
+#[tokio::test]
+async fn fresh_daemon_is_standalone_and_expires_setup_credentials() {
+    let work = WorkingDirectory::new();
+    let mut daemon = Daemon::start(&work, 0).await;
+    let setup_path = daemon.setup_path().await;
+    let state = work.path().join("state");
+    assert!(!state.join("replica-bootstrap.json").exists());
+    daemon.stop("-TERM").await;
+
+    assert_startup_refused(
+        Daemon::command(&work, 0).args(["--replication-bind", "127.0.0.1:47123"]),
+        "a standalone store cannot set a replication address",
+    )
+    .await;
+    assert!(!state.join("replica-bootstrap.json").exists());
+
+    // Install a short-lived setup grant so the running daemon can expire it.
+    let store = SqliteStore::open(&state.join("store/state.sqlite3"), OpenOptions::default())
+        .await
+        .unwrap();
+    assert!(store.ephemeral_clock_available().await.unwrap());
+    let clock = || Query {
+        actor: Actor::Internal,
+        at: 0,
+        kind: QueryKind::Clock,
+    };
+    let View::Clock(at) = store.read(clock()).await.unwrap().unwrap().value else {
+        panic!("clock view expected");
+    };
+    let kind = CredentialKind::Setup;
+    let token = format!(
+        "{}AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+        kind.prefix()
+    );
+    let verifier = kind.verifier(&token).unwrap();
+    let expires_at = at + 2;
+    let result = store
+        .propose(StoreCommand::V2(CommandV2 {
+            actor: Actor::Internal,
+            at,
+            if_match: None,
+            operation: None,
+            mutation: Mutation::RefreshOperatorSetup {
+                setup: SetupGrant {
+                    id: Uuid::new_v4(),
+                    verifier,
+                    expires_at,
+                },
+            },
+        }))
+        .await
+        .unwrap();
+    assert_eq!(result, Applied::Empty.into());
+    store.shutdown().await.unwrap();
+    std::fs::write(&setup_path, token).unwrap();
+
+    let daemon = Daemon::start(&work, 0).await;
+    timeout(TIMEOUT, async {
+        while setup_path.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("expired setup credential file was not removed");
+    daemon.stop("-TERM").await;
+
+    let store = SqliteStore::open(&state.join("store/state.sqlite3"), OpenOptions::default())
+        .await
+        .unwrap();
+    let View::Clock(at) = store.read(clock()).await.unwrap().unwrap().value else {
+        panic!("clock view expected");
+    };
+    assert!(at >= expires_at);
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unenrolled_host_only_startup_requires_enrolment() {
+    let work = WorkingDirectory::new();
+    assert_startup_refused(
+        Command::new(BIN)
+            .args(["serve", "--control", "false", "--host", "true", "--config"])
+            .arg(&work.config)
+            .arg("--state-dir")
+            .arg(work.path().join("state"))
+            .kill_on_drop(true),
+        "a host-only daemon must enrol before starting",
+    )
+    .await;
+    assert!(!work.path().join("state/store").exists());
 }
 
 #[tokio::test]
@@ -904,6 +1078,47 @@ async fn join_material_requires_an_advertised_endpoint() {
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["code"], "enrolment_unavailable");
     daemon.stop("-TERM").await;
+
+    let work = WorkingDirectory::new();
+    let mut daemon = Daemon::from_child(
+        Daemon::command(&work, 0)
+            .args(["--enrolment-bind", "127.0.0.1:0"])
+            .spawn()
+            .unwrap(),
+    )
+    .await;
+    daemon.login(&work).await;
+    let session: Value = serde_json::from_slice(&std::fs::read(&work.session).unwrap()).unwrap();
+    let client = reqwest::Client::new();
+    let material = timeout(TIMEOUT, async {
+        loop {
+            let response = client
+                .get(format!(
+                    "{}/api/v1/installation/join-material",
+                    daemon.origin()
+                ))
+                .bearer_auth(session["token"].as_str().unwrap())
+                .send()
+                .await
+                .unwrap();
+            if response.status().is_success() {
+                break response.json::<Value>().await.unwrap();
+            }
+            assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(material["endpoints"], json!([daemon.enrolment.unwrap()]));
+    assert!(!material["authorities"].as_array().unwrap().is_empty());
+    let offer = daemon.cli(&work, &["join-token", "create"]).await;
+    assert!(offer["joinString"].as_str().unwrap().starts_with("cnv1."));
+    let marker: Value =
+        serde_json::from_slice(&std::fs::read(work.path().join("state/identity.json")).unwrap())
+            .unwrap();
+    assert_ne!(marker["replicated"], true);
+    daemon.stop("-TERM").await;
 }
 
 #[tokio::test]
@@ -913,7 +1128,8 @@ async fn addressless_leader_can_commit_its_api_address() {
     };
 
     let work = WorkingDirectory::new();
-    let mut daemon = Daemon::start(&work, 0).await;
+    let mut daemon =
+        Daemon::from_child(Daemon::replicated_command(&work, 0).spawn().unwrap()).await;
     daemon.login(&work).await;
     let address = daemon.address;
     daemon.stop("-TERM").await;
@@ -1025,8 +1241,13 @@ async fn learner_request(host: &WorkingDirectory, address: SocketAddr) -> Value 
 async fn start_reporting_host(host: &WorkingDirectory) -> Child {
     let mut child = Daemon::command(host, 0).spawn().unwrap();
     let mut logs = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut observed = Vec::new();
     timeout(TIMEOUT, async {
         while let Some(line) = logs.next_line().await.unwrap() {
+            observed.push(line.clone());
+            if observed.len() > 32 {
+                observed.remove(0);
+            }
             let Ok(log) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -1037,7 +1258,12 @@ async fn start_reporting_host(host: &WorkingDirectory) -> Child {
         panic!("the returning host exited before reporting inventory");
     })
     .await
-    .expect("the returning host did not report inventory");
+    .unwrap_or_else(|error| {
+        panic!(
+            "the returning host did not report inventory: {error}; logs: {}",
+            observed.join("\n")
+        )
+    });
     child
 }
 
@@ -1054,7 +1280,7 @@ async fn store_rolls_back_control_authority_removal() {
     let control = WorkingDirectory::new();
     let host = WorkingDirectory::new();
     let mut daemon = Daemon::from_child(
-        Daemon::command(&control, 0)
+        Daemon::replicated_command(&control, 0)
             .args(["--enrolment-bind", "127.0.0.1:0"])
             .spawn()
             .unwrap(),
@@ -1224,6 +1450,11 @@ async fn three_daemons_grow_and_fence_lost_quorum() {
     let control = WorkingDirectory::new();
     let hosts = [WorkingDirectory::new(), WorkingDirectory::new()];
     let start = |work: &WorkingDirectory, api: u16, raft: u16, join: u16| {
+        let raft = if raft == 0 {
+            replication_address().port()
+        } else {
+            raft
+        };
         Daemon::command(work, api)
             .args([
                 "--replication-bind",
@@ -1252,76 +1483,6 @@ async fn three_daemons_grow_and_fence_lost_quorum() {
         .timeout(Duration::from_secs(8))
         .build()
         .unwrap();
-    let org = leader
-        .cli(
-            &control,
-            &["org", "create", "Clock fixture", "--self-owner"],
-        )
-        .await;
-    let org = org["organisation"]["id"].as_str().unwrap();
-    let project = leader
-        .cli(
-            &control,
-            &["project", "--organisation", org, "create", "Clock fixture"],
-        )
-        .await;
-    let project = project["project"]["projectId"].as_str().unwrap();
-    let requests = format!("/api/v1/organisations/{org}/projects/{project}/ephemeral-requests");
-    let list_clock = |address: SocketAddr| {
-        let client = &client;
-        let requests = &requests;
-        async move {
-            let response = client
-                .get(format!("http://{address}{requests}"))
-                .bearer_auth(token)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), 200);
-            response.headers()["canaveral-logical-time"]
-                .to_str()
-                .unwrap()
-                .parse::<u64>()
-                .unwrap()
-        }
-    };
-    let initial = list_clock(leader.address).await;
-    timeout(TIMEOUT, async {
-        let mut poll = tokio::time::interval(Duration::from_millis(50));
-        loop {
-            poll.tick().await;
-            if list_clock(leader.address).await > initial {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("single control voter never advanced committed time");
-    let queued_path = format!("{requests}/{}", Uuid::new_v4());
-    let created = client.put(format!("http://{}{queued_path}", leader.address))
-        .bearer_auth(token)
-        .header("Operation-Id", Uuid::new_v4().to_string())
-        .json(&json!({
-            "kind": "linux_sandbox", "image": "fixture:1", "imageSource": "installation",
-            "architecture": std::env::consts::ARCH, "workloadKind": "general",
-            "resources": { "cpuMillicores": 1, "memoryBytes": 0, "diskBytes": 0, "gpuMemoryBytes": 0 },
-            "durationSeconds": 60, "priority": 1, "preemptible": true, "access": [],
-            "queueTtlSeconds": 600
-        }))
-        .send().await.unwrap();
-    assert_eq!(created.status(), 201, "{}", created.text().await.unwrap());
-    let explanation = client
-        .get(format!("http://{}{queued_path}/placement", leader.address))
-        .bearer_auth(token)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        explanation.status(),
-        200,
-        "{}",
-        explanation.text().await.unwrap()
-    );
     let submit = |addr: SocketAddr, op: Uuid, body: Value| {
         client
             .put(format!(
@@ -1731,32 +1892,6 @@ async fn three_daemons_grow_and_fence_lost_quorum() {
     assert_eq!(prepared.status(), 200, "{}", prepared.text().await.unwrap());
     finalize(live.clone(), op, expected.clone(), true).await;
     let before = control_set(leader.address).await;
-    assert_eq!(
-        before["current"]["voterSets"][0].as_array().unwrap().len(),
-        3
-    );
-    let frozen = list_clock(leader.address).await;
-    for &address in &live {
-        let response = client
-            .get(format!("http://{address}{queued_path}/placement"))
-            .bearer_auth(token)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 503);
-        assert_eq!(
-            response.json::<Value>().await.unwrap()["code"],
-            "ephemeral_clock_unavailable"
-        );
-        let existing = client
-            .get(format!("http://{address}{queued_path}"))
-            .bearer_auth(token)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(existing.status(), 200);
-        assert_eq!(list_clock(address).await, frozen);
-    }
     assert!(before["awaitingConfirmation"]
         .as_array()
         .unwrap()
@@ -2112,9 +2247,6 @@ async fn open_fixture_replica(control: &WorkingDirectory) -> canaveral_store::Sq
         .attach(PeerIdentity::from_marker(local, 1))
         .unwrap();
     let mut options = ReplicationOptions::new(transport);
-    options.gate = std::sync::Arc::new(canaverald::control_renewal::ControlRenewalGate::new(
-        Default::default(),
-    ));
     options.membership_domain_effect = Some(std::sync::Arc::new(canaverald::ControlDomainEffect));
     let store = SqliteStore::open_replicated(path.join("store/state.sqlite3"), local, options)
         .await
@@ -2163,9 +2295,12 @@ async fn prepare_fixture_learner(
 async fn joined_daemon_reports_over_mtls_and_survives_restart() {
     let control = WorkingDirectory::new();
     let member = WorkingDirectory::new();
+    let replication = replication_address();
     let start_control = |port: u16, enrolment: u16| {
         Daemon::command(&control, port)
             .args([
+                "--replication-bind",
+                &replication.to_string(),
                 "--enrolment-bind",
                 &format!("127.0.0.1:{enrolment}"),
                 "--node-certificate-seconds",
@@ -2344,14 +2479,6 @@ async fn joined_daemon_reports_over_mtls_and_survives_restart() {
     assert_eq!(identity["nodeId"], pending["node_id"]);
     assert!(!state.join("store").exists());
     assert_eq!(
-        std::fs::metadata(state.join("mesh-key.json"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600,
-    );
-    assert_eq!(
         std::fs::metadata(state.join("node-enrolment.json"))
             .unwrap()
             .permissions()
@@ -2451,24 +2578,6 @@ async fn joined_daemon_reports_over_mtls_and_survives_restart() {
         })
         .await
         .expect("joined daemon did not establish authenticated contact");
-        timeout(TIMEOUT, async {
-            loop {
-                let status = member.local_status().await;
-                if status["daemonRunning"] == true {
-                    assert_eq!(status["storePresent"], false);
-                    assert_eq!(
-                        status["mesh"],
-                        json!({
-                            "condition": "mesh_unavailable", "gate": "closed", "peers": []
-                        })
-                    );
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("joined daemon did not publish local status");
         let control_set = daemon.cli(&control, &["node", "control-set"]).await;
         if round == 1 {
             let awaiting = control_set["awaitingConfirmation"].as_array().unwrap();

@@ -37,6 +37,11 @@ pub(crate) enum ExclusionInventory {
     Unreachable,
 }
 
+pub(crate) enum PruneResult {
+    Pruned,
+    Failed(PruneFailure),
+}
+
 pub(crate) struct Target<'a> {
     pub(crate) root: Uuid,
     pub(crate) execution: Execution,
@@ -57,7 +62,7 @@ pub(crate) trait Engine: Send {
         root: Uuid,
         organisation: Execution,
         image: &ImageDigest,
-    ) -> Result<(), Error>;
+    ) -> Result<PruneResult, Error>;
     fn dispatch(
         &mut self,
         target: &Target<'_>,
@@ -992,15 +997,13 @@ impl ContainerRuntime for Runtime {
             self.record(request, operation.clone(), Outcome::Held)?;
         }
         self.journal.boundary(Boundary::Dispatch)?;
-        if self
-            .engine
-            .prune(self.root, request.execution, &image)
-            .is_err()
-        {
-            return Ok(Outcome::Held);
-        }
+        let outcome = match self.engine.prune(self.root, request.execution, &image) {
+            Ok(PruneResult::Pruned) => Outcome::CachePruned,
+            Ok(PruneResult::Failed(reason)) => Outcome::PruneFailed(reason),
+            Err(_) => return Ok(Outcome::Held),
+        };
         self.state.cache_prunes.remove(&request.operation);
-        self.record(request, operation, Outcome::CachePruned)
+        self.record(request, operation, outcome)
     }
 
     fn seal_operations_through(

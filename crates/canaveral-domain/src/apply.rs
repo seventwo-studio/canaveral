@@ -3,13 +3,15 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 mod ephemeral;
+mod lease_key;
+pub use lease_key::LeaseCredential;
 mod maintenance;
 mod mutation;
 mod permanent;
 mod remote_service;
 mod storage;
 pub use maintenance::{
-    Maintenance, PruneTarget, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
+    Maintenance, PruneTarget, ReceiptQueue, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
 use mutation::{mutation_access, prepare, Plan};
 
@@ -24,6 +26,7 @@ pub enum RecordKey {
     CapacityLedger(Uuid),
     AssignmentNode(Uuid),
     EphemeralAssignment(Uuid),
+    LeaseCredential(Object),
     EphemeralPolicy(EphemeralScope),
     EphemeralCeiling(Uuid),
     PermanentUsage(EphemeralScope),
@@ -64,6 +67,9 @@ pub enum RecordKey {
         fit: String,
     },
     EphemeralRefusals(ProjectScope),
+    /// The last generation a project assigned. Kept after the project is
+    /// deleted so a re-created project never reuses a generation.
+    EphemeralGeneration(ProjectScope),
     EphemeralHold(Uuid),
     EphemeralTrigger(Object),
     NodeDefaults,
@@ -85,7 +91,8 @@ pub enum RecordKey {
     Setup(Verifier),
     PendingSetup(Object),
     Receipt(ReceiptKey),
-    ReceiptCount(ReceiptBudget),
+    ReceiptQueue(ReceiptBudget),
+    BudgetReceipt(ReceiptBudget, u64),
     Maintenance,
     PruneQueue(u64),
     SchedulerMaintenance,
@@ -113,14 +120,53 @@ pub enum ReceiptBudget {
     Ordinary(ReceiptPrincipal),
     Scheduler(NodeActor),
     Observation(NodeActor),
-    Terminal,
+    Terminal(NodeActor),
 }
 
-fn receipt_budget(principal: ReceiptPrincipal, mutation: &Mutation) -> ReceiptBudget {
+/// Terminal commands record a one-time fact: a stop, a fence, a removal, or
+/// capacity coming back (an ephemeral destroy or failure, an unassignment, a
+/// withdrawn preemption hold). They are admitted whatever any budget holds.
+/// Each fact can complete once, so each writes at most one receipt; a
+/// redundant or refused one writes none. A fencing hold is terminal only
+/// while it newly fences the node: changing a fenced node's drain flag is an
+/// ordinary command, since it can repeat.
+fn terminal(reader: &impl Reader, mutation: &Mutation) -> StorageResult<bool> {
+    Ok(match mutation {
+        Mutation::ReportPermanent { report, .. } => report.state == ReplicaState::Stopped,
+        // An effect opens a dispatch, and its report consumes that dispatch.
+        // Keep detach and delete available when the scheduler queue is full.
+        Mutation::BeginVolumeOperation { operation, .. } => *operation != VolumeOperation::Observe,
+        Mutation::ReportVolume { report, .. } => {
+            !matches!(report.event, VolumeEvent::Observed { .. })
+        }
+        Mutation::Unassign { .. }
+        | Mutation::FinishServiceScaleDown { .. }
+        | Mutation::ConfirmPermanentRemoval { .. }
+        | Mutation::FencePermanentExecution { .. }
+        | Mutation::DestroyEphemeral { .. }
+        | Mutation::FailEphemeral { .. }
+        | Mutation::CancelEphemeralPreemption { .. } => true,
+        Mutation::SetPlacementHold { node, hold, .. } if hold.fenced => {
+            match mutation::current_node(reader, *node) {
+                Ok(current) => !current.cluster.placement.fenced,
+                Err(Failure::Rejected(_)) => false,
+                Err(Failure::Store(error)) => return Err(error),
+            }
+        }
+        _ => false,
+    })
+}
+
+fn receipt_budget(
+    reader: &impl Reader,
+    principal: ReceiptPrincipal,
+    mutation: &Mutation,
+) -> StorageResult<ReceiptBudget> {
     let ReceiptPrincipal::Node(node) = principal else {
-        return ReceiptBudget::Ordinary(principal);
+        return Ok(ReceiptBudget::Ordinary(principal));
     };
-    match mutation {
+    Ok(match mutation {
+        _ if terminal(reader, mutation)? => ReceiptBudget::Terminal(node),
         Mutation::BeginVolumeOperation {
             operation: VolumeOperation::Observe,
             ..
@@ -133,30 +179,35 @@ fn receipt_budget(principal: ReceiptPrincipal, mutation: &Mutation) -> ReceiptBu
                 },
             ..
         } => ReceiptBudget::Observation(node),
-        Mutation::BeginVolumeOperation { .. } | Mutation::ReportVolume { .. } => {
-            ReceiptBudget::Terminal
-        }
         Mutation::AllocateVolume { .. }
         | Mutation::GrantVolumeAttachments { .. }
         | Mutation::RefreshPermanentVolumes { .. } => ReceiptBudget::Scheduler(node),
-        Mutation::ReportServiceProbe { .. } | Mutation::RefreshServiceReadiness { .. } => {
-            ReceiptBudget::Observation(node)
-        }
-        Mutation::ReportPermanent { report, .. } if report.state != ReplicaState::Stopped => {
-            ReceiptBudget::Observation(node)
-        }
         Mutation::ReportPermanent { .. }
-        | Mutation::Unassign { .. }
-        | Mutation::FinishServiceScaleDown { .. }
-        | Mutation::ConfirmPermanentRemoval { .. }
-        | Mutation::FencePermanentExecution { .. }
-        | Mutation::UpdatePermanentRun { .. } => ReceiptBudget::Terminal,
-        Mutation::SetPlacementHold { hold, .. } if hold.fenced => ReceiptBudget::Terminal,
+        | Mutation::ReportServiceProbe { .. }
+        | Mutation::RefreshServiceReadiness { .. }
+        | Mutation::UpdatePermanentRun {
+            update: PermanentRunUpdate::Observe(_),
+            ..
+        } => ReceiptBudget::Observation(node),
         Mutation::Assign { .. }
         | Mutation::AssignPermanent { .. }
-        | Mutation::PermitPermanentReport { .. } => ReceiptBudget::Scheduler(node),
+        | Mutation::PermitPermanentReport { .. }
+        | Mutation::SetPermanentProtection { .. }
+        | Mutation::UpdatePermanentRun { .. } => ReceiptBudget::Scheduler(node),
         _ if ephemeral::internal_command(mutation) => ReceiptBudget::Scheduler(node),
         _ => ReceiptBudget::Ordinary(principal),
+    })
+}
+
+/// Terminal permanent and cluster replies carry their recorded version.
+/// The volume exchange replays the dispatch or its bounded volume reply.
+fn compact(applied: Applied) -> Applied {
+    match applied {
+        reply @ Applied::Resource(Resource::Volume(_)) => reply,
+        Applied::Resource(resource) => Applied::Recorded {
+            version: resource.version(),
+        },
+        other => other,
     }
 }
 
@@ -187,6 +238,7 @@ pub enum Record {
     CapacityLedger(CapacityLedger),
     AssignmentNode(Uuid),
     EphemeralObject(Object),
+    LeaseCredential(LeaseCredential),
     EphemeralPolicy(EphemeralPolicy),
     PermanentUsage(EphemeralCapacity),
     PermanentObject(Object),
@@ -207,13 +259,19 @@ pub enum Record {
         count: u32,
     },
     PermanentWork(PermanentWork),
+    PermanentCleanupRun {
+        run: PermanentRun,
+        revision: Version,
+        #[serde(default)]
+        reported: bool,
+    },
     PermanentProtection(PermanentProtection),
     ExecutionRevision(Version),
     EphemeralUsage(EphemeralUsage),
     EphemeralService(ephemeral::Service),
     EphemeralQueue(ephemeral::Queue),
     EphemeralHold(ephemeral::Hold),
-    EphemeralHoldNode(Uuid),
+    EphemeralHoldRef(ephemeral::HoldRef),
     EphemeralRank(EphemeralScope),
     EphemeralShapeCount(u32),
     EphemeralShapeId(Uuid),
@@ -222,11 +280,16 @@ pub enum Record {
         minute: u64,
         count: u16,
     },
+    EphemeralGeneration(u64),
     JoinBinding(Node),
     Resource(Resource),
     Tombstone,
     Pruned,
-    ReceiptCount(u16),
+    ReceiptQueue(maintenance::ReceiptQueue),
+    BudgetReceipt {
+        at: Timestamp,
+        key: ReceiptKey,
+    },
     Maintenance(Maintenance),
     PruneEntry {
         at: Timestamp,
@@ -843,6 +906,21 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
     Ok(())
 }
 
+/// Panics if the ephemeral, permanent or receipt state breaks one of its
+/// invariants. Test and fixture stores run it after every command they apply.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn assert_invariants(tx: &crate::store::MemoryTransaction, after: &dyn std::fmt::Debug) {
+    if let Err(problem) = ephemeral::check_invariants(tx) {
+        panic!("ephemeral invariant broken after {after:?}: {problem}");
+    }
+    if let Err(problem) = permanent::check_invariants(tx) {
+        panic!("permanent invariant broken after {after:?}: {problem}");
+    }
+    if let Err(problem) = maintenance::check_receipts(tx) {
+        panic!("receipt invariant broken after {after:?}: {problem}");
+    }
+}
+
 #[cfg(any(test, feature = "testing"))]
 pub(crate) fn advance_fixture_clock(tx: &mut impl Transaction, at: Timestamp) -> StorageResult<()> {
     let at = at.max(maintenance::clock(tx)?.at);
@@ -895,7 +973,22 @@ pub fn apply(
     }
 }
 
-fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Outcome> {
+/// What a command's operation already settled, before any new work.
+enum Settled {
+    /// The operation committed before: its recorded outcome.
+    Replay(Outcome),
+    /// New work, authenticated and authorised, with its receipt key.
+    New {
+        identity: Identity,
+        receipt_key: Option<ReceiptKey>,
+        binding_replay: Option<Outcome>,
+    },
+}
+
+/// Authenticates and authorises a command, then resolves its operation
+/// receipt. Apply runs this first; a read runs it alone to replay a committed
+/// operation while new work is refused, so both resolve a replay the same way.
+fn settle(tx: &impl Reader, command: &CommandV2) -> Decision<Settled> {
     let identity = identify(tx, command.actor, command.at)?;
     let access = mutation_access(&command.mutation)?;
     match command.mutation {
@@ -992,10 +1085,6 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         }),
         _ => None,
     };
-    let budget = receipt_key
-        .as_ref()
-        .map(|key| receipt_budget(key.principal, &command.mutation));
-    let mut receipt_count = None;
     if let Some(key) = &receipt_key {
         if let Some(record) = tx.get(&RecordKey::Receipt(key.clone()))? {
             let Record::Receipt {
@@ -1007,39 +1096,110 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
                 return Err(StoreError::Corrupt.into());
             };
             if Some(fingerprint) == operation.map(|op| op.fingerprint) {
+                // A raw lease key cannot be returned twice, so a claim replays
+                // against the key it issued instead of its recorded outcome.
+                if let (
+                    Mutation::IssueLeaseKey {
+                        scope,
+                        generation,
+                        previous,
+                        ..
+                    },
+                    Outcome::V1(Applied::Empty),
+                ) = (&command.mutation, &outcome)
+                {
+                    return lease_key::replay(
+                        tx,
+                        identity,
+                        command.at,
+                        *scope,
+                        *generation,
+                        *previous,
+                    )
+                    .map(Settled::Replay);
+                }
                 // A replay returns the recorded outcome unchanged, whatever
                 // has happened to the resource since.
-                return Ok(outcome);
+                return Ok(Settled::Replay(outcome));
             }
             return Err(ErrorCode::OperationConflict.into());
         }
         if matches!(&binding_replay, Some(Outcome::V1(Applied::Resource(Resource::Node(node))))
             if node.cluster.state == NodeState::Active)
         {
-            return Ok(binding_replay.expect("active enrolment replay"));
-        }
-        if let Some((budget, quota)) =
-            budget.and_then(|budget| maintenance::quota(budget).map(|quota| (budget, quota)))
-        {
-            let count = maintenance::count(tx, budget)?;
-            if count >= quota {
-                return Err(ErrorCode::ReceiptQuotaExceeded.into());
-            }
-            receipt_count = Some(count + 1);
+            return Ok(Settled::Replay(
+                binding_replay.expect("active enrolment replay"),
+            ));
         }
     }
+    Ok(Settled::New {
+        identity,
+        receipt_key,
+        binding_replay,
+    })
+}
+
+/// The committed outcome of `command`'s operation, if it has one. The daemon
+/// asks before refusing new work, so a retry of a committed operation still
+/// gets its outcome while the work itself would be refused.
+fn replay(reader: &impl Reader, command: &CommandV2) -> Decision<Option<Outcome>> {
+    Ok(match settle(reader, command)? {
+        Settled::Replay(outcome) => Some(outcome),
+        Settled::New { .. } => None,
+    })
+}
+
+fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Outcome> {
+    let (identity, receipt_key, binding_replay) = match settle(tx, command)? {
+        Settled::Replay(outcome) => return Ok(outcome),
+        Settled::New {
+            identity,
+            receipt_key,
+            binding_replay,
+        } => (identity, receipt_key, binding_replay),
+    };
+    let operation = command.operation.as_ref();
+    // Receipt accounting follows the command's budget; the receipt key, and
+    // so the operation's identity, never includes it.
+    let budget = match &receipt_key {
+        Some(key) => Some(receipt_budget(tx, key.principal, &command.mutation)?),
+        None => None,
+    };
+    let terminal = terminal(tx, &command.mutation)?;
+    // Admission depends only on this budget's own receipts. Terminal budgets
+    // have no quota, so cleanup is admitted whatever other traffic has spent.
+    if let Some(budget) = budget {
+        if !maintenance::admit(tx, budget, command.at)? {
+            return Err(ErrorCode::ReceiptQuotaExceeded.into());
+        }
+    }
+    // A lifecycle command's live lookup runs only after its receipt is
+    // checked, so a retried command returns its recorded outcome even once
+    // the request it named has been forgotten.
+    ephemeral::bind(tx, identity, &command.mutation)?;
     let (normalised, expiry) = relative_time(tx, command)?;
     let command = normalised.as_ref().unwrap_or(command);
     let plan = match binding_replay {
         Some(Outcome::V1(applied)) => Plan::new(applied),
         None => match prepare(tx, identity, command) {
             Ok(plan) => plan,
-            Err(error @ Failure::Rejected(ErrorCode::RateLimited)) => return Err(error),
+            // A stale claim must leave its operation ID available for re-proposal.
+            Err(
+                error @ Failure::Rejected(ErrorCode::RateLimited | ErrorCode::LeaseKeyClaimRaced),
+            ) => return Err(error),
             Err(Failure::Rejected(code)) => Plan::new(Applied::Rejected(code)),
             Err(error) => return Err(error),
         },
     };
+    let changed = !plan.writes.is_empty() || !plan.events.is_empty();
     let mut applied = plan.outcome;
+    // A terminal command records its fact once. A redundant one (the fact is
+    // already recorded) or a refused one is answered from the current state
+    // and leaves no receipt, so repeating it cannot grow storage.
+    let receipted = !terminal || (changed && !matches!(applied, Applied::Rejected(_)));
+    if terminal {
+        applied = compact(applied);
+    }
     if !plan.events.is_empty() {
         let (_, Cursor(latest)) = tx.change_bounds()?;
         latest
@@ -1097,7 +1257,9 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         }
         tx.append_change(subject, change)?;
     }
-    if let (Some(key), Some(operation), Some(budget)) = (receipt_key, operation, budget) {
+    if let (Some(key), Some(operation), Some(budget), true) =
+        (receipt_key, operation, budget, receipted)
+    {
         tx.put(
             RecordKey::Receipt(key.clone()),
             Record::Receipt {
@@ -1106,10 +1268,7 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
                 outcome: Outcome::clone(&outcome),
             },
         )?;
-        if let Some(count) = receipt_count {
-            tx.put(RecordKey::ReceiptCount(budget), Record::ReceiptCount(count))?;
-        }
-        prune_targets.push(PruneTarget::Receipt { key, budget });
+        prune_targets.extend(maintenance::record(tx, key, budget, command.at)?);
     }
     maintenance::schedule(tx, prune_targets, command.at)?;
     Ok(outcome)
@@ -1326,16 +1485,25 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
                 .objects(Collection::PermanentRuns { node }, after, 1)?
                 .pop();
             match entry {
-                Some((index, Record::PermanentWork(work))) => View::PermanentRunScan {
-                    work: Some(work),
-                    next_after: Some(index.id),
-                },
+                Some((index, record)) => {
+                    let work = match record {
+                        Record::PermanentWork(work) => work,
+                        Record::PermanentCleanupRun { run, .. } => run.work,
+                        _ => return Err(StoreError::Corrupt.into()),
+                    };
+                    View::PermanentRunScan {
+                        work: Some(work),
+                        next_after: Some(index.id),
+                    }
+                }
                 None => View::PermanentRunScan {
                     work: None,
                     next_after: None,
                 },
-                _ => return Err(StoreError::Corrupt.into()),
             }
+        }
+        QueryKind::PermanentCleanupRun { work } => {
+            permanent::cleanup_run_view(reader, identity, work)?
         }
         QueryKind::PermanentScanAfter { after, runs } => {
             let collection = if runs {
@@ -1406,6 +1574,31 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
                 Target::Organisation(organisation_id),
             )?;
             View::EphemeralPolicy(ephemeral::ceiling(reader, organisation_id)?)
+        }
+        QueryKind::LeaseKeyPrevious { scope } => {
+            View::LeaseKeyPrevious(lease_key::previous(reader, identity, scope)?)
+        }
+        QueryKind::BulkLease {
+            control,
+            target,
+            verifier,
+        } => {
+            if !matches!(identity, Identity::Internal) {
+                return Err(ErrorCode::NotFound.into());
+            }
+            View::BulkLease(lease_key::check_bulk(
+                reader, at, control, target, verifier,
+            )?)
+        }
+        QueryKind::LeaseTarget { scope, verifier }
+        | QueryKind::LifecycleLeaseTarget { scope, verifier } => {
+            if !matches!(identity, Identity::Internal) {
+                return Err(ErrorCode::NotFound.into());
+            }
+            let lifecycle = matches!(query.kind, QueryKind::LifecycleLeaseTarget { .. });
+            View::LeaseTarget(lease_key::check_key(
+                reader, at, scope, verifier, lifecycle,
+            )?)
         }
         QueryKind::EphemeralPolicy(scope) => ephemeral::read_policy(reader, identity, scope)?,
         QueryKind::EphemeralQueue => {
@@ -1514,6 +1707,17 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
         }
         QueryKind::WatchCheckpoint(scope) => {
             View::WatchCheckpoint(check_watch(reader, identity, scope)?)
+        }
+        QueryKind::Replay(command) => {
+            // The query's actor must be the command's: a caller can replay
+            // only its own operations. Apply judges a command at the
+            // committed clock, and so does this lookup.
+            if command.actor != query.actor {
+                return Err(ErrorCode::Forbidden.into());
+            }
+            let mut command = *command;
+            command.at = at;
+            View::Replay(replay(reader, &command)?)
         }
     };
     Ok(Versioned {

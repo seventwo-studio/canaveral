@@ -6,21 +6,27 @@ license = "MIT"
 publish = false
 
 [features]
+default = ["installer"]
 embedded-dashboard = ["dep:flate2", "dep:sha2"]
-# Integration adds the optional canaveral-install path dependency.
-installer = []
+installer = ["dep:canaveral-install"]
 
 [dependencies]
+canaveral-install = { path = "../canaveral-install", optional = true }
+clap = { version = "4", features = ["derive", "env"] }
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
+canaveral-agent-protocol = { path = "../canaveral-agent-protocol" }
+canaveral-capability = { path = "../canaveral-capability" }
 canaveral-container = { path = "../canaveral-container" }
 canaveral-domain = { path = "../canaveral-domain" }
 canaveral-mesh = { path = "../canaveral-mesh" }
 canaveral-store = { path = "../canaveral-store" }
-canaveral-supervisor = { path = "../canaveral-supervisor" }
-clap = { version = "4", features = ["derive", "env"] }
 curve25519-dalek = { version = "5.1.0", default-features = false }
 futures-util = "0.3"
+canaveral-supervisor = { path = "../canaveral-supervisor" }
 getrandom = "0.4"
 libc = "0.2"
 httpdate = "1"
@@ -28,6 +34,8 @@ hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots"] }
 ring = "0.17"
+russh = { version = "=0.66.1", default-features = false, features = ["ring", "cipher-aes-gcm"] }
+russh-sftp = { version = "=4.0.0", features = ["raw-string"] }
 rpassword = "7"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem", "x509-parser"] }
 time = "0.3"
@@ -35,7 +43,6 @@ x509-parser = "0.18"
 rustix = { version = "1", features = ["fs", "process"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
-serde_json.workspace = true
 serde_urlencoded = "0.7"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "io-util"] }
@@ -44,7 +51,7 @@ tokio-tungstenite = "0.29"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json"] }
 uuid = { workspace = true, features = ["v4"] }
-zeroize = { version = "1.9", default-features = false }
+zeroize = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 socket2 = { version = "0.6", features = ["all"] }
@@ -53,8 +60,9 @@ socket2 = { version = "0.6", features = ["all"] }
 flate2 = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }
 
-[dev-dependencies]
+[target.'cfg(unix)'.dev-dependencies]
 canaveral-domain = { path = "../canaveral-domain", features = ["testing"] }
+canaveral-install = { path = "../canaveral-install", features = ["testing"] }
 canaveral-store = { path = "../canaveral-store", features = ["test-bootstrap-crash"] }
 jsonschema = { version = "0.46", default-features = false }
 serde_yaml_ng = "0.10"
