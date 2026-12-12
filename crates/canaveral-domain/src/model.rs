@@ -1,9 +1,9 @@
 use crate::{
     ControlCaIssuer, EphemeralAdmission, EphemeralPolicy, EphemeralPreemption, EphemeralRequest,
-    EphemeralScope, EphemeralSpec, Fingerprint, JoinToken, NodeActor, NodeBudgets, NodeCluster,
-    NodeDefaults, NodeRoles, NodeTenancy, PasswordHash, PermanentKind, PermanentManager,
-    PermanentResource, PermanentSpec, PlacementHold, PlacementRequest, PublicControlCa,
-    PublicNodeIdentity, ReplicaReport, Verifier,
+    EphemeralScope, EphemeralSpec, Fingerprint, JoinToken, LeaseScope, NodeActor, NodeBudgets,
+    NodeCluster, NodeDefaults, NodeRoles, NodeTenancy, PasswordHash, PermanentKind,
+    PermanentManager, PermanentResource, PermanentSpec, PlacementHold, PlacementRequest,
+    PublicControlCa, PublicNodeIdentity, ReplicaReport, Verifier,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -616,6 +616,12 @@ pub enum Mutation {
     RefreshOperatorSetup {
         setup: SetupGrant,
     },
+    ObserveHost {
+        node: NodeActor,
+        received_at: Timestamp,
+        previous_revision: Version,
+        inventory: NodeInventory,
+    },
     ReportInventory {
         node_id: Uuid,
         incarnation: u64,
@@ -693,6 +699,10 @@ pub enum Mutation {
         expected_revision: Version,
         workload_id: Uuid,
         request: PlacementRequest,
+        /// The permanent slot this placement is for. Required exactly when
+        /// `workload_id` is a permanent slot identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slot: Option<crate::PermanentSlot>,
     },
     SetPlacementHold {
         node: NodeActor,
@@ -795,16 +805,6 @@ pub enum Mutation {
         expires_at: Timestamp,
     },
     SignOut,
-    AdmitProtectedExecution {
-        admission: crate::LeaseAdmission,
-    },
-    RenewProtectedExecution {
-        renewal: crate::LeaseRenewal,
-        committing_term: u64,
-    },
-    RetireProtectedExecution {
-        execution_generation: Uuid,
-    },
     SetEphemeralCeiling {
         organisation_id: Uuid,
         policy: EphemeralPolicy,
@@ -821,6 +821,7 @@ pub enum Mutation {
     CancelEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
     },
     AdmitEphemeral {
         expected: EphemeralAdmission,
@@ -829,42 +830,74 @@ pub enum Mutation {
     ReadyEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         lease_id: Uuid,
     },
     RenewEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         deadline: Timestamp,
     },
     ReleaseEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
+    },
+    /// Claims the lease key of `scope`. Like the other client lifecycle
+    /// commands it names the request generation it acts on.
+    IssueLeaseKey {
+        scope: LeaseScope,
+        generation: u64,
+        previous: Option<Fingerprint>,
+        verifier: Verifier,
     },
     ExpireEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
     },
     NoticeEphemeralPreemption {
         trigger: EphemeralPreemption,
     },
+    /// Withdraws the failover hold `hold_id` on `node`. A hold that has
+    /// already gone leaves the node alone, even if a later hold for the same
+    /// workload stands there.
     CancelEphemeralPreemption {
         node: NodeActor,
         workload_id: Uuid,
+        hold_id: Uuid,
     },
+    /// Ends the lease under the notice that hold `hold_id` issued, and only
+    /// while that notice is still the current one.
     FinishEphemeralPreemption {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         lease_id: Uuid,
+        hold_id: Uuid,
     },
     FailEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         lease_id: Uuid,
     },
     DestroyEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         lease_id: Uuid,
+    },
+    AdmitProtectedExecution {
+        admission: crate::LeaseAdmission,
+    },
+    RenewProtectedExecution {
+        renewal: crate::LeaseRenewal,
+        committing_term: u64,
+    },
+    RetireProtectedExecution {
+        execution_generation: Uuid,
     },
 }
 
@@ -897,13 +930,21 @@ pub enum Command {
 pub enum Applied {
     Resource(Resource),
     Session(Session),
-    EphemeralNotices(Vec<crate::EphemeralNotice>),
+    /// The hold a preemption command took or found for its trigger, or none
+    /// when the trigger fits without one or no node can be freed for it.
+    EphemeralHold(Option<crate::EphemeralHoldGrant>),
     PermanentPermit(crate::ReportPermit),
     VolumeDispatch(crate::VolumeDispatch),
     PermanentReceipt {
         version: Version,
     },
     PermanentVersionConflict {
+        version: Version,
+    },
+    /// A terminal command's fixed-size outcome: the version of the resource
+    /// its write produced, or the current version when the fact was already
+    /// recorded.
+    Recorded {
         version: Version,
     },
     Timed {
@@ -915,7 +956,7 @@ pub enum Applied {
         held: u32,
     },
     Empty,
-    Rejected(ErrorCode),
+    Rejected(#[serde(with = "applied_error")] ErrorCode),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -984,6 +1025,7 @@ errors! {
     StaleIncarnation => ("stale_incarnation", 409, "Node incarnation changed"),
     LastControlNode => ("last_control_node", 409, "At least one control node is required"),
     NodeHasReservations => ("node_has_reservations", 409, "Node still has reservations"),
+    NodeHasDirectReservations => ("node_has_direct_reservations", 409, "Node still runs containers outside an organisation VM"),
     NodeNotActive => ("node_not_active", 409, "Node is not active"),
     NoRole => ("no_role", 409, "Node lacks the requested role"),
     ArchitectureMismatch => ("architecture_mismatch", 409, "Node architecture does not match"),
@@ -1002,6 +1044,7 @@ errors! {
     PreemptionRequired => ("preemption_required", 409, "Placement requires preempting ephemeral reservations"),
     NodeDraining => ("node_draining", 409, "Node is draining"),
     InsufficientFailoverReserve => ("insufficient_failover_reserve", 409, "Insufficient failover reserve"),
+    FailoverReserveOccupied => ("failover_reserve_occupied", 409, "Non-preemptible usage would occupy the failover reserve"),
     BudgetCpuExceeded => ("budget_cpu_exceeded", 422, "Budget and headroom exceed node CPU"),
     BudgetMemoryExceeded => ("budget_memory_exceeded", 422, "Budget and headroom exceed node memory"),
     BudgetDiskExceeded => ("budget_disk_exceeded", 422, "Budget and headroom exceed node disk"),
@@ -1012,6 +1055,7 @@ errors! {
     PermanentManagementConflict => ("permanent_management_conflict", 409, "Resource management must be resolved first"),
     PermanentReportAuthority => ("permanent_report_authority", 409, "Node has no current observation authority"),
     PermanentReportStale => ("permanent_report_stale", 409, "Observation is outside the current generation or order"),
+    PermanentPlacementStale => ("permanent_placement_stale", 409, "Placement no longer matches the live slot, generation or spec"),
     ServiceClockUnavailable => ("service_clock_unavailable", 503, "Service clock unavailable"),
     EphemeralIntentConflict => ("ephemeral_intent_conflict", 409, "Request ID already has a different intent"),
     EphemeralTransition => ("ephemeral_transition", 409, "Request or lease transition is invalid"),
@@ -1020,12 +1064,65 @@ errors! {
     EphemeralPolicyDenied => ("ephemeral_policy_denied", 409, "Request is outside ephemeral policy"),
     EphemeralUnsatisfiable => ("ephemeral_unsatisfiable", 409, "No configured node can fit an empty placement"),
     EphemeralAdmissionChanged => ("ephemeral_admission_changed", 409, "Fair admission candidate or revision changed"),
+    LeaseKeyClaimRaced => ("lease_key_claim_raced", 503, "Lease key claim raced with another proposal"),
+    LeaseKeyAlreadyIssued => ("lease_key_already_issued", 409, "Lease key already issued"),
+    CapabilityNotFound => ("capability_not_found", 404, "Capability resource not found"),
+    CapabilityUnsupported => ("capability_unsupported", 422, "Capability operation unsupported"),
+    CapabilityUnavailable => ("capability_unavailable", 503, "Target capability session unavailable"),
+    CapabilityRemote => ("capability_remote", 503, "Target is on another node"),
+    CapabilityBusy => ("capability_busy", 429, "Target capability session at capacity"),
+    CapabilityLeaseEnded => ("capability_lease_ended", 410, "Capability lease ended"),
+    CapabilityChannelLost => ("capability_channel_lost", 503, "Target capability channel lost"),
+    CapabilityPublishUncertain => ("capability_publish_uncertain", 503, "Capability upload publication is uncertain"),
+    CapabilityInvalidPath => ("invalid_path", 400, "Invalid capability path"),
+    CapabilityPermissionDenied => ("permission_denied", 403, "Capability permission denied"),
+    CapabilityConflict => ("conflict", 409, "Capability state conflict"),
+    CapabilityLimitExceeded => ("limit_exceeded", 422, "Capability limit exceeded"),
+    CapabilityDisplaySizeExceeded => ("display_size_exceeded", 422, "Display dimensions exceed the view limit"),
+    CapabilityIntegrityMismatch => ("integrity_mismatch", 422, "Capability transfer integrity mismatch"),
+    CapabilityCancelled => ("cancelled", 409, "Capability operation cancelled"),
+    CapabilityDeadlineExceeded => ("deadline_exceeded", 504, "Capability deadline exceeded"),
+    CapabilityIo => ("io", 502, "Target capability I/O failed"),
+    CapabilitySshHostKeyChanged => ("ssh_host_key_changed", 502, "SSH host key changed"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
+    VoterRequired => ("voter_required", 503, "Send the request to a control voter"),
+    LossRetentionFull => ("loss_retention_full", 503, "Loss retention limit reached"),
     ControlQuorumUnavailable => ("control_quorum_unavailable", 503, "Control quorum unavailable"),
     ControlLeaderRequired => ("control_leader_required", 503, "Retry on the control leader"),
     ControlLeaderAddressUnavailable => ("control_leader_address_unavailable", 503, "Control leader address unavailable"),
     EnrolmentUnavailable => ("enrolment_unavailable", 503, "No advertised enrolment endpoint"),
+}
+
+// Admission errors raised before append are API responses, not Raft outcomes.
+mod applied_error {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::ErrorCode;
+
+    pub(super) fn serialize<S: Serializer>(
+        code: &ErrorCode,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if *code == ErrorCode::LossRetentionFull {
+            return Err(serde::ser::Error::custom(
+                "loss retention refusal is not an applied outcome",
+            ));
+        }
+        code.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ErrorCode, D::Error> {
+        let code = ErrorCode::deserialize(deserializer)?;
+        if code == ErrorCode::LossRetentionFull {
+            return Err(serde::de::Error::custom(
+                "loss retention refusal is not an applied outcome",
+            ));
+        }
+        Ok(code)
+    }
 }
 
 /// Safe RFC 9457 body. Adapters return the same representation for all 404s.

@@ -382,6 +382,9 @@ impl Serve {
         };
         let mut enrolment = node_enrolment::Listener::new(enrolment_bind);
         enrolment.bind().await;
+        let local_enrolment_address = enrolment.bound_address().and_then(|bound| {
+            enrolment_advertise.or_else(|| (!bound.ip().is_unspecified()).then_some(bound))
+        });
         if ordinary_renewal.enabled() && enrolment.bound_address().is_none() {
             return Err(local("ordinary_renewal_requires_enrolment_listener"));
         }
@@ -477,7 +480,8 @@ impl Serve {
                         .local_addr()
                         .map_err(|_| local("could not read listener address"))?;
                     tracing::info!(%address, "control role listening");
-                    let mut diagnostics = Diagnostics::sqlite(&store, host, started);
+                    let mut diagnostics = Diagnostics::sqlite(&store, host, started, bootstrap.node.actor().incarnation);
+                    diagnostics.enrolment_address = local_enrolment_address;
                     if replication.is_some() {
                         let directory = state.clone();
                         diagnostics = diagnostics.with_replication(Arc::new(move |store, id, request| {
@@ -512,8 +516,8 @@ impl Serve {
                 let result = tokio::select! {
                     _ = monitor.run(&store, Some(path.as_path())) => Err(local("local status monitor stopped")),
                     result = control_plane => result,
-                    _ = inventory => Err(local("host role stopped")),
                     _ = replica_transport => Err(local("replication trust refresh stopped")),
+                    _ = inventory => Err(local("host role stopped")),
                     _ = crate::remote_placement::run(&store, bootstrap.node.actor(), replication.is_some(), imports, change_signal.as_ref()), if control => Err(local("remote placement controller stopped")),
                     _ = node_enrolment::run_local_mesh(&store, &state, &runtime, mesh, replication.is_some(), change_signal.as_ref()) => Err(local("local mesh supervision stopped")),
                     () = drive_clock(&store, replication.is_some(), change_signal.as_ref()), if control => Err(local("clock driver stopped")),

@@ -578,25 +578,23 @@ fn replacement_after_host_loss_prefers_a_host_without_a_replica() {
 
 fn fence(tx: &mut MemoryTransaction, seq: u64, node: NodeActor) {
     let revision = mutation::node_ledger(tx, node.node_id).unwrap().revision;
-    assert!(matches!(
-        run(
-            tx,
-            command(
-                Actor::Node(CONTROL),
-                seq,
-                None,
-                Mutation::SetPlacementHold {
-                    node,
-                    expected_revision: revision,
-                    hold: PlacementHold {
-                        fenced: true,
-                        draining: false,
-                    },
+    let result = run(
+        tx,
+        command(
+            Actor::Node(CONTROL),
+            seq,
+            None,
+            Mutation::SetPlacementHold {
+                node,
+                expected_revision: revision,
+                hold: PlacementHold {
+                    fenced: true,
+                    draining: false,
                 },
-            ),
+            },
         ),
-        Applied::Resource(Resource::Node(_))
-    ));
+    );
+    assert!(matches!(result, Applied::Recorded { .. }), "{result:?}");
 }
 
 #[test]
@@ -2118,6 +2116,7 @@ fn remote_natural_exit_reoffers_only_after_policy_backoff() {
             tx.get(&RecordKey::PermanentRestart(object, 0)).unwrap(),
             Some(Record::PermanentRestart(PermanentRestart {
                 generation: 1,
+                attempts: 1,
                 retry_at: restarts.then_some(retry_at),
             }))
         );
@@ -2965,6 +2964,7 @@ fn every_placement_block_reason_is_reachable_and_shown() {
             RecordKey::PermanentRestart(object, 0),
             Record::PermanentRestart(PermanentRestart {
                 generation: 1,
+                attempts: 1,
                 retry_at: None,
             }),
         ),
@@ -2988,6 +2988,7 @@ fn every_placement_block_reason_is_reachable_and_shown() {
         "trigger": EphemeralPreemption::HigherPriority {
             project: scope,
             request_id: id(4_041),
+            generation: 1,
         },
         "expires_at": maintenance::clock(&tx).unwrap().at + 100,
         "deadline_key": object,
@@ -3244,6 +3245,55 @@ fn the_shown_reason_is_the_furthest_progress_and_other_tenants_stay_hidden() {
             assert_eq!(steps(&tx, owner, object), [blocked(reason)], "{reason:?}");
         }
     }
+    // A network refusal must not hide an architecture mismatch when
+    // ranking that host against one that can run after admission.
+    let scope = object.collection.project().unwrap();
+    let mut limited = tx.clone();
+    set(&mut limited, &host, other_architecture);
+    set(&mut limited, &second, no_admission);
+    limited
+        .put(
+            RecordKey::ProjectNetworkHost(HOST.node_id),
+            Record::ProjectNetworkHost(
+                (0..MAX_HOST_PROJECT_NETWORKS)
+                    .map(|index| ProjectScope {
+                        project_id: id(4500 + index as u128),
+                        ..scope
+                    })
+                    .collect(),
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        steps(&limited, owner, object),
+        [blocked(MeshAdmissionMissing)]
+    );
+    put_node(&mut limited, host.clone());
+    assert_eq!(
+        steps(&limited, owner, object),
+        [blocked(HostProjectNetworkLimit)]
+    );
+    limited
+        .put(
+            RecordKey::EphemeralHold(SECOND.node_id),
+            Record::EphemeralHold(
+                serde_json::from_value(serde_json::json!({
+                    "trigger": EphemeralPreemption::HigherPriority {
+                        project: scope,
+                        request_id: id(4_041),
+                        generation: 1,
+                    },
+                    "expires_at": maintenance::clock(&limited).unwrap().at + 100,
+                    "deadline_key": object,
+                    "victims": [],
+                }))
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+    put_node(&mut limited, second.clone());
+    assert_eq!(steps(&limited, owner, object), [blocked(CapacityHeld)]);
+
     // One qualified host is enough for the slot to be pending.
     set(&mut tx, &host, draining);
     put_node(&mut tx, second.clone());
@@ -3462,7 +3512,7 @@ fn routed_prefixes_follow_committed_reservations_and_exact_cleanup() {
                 }
             ),
         ),
-        Applied::Resource(Resource::Node(_))
+        Applied::Recorded { version: 3 }
     ));
     let network = committed_project_network(&tx, project).unwrap().unwrap();
     assert!(
@@ -3528,7 +3578,7 @@ fn returning_host_must_fence_or_clean_its_old_networks_before_reenrolment() {
                 }
             )
         ),
-        Applied::Resource(Resource::Node(_))
+        Applied::Recorded { version: 3 }
     ));
     let network = committed_project_network(&tx, project).unwrap().unwrap();
     let slice = network.slices().next().unwrap();

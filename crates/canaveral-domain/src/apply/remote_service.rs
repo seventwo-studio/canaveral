@@ -347,7 +347,19 @@ fn host_step(
             Gate::Committed,
         )? {
             HostVerdict::Hidden => continue,
-            HostVerdict::Refused(reason) => (!never_eligible(reason), reason),
+            HostVerdict::Refused(reason) => {
+                use PlacementBlockReason::*;
+                let possible = match reason {
+                    ProjectNetworkPoolExhausted
+                    | ProjectHostSlicesExhausted
+                    | ProjectHostAddressesExhausted
+                    | HostProjectNetworkLimit
+                    | ProjectNetworkCleanupPending
+                    | CapacityHeld => fits_when_empty(value, node)?,
+                    _ => !never_eligible(reason),
+                };
+                (possible, reason)
+            }
             HostVerdict::Candidate(NodePlacementExplanation {
                 decision: PlacementDecision::Place { .. },
                 ..

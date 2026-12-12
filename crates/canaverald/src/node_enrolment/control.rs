@@ -2251,7 +2251,8 @@ async fn report(
                 node.id == subject.node_id
                     && node.cluster.control_set_confirmation.as_ref() == Some(&confirmation)
             }) {
-                propose(
+                // A diagnostic confirmation must not block inventory or certificate renewal.
+                let _ = propose(
                     store.as_ref(),
                     signal,
                     Actor::Node(subject.actor()),
@@ -2261,19 +2262,48 @@ async fn report(
                     },
                     None,
                 )
-                .await?;
+                .await;
             }
         }
     }
-    propose(
-        store.as_ref(),
-        signal,
-        Actor::Node(subject.actor()),
+    let mutation = if replicated
+        && current
+            .nodes
+            .iter()
+            .any(|node| node.id == subject.node_id && !node.cluster.roles.host.is_empty())
+    {
+        let read = store
+            .read(Query {
+                actor: Actor::Internal,
+                at: now(),
+                kind: QueryKind::HostContact {
+                    node: subject.actor(),
+                },
+            })
+            .await
+            .map_err(|_| Failure::Api(ErrorCode::Unavailable))?
+            .map_err(Failure::Api)?;
+        let View::HostContact(current) = read.value else {
+            return Err(Failure::Api(ErrorCode::Internal));
+        };
+        Mutation::ObserveHost {
+            node: subject.actor(),
+            received_at: now(),
+            previous_revision: current.map_or(0, |contact| contact.revision),
+            inventory,
+        }
+    } else {
         Mutation::ReportInventory {
             node_id: subject.node_id,
             incarnation: subject.incarnation,
             inventory,
-        },
+        }
+    };
+    propose(
+        store.as_ref(),
+        signal,
+        Actor::Node(subject.actor()),
+        mutation,
         None,
     )
     .await?;
@@ -3183,6 +3213,15 @@ mod tests {
 
     #[tokio::test]
     async fn two_hosts_pull_durable_service_placement_over_mtls() {
+        remote_placement_fixture(false).await;
+    }
+
+    #[tokio::test]
+    async fn registry_lookup_does_not_delay_placement_or_cleanup() {
+        remote_placement_fixture(true).await;
+    }
+
+    async fn remote_placement_fixture(registry_test: bool) {
         use crate::node_enrolment::member::{contact_placement, MemberState};
         use crate::remote_placement::{boot_time, submit, PlacementReconciler};
         use std::cell::Cell;
@@ -3211,7 +3250,7 @@ mod tests {
                 project,
                 resource_kind: PermanentKind::Service,
             },
-            id: Uuid::new_v4(),
+            id: Uuid::from_u128(3),
         };
         let image_id = Uuid::new_v4();
         let resources = Resources {
@@ -3270,12 +3309,16 @@ mod tests {
             (
                 Mutation::CreatePermanent {
                     object,
-                    spec: Box::new(spec),
+                    spec: Box::new(spec.clone()),
                     manager: PermanentManager::Direct,
                 },
                 "service",
             ),
         ] {
+            // The registry regression creates its own two services.
+            if registry_test && label == "service" {
+                continue;
+            }
             assert!(
                 matches!(
                     propose(
@@ -3358,6 +3401,77 @@ mod tests {
             hosts.push((signing, certificate));
         }
         hosts.sort_by_key(|(_, certificate)| certificate.subject.node_id);
+        let blob = RegistryBlob {
+            digest: format!("sha256:{}", "bc".repeat(32)),
+            size: 900,
+            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+        };
+        let images: ServiceImages = [(
+            image_id,
+            RegistryImageDescriptor {
+                name: RegistryRepository {
+                    registry: "registry.example".into(),
+                    repository: "fixture/hello".into(),
+                },
+                root: blob.clone(),
+                manifest: blob,
+                platform: RegistryPlatform::Arm64,
+            },
+        )]
+        .into();
+        if registry_test {
+            let _ = stop.send(());
+            listener.await.unwrap();
+            let time = boot_time().unwrap();
+            let expires_at = placement::committed_clock(&store).await.unwrap() + 5;
+            let nodes = cluster(store.as_ref()).await.unwrap().nodes;
+            for (_, host) in &hosts {
+                let node = host.subject.actor();
+                let identity_revision = nodes
+                    .iter()
+                    .find(|row| row.id == node.node_id)
+                    .unwrap()
+                    .cluster
+                    .identity
+                    .revision;
+                crate::remote_placement::submit_at(
+                    &store,
+                    false,
+                    controller,
+                    RemotePlacement::AttestMesh {
+                        node,
+                        identity_revision,
+                        expires_at,
+                        observed: time,
+                    },
+                    None,
+                    time,
+                )
+                .await
+                .unwrap();
+            }
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                registry_lookup_isolated_from_reconciliation(
+                    &store,
+                    operator,
+                    PlacementReconciler::new_at(controller, time),
+                    controller,
+                    object,
+                    spec,
+                    &images,
+                ),
+            )
+            .await
+            .expect("registry lookup stalled unrelated reconciliation");
+            Arc::try_unwrap(store)
+                .ok()
+                .unwrap()
+                .shutdown()
+                .await
+                .unwrap();
+            return;
+        }
         let [(first_key, first), (second_key, second)] = hosts.as_slice() else {
             unreachable!()
         };
@@ -3404,24 +3518,6 @@ mod tests {
             matches!(reply.value, View::PermanentExecution(view) if view.permit.is_none()
             && view.resource.conditions.iter().any(|entry| entry.reason == "registry_resolution_unconfirmed"))
         );
-        let blob = RegistryBlob {
-            digest: format!("sha256:{}", "bc".repeat(32)),
-            size: 900,
-            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
-        };
-        let images: ServiceImages = [(
-            image_id,
-            RegistryImageDescriptor {
-                name: RegistryRepository {
-                    registry: "registry.example".into(),
-                    repository: "fixture/hello".into(),
-                },
-                root: blob.clone(),
-                manifest: blob,
-                platform: RegistryPlatform::Arm64,
-            },
-        )]
-        .into();
         submit(
             &store,
             false,
@@ -3804,6 +3900,213 @@ mod tests {
             .unwrap();
     }
 
+    // Exercise the real durable scan and mutations against the two admitted
+    // hosts before the mTLS test uses their capacity for its own service.
+    async fn registry_lookup_isolated_from_reconciliation(
+        store: &SqliteStore,
+        operator: Actor,
+        mut planner: crate::remote_placement::PlacementReconciler,
+        controller: NodeActor,
+        template: Object,
+        spec: PermanentSpec,
+        images: &ServiceImages,
+    ) {
+        let slow = Object {
+            id: Uuid::from_u128(1),
+            ..template
+        };
+        let other = Object {
+            id: Uuid::from_u128(2),
+            ..template
+        };
+        assert!(other.id < template.id);
+        let change = |version, mutation| async move {
+            let Outcome::V1(applied) = store
+                .propose(Command::V2(CommandV2 {
+                    actor: operator,
+                    at: 0,
+                    if_match: version,
+                    operation: operation(Uuid::new_v4().as_bytes()),
+                    mutation,
+                }))
+                .await
+                .unwrap();
+            assert!(matches!(applied, Applied::Resource(_)), "{applied:?}");
+        };
+        let execution = |object, replica| async move {
+            store
+                .read(Query {
+                    actor: Actor::Node(controller),
+                    at: 0,
+                    kind: QueryKind::PermanentExecution { object, replica },
+                })
+                .await
+                .unwrap()
+                .map(|view| {
+                    let View::PermanentExecution(execution) = view.value else {
+                        panic!("expected execution view");
+                    };
+                    execution
+                })
+        };
+        for (object, name, replicas) in [(slow, "slow-registry", 1), (other, "other-registry", 2)] {
+            let mut desired = spec.clone();
+            desired.name = name.into();
+            let PermanentConfig::Service(service) = &mut desired.workload else {
+                panic!("expected service spec");
+            };
+            service.replicas = replicas;
+            change(
+                None,
+                Mutation::CreatePermanent {
+                    object,
+                    manager: PermanentManager::Direct,
+                    spec: Box::new(desired),
+                },
+            )
+            .await;
+        }
+
+        // A's reply is driven by the test. The durable store runs on
+        // real time so its background I/O does not advance a mock clock.
+        let (reply, delayed) = tokio::sync::oneshot::channel();
+        let (completed, completion) = tokio::sync::oneshot::channel();
+        let mut delayed = Some((delayed, completed));
+        let mut resolve = |_, spec: &ServiceSpec| {
+            let wait = (spec.replicas == 1).then(|| delayed.take()).flatten();
+            let ready = images.clone();
+            Some(async move {
+                match wait {
+                    Some((wait, completed)) => {
+                        let result = wait.await.ok();
+                        completed.send(()).unwrap();
+                        result
+                    }
+                    None => Some(ready),
+                }
+            })
+        };
+        assert!(planner
+            .step_with_resolver(store, false, None, &mut resolve)
+            .await
+            .unwrap());
+        let view = store
+            .read(Query {
+                actor: operator,
+                at: 0,
+                kind: QueryKind::Get(Subject::Object(slow)),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(view.value, View::Resource(Resource::Permanent(service))
+            if service.replica_steps[0].remote_placement == RemotePlacementStep::Pending)
+        );
+        for _ in 0..16 {
+            if execution(other, 0).await.unwrap().permit.is_some()
+                && execution(other, 1).await.unwrap().permit.is_some()
+            {
+                break;
+            }
+            planner
+                .step_with_resolver(store, false, None, &mut resolve)
+                .await
+                .unwrap();
+        }
+        let placed = execution(other, 0).await.unwrap();
+        let second = execution(other, 1).await.unwrap();
+        assert!(
+            placed.permit.is_some() && second.permit.is_some(),
+            "unrelated placement stalled: conditions={:?}, reservations={:?}",
+            placed.resource.conditions,
+            [placed.reservation, second.reservation],
+        );
+        change(
+            Some(placed.resource.version),
+            Mutation::EditPermanent {
+                object: other,
+                patch: serde_json::json!({"workload": {"config": {"replicas": 1}}}),
+                manager: PermanentManager::Direct,
+            },
+        )
+        .await;
+        assert_eq!(execution(other, 0).await.unwrap().retiring_replica, Some(1));
+        for _ in 0..16 {
+            if execution(other, 0)
+                .await
+                .unwrap()
+                .retiring_replica
+                .is_none()
+            {
+                break;
+            }
+            planner
+                .step_with_resolver(store, false, None, &mut resolve)
+                .await
+                .unwrap();
+        }
+        let scaled = execution(other, 0).await.unwrap();
+        assert!(scaled.retiring_replica.is_none());
+        assert!(scaled.permit.is_some());
+        change(
+            Some(scaled.resource.version),
+            Mutation::DeletePermanent { object: other },
+        )
+        .await;
+        for _ in 0..16 {
+            if matches!(execution(other, 0).await, Err(ErrorCode::NotFound)) {
+                break;
+            }
+            planner
+                .step_with_resolver(store, false, None, &mut resolve)
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            execution(other, 0).await,
+            Err(ErrorCode::NotFound)
+        ));
+        assert!(!reply.is_closed(), "the slow lookup is still outstanding");
+
+        let previous = execution(slow, 0).await.unwrap().resource;
+        change(
+            Some(previous.version),
+            Mutation::EditPermanent {
+                object: slow,
+                patch: serde_json::json!({"name": "edited-registry"}),
+                manager: PermanentManager::Direct,
+            },
+        )
+        .await;
+        let edited = execution(slow, 0).await.unwrap().resource;
+        assert_ne!(edited.generation, previous.generation);
+        reply.send(images.clone()).unwrap();
+        completion.await.unwrap();
+        // A completion is recorded even if this step reaches the end of the scan.
+        planner
+            .step_with_resolver(store, false, None, |_, _| Some(std::future::pending()))
+            .await
+            .unwrap();
+        let current = execution(slow, 0).await.unwrap().resource;
+        assert_eq!(
+            current.version, edited.version,
+            "stale registry reply changed the service"
+        );
+        change(
+            Some(current.version),
+            Mutation::DeletePermanent { object: slow },
+        )
+        .await;
+        for _ in 0..16 {
+            if matches!(execution(slow, 0).await, Err(ErrorCode::NotFound)) {
+                break;
+            }
+            planner.step(store, false, None, None).await.unwrap();
+        }
+        assert!(matches!(execution(slow, 0).await, Err(ErrorCode::NotFound)));
+    }
+
     #[test]
     fn legacy_leaf_can_renew_into_matching_dual_identity() {
         let subject = SubjectId {
@@ -3976,7 +4279,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn listener_handshake_pool_admits_32_and_refuses_33() {
+    async fn listener_handshake_pool_holds_32_permits() {
         let directory = tempfile::tempdir().unwrap();
         let store = Arc::new(
             SqliteStore::create(
@@ -4255,15 +4558,12 @@ mod tests {
             store,
             None,
             Actor::Internal,
-            Mutation::RelativeTime {
-                seconds: Some(600),
-                mutation: Box::new(Mutation::SignIn {
-                    account_id,
-                    checked_version: 1,
-                    session_id: Uuid::new_v4(),
-                    verifier: operator_session,
-                    expires_at: 0,
-                }),
+            Mutation::SignIn {
+                account_id,
+                checked_version: 1,
+                session_id: Uuid::new_v4(),
+                verifier: operator_session,
+                expires_at: now() + 600,
             },
             operation(b"session"),
         )
@@ -4359,6 +4659,156 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tls_enrolment_recovers_a_lost_activation_reply_after_token_expiry() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("store.sqlite3");
+        let (store, operator) = fixture(temp.path(), &db).await;
+        let installed = store.identity();
+        async fn issue_token(store: &SqliteStore, operator: Actor, at: u64, credential: &str) {
+            let id = Uuid::new_v4();
+            let Outcome::V1(applied) = store
+                .propose(Command::V2(CommandV2 {
+                    actor: operator,
+                    at,
+                    if_match: None,
+                    operation: operation(id.as_bytes()),
+                    mutation: Mutation::CreateJoinToken {
+                        id,
+                        verifier: CredentialKind::Join.verifier(credential).unwrap(),
+                        ttl_seconds: Some(60),
+                        name: None,
+                        roles: None,
+                    },
+                }))
+                .await
+                .unwrap();
+            assert!(matches!(applied, Applied::Resource(Resource::JoinToken(_))));
+        }
+        let token = CredentialKind::Join.generate().unwrap();
+        let unused = CredentialKind::Join.generate().unwrap();
+        issue_token(&store, operator, now(), &token).await;
+        issue_token(&store, operator, now(), &unused).await;
+        let authority = control_identity(&store, temp.path(), true, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let trusted = vec![authority.certificate.clone()];
+        let test_peers = TestPeers::default();
+        let (endpoint, stop, transport) =
+            test_listener(&store, temp.path(), Arc::clone(&test_peers)).await;
+
+        let bound_key = key().unwrap();
+        let other_key = key().unwrap();
+        let node_id = Uuid::new_v4();
+        let operation_id = Uuid::new_v4();
+        let inventory = canaverald::inventory(temp.path(), false).await.unwrap();
+        let claim = |tls: &rustls::ClientConnection, key: &KeyPair, node_id: Uuid, token: &str| {
+            let exporter = tls.export_keying_material([0; 32], EXPORTER, None).unwrap();
+            let mut message = Request::Enrol {
+                installation_id: installed.installation_id,
+                node_id,
+                operation_id,
+                previous_incarnation: None,
+                name: "Late reply".into(),
+                inventory: inventory.clone(),
+                mesh_public_key: format!("mesh-{node_id}"),
+                token: token.to_owned(),
+                proof: String::new(),
+                csr: STANDARD.encode(csr(key, node_id).unwrap()),
+            };
+            message.sign(&exporter, key).unwrap();
+            message
+        };
+
+        // The control activates the node, and the member loses the reply.
+        let mut lost = connect(&[endpoint], &trusted, None).await.unwrap();
+        let first = claim(lost.get_ref().1, &bound_key, node_id, &token);
+        write_frame(&mut lost, &first, REQUEST_LIMIT).await.unwrap();
+        drop(lost);
+        let activated = tokio::time::timeout(DEADLINE, async {
+            loop {
+                let snapshot = cluster(&*store).await.unwrap();
+                if let Some(node) = snapshot
+                    .nodes
+                    .into_iter()
+                    .find(|node| node.id == node_id && node.cluster.state == NodeState::Active)
+                {
+                    return node;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("activation was not committed");
+        let (store, endpoint, stop, transport) =
+            restart_test_control(store, temp.path(), &db, stop, transport, test_peers).await;
+
+        // Advance the committed clock past the 60-second token TTL. Only
+        // internal clock ticks move committed time; a command's own
+        // timestamp is ignored.
+        canaveral_domain::testing::tick_to(&*store, now() + 120).await;
+        issue_token(
+            &store,
+            operator,
+            now(),
+            &CredentialKind::Join.generate().unwrap(),
+        )
+        .await;
+
+        let mut late = connect(&[endpoint], &trusted, None).await.unwrap();
+        let new_claim = claim(late.get_ref().1, &bound_key, Uuid::new_v4(), &unused);
+        assert!(matches!(
+            exchange(&mut late, &new_claim).await,
+            Err(Failure::Api(ErrorCode::InvalidCredentials))
+        ));
+        let mut wrong = connect(&[endpoint], &trusted, None).await.unwrap();
+        let replay = claim(wrong.get_ref().1, &other_key, node_id, &token);
+        assert!(matches!(
+            exchange(&mut wrong, &replay).await,
+            Err(Failure::Api(ErrorCode::InvalidCredentials))
+        ));
+
+        let mut retry = connect(&[endpoint], &trusted, None).await.unwrap();
+        let replay = claim(retry.get_ref().1, &bound_key, node_id, &token);
+        let (issued, _) = exchange(&mut retry, &replay).await.unwrap();
+        let issued = issued.unwrap();
+        assert_eq!(issued.subject.node_id, node_id);
+        assert_eq!(issued.subject.incarnation, activated.cluster.incarnation);
+        let (_, enrolled, _) = decode_claim(&leaf_der(&issued.certificate).unwrap()).unwrap();
+        assert_eq!(enrolled, public_key(&bound_key));
+        let current = cluster(&*store)
+            .await
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|node| node.id == node_id)
+            .unwrap();
+        assert_eq!(current.version, activated.version);
+        let mut mtls = connect(&[endpoint], &trusted, Some((&bound_key, &issued)))
+            .await
+            .unwrap();
+        let reported = exchange(
+            &mut mtls,
+            &Request::Report {
+                inventory,
+                renew: false,
+                confirmed: None,
+            },
+        )
+        .await;
+        assert!(reported.is_ok(), "{:?}", reported.err());
+
+        let _ = stop.send(());
+        transport.await.unwrap();
+        Arc::try_unwrap(store)
+            .ok()
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn tls_enrolment_recovers_lost_reply_and_rejects_other_claims() {
         let temp = tempfile::tempdir().unwrap();
         let db = temp.path().join("store.sqlite3");
@@ -4385,32 +4835,29 @@ mod tests {
         let expired = CredentialKind::Join.generate().unwrap();
         let revoked = CredentialKind::Join.generate().unwrap();
         let revoked_id = Uuid::new_v4();
-        let mut expired_at = None;
-        for (credential, ttl, id) in [(&expired, 60, Uuid::new_v4()), (&revoked, 600, revoked_id)] {
+        for (credential, at, id) in [
+            (&expired, now(), Uuid::new_v4()),
+            (&revoked, now(), revoked_id),
+        ] {
             let Outcome::V1(applied) = store
                 .propose(Command::V2(CommandV2 {
                     actor: operator,
-                    at: now(),
+                    at,
                     if_match: None,
                     operation: operation(b"test-token"),
                     mutation: Mutation::CreateJoinToken {
                         id,
                         verifier: CredentialKind::Join.verifier(credential).unwrap(),
-                        ttl_seconds: Some(ttl),
+                        ttl_seconds: Some(60),
                         name: None,
                         roles: None,
                     },
                 }))
                 .await
                 .unwrap();
-            let Applied::Resource(Resource::JoinToken(token)) = applied else {
-                panic!("join token not issued")
-            };
-            if ttl == 60 {
-                expired_at = Some(token.expires_at);
-            }
+            assert!(matches!(applied, Applied::Resource(Resource::JoinToken(_))));
         }
-        canaveral_domain::testing::tick_to(&*store, expired_at.unwrap()).await;
+        canaveral_domain::testing::tick_to(&*store, now() + 120).await;
         let Outcome::V1(applied) = store
             .propose(Command::V2(CommandV2 {
                 actor: operator,
@@ -4657,7 +5104,7 @@ mod tests {
                 expired_leaf
             )
             .await,
-            trusted
+            (trusted.clone(), false)
         );
 
         let alternate = alternate_authority(&store, operator, &control_authority, &inventory).await;
@@ -4684,17 +5131,20 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(removed, Applied::Empty));
+        // The member re-anchors with a surviving pinned control and renews its
+        // certificate. It cannot verify that the removal was committed, so it
+        // keeps its pins rather than adopt the narrower bundle it was offered.
         let changed_state = tempfile::tempdir().unwrap();
         assert_eq!(
             recover_fixture(
                 changed_state.path(),
                 endpoint,
-                with_alternate,
+                with_alternate.clone(),
                 &original_key,
                 old_leaf
             )
             .await,
-            trusted
+            (with_alternate, true)
         );
 
         for (subject, key) in [

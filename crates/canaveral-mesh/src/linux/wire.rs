@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::time::Duration;
+use uuid::Uuid;
+use zeroize::Zeroizing;
 
 pub const REQUEST: u16 = 1;
 pub const ACK: u16 = 4;
@@ -192,6 +194,8 @@ pub struct Link {
     pub up: bool,
     pub qdisc: String,
     pub mtu: Option<u32>,
+    /// IFLA_GROUP. The adapter sets its creation nonce here at registration.
+    pub group: Option<u32>,
 }
 
 pub fn link(data: &[u8]) -> io::Result<Link> {
@@ -215,6 +219,7 @@ pub fn link(data: &[u8]) -> io::Result<Link> {
                 }
             }
             20 => result.owner = text(value)?.to_owned(),
+            27 => result.group = Some(u32_at(value, 0)?),
             37 => result.namespace = Some(u32_at(value, 0)?),
             _ => {}
         }
@@ -254,8 +259,11 @@ pub fn disable_ipv6_autoconfiguration(index: u32) -> Vec<u8> {
     bytes
 }
 
-pub fn create_link(name: &str) -> Vec<u8> {
+/// The kernel applies IFLA_GROUP before it registers the new device, so the
+/// creation nonce is visible from the first moment the link exists.
+pub fn create_link(name: &str, nonce: u32) -> Vec<u8> {
     let mut bytes = named_link(name);
+    attr(&mut bytes, 27, &nonce.to_ne_bytes());
     let mut info = Vec::new();
     string(&mut info, 1, "wireguard");
     nested(&mut bytes, 18, &info);
@@ -281,8 +289,37 @@ pub fn owned_wireguard(link: Option<Link>, name: &str, owner: &str) -> io::Resul
     Ok(Some(link.index))
 }
 
-pub fn inert_unmarked(link: &Link, name: &str, intent: bool, device: &Device) -> bool {
-    intent
+pub const MAX_CREATION_NONCE: u32 = i32::MAX as u32;
+
+/// Contents of the create intent persisted before the exclusive creation.
+pub fn creation_intent(boot: Uuid, name: &str, nonce: u32) -> String {
+    format!("{boot}\n{name}\n{nonce:08x}\n")
+}
+
+/// The nonce of a create intent written in this boot for this interface.
+/// Any other or older intent gives no ownership evidence.
+pub fn intent_nonce(intent: &str, boot: Uuid, name: &str) -> Option<u32> {
+    let mut lines = intent.strip_suffix('\n')?.split('\n');
+    let (intent_boot, intent_name, nonce) = (lines.next()?, lines.next()?, lines.next()?);
+    if lines.next().is_some()
+        || intent_boot != boot.to_string()
+        || intent_name != name
+        || nonce.len() != 8
+        || !nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    u32::from_str_radix(nonce, 16)
+        .ok()
+        .filter(|nonce| (1..=MAX_CREATION_NONCE).contains(nonce))
+}
+
+/// An unmarked link is the adapter's own interrupted creation only when it
+/// carries the nonce from the matching intent. A link created by anyone else
+/// with the same name is left untouched.
+pub fn inert_unmarked(link: &Link, name: &str, nonce: Option<u32>, device: &Device) -> bool {
+    nonce.is_some_and(|nonce| (1..=MAX_CREATION_NONCE).contains(&nonce))
+        && link.group == nonce
         && link.name == name
         && link.index != 0
         && link.kind == "wireguard"
@@ -685,11 +722,16 @@ pub fn get_peers(index: u32) -> Vec<u8> {
     wg_request(0, index)
 }
 
-pub fn set_device(index: u32, private: &PublicKey, port: u16) -> Vec<u8> {
-    let mut bytes = wg_request(1, index);
+/// Exact size, so the buffer holding the private key never reallocates.
+const SET_DEVICE_BYTES: usize = 64;
+
+pub fn set_device(index: u32, private: &PublicKey, port: u16) -> Zeroizing<Vec<u8>> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(SET_DEVICE_BYTES));
+    bytes.extend(wg_request(1, index));
     attr(&mut bytes, 3, private);
     attr(&mut bytes, 6, &port.to_ne_bytes());
     attr(&mut bytes, 7, &0u32.to_ne_bytes());
+    debug_assert_eq!(bytes.len(), SET_DEVICE_BYTES);
     bytes
 }
 
@@ -866,12 +908,13 @@ pub fn device(index: u32, fragments: &[Vec<u8>]) -> io::Result<Device> {
                 1 if u32_at(value, 0)? == index => saw_index = true,
                 1 => return Err(malformed()),
                 2 => result.name = Some(text(value)?.to_owned()),
-                3 | 4 => {
+                // Inspect the private key in place without copying it.
+                3 if value.len() == 32 => result.has_key |= value.iter().any(|byte| *byte != 0),
+                3 => return Err(malformed()),
+                4 => {
                     let key = PublicKey::try_from(value).map_err(|_| malformed())?;
                     result.has_key |= key != [0; 32];
-                    if kind == 4 {
-                        result.public_key = Some(key);
-                    }
+                    result.public_key = Some(key);
                 }
                 6 => result.port = Some(u16_at(value, 0)?),
                 7 => result.mark = Some(u32_at(value, 0)?),
@@ -1087,10 +1130,12 @@ mod tests {
 
     #[test]
     fn abandoned_link_requires_matching_intent_and_inert_native_state() {
+        let nonce = Some(0x5eed_0001);
         let mut link = Link {
             index: 7,
             name: "mesh-wg".into(),
             kind: "wireguard".into(),
+            group: nonce,
             ..Link::default()
         };
         let mut device = Device {
@@ -1098,17 +1143,77 @@ mod tests {
             mark: Some(0),
             ..Device::default()
         };
-        assert!(inert_unmarked(&link, "mesh-wg", true, &device));
-        assert!(!inert_unmarked(&link, "mesh-wg", false, &device));
-        assert!(!inert_unmarked(&link, "another", true, &device));
+        assert!(inert_unmarked(&link, "mesh-wg", nonce, &device));
+        assert!(!inert_unmarked(&link, "mesh-wg", None, &device));
+        assert!(!inert_unmarked(&link, "another", nonce, &device));
+        // An inert link created by anyone else has the default group or a
+        // different one, so a matching intent alone is not ownership evidence.
+        for group in [None, Some(0), Some(0x5eed_0002)] {
+            link.group = group;
+            assert!(!inert_unmarked(&link, "mesh-wg", nonce, &device));
+        }
+        link.group = Some(0);
+        assert!(!inert_unmarked(&link, "mesh-wg", Some(0), &device));
+        link.group = nonce;
         link.up = true;
-        assert!(!inert_unmarked(&link, "mesh-wg", true, &device));
+        assert!(!inert_unmarked(&link, "mesh-wg", nonce, &device));
         link.up = false;
         device.has_key = true;
-        assert!(!inert_unmarked(&link, "mesh-wg", true, &device));
+        assert!(!inert_unmarked(&link, "mesh-wg", nonce, &device));
         device.has_key = false;
         device.port = Some(51820);
-        assert!(!inert_unmarked(&link, "mesh-wg", true, &device));
+        assert!(!inert_unmarked(&link, "mesh-wg", nonce, &device));
+    }
+
+    #[test]
+    fn creation_intent_binds_boot_interface_and_nonce() {
+        let boot = Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        let intent = creation_intent(boot, "mesh-wg", 0x5eed_0001);
+        assert_eq!(
+            intent,
+            "01234567-89ab-cdef-0123-456789abcdef\nmesh-wg\n5eed0001\n"
+        );
+        assert_eq!(intent_nonce(&intent, boot, "mesh-wg"), Some(0x5eed_0001));
+        assert_eq!(intent_nonce(&intent, Uuid::nil(), "mesh-wg"), None);
+        assert_eq!(intent_nonce(&intent, boot, "other-wg"), None);
+        // The earlier two-line intent carried no creation identity.
+        let legacy = format!("{boot}\nmesh-wg\n");
+        assert_eq!(intent_nonce(&legacy, boot, "mesh-wg"), None);
+        for broken in [
+            creation_intent(boot, "mesh-wg", 0),
+            format!("{boot}\nmesh-wg\n5eed0001"),
+            format!("{boot}\nmesh-wg\n5eed0001\nextra\n"),
+            format!("{boot}\nmesh-wg\n5eed01\n"),
+            format!("{boot}\nmesh-wg\n+eed0001\n"),
+            format!("{boot}\nmesh-wg\n80000000\n"),
+        ] {
+            assert_eq!(intent_nonce(&broken, boot, "mesh-wg"), None, "{broken:?}");
+        }
+    }
+
+    #[test]
+    fn device_key_buffer_is_exact_and_private_key_is_not_copied_out() {
+        let key = [0x42; 32];
+        let body = set_device(7, &key, 51820);
+        assert_eq!(
+            (body.len(), body.capacity()),
+            (SET_DEVICE_BYTES, SET_DEVICE_BYTES)
+        );
+        assert_eq!(&body[16..48], &key);
+        // A privileged device dump carries the private key: it is decoded in
+        // place into presence only, and only the public key is kept.
+        let mut fragment = wg_request(0, 7);
+        attr(&mut fragment, 3, &key);
+        attr(&mut fragment, 4, &[0x24; 32]);
+        let decoded = device(7, &[fragment]).unwrap();
+        assert!(decoded.has_key);
+        assert_eq!(decoded.public_key, Some([0x24; 32]));
+        let mut unset = wg_request(0, 7);
+        attr(&mut unset, 3, &[0; 32]);
+        assert!(!device(7, &[unset]).unwrap().has_key);
+        let mut short = wg_request(0, 7);
+        attr(&mut short, 3, &[1; 31]);
+        assert!(device(7, &[short]).is_err());
     }
 
     #[test]
@@ -1117,7 +1222,7 @@ mod tests {
             NEW_LINK,
             ACK | CREATE_EXCLUSIVE,
             18,
-            &create_link("mesh-wg"),
+            &create_link("mesh-wg", 1),
         );
         let mut body = (-22i32).to_ne_bytes().to_vec();
         body.extend(&request[..16]);
@@ -1203,7 +1308,7 @@ mod tests {
 
     #[test]
     fn encodes_exclusive_owned_link_and_validates_frames() {
-        let body = create_link("cnv0");
+        let body = create_link("cnv0", 0x5eed_0001);
         let frame = request(NEW_LINK, ACK | CREATE_EXCLUSIVE, 9, &body);
         let reply = messages(&frame).unwrap();
         assert_eq!(reply[0].kind, NEW_LINK);
@@ -1214,6 +1319,7 @@ mod tests {
             (link.name.as_str(), link.kind.as_str(), link.owner.as_str()),
             ("cnv0", "wireguard", "")
         );
+        assert_eq!(link.group, Some(0x5eed_0001));
         let alias = super::link(&set_link_alias(7, "canaveral/fixture")).unwrap();
         assert_eq!(
             (alias.index, alias.owner.as_str()),
@@ -1243,7 +1349,7 @@ mod tests {
         // Reduced RTM_NEWLINK reply fixtures. The live namespace suite also
         // reads the kernel's links after creation and when refusing adoption.
         let fixture = |name, owner| {
-            let mut bytes = create_link(name);
+            let mut bytes = create_link(name, 0x5eed_0001);
             bytes[4..8].copy_from_slice(&7u32.to_ne_bytes());
             if let Some(owner) = owner {
                 string(&mut bytes, 20, owner);

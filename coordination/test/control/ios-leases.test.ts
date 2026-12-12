@@ -1,6 +1,7 @@
 import test from "node:test";
 import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -767,6 +768,41 @@ test("an administrative release stops the simulator, and cleanup stays blocked w
   await cleaned(h, app, a.id);
   assert.equal(existsSync(storage), false);
   assert.deepEqual(await h.reserved(), { cpu: 0, memoryMiB: 0, diskGiB: 0 });
+});
+
+test("a fence poll still in flight when cleanup removes the lease's storage never recreates it", { skip, timeout: 120000 }, async t => {
+  // The fence worker polls every leased machine while its cleanup runs. A poll that read the
+  // launch before the removal finds the supervisor's receipt gone afterwards, takes the
+  // supervisor for lost and fences. Storage that reappears leaves any later run of the same
+  // cleanup blocked for good.
+  const stale = new AsyncLocalStorage<true>();
+  let resume!: () => void;
+  const removed = new Promise<void>(resolve => { resume = resolve; });
+  const leases: LeaseSupervisorTransport = { ...nativeLeaseSupervisor, async status(helperPath, storage) {
+    let status = await nativeLeaseSupervisor.status(helperPath, storage);
+    if (!stale.getStore()) return status;
+    // The poll reads the supervisor already gone, then resumes only after cleanup removed the storage.
+    while (status.supervisor === "held") { await sleep(50); status = await nativeLeaseSupervisor.status(helperPath, storage); }
+    await removed;
+    return status;
+  } };
+  const h = await harness(t, 1, { leases }), app = await h.application();
+  const a = await acquire(h, app, 120), storage = h.storage(a.machineId);
+  const machine = h.runner().assignments.find(m => m.id === a.machineId)!, { image, folder } = h.runner().context(machine);
+  assert.equal((await client(h, a).release({ id: randomUUID() })).lease.state, "released");
+  assert.ok(!JSON.parse(readFileSync(join(storage, "launch.json"), "utf8")).stopProven);
+  // Only this poll's status call is held, so its own outcome (a rejection once the launch is gone) is not asserted.
+  const poll = stale.run(true, () => h.provider().refreshExecution(machine, image, folder, () => h.runner().guard.authorization(a.machineId, a.id))).catch(() => undefined);
+  await until(() => !!h.runner().assignments.find(m => m.id === a.machineId)?.leaseCleanup, "the cleanup intent");
+  const intent = structuredClone(h.runner().assignments.find(m => m.id === a.machineId)!);
+  await cleaned(h, app, a.id);
+  assert.equal(existsSync(storage), false);
+  resume();
+  await poll;
+  // The same cleanup run again, as it is until the controller acknowledges completion, still reports it complete.
+  const rerun = (await h.runner().reconcile(intent)).leaseCleanup as RecordValue;
+  assert.deepEqual([rerun.state, rerun.reason], ["complete", undefined]);
+  assert.equal(existsSync(storage), false, "a late fence never recreates removed storage");
 });
 
 test("a simulator that cannot boot, and a device set that gains a foreign simulator, never reach a lease holder", { skip, timeout: 120000 }, async t => {
