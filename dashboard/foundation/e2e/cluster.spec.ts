@@ -250,7 +250,7 @@ test("cluster operator views, revision recovery and tenant isolation", async ({ 
       await client.createOrganisation({ body: { name: "Private tenant" } });
       const invite = generateCredential("setup");
       await client.createOrganisationMember({ organisationId: org.id, body: { role: "member",
-        setup: { id: randomUUID(), token: invite, expiresAt: Math.floor(Date.now() / 1000) + 3600 } } });
+        setup: { id: randomUUID(), token: invite, ttlSeconds: 3600 } } });
       const member = (await anonymous.redeemSetup({ body: { displayName: "Cluster visitor", password, token: invite } })).data;
       const memberPage = await tenant.newPage();
       await tenantAudit.watchStorage(memberPage);

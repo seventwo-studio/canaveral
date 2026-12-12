@@ -4,7 +4,9 @@ use crate::{
     local_status::{self, Monitor},
     node_enrolment, private_file,
 };
-use canaveral_domain::ErrorCode;
+use canaveral_domain::{
+    Actor, Command, CommandV2, ErrorCode, Mutation, Query, QueryKind, Store, View,
+};
 use canaveral_store::{OpenError, OpenOptions, SnapshotLimits, SqliteStore, StoreMarker};
 use canaverald::{
     initialise_durable, serve_with_diagnostics, Bootstrap, BoundListener, Diagnostics, Limits,
@@ -27,6 +29,9 @@ const CORE: &str = "canaveral-core";
 pub struct Settings {
     #[arg(long, env = "CANAVERAL_CORE_BIND")]
     pub bind: Option<SocketAddr>,
+    /// Address other control nodes and operators use for the HTTP API.
+    #[arg(long, env = "CANAVERAL_CORE_API_ADVERTISE")]
+    pub api_advertise: Option<SocketAddr>,
     #[arg(long, env = "CANAVERAL_CORE_ENROLMENT_BIND")]
     pub enrolment_bind: Option<SocketAddr>,
     /// Public address nodes use to reach the enrolment listener.
@@ -192,9 +197,20 @@ impl Serve {
         let flags = self.overrides;
         let snapshot_limits = flags.snapshot_limits(&file);
         let control = flags.control.or(file.control).unwrap_or(true);
+        if control {
+            canaverald::control_proof::check_signing_encoding()
+                .map_err(|_| local("control checkpoint encoding does not match the store"))?;
+        }
+        let api_advertise = flags.api_advertise.or(file.api_advertise);
+        if api_advertise
+            .is_some_and(|address| !control || address.port() == 0 || address.ip().is_unspecified())
+        {
+            return Err(local("advertised API address requires a control listener and a concrete address and port"));
+        }
         let host = flags.host.or(file.host).unwrap_or(true);
         let state = flags.state_dir.or(file.state_dir).unwrap_or(paths.state);
         let _state_lock = node_enrolment::lock_state(&state)?;
+        let replication_bind = flags.replication_bind.or(file.replication_bind);
         let renewal = flags
             .node_renew_before_seconds
             .or(file.node_renew_before_seconds)
@@ -202,9 +218,18 @@ impl Serve {
         if !(15..=86_400).contains(&renewal) {
             return Err(local("invalid node certificate renewal interval"));
         }
-        if let Some(member) = node_enrolment::MemberState::read(&state)? {
-            return node_enrolment::run_member(member, &state, renewal, signals.wait()).await;
-        }
+        let member = node_enrolment::MemberState::read(&state)?;
+        let learner = if let Some(member) = member {
+            if replication_bind.is_none()
+                && !node_enrolment::BootstrapReplica::has_provision(&state)?
+            {
+                return node_enrolment::run_member(member, &state, renewal, None, signals.wait())
+                    .await;
+            }
+            Some(member)
+        } else {
+            None
+        };
         if !control {
             return Err(local("a host-only daemon must enrol before starting"));
         }
@@ -283,16 +308,29 @@ impl Serve {
         private_file::private_dir(&runtime)
             .map_err(|_| local("could not create runtime directory"))?;
         let monitor = Monitor::start(&state, &runtime)?;
-        let replication_bind = flags.replication_bind.or(file.replication_bind);
         let database = local_status::store_path(&state)?;
-        let mut replica =
-            node_enrolment::BootstrapReplica::prepare(&state, &database, replication_bind)?;
+        let mut replica = if let Some(member) = learner {
+            Some(
+                node_enrolment::BootstrapReplica::prepare_learner(
+                    &state,
+                    &database,
+                    replication_bind,
+                    member,
+                )
+                .await?,
+            )
+        } else {
+            node_enrolment::BootstrapReplica::prepare(&state, &database, replication_bind)?
+        };
         let enrolment_bind = match &replica {
             Some(replica) => replica.enrolment_bind(enrolment_address, enrolment_advertise)?,
             None => enrolment_address,
         };
         let mut enrolment = node_enrolment::Listener::new(enrolment_bind);
         enrolment.bind().await;
+        let local_enrolment_address = enrolment.bound_address().and_then(|bound| {
+            enrolment_advertise.or_else(|| (!bound.ip().is_unspecified()).then_some(bound))
+        });
         let (store, replication) = match &mut replica {
             Some(replica) => {
                 let enrolment_endpoints = replica.record_enrolment(
@@ -307,6 +345,12 @@ impl Serve {
                         snapshot_limits,
                         certificate_seconds,
                         enrolment_endpoints,
+                        api_advertise.or_else(|| {
+                            listener
+                                .as_ref()
+                                .and_then(|listener| listener.local_addr().ok())
+                                .filter(|address| !address.ip().is_unspecified())
+                        }),
                     )
                     .await?;
                 (store, Some(transport))
@@ -375,9 +419,18 @@ impl Serve {
                         .local_addr()
                         .map_err(|_| local("could not read listener address"))?;
                     tracing::info!(%address, "control role listening");
-                    let mut diagnostics = Diagnostics::sqlite(&store, host, started);
+                    let mut diagnostics = Diagnostics::sqlite(&store, host, started, bootstrap.node.actor().incarnation);
+                    diagnostics.enrolment_address = local_enrolment_address;
                     if replication.is_some() {
-                        diagnostics = diagnostics.with_replication();
+                        let directory = state.clone();
+                        diagnostics = diagnostics.with_replication(Arc::new(move |store, id, request| {
+                            let directory = directory.clone();
+                            Box::pin(async move {
+                                canaverald::control_membership::execute(store, id, request, async |position| {
+                                    node_enrolment::BootstrapReplica::collect_checkpoint(store, &directory, position).await
+                                }).await
+                            })
+                        }));
                     }
                     serve_with_diagnostics(
                         listener,
@@ -402,8 +455,9 @@ impl Serve {
                 let result = tokio::select! {
                     _ = monitor.run(&store, Some(path.as_path())) => Err(local("local status monitor stopped")),
                     result = control_plane => result,
-                    _ = inventory => Err(local("host role stopped")),
                     _ = replica_transport => Err(local("replication trust refresh stopped")),
+                    _ = inventory => Err(local("host role stopped")),
+                    () = drive_clock(&*store, change_signal.as_ref()), if replica.is_none() => Err(local("clock driver stopped")),
                 };
                 let _ = stop_enrolment.send(());
                 result
@@ -420,6 +474,69 @@ impl Serve {
             .map_err(|_| local("could not close the durable store"));
         result.and(close)
     }
+}
+
+async fn drive_clock(store: &impl Store, signal: Option<&canaverald::ChangeSignal>) {
+    // Standalone stores can advance the clock without term-bound leader evidence.
+    let mut previous = tokio::time::Instant::now();
+    loop {
+        tokio::time::sleep_until(previous + std::time::Duration::from_secs(1)).await;
+        let Some(elapsed_seconds) = clock_step(&mut previous, tokio::time::Instant::now()) else {
+            continue;
+        };
+        if !matches!(store.ephemeral_clock_available().await, Ok(true)) {
+            continue;
+        }
+        if let Ok(Ok(reply)) = store
+            .read(Query {
+                actor: Actor::Internal,
+                at: 0,
+                kind: QueryKind::Clock,
+            })
+            .await
+        {
+            if let View::Clock(expected_at) = reply.value {
+                let result = store
+                    .propose(Command::V2(CommandV2 {
+                        actor: Actor::Internal,
+                        at: 0,
+                        if_match: None,
+                        operation: None,
+                        mutation: Mutation::AdvanceClock {
+                            expected_at,
+                            elapsed_seconds,
+                        },
+                    }))
+                    .await;
+                if result.is_ok() {
+                    if let Ok(Ok(after)) = store
+                        .read(Query {
+                            actor: Actor::Internal,
+                            at: 0,
+                            kind: QueryKind::Clock,
+                        })
+                        .await
+                    {
+                        if after.cursor != reply.cursor {
+                            if let Some(signal) = signal {
+                                signal.notify();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn clock_step(previous: &mut tokio::time::Instant, observed: tokio::time::Instant) -> Option<u8> {
+    let elapsed = observed.duration_since(*previous).as_secs();
+    if elapsed == 0 {
+        return None;
+    }
+    // Consume this interval even if the caller cannot commit the tick.
+    *previous += std::time::Duration::from_secs(elapsed);
+    Some(elapsed.min(5) as u8)
 }
 
 fn read_settings(path: Option<PathBuf>, default: &Path) -> Result<Settings, Failure> {
@@ -554,6 +671,23 @@ impl Signals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_step_consumes_elapsed_time_even_when_a_tick_fails() {
+        use std::time::Duration;
+        let start = tokio::time::Instant::now();
+        let observed = |ms| start + Duration::from_millis(ms);
+        let mut baseline = start;
+        assert_eq!(clock_step(&mut baseline, observed(999)), None);
+        // The first proposal fails; no later proposal can reuse its second.
+        assert_eq!(clock_step(&mut baseline, observed(1_000)), Some(1));
+        assert_eq!(clock_step(&mut baseline, observed(1_999)), None);
+        // A stall consumes all seven intervening seconds but contributes five.
+        assert_eq!(clock_step(&mut baseline, observed(8_125)), Some(5));
+        assert_eq!(clock_step(&mut baseline, observed(8_999)), None);
+        assert_eq!(clock_step(&mut baseline, observed(9_000)), Some(1));
+        assert_eq!(baseline, observed(9_000));
+    }
 
     #[tokio::test]
     async fn daemon_reapplies_snapshot_limits_on_startup() {

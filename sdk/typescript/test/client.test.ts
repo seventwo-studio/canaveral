@@ -1,10 +1,10 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { ApiError, CanaveralClient, collectPages, composeJoinString, generateCredential, InvalidResponseError, paginate, setupAccountId, UncertainMutationError } from "../src/index.js";
+import { ApiError, CanaveralClient, composeJoinString, InvalidResponseError, collectPages, generateCredential, paginate, setupAccountId, UncertainMutationError } from "../src/index.js";
 import type { JoinMaterial, Operation } from "../src/index.js";
-import { operationIds, validatedFetch } from "./contract.js";
+import { operationIds, unwrappedOperationIds, validatedFetch } from "./contract.js";
 import type { FakeReply } from "./contract.js";
-import { account, amounts, audit, candidate, controlSet, defaults, diagnostics, grant, id, installation, issue, joinMaterial, joinToken, key, listedOrganisation, me, node, nodeUsage, now, organisation, orgMember, page, project, scope, session } from "./fixtures.js";
+import { account, amounts, controlSet, joinMaterial, nodeUsage, audit, budgets, candidate, diagnostics, grant, id, identity, installation, issue, joinToken, key, listedOrganisation, me, node, nodeDefaults, now, organisation, orgMember, page, placement, project, roles, scope, session } from "./fixtures.js";
 
 const baseUrl = "http://127.0.0.1/api/v1";
 const org = { organisationId: organisation.id };
@@ -14,32 +14,37 @@ const member = { ...org, organisationMemberId: orgMember.id };
 const projectMember = { ...scope, projectMemberId: grant.id };
 const projectKey = { ...scope, keyId: key.id };
 const setupAudit = { ...org, setupId: audit.id };
-const setup = { id: audit.id, token: generateCredential("setup"), expiresAt: now + 60 };
+const setup = { id: audit.id, token: generateCredential("setup"), ttlSeconds: 60 };
 const ok = (data: unknown): FakeReply => ({ status: 200, data });
 const created = (data: unknown): FakeReply => ({ status: 201, data });
 const empty: FakeReply = { status: 204 };
+
+// The HTTP operations the client wraps as methods.
+type Wrapped = Exclude<Extract<keyof CanaveralClient, Operation>, "watchResources">;
 
 const cases = {
   getInstallation: [c => c.getInstallation(), ok(installation)],
   getInstallationDiagnostics: [c => c.getInstallationDiagnostics(), ok(diagnostics)],
   getControlSet: [c => c.getControlSet(), ok(controlSet)],
   editInstallation: [c => c.editInstallation({ ...version, ...name }), ok(installation)],
+  getNodeDefaults: [c => c.getNodeDefaults(), { ...ok(nodeDefaults), headers: { ETag: '"1"' } }],
+  setNodeDefaults: [c => c.setNodeDefaults({ ...version, body: { roles, budgets } }), ok(nodeDefaults)],
+  explainPlacement: [c => c.explainPlacement({
+    architecture: "aarch64", role: "vm", bucket: "permanent", cpuMillicores: 500, memoryBytes: 1024 ** 3,
+    diskBytes: 1024 ** 3, gpuMemoryBytes: 0, preemptible: true, excludedNodes: [id(98), id(99)],
+  }), ok(placement)],
   listNodes: [c => c.listNodes({ limit: 5, cursor: "previous" }), ok(page([node]))],
   getNode: [c => c.getNode({ nodeId: node.id }), ok(node)],
-  getNodeUsage: [c => c.getNodeUsage({ nodeId: node.id }), ok(nodeUsage)],
-  editNode: [c => c.editNode({ nodeId: node.id, ...version, ...name }), ok(node)],
-  removeNode: [c => c.removeNode({ nodeId: node.id, ...version, force: false }), empty],
-  rotateNodeIdentity: [c => c.rotateNodeIdentity({ nodeId: node.id, ...version,
-    body: { meshPublicKey: "test-key", endpoints: ["127.0.0.1:3800"] } }), ok(node)],
-  getNodeDefaults: [c => c.getNodeDefaults(), { ...ok(defaults), headers: { ETag: '"1"' } }],
-  setNodeDefaults: [c => c.setNodeDefaults({ ...version,
-    body: { roles: defaults.roles, budgets: defaults.budgets } }), ok(defaults)],
-  listJoinTokens: [c => c.listJoinTokens(), ok(page([joinToken], null))],
-  getJoinMaterial: [c => c.getJoinMaterial(), ok(joinMaterial)],
-  createJoinToken: [c => c.createJoinToken({ body: { token: generateCredential("join"), ttlSeconds: 900 } }), created(joinToken)],
+  editNode: [c => c.editNode({ nodeId: node.id, ...version, body: { name: "Example", roles, budgets } }), ok(node)],
+  removeNode: [c => c.removeNode({ nodeId: node.id, ...version, force: true }), empty],
+  rotateNodeIdentity: [c => c.rotateNodeIdentity({ nodeId: node.id, ...version, body: identity }), ok(node)],
+  listJoinTokens: [c => c.listJoinTokens({ limit: 5 }), ok({ items: [joinToken], nextCursor: null, watchCursor: null })],
+  createJoinToken: [c => c.createJoinToken({ body: {
+    token: generateCredential("join"), ttlSeconds: 900, name: joinToken.name, roles,
+  } }), created(joinToken)],
   revokeJoinToken: [c => c.revokeJoinToken({ joinTokenId: joinToken.id, ...version }), empty],
-  explainPlacement: [c => c.explainPlacement({ ...amounts, role: "vm", bucket: "permanent", architecture: "aarch64",
-    excludedNodes: [node.id, id(12)] }), ok({ decision: { kind: "blocked", reason: "node_excluded" }, nodes: [] })],
+  getNodeUsage: [c => c.getNodeUsage({ nodeId: node.id }), ok(nodeUsage)],
+  getJoinMaterial: [c => c.getJoinMaterial(), ok(joinMaterial)],
   listOrganisations: [c => c.listOrganisations(), ok(page([listedOrganisation]))],
   getOrganisation: [c => c.getOrganisation(org), { ...ok(organisation), headers: { ETag: '"17"' } }],
   createOrganisation: [c => c.createOrganisation({ ...name }), created(organisation)],
@@ -52,10 +57,10 @@ const cases = {
   listSetupAudit: [c => c.listSetupAudit(org), ok(page([audit]))],
   getSetupAudit: [c => c.getSetupAudit(setupAudit), ok(audit)],
   issueSetupCredential: [c => c.issueSetupCredential({ ...org, body: {
-    memberId: orgMember.id, token: setup.token, expiresAt: setup.expiresAt,
+    memberId: orgMember.id, token: setup.token, ttlSeconds: setup.ttlSeconds,
   } }), empty],
   issueFirstOwnerSetup: [c => c.issueFirstOwnerSetup({ ...org, body: {
-    token: setup.token, expiresAt: setup.expiresAt, note: "For the first owner",
+    token: setup.token, ttlSeconds: setup.ttlSeconds, note: "For the first owner",
   } }), empty],
   listProjects: [c => c.listProjects(org), ok(page([project]))],
   getProject: [c => c.getProject(scope), ok(project)],
@@ -83,11 +88,16 @@ const cases = {
     ...created({ session, delivery: "cookie" }), headers: { "Cache-Control": "no-store" },
   }],
   signOut: [c => c.signOut(), empty],
-} satisfies Record<Exclude<Operation, "watchResources">, [(client: CanaveralClient) => Promise<{ data: unknown; version?: number }>, FakeReply]>;
+} satisfies Record<Wrapped, [(client: CanaveralClient) => Promise<{ data: unknown; version?: number }>, FakeReply]>;
 
 describe("contract methods", () => {
-  it("covers the hand-written methods for every OpenAPI HTTP operation", () => {
-    expect(Object.keys(cases).sort()).toEqual(operationIds.filter(id => id !== "watchResources").sort());
+  it("covers the hand-written methods for every OpenAPI HTTP operation it does not list as unwrapped", () => {
+    const unwrapped = new Set(unwrappedOperationIds);
+    expect(unwrappedOperationIds.every(id => operationIds.includes(id))).toBe(true);
+    expect(Object.keys(cases).sort())
+      .toEqual(operationIds.filter(id => id !== "watchResources" && !unwrapped.has(id)).sort());
+    const client = new CanaveralClient({ baseUrl, fetch: () => Promise.reject(new Error("unused")) });
+    for (const id of unwrapped) expect(id in client, id).toBe(false);
   });
   for (const [operation, [run, reply]] of Object.entries(cases)) {
     it(operation, async () => {
@@ -218,7 +228,7 @@ it("resends the same generated IDs, operation ID and body after a lost response"
   expect(fixture.calls[1]).toEqual(fixture.calls[0]);
 });
 
-it("replays a first-owner replacement and surfaces its completed-setup conflict", async () => {
+it("replays a first-owner replacement and keeps its outcome unknown after a completed-setup conflict", async () => {
   const replacement = { ...setup, id: id(1234) };
   const fixture = validatedFetch(call => {
     expect(call.operation).toBe("issueFirstOwnerSetup");
@@ -227,8 +237,10 @@ it("replays a first-owner replacement and surfaces its completed-setup conflict"
     return { ...issue(409, "first_owner_setup_complete"), drop: fixture.calls.length === 1 };
   });
   const client = new CanaveralClient({ baseUrl, fetch: fixture.fetch });
-  await expect(client.issueFirstOwnerSetup({ ...org, body: replacement }))
-    .rejects.toMatchObject({ status: 409, code: "first_owner_setup_complete" });
+  const error = await client.issueFirstOwnerSetup({ ...org, body: replacement }).catch((error: unknown) => error);
+  // The lost reply may have committed this replacement, so the later conflict cannot settle it.
+  expect(error).toBeInstanceOf(UncertainMutationError);
+  expect(error).toMatchObject({ reason: "refused", status: 409, apiError: { code: "first_owner_setup_complete" }, canRetry: true });
   fixture.assertValid();
   expect(fixture.calls).toHaveLength(2);
   expect(fixture.calls[1]).toEqual(fixture.calls[0]);
@@ -247,6 +259,32 @@ it("honors caller-supplied IDs, preconditions, and typed conflicts", async () =>
     .rejects.toMatchObject({ code: "version_conflict", status: 412 });
   fixture.assertValid();
   expect(fixture.calls).toHaveLength(1);
+});
+
+it("encodes placement arrays and booleans in OpenAPI form style", async () => {
+  const fixture = validatedFetch(call => {
+    expect(call.url.searchParams.get("excludedNodes")).toBe(`${id(98)},${id(99)}`);
+    expect(call.url.searchParams.get("preemptible")).toBe("true");
+    expect(call.url.searchParams.has("failover")).toBe(false);
+    return ok(placement);
+  });
+  await cases.explainPlacement[0](new CanaveralClient({ baseUrl, fetch: fixture.fetch }));
+  fixture.assertValid();
+});
+
+it("exposes the field pointer of an invalid node budget", async () => {
+  const fixture = validatedFetch(() => ({ status: 422, data: {
+    status: 422, code: "budget_cpu_exceeded", type: "urn:canaveral:problem:budget_cpu_exceeded",
+    title: "Test response", field: "/budgets/permanent/cpuMillicores",
+  } }));
+  const client = new CanaveralClient({ baseUrl, fetch: fixture.fetch });
+  await expect(client.editNode({ nodeId: node.id, ...version, body: { budgets } }))
+    .rejects.toMatchObject({ status: 422, code: "budget_cpu_exceeded", problem: { field: "/budgets/permanent/cpuMillicores" } });
+  fixture.assertValid();
+});
+
+it("generates join tokens in the documented format", () => {
+  expect(/^cnv_join_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(generateCredential("join"))).toBe(true);
 });
 
 it("never retries sign-in, setup redemption or sign-out automatically", async () => {

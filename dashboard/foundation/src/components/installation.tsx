@@ -6,7 +6,7 @@ import { DateTime, bytes, enumLabel } from "./presentation";
 import { Badge } from "./ui/badge";
 import { invitationCredential } from "./credential";
 import { Diagnostics } from "./diagnostics";
-import { Connection, Details, Empty, Field, intent, invitationExpiry, Loading, Mutation, NotAvailable, Section, value, ViewError } from "./shared";
+import { Connection, Details, Empty, Field, intent, invitationExpiry, invitationTtlSeconds, Loading, Mutation, NotAvailable, Section, value, ViewError } from "./shared";
 
 // The daemon normally reports inventory every 15 seconds. Allow four intervals.
 const maxReportAge = 60;
@@ -106,14 +106,14 @@ export function Installation({ client, organisationId, checkAccount, signedOut }
     {view.data && <Section title={organisationId ? "Organisation" : "Organisations"} action={!organisationId && <Mutation title="Create organisation" primary changed={changed}
         description="Create an organisation for your team." prepare={(form, signal) => {
           const setup = form.get("firstOwner") === "on" ? undefined : {
-            id: crypto.randomUUID(), token: generateCredential("setup"), expiresAt: invitationExpiry(),
+            id: crypto.randomUUID(), token: generateCredential("setup"), ttlSeconds: invitationTtlSeconds,
           };
           const request = { ...intent(), signal, organisationId: crypto.randomUUID(), body: {
             name: value(form, "name"), firstOwnerId: crypto.randomUUID(), setup,
           } };
           return {
             submit: () => client.createOrganisation(request),
-            credential: setup ? invitationCredential(setup.token, request.body.name, "first owner", setup.expiresAt) : undefined,
+            credential: setup ? invitationCredential(setup.token, request.body.name, "first owner", invitationExpiry()) : undefined,
           };
         }}>
         <Field label="Organisation name" name="name" maxLength={128} required />
@@ -153,11 +153,11 @@ export function Installation({ client, organisationId, checkAccount, signedOut }
                 }}
                 prepare={(_, signal) => {
                   const token = generateCredential("setup");
-                  const expiresAt = invitationExpiry();
-                  const request = { ...intent(), signal, organisationId: org.id, body: { id: crypto.randomUUID(), token, expiresAt } };
+                  const request = { ...intent(), signal, organisationId: org.id,
+                    body: { id: crypto.randomUUID(), token, ttlSeconds: invitationTtlSeconds } };
                   return {
                     submit: () => client.issueFirstOwnerSetup(request),
-                    credential: invitationCredential(token, org.name, "first owner", expiresAt),
+                    credential: invitationCredential(token, org.name, "first owner", invitationExpiry()),
                   };
                 }} />
             </div>}

@@ -1,5 +1,652 @@
 // Generated from api/openapi.yaml by openapi-typescript. Do not edit.
 export interface paths {
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Claim the lease key
+         * @description The body names the request generation, as for cancel, renew and release. A claim
+         *     naming another generation of this request ID returns ephemeral_transition and changes
+         *     nothing.
+         *     Only the submitter can claim the key. After issuance, a claim with the same or a
+         *     different Operation-Id returns lease_key_already_issued. The server cannot recover
+         *     the raw key if the 201 response was lost. A timed-out claim may have committed.
+         *     Each handler pins its previous verifier
+         *     digest at admission and may propose up to three times while that digest is unchanged.
+         *     If another handler supersedes that digest, or all attempts race, the response is
+         *     lease_key_claim_raced with Retry-After. Retry with the same Operation-Id. If
+         *     that returns lease_key_already_issued and the client has no working key, it must
+         *     release the lease and request a new one to get a key. A refusal recorded in a
+         *     claim receipt keeps that outcome.
+         *     A receipt with a conflicting fingerprint returns operation_conflict.
+         */
+        put: operations["issueLeaseKey"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Discover a lease's target capabilities
+         * @description The returned channel identifies the host's session and must accompany every operation.
+         *     Two advertisement requests per lease may run concurrently. Excess requests return
+         *     capability_busy with Retry-After.
+         */
+        get: operations["getCapabilities"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities/{capabilityOperation}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Invoke a target operation
+         * @description Use the capability contract's typed arguments and ordered mutation number. A retry uses
+         *     the original channel and mutation. A missing target file or handle returns capability_not_found.
+         *     Lease authority failures use concealed not_found. Use the capability WebSocket for files.upload,
+         *     files.download, commands.inspect, terminal.attach, terminal.reconnect and terminal.write.
+         *     Use the Network WebSocket for network.tunnel and network.forward.
+         *     Directory creation uses files.write as its path and files.mkdir as its request operation.
+         *     Lifecycle start, stop and restart require Operation-Id and empty arguments.
+         *     Omit the ordered mutation number for Lifecycle. After the channel changes,
+         *     rediscover it and resend the same operation and Operation-Id to recover its receipt.
+         *     If the effect is uncertain, the host holds further Lifecycle effects while it observes
+         *     the same execution. Snapshot and restore are reserved and return capability_unsupported.
+         */
+        put: operations["invokeCapability"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capability-stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Exchange capability requests and results over WebSocket
+         * @description Negotiate canaveral.capability.v1. Send one CapabilityCall JSON text frame at a time
+         *     and wait for its CapabilityFrame response before sending another. Use the last
+         *     acknowledged cursor when reconnecting on the same channel. A disconnected in-flight
+         *     mutation may have completed. Retry it with its original channel and mutation number.
+         *     Only text requests refresh the five-minute idle deadline. The daemon accepts at most
+         *     four sockets per lease and 32 in total. Remote targets are refused before upgrading.
+         *     Server-initiated ends send a problem frame and then Close. Code 4400 means correct the
+         *     request or framing. Code 4408 means reconnect after idle timeout. Code 4410 means stop
+         *     using the ended or revoked credential. Code 4412 means rediscover the channel before
+         *     sending new work. Code 1013 means retry with backoff.
+         *     For TCP negotiate canaveral.network.v1 and send one NetworkOpen frame within five
+         *     seconds. network.tunnel dials a guest port and network.forward opens a guest listener.
+         *     Both are pinned to 127.0.0.1. Open a new WebSocket with accept and its opaque ticket to
+         *     attach an incoming connection. The listener can reject the ticket. An open event
+         *     confirms readiness. Binary frames contain between 1 and 32768 bytes and must fit
+         *     within available send credit. A half_close event ends only its sender's direction.
+         *     A clean close follows delivery to both local sockets. Close on a listener invalidates
+         *     its tickets and waits for the guest to close the listener and its connections.
+         *     Close on a data stream cancels it. Problem frames precede abnormal closes, including
+         *     cancellation and channel loss. Tickets are single use and scoped to their live lease and channel.
+         *     Network shares the same socket admission and live lease checks. Network streams
+         *     have no Operation-Id, resume cursor, or replay.
+         *     For Display negotiate canaveral.display.v1 and send one DisplaySubscribe frame
+         *     within five seconds. Wait for open and grant 4194304 bytes to receive one current
+         *     image. Buffer the binary chunks after frame and present the PNG only after frame_end
+         *     and successful verification of the bytes and SHA-256 manifest. Resize precedes
+         *     the first image with new dimensions. Send close to end the subscription. Send
+         *     display.close on the capability PUT route to release the view.
+         */
+        get: operations["streamCapabilities"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/volumes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** List volumes */
+        get: operations["listVolumes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** Read volume */
+        get: operations["getVolume"];
+        /** Create volume */
+        put: operations["createVolume"];
+        post?: never;
+        /** Mark for deletion volume */
+        delete: operations["deleteVolume"];
+        options?: never;
+        head?: never;
+        /**
+         * Grow a volume
+         * @description Returns volume_writer_busy while the copy is attached or a dispatch is in flight.
+         */
+        patch: operations["growVolume"];
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/recovery": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** Read recovery status for a volume copy */
+        get: operations["getVolumeRecovery"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/clear-hold": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Record an operator clear of a volume hold
+         * @description Uses the current copy ID and epoch. Preserves writer ownership and detach proof requirements.
+         */
+        put: operations["clearVolumeHold"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/discard-copy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Record operator discard of a stale volume copy
+         * @description Releases the charge for the stale copy. The project keeps its logical quota charge until the volume is deleted.
+         */
+        put: operations["discardVolumeCopy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/vms": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** List VM resources */
+        get: operations["listVms"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** Read VM resource */
+        get: operations["getVm"];
+        /**
+         * Create VM resource
+         * @description Writes normally come from the direct manager. A stack assertion requires a project owner.
+         */
+        put: operations["createVm"];
+        post?: never;
+        /** Mark for deletion VM resource */
+        delete: operations["deleteVm"];
+        options?: never;
+        head?: never;
+        /**
+         * Edit desired state for VM resource
+         * @description Writes normally come from the direct manager. A stack assertion requires a project owner.
+         */
+        patch: operations["editVm"];
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}/management": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /** Set management for VM resource */
+        put: operations["manageVm"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/services": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** List service resources */
+        get: operations["listServices"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** Read service resource */
+        get: operations["getService"];
+        /**
+         * Create service resource
+         * @description Writes normally come from the direct manager. A stack assertion requires a project owner.
+         */
+        put: operations["createService"];
+        post?: never;
+        /** Mark for deletion service resource */
+        delete: operations["deleteService"];
+        options?: never;
+        head?: never;
+        /**
+         * Edit desired state for service resource
+         * @description Writes normally come from the direct manager. A stack assertion requires a project owner.
+         */
+        patch: operations["editService"];
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}/management": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /** Set management for service resource */
+        put: operations["manageService"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/routes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** List route resources */
+        get: operations["listRoutes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** Read route resource */
+        get: operations["getRoute"];
+        /**
+         * Create route resource
+         * @description Writes normally come from the direct manager. A stack assertion requires a project owner.
+         */
+        put: operations["createRoute"];
+        post?: never;
+        /** Mark for deletion route resource */
+        delete: operations["deleteRoute"];
+        options?: never;
+        head?: never;
+        /**
+         * Edit desired state for route resource
+         * @description Writes normally come from the direct manager. A stack assertion requires a project owner.
+         */
+        patch: operations["editRoute"];
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/management": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /** Set management for route resource */
+        put: operations["manageRoute"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List ephemeral requests */
+        get: operations["listEphemeral"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read an ephemeral request */
+        get: operations["getEphemeral"];
+        /**
+         * Submit an ephemeral request
+         * @description After 128 refused submissions in one logical minute, a project receives rate_limited with Retry-After for additional refusals. Retry the same intent with the same operation ID.
+         */
+        put: operations["submitEphemeral"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Cancel a waiting ephemeral request
+         * @description Before the queue deadline the request becomes cancelled. At or after the deadline, compared with the committed logical clock at apply, it becomes deadline_passed instead. Either way it stops charging waiting quota.
+         */
+        put: operations["cancelEphemeral"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/renew": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Renew an ephemeral lease
+         * @description ttlSeconds is the remaining time from the committed logical clock at apply. A lease whose deadline has been reached cannot be renewed.
+         */
+        put: operations["renewEphemeral"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/release": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Release an ephemeral lease
+         * @description Before the lease deadline the lease becomes released. At or after the deadline, compared with the committed logical clock at apply, it becomes expired instead. Quota and capacity return when the host confirms destruction.
+         */
+        put: operations["releaseEphemeral"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/placement": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Explain placement for an ephemeral request */
+        get: operations["explainEphemeral"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/ephemeral-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get organisation ephemeral policy */
+        get: operations["getOrganisationEphemeralPolicy"];
+        /** Set organisation ephemeral policy */
+        put: operations["setOrganisationEphemeralPolicy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get project ephemeral policy */
+        get: operations["getProjectEphemeralPolicy"];
+        /** Set project ephemeral policy */
+        put: operations["setProjectEphemeralPolicy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/ephemeral-ceiling": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get organisation ephemeral ceiling */
+        get: operations["getOrganisationEphemeralCeiling"];
+        /** Set organisation ephemeral ceiling */
+        put: operations["setOrganisationEphemeralCeiling"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ephemeral-queue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get ephemeral queue */
+        get: operations["getEphemeralQueue"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/installation": {
         parameters: {
             query?: never;
@@ -48,6 +695,26 @@ export interface paths {
          */
         get: operations["getControlSet"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/installation/control-membership": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Prepare, apply, archive or withdraw a control membership intent
+         * @description Reuse Operation-Id for every phase and retry of a change. Apply resumes against the pending joint revision when present. If a checkpoint is required, submit an archive request for the position shown by getControlSet and retry apply. A follower returns control_leader_required with the committed leader address in Canaveral-Leader.
+         */
+        put: operations["manageControlMembership"];
         post?: never;
         delete?: never;
         options?: never;
@@ -638,6 +1305,571 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        IssuedLeaseKey: {
+            leaseKey: string;
+        };
+        /** @enum {string} */
+        CapabilityOperation: "files.list" | "files.stat" | "files.read" | "files.write" | "files.upload" | "files.download" | "files.delete" | "files.mkdir" | "terminal.open" | "terminal.attach" | "terminal.resize" | "terminal.write" | "terminal.reconnect" | "terminal.close" | "commands.run" | "commands.inspect" | "commands.cancel" | "display.open" | "display.frames" | "display.close" | "input.pointer" | "input.keys" | "input.text" | "input.gestures" | "accessibility.tree" | "accessibility.query" | "accessibility.act" | "apps.install" | "apps.launch" | "apps.terminate" | "apps.list" | "network.tunnel" | "network.forward" | "lifecycle.start" | "lifecycle.stop" | "lifecycle.restart" | "lifecycle.snapshot" | "lifecycle.restore";
+        CapabilityCall: {
+            channel: components["schemas"]["Id"];
+            request: {
+                /** @constant */
+                version: 1;
+                operation: components["schemas"]["CapabilityOperation"];
+                mutation?: number;
+                /** @description Operation-specific arguments from the capability contract. */
+                arguments: Record<string, never>;
+            };
+        };
+        CapabilityFrame: {
+            /** @constant */
+            type: "result";
+            value: unknown;
+        } | {
+            /** @constant */
+            type: "problem";
+            problem: components["schemas"]["Problem"];
+        };
+        TargetCapabilities: {
+            channel: components["schemas"]["Id"];
+            /**
+             * @description Selected file transfer transport when a provider is available. Managed-agent bulk data is reserved for a later protocol version.
+             * @enum {string}
+             */
+            fileTransferRoute?: "managed_agent" | "ssh";
+            advertisement: {
+                /** @constant */
+                version: 1;
+                operations: components["schemas"]["CapabilityOperation"][];
+                /** @description Readers may ignore additional advertised limit fields. */
+                limits: {
+                    list_entries: number;
+                    list_bytes: number;
+                    directory_scan_entries: number;
+                    file_bytes: number;
+                    transfer_bytes: number;
+                    chunk_bytes: number;
+                    concurrent_transfers: number;
+                    concurrent_commands: number;
+                    concurrent_terminals: number;
+                    process_output_bytes: number;
+                    terminal_replay_bytes: number;
+                    timeout_ms: number;
+                    idle_ms: number;
+                    absolute_ms: number;
+                    env_entries: number;
+                    env_bytes: number;
+                    stdin_bytes: number;
+                    reconnect_ms: number;
+                    receipts: number;
+                    network?: components["schemas"]["NetworkLimits"];
+                } & {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        /** @description Listener count cannot exceed stream count. Connect, accept and idle deadlines cannot exceed the absolute lifetime. */
+        NetworkLimits: {
+            /** @constant */
+            endpoint: "ipv4_loopback";
+            listeners: number;
+            streams: number;
+            window_bytes: number;
+            connect_ms: number;
+            accept_ms: number;
+            idle_ms: number;
+            lifetime_ms: number;
+        };
+        DisplaySubscribe: {
+            channel: components["schemas"]["Id"];
+            request: {
+                /** @constant */
+                version: 1;
+                /** @constant */
+                operation: "display.frames";
+                arguments: {
+                    view: number;
+                    cursor: number;
+                    control: number;
+                };
+            };
+        };
+        DisplayControl: {
+            /** @constant */
+            type: "close";
+        } | {
+            /** @constant */
+            type: "credit";
+            /** @constant */
+            bytes: 4194304;
+        };
+        DisplayEvent: {
+            /** @constant */
+            type: "open";
+        } | {
+            /** @constant */
+            type: "frame_end";
+            sequence: number;
+        } | {
+            /** @constant */
+            type: "resize";
+            width: number;
+            height: number;
+        } | {
+            /** @constant */
+            type: "frame";
+            frame: {
+                sequence: number;
+                width: number;
+                height: number;
+                /** @constant */
+                mime: "image/png";
+                manifest: {
+                    bytes: number;
+                    sha256: string;
+                };
+            };
+        };
+        NetworkOpen: {
+            channel: components["schemas"]["Id"];
+            request: {
+                /** @enum {unknown} */
+                operation: "network.tunnel" | "network.forward";
+                port: number;
+            } | {
+                /** @constant */
+                operation: "accept";
+                ticket: components["schemas"]["Id"];
+            };
+        };
+        NetworkControl: {
+            /** @enum {unknown} */
+            type: "half_close" | "close";
+        } | {
+            /** @constant */
+            type: "reject";
+            ticket: components["schemas"]["Id"];
+        };
+        NetworkEvent: {
+            /** @enum {unknown} */
+            type: "open" | "half_close" | "close";
+        } | {
+            /** @constant */
+            type: "credit";
+            bytes: number;
+        } | {
+            /** @constant */
+            type: "incoming";
+            ticket: components["schemas"]["Id"];
+        };
+        ImageRef: {
+            id: components["schemas"]["Id"];
+        };
+        VolumeRef: {
+            id: components["schemas"]["Id"];
+        };
+        SecretRef: {
+            id: components["schemas"]["Id"];
+        };
+        PermanentManager: {
+            /** @constant */
+            kind: "direct";
+        } | {
+            /** @constant */
+            kind: "stack";
+            id: components["schemas"]["Id"];
+        } | {
+            /** @constant */
+            kind: "gitops";
+            id: components["schemas"]["Id"];
+        } | {
+            /** @constant */
+            kind: "terraform";
+            id: components["schemas"]["Id"];
+        };
+        PermanentWriteManager: {
+            /** @constant */
+            kind: "direct";
+        } | {
+            /** @constant */
+            kind: "stack";
+            id: components["schemas"]["Id"];
+        };
+        PermanentVmBoot: {
+            /** @constant */
+            platform: "linux";
+            image: components["schemas"]["ImageRef"];
+        } | {
+            /** @constant */
+            platform: "macos";
+            image: components["schemas"]["ImageRef"];
+        } | {
+            /** @constant */
+            platform: "windows";
+            installMedia: components["schemas"]["ImageRef"];
+            /** @constant */
+            uefi: true;
+            /** @constant */
+            vtpm: true;
+        };
+        PermanentVmConfig: {
+            /** @enum {unknown} */
+            architecture: "aarch64" | "x86_64";
+            resources: components["schemas"]["PermanentResourceAmounts"];
+            boot: components["schemas"]["PermanentVmBoot"];
+            volumes: components["schemas"]["VolumeRef"][];
+            secrets: components["schemas"]["SecretRef"][];
+        };
+        /** @enum {unknown} */
+        PermanentRestartPolicy: "always" | "on_failure" | "never";
+        PermanentHealthCheck: {
+            port: string;
+            intervalSeconds: number;
+            timeoutSeconds: number;
+            failureThreshold: number;
+            /** @default 2 */
+            successThreshold?: number;
+        };
+        PermanentServicePort: {
+            name: string;
+            port: number;
+        };
+        PermanentContainer: {
+            name: string;
+            image: components["schemas"]["ImageRef"];
+            resources: components["schemas"]["PermanentResourceAmounts"];
+            ports: components["schemas"]["PermanentServicePort"][];
+            healthCheck?: components["schemas"]["PermanentHealthCheck"] | null;
+            restartPolicy: components["schemas"]["PermanentRestartPolicy"];
+            volumes: components["schemas"]["VolumeRef"][];
+            secrets: components["schemas"]["SecretRef"][];
+        };
+        /** @description Tenant quota counts declared resources. Isolated placements provisionally add 100 millicores and 128 MiB per replica to the node ledger. */
+        PermanentServiceConfig: {
+            /** @enum {unknown} */
+            architecture: "aarch64" | "x86_64";
+            containers: components["schemas"]["PermanentContainer"][];
+            /** @description Desired count. Scale-down retires highest ordinals first and retains reservations pending proof. A service with writable volumes is limited to one replica. */
+            replicas: number;
+        };
+        PermanentRouteConfig: {
+            listener: {
+                /** @constant */
+                kind: "https";
+                hostname: string;
+            } | {
+                /** @constant */
+                kind: "tcp";
+                port: number;
+            };
+            backend: {
+                /** @constant */
+                kind: "service";
+                serviceId: components["schemas"]["Id"];
+                port: string;
+            } | {
+                /** @constant */
+                kind: "environment";
+                requestId: components["schemas"]["Id"];
+                port: number;
+            };
+            /** @enum {unknown} */
+            audience: "public" | "project_members" | "mesh_only";
+        };
+        /** @enum {unknown} */
+        PermanentState: "desired" | "deleting";
+        /** @enum {unknown} */
+        PermanentReplicaState: "starting" | "ready" | "not_ready" | "stopped" | "uncertain";
+        VolumeBytes: number;
+        VolumePlacement: {
+            /** @constant */
+            kind: "local";
+            nodeId: components["schemas"]["Id"];
+        } | {
+            /** @constant */
+            kind: "scheduled";
+        } | {
+            /** @constant */
+            kind: "replicated";
+            copies: number;
+        };
+        VolumeSpec: {
+            sizeBytes: components["schemas"]["VolumeBytes"];
+            placement: components["schemas"]["VolumePlacement"];
+        };
+        VolumeGrow: {
+            sizeBytes: components["schemas"]["VolumeBytes"];
+        };
+        VolumeRecoveryInput: {
+            copyId: components["schemas"]["Id"];
+            epoch: components["schemas"]["Version"];
+        };
+        VolumeRecovery: {
+            copyId: components["schemas"]["Id"];
+            epoch: components["schemas"]["Version"];
+            stale: boolean;
+            held: boolean;
+        };
+        /** @enum {string} */
+        VolumeState: "desired" | "deleting";
+        /**
+         * @description Allocation pending waits for the storage host allocator to plan and commit a copy. Engine refused and stale copy are recovery conditions.
+         * @enum {string}
+         */
+        VolumeCondition: "allocation_pending" | "provision_pending" | "growth_pending" | "deletion_pending" | "attachment_pending" | "detach_unconfirmed" | "unavailable" | "engine_refused" | "stale_copy";
+        VolumeObservation: {
+            copyId: components["schemas"]["Id"];
+            sizeBytes: components["schemas"]["VolumeBytes"] | null;
+            attached: boolean;
+        };
+        VolumeResource: {
+            id: components["schemas"]["Id"];
+            project: components["schemas"]["ProjectScope"];
+            version: components["schemas"]["Version"];
+            generation: components["schemas"]["Version"];
+            spec: components["schemas"]["VolumeSpec"];
+            state: components["schemas"]["VolumeState"];
+            observed: components["schemas"]["VolumeObservation"] | null;
+            conditions: components["schemas"]["VolumeCondition"][];
+        };
+        VolumePage: {
+            items: components["schemas"]["VolumeResource"][];
+            nextCursor: components["schemas"]["Cursor"] | null;
+            watchCursor: components["schemas"]["Cursor"] | null;
+        };
+        /** @enum {unknown} */
+        PermanentConditionType: "reference_unresolved" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "publication_pending" | "readiness_pending" | "not_ready" | "host_uncertain" | "management_drift" | "deletion_pending" | "scaling_down";
+        PermanentCondition: {
+            type: components["schemas"]["PermanentConditionType"];
+            reason: string;
+            message?: string;
+            choices?: string[];
+        };
+        PermanentWriteReceipt: {
+            version: components["schemas"]["Version"];
+        };
+        PermanentPatch: {
+            /** @description RFC 7396 merge patch on the stored spec. Omitted keys are preserved, null removes an optional key and arrays are replaced in full. */
+            spec: Record<string, never>;
+            manager?: components["schemas"]["PermanentWriteManager"];
+        };
+        PermanentReplicaReport: {
+            permitId: components["schemas"]["Version"];
+            replica: number;
+            generation: components["schemas"]["Version"];
+            sequence: components["schemas"]["Version"];
+            state: components["schemas"]["PermanentReplicaState"];
+            exits: number;
+            restarts: number;
+            stopEvidence: ("exit_confirmed" | "absence_confirmed") | null;
+        };
+        PermanentManagement: {
+            manager: components["schemas"]["PermanentWriteManager"];
+        };
+        VmSpec: {
+            /** @constant */
+            schemaVersion: 1;
+            name: string;
+            workload: {
+                /** @constant */
+                kind: "vm";
+                config: components["schemas"]["PermanentVmConfig"];
+            };
+        };
+        VmWrite: {
+            spec: components["schemas"]["VmSpec"];
+            manager?: components["schemas"]["PermanentWriteManager"];
+        };
+        VmResource: {
+            id: components["schemas"]["Id"];
+            project: components["schemas"]["PermanentProjectScope"];
+            spec: components["schemas"]["VmSpec"];
+            version: components["schemas"]["Version"];
+            generation: components["schemas"]["Version"];
+            state: components["schemas"]["PermanentState"];
+            managedBy: components["schemas"]["PermanentManager"];
+            drift: components["schemas"]["PermanentManager"] | null;
+            observed: components["schemas"]["PermanentReplicaReport"][];
+            conditions: components["schemas"]["PermanentCondition"][];
+        };
+        VmPage: {
+            items: components["schemas"]["VmResource"][];
+            nextCursor: components["schemas"]["Cursor"] | null;
+            watchCursor: components["schemas"]["Cursor"];
+        };
+        ServiceSpec: {
+            /** @constant */
+            schemaVersion: 1;
+            name: string;
+            workload: {
+                /** @constant */
+                kind: "service";
+                config: components["schemas"]["PermanentServiceConfig"];
+            };
+        };
+        ServiceWrite: {
+            spec: components["schemas"]["ServiceSpec"];
+            manager?: components["schemas"]["PermanentWriteManager"];
+        };
+        ServiceResource: {
+            id: components["schemas"]["Id"];
+            project: components["schemas"]["PermanentProjectScope"];
+            spec: components["schemas"]["ServiceSpec"];
+            version: components["schemas"]["Version"];
+            generation: components["schemas"]["Version"];
+            state: components["schemas"]["PermanentState"];
+            managedBy: components["schemas"]["PermanentManager"];
+            drift: components["schemas"]["PermanentManager"] | null;
+            observed: components["schemas"]["PermanentReplicaReport"][];
+            conditions: components["schemas"]["PermanentCondition"][];
+        };
+        ServicePage: {
+            items: components["schemas"]["ServiceResource"][];
+            nextCursor: components["schemas"]["Cursor"] | null;
+            watchCursor: components["schemas"]["Cursor"];
+        };
+        RouteSpec: {
+            /** @constant */
+            schemaVersion: 1;
+            name: string;
+            workload: {
+                /** @constant */
+                kind: "route";
+                config: components["schemas"]["PermanentRouteConfig"];
+            };
+        };
+        RouteWrite: {
+            spec: components["schemas"]["RouteSpec"];
+            manager?: components["schemas"]["PermanentWriteManager"];
+        };
+        RouteResource: {
+            id: components["schemas"]["Id"];
+            project: components["schemas"]["PermanentProjectScope"];
+            spec: components["schemas"]["RouteSpec"];
+            version: components["schemas"]["Version"];
+            generation: components["schemas"]["Version"];
+            state: components["schemas"]["PermanentState"];
+            managedBy: components["schemas"]["PermanentManager"];
+            drift: components["schemas"]["PermanentManager"] | null;
+            observed: components["schemas"]["PermanentReplicaReport"][];
+            conditions: components["schemas"]["PermanentCondition"][];
+        };
+        RoutePage: {
+            items: components["schemas"]["RouteResource"][];
+            nextCursor: components["schemas"]["Cursor"] | null;
+            watchCursor: components["schemas"]["Cursor"];
+        };
+        PermanentResourceAmounts: {
+            cpuMillicores: number;
+            memoryBytes: number;
+            diskBytes: number;
+            gpuMemoryBytes: number;
+        };
+        PermanentProjectScope: {
+            organisationId: components["schemas"]["Id"];
+            projectId: components["schemas"]["Id"];
+        };
+        /** @enum {unknown} */
+        EphemeralKind: "linux_sandbox" | "desktop" | "mobile_device" | "browser_session";
+        /** @enum {unknown} */
+        EphemeralState: "waiting" | "admitted" | "ready" | "released" | "expired" | "preemption_notice" | "preempted" | "destroyed" | "cancelled" | "deadline_passed" | "refused";
+        EphemeralSpec: {
+            kind: components["schemas"]["EphemeralKind"];
+            image: string;
+            imageSource: components["schemas"]["EphemeralImageSource"];
+            architecture: string;
+            /** @enum {unknown} */
+            workloadKind: "general" | "macos_guest" | "ios_simulator";
+            resources: components["schemas"]["ResourceAmounts"];
+            durationSeconds: number;
+            access: components["schemas"]["EphemeralNetworkAccess"];
+            priority: number;
+            preemptible: boolean;
+            queueDeadline: components["schemas"]["Timestamp"];
+        };
+        EphemeralSubmit: {
+            kind: components["schemas"]["EphemeralKind"];
+            image: string;
+            imageSource: components["schemas"]["EphemeralImageSource"];
+            architecture: string;
+            /** @enum {unknown} */
+            workloadKind: "general" | "macos_guest" | "ios_simulator";
+            resources: components["schemas"]["ResourceAmounts"];
+            durationSeconds: number;
+            access: components["schemas"]["EphemeralNetworkAccess"];
+            priority: number;
+            preemptible: boolean;
+            /** @description Defaults to the effective queue lifetime limit. */
+            queueTtlSeconds?: number;
+        };
+        /** @enum {unknown} */
+        EphemeralImageSource: "installation" | "registry";
+        EphemeralNetworkAccess: ("internet" | "project_services" | "tunnel")[];
+        EphemeralCapacity: {
+            count: number;
+            resources: components["schemas"]["ResourceAmounts"];
+        };
+        EphemeralPolicy: {
+            waiting: components["schemas"]["EphemeralCapacity"];
+            held: components["schemas"]["EphemeralCapacity"];
+            maxSize: components["schemas"]["ResourceAmounts"];
+            maxLifetimeSeconds: number;
+            maxQueueSeconds: number;
+            imageSources: components["schemas"]["EphemeralImageSource"][];
+            networkAccess: components["schemas"]["EphemeralNetworkAccess"];
+        };
+        EphemeralPolicyImpact: {
+            waitingOverLimit: number;
+            /** @description Permanent slots and admitted ephemeral leases when combined held usage exceeds policy. */
+            heldOverLimit: number;
+        };
+        /** @description Durable request. A refused submission returns this resource with a refusal reason. */
+        EphemeralRequest: {
+            id: components["schemas"]["Id"];
+            generation: components["schemas"]["EphemeralGenerationNumber"];
+            project: components["schemas"]["ProjectScope"];
+            spec: components["schemas"]["EphemeralSpec"];
+            createdAt: components["schemas"]["Timestamp"];
+            version: components["schemas"]["Version"];
+            state: components["schemas"]["EphemeralState"];
+            /** @enum {unknown} */
+            refusal: "ephemeral_quota" | "ephemeral_policy_denied" | "ephemeral_unsatisfiable" | null;
+            lease: components["schemas"]["EphemeralLease"] | null;
+        };
+        EphemeralLease: {
+            id: components["schemas"]["Id"];
+            admittedAt: components["schemas"]["Timestamp"];
+            deadline: components["schemas"]["Timestamp"];
+            maxDeadline: components["schemas"]["Timestamp"];
+            noticeDeadline: components["schemas"]["Timestamp"] | null;
+            /** @enum {unknown} */
+            endedAs: "released" | "expired" | "preempted" | "failed" | null;
+            fenced: boolean;
+        };
+        EphemeralRenew: {
+            /** @description New remaining lease duration at apply time. Must extend the deadline within its lifetime limit. */
+            ttlSeconds: number;
+            generation: components["schemas"]["EphemeralGenerationNumber"];
+        };
+        /** @description Names the request generation the command acts on. */
+        EphemeralGeneration: {
+            generation: components["schemas"]["EphemeralGenerationNumber"];
+        };
+        /** @description Identifies one request among all the project has submitted under any request ID. Generations start at 1 and are never reused. A cancel, renew or release naming another generation than the request's current one returns ephemeral_transition and changes nothing. */
+        EphemeralGenerationNumber: number;
+        EphemeralPage: {
+            items: components["schemas"]["EphemeralRequest"][];
+            nextCursor: components["schemas"]["Cursor"] | null;
+            watchCursor: null;
+        };
+        EphemeralPlacement: {
+            fits: boolean;
+            /** @enum {unknown} */
+            reason: "ephemeral_transition" | "ephemeral_quota" | "unavailable" | null;
+        };
+        EphemeralQueue: {
+            waiting: number;
+        };
         ResourceAmounts: {
             cpuMillicores: number;
             memoryBytes: number;
@@ -671,6 +1903,8 @@ export interface components {
             permanent: components["schemas"]["ResourceAmounts"];
             ephemeral: components["schemas"]["ResourceAmounts"];
             headroom: components["schemas"]["ResourceAmounts"];
+            /** @description Maximum logical bytes contributed to volume copies. Omission disables contribution. */
+            volumeBytes?: number;
             failoverReserve?: components["schemas"]["ResourceAmounts"] | null;
         };
         PublicNodeIdentity: {
@@ -709,6 +1943,15 @@ export interface components {
         };
         ControlSetReport: {
             current: components["schemas"]["ControlSetConfirmation"];
+            /** @description The answering node's observed replication progress and promotion blockers. */
+            progress: {
+                nodeId: components["schemas"]["Id"];
+                matched: components["schemas"]["ControlLogPosition"] | null;
+                applied: components["schemas"]["ControlLogPosition"] | null;
+                lastContactAgeMillis: number | null;
+                /** @enum {unknown} */
+                promotionBlocker: "configuration_changing" | "unknown_progress" | "enrolment_not_applied" | "behind_leader" | null;
+            }[];
             awaitingConfirmation: {
                 nodeId: components["schemas"]["Id"];
                 lastConfirmed: components["schemas"]["ControlSetConfirmation"] | null;
@@ -718,10 +1961,83 @@ export interface components {
                 intentPosition: components["schemas"]["ControlLogPosition"];
                 expectedRevision: components["schemas"]["ControlLogPosition"];
                 jointRevision: components["schemas"]["ControlLogPosition"] | null;
+                checkpointRequired?: components["schemas"]["ControlLogPosition"];
+                /** @description The answering node's latest failed archive attempt for this position. */
+                archiveFailure?: {
+                    position: components["schemas"]["ControlLogPosition"];
+                    reason: string;
+                    missingSigners: {
+                        [key: string]: string;
+                    };
+                };
                 /** @enum {unknown} */
-                kind: "add_learner" | "remove_learner" | "transition_voters";
+                kind: "add_learner" | "remove_learner" | "transition_voters" | "update_endpoints" | "retire_leaf_pin";
                 nodes: components["schemas"]["Id"][];
             };
+        };
+        ControlMembershipRequest: {
+            /** @constant */
+            action: "archive";
+            position: components["schemas"]["ControlLogPosition"];
+        } | {
+            /** @constant */
+            action: "prepare";
+            expectedRevision: components["schemas"]["ControlLogPosition"];
+            change: components["schemas"]["ControlMembershipChange"];
+        } | {
+            /** @constant */
+            action: "apply";
+            expectedRevision: components["schemas"]["ControlLogPosition"];
+        } | {
+            /** @constant */
+            action: "withdraw";
+            intentPosition: components["schemas"]["ControlLogPosition"];
+        };
+        ControlPeerIdentity: {
+            installation_id: components["schemas"]["Id"];
+            node_id: components["schemas"]["Id"];
+            incarnation: components["schemas"]["Version"];
+            epoch: components["schemas"]["Version"];
+        };
+        ControlEndpoints: {
+            replication: string[];
+            enrolment: string[];
+            api: string | null;
+        };
+        ControlLeafSpki: number[] | null;
+        ControlMembershipChange: {
+            AddLearner?: {
+                peer: {
+                    identity: components["schemas"]["ControlPeerIdentity"];
+                    addresses: string[];
+                };
+                ca: components["schemas"]["PublicControlCa"];
+                endpoints: string[];
+                leaf_spki: components["schemas"]["ControlLeafSpki"];
+            };
+            RemoveLearner?: {
+                identity: components["schemas"]["ControlPeerIdentity"];
+            };
+            UpdateEndpoints?: {
+                identity: components["schemas"]["ControlPeerIdentity"];
+                endpoints: components["schemas"]["ControlEndpoints"];
+                leaf_spki?: components["schemas"]["ControlLeafSpki"];
+            };
+            Transition?: {
+                voters: components["schemas"]["Id"][];
+                departing: {
+                    [key: string]: "Remove" | {
+                        RetainLearner: {
+                            keep_ca: boolean;
+                        };
+                    };
+                };
+            };
+        };
+        ControlMembershipReceipt: {
+            operationId: components["schemas"]["Id"];
+            position: components["schemas"]["ControlLogPosition"];
+            withdrawn?: boolean;
         };
         ControlLogPosition: {
             term: number;
@@ -746,7 +2062,7 @@ export interface components {
                 draining: boolean;
             };
             /**
-             * @description Maximum number of simultaneous reservations on this node.
+             * @description Maximum number of simultaneous ordinary reservations on this node, which is every reservation except failover claims. Failover claims do not count toward it and are never refused by it; they remain subject to capacity, the failover reserve and the other admission checks.
              * @constant
              */
             readonly reservationLimit: 1024;
@@ -764,6 +2080,7 @@ export interface components {
             name?: components["schemas"]["Name"];
             roles?: components["schemas"]["NodeRoles"];
             budgets?: components["schemas"]["NodeBudgets"];
+            /** @description A node dedicated to one organisation runs that organisation's containers directly. It can become shared only once no such direct reservation remains, otherwise the change returns node_has_direct_reservations; drain the node first. It cannot be dedicated to another organisation while any reservation of a different organisation remains (node_has_reservations). */
             tenancy?: components["schemas"]["NodeTenancy"];
         };
         NodeDefaults: {
@@ -802,14 +2119,14 @@ export interface components {
         };
         /** Format: uuid */
         Id: string;
-        /** @description UTC Unix seconds. */
+        /** @description Unix seconds. Expiry and lease timestamps use the installation clock anchored to UTC at bootstrap. */
         Timestamp: number;
         Version: number;
         Name: string;
         /** @description Opaque cursor scoped to the authenticated principal, view and installation. */
         Cursor: string;
         /** @enum {string} */
-        ErrorCode: "invalid_request" | "unauthenticated" | "invalid_credentials" | "forbidden" | "origin_rejected" | "not_found" | "method_not_allowed" | "request_timeout" | "operation_conflict" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "cursor_expired" | "version_conflict" | "payload_too_large" | "unsupported_media_type" | "upgrade_required" | "precondition_required" | "receipt_quota_exceeded" | "rate_limited" | "certificate_change_forbidden" | "node_identity_in_use" | "untrusted_certificate_issuer" | "role_has_reservations" | "assignment_already_reserved" | "reservation_limit_exceeded" | "stale_incarnation" | "last_control_node" | "node_has_reservations" | "node_not_active" | "no_eligible_node" | "node_affinity_mismatch" | "node_excluded" | "node_fenced" | "node_draining" | "node_over_committed" | "node_tenancy_mismatch" | "platform_mismatch" | "macos_guest_limit" | "preemption_required" | "no_role" | "architecture_mismatch" | "insufficient_cpu" | "insufficient_memory" | "insufficient_disk" | "insufficient_gpu_memory" | "insufficient_failover_reserve" | "budget_cpu_exceeded" | "budget_memory_exceeded" | "budget_disk_exceeded" | "budget_gpu_memory_exceeded" | "invalid_failover_reserve" | "internal" | "unavailable" | "enrolment_unavailable";
+        ErrorCode: "volume_size_invalid" | "volume_shrink" | "volume_topology_unsupported" | "volume_quota" | "volume_contribution" | "volume_referenced" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "volume_report_stale" | "volume_report_authority" | "lease_key_already_issued" | "lease_key_claim_raced" | "capability_not_found" | "capability_unsupported" | "capability_unavailable" | "capability_remote" | "capability_busy" | "capability_lease_ended" | "capability_channel_lost" | "capability_publish_uncertain" | "ssh_host_key_changed" | "invalid_path" | "permission_denied" | "conflict" | "limit_exceeded" | "display_size_exceeded" | "integrity_mismatch" | "cancelled" | "deadline_exceeded" | "io" | "invalid_request" | "unauthenticated" | "invalid_credentials" | "forbidden" | "origin_rejected" | "not_found" | "method_not_allowed" | "request_timeout" | "operation_conflict" | "control_membership_required" | "control_checkpoint_required" | "control_leaf_key_inactive" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "cursor_expired" | "version_conflict" | "payload_too_large" | "unsupported_media_type" | "upgrade_required" | "precondition_required" | "receipt_quota_exceeded" | "rate_limited" | "certificate_change_forbidden" | "node_identity_in_use" | "untrusted_certificate_issuer" | "role_has_reservations" | "assignment_already_reserved" | "reservation_limit_exceeded" | "stale_incarnation" | "last_control_node" | "node_has_reservations" | "node_has_direct_reservations" | "node_not_active" | "no_eligible_node" | "node_affinity_mismatch" | "node_excluded" | "node_fenced" | "node_draining" | "node_over_committed" | "node_tenancy_mismatch" | "platform_mismatch" | "macos_guest_limit" | "preemption_required" | "no_role" | "architecture_mismatch" | "insufficient_cpu" | "insufficient_memory" | "insufficient_disk" | "insufficient_gpu_memory" | "insufficient_failover_reserve" | "failover_reserve_occupied" | "budget_cpu_exceeded" | "budget_memory_exceeded" | "budget_disk_exceeded" | "budget_gpu_memory_exceeded" | "invalid_failover_reserve" | "permanent_quota" | "permanent_busy" | "permanent_management_conflict" | "permanent_report_authority" | "permanent_report_stale" | "permanent_placement_stale" | "ephemeral_intent_conflict" | "ephemeral_transition" | "ephemeral_quota" | "ephemeral_clock_unavailable" | "service_clock_unavailable" | "ephemeral_policy_denied" | "ephemeral_unsatisfiable" | "ephemeral_admission_changed" | "internal" | "unavailable" | "voter_required" | "loss_retention_full" | "control_quorum_unavailable" | "control_leader_required" | "control_leader_address_unavailable" | "enrolment_unavailable";
         /** @description Internal refusal when an issuing control node or CA fingerprint does not match the trust bundle. */
         EnrolmentProblem: components["schemas"]["Problem"] & {
             /** @constant */
@@ -858,6 +2175,8 @@ export interface components {
             code: components["schemas"]["ErrorCode"];
             /** @description JSON Pointer to the invalid field when supplied. */
             field?: string;
+            /** @description Operator diagnostics for a control membership request. */
+            detail?: string;
         };
         ProjectScope: {
             organisationId: components["schemas"]["Id"];
@@ -875,7 +2194,7 @@ export interface components {
          */
         OwnerSetup: "pending" | "complete";
         /** @enum {string} */
-        KeyAction: "project:read";
+        KeyAction: "project:read" | "ephemeral:use" | "permanent:write";
         Installation: {
             id: components["schemas"]["Id"];
             createdAt: components["schemas"]["Timestamp"];
@@ -911,6 +2230,8 @@ export interface components {
                 kvm?: boolean;
                 appleVirtualization?: boolean;
                 nested?: boolean;
+                windowsUefi?: boolean;
+                windowsVtpm?: boolean;
             };
             health?: {
                 healthy: boolean;
@@ -1021,8 +2342,8 @@ export interface components {
         SetupGrant: {
             id: components["schemas"]["Id"];
             token: components["schemas"]["SetupToken"];
-            /** @description Must be in the future and at most 24 hours after issuance. */
-            expiresAt: components["schemas"]["Timestamp"];
+            /** @default 86400 */
+            ttlSeconds?: number;
         };
         NamePatch: {
             name: components["schemas"]["Name"];
@@ -1062,8 +2383,8 @@ export interface components {
         SetupIssuePut: {
             memberId: components["schemas"]["Id"];
             token: components["schemas"]["SetupToken"];
-            /** @description Must be in the future and at most 24 hours after issuance. */
-            expiresAt: components["schemas"]["Timestamp"];
+            /** @default 86400 */
+            ttlSeconds?: number;
             /** @description Optional issuer label visible in the organisation's setup audit. Canaveral credential prefixes are reserved. */
             note?: components["schemas"]["Name"] | null;
         };
@@ -1071,8 +2392,8 @@ export interface components {
             /** @description Client-chosen ID for the new setup audit record. */
             id: components["schemas"]["Id"];
             token: components["schemas"]["SetupToken"];
-            /** @description Must be in the future and at most 24 hours after issuance. */
-            expiresAt: components["schemas"]["Timestamp"];
+            /** @default 86400 */
+            ttlSeconds?: number;
             /** @description Optional issuer label visible in the organisation's setup audit. Canaveral credential prefixes are reserved. */
             note?: components["schemas"]["Name"] | null;
         };
@@ -1113,7 +2434,7 @@ export interface components {
         SessionCreated: components["schemas"]["BrowserSession"] | components["schemas"]["BearerSession"];
         WatchSubject: {
             /** @enum {string} */
-            kind: "installation" | "node" | "organisation" | "organisation_member" | "project" | "project_member" | "project_key" | "setup_audit";
+            kind: "installation" | "node" | "organisation" | "organisation_member" | "project" | "project_member" | "project_key" | "setup_audit" | "ephemeral" | "vm" | "service" | "route" | "volume";
             id: components["schemas"]["Id"];
             organisationId?: components["schemas"]["Id"];
             projectId?: components["schemas"]["Id"];
@@ -1168,7 +2489,7 @@ export interface components {
             type: "upsert";
             cursor: components["schemas"]["Cursor"];
             subject: components["schemas"]["WatchSubject"];
-            resource: components["schemas"]["Installation"] | components["schemas"]["Node"] | components["schemas"]["Organisation"] | components["schemas"]["OrganisationMember"] | components["schemas"]["Project"] | components["schemas"]["ProjectMember"] | components["schemas"]["ProjectKey"] | components["schemas"]["SetupAudit"];
+            resource: components["schemas"]["Installation"] | components["schemas"]["Node"] | components["schemas"]["Organisation"] | components["schemas"]["OrganisationMember"] | components["schemas"]["Project"] | components["schemas"]["ProjectMember"] | components["schemas"]["ProjectKey"] | components["schemas"]["SetupAudit"] | components["schemas"]["EphemeralRequest"] | components["schemas"]["VmResource"] | components["schemas"]["ServiceResource"] | components["schemas"]["RouteResource"] | components["schemas"]["VolumeResource"];
             resourceVersion: components["schemas"]["Version"];
         };
         WatchDelete: {
@@ -1227,7 +2548,7 @@ export interface components {
                     /** @constant */
                     status?: 400;
                     /** @enum {unknown} */
-                    code?: "invalid_request";
+                    code?: "volume_size_invalid" | "invalid_request" | "invalid_path";
                 };
             };
         };
@@ -1255,7 +2576,7 @@ export interface components {
                     /** @constant */
                     status?: 403;
                     /** @enum {unknown} */
-                    code?: "forbidden" | "origin_rejected" | "certificate_change_forbidden";
+                    code?: "volume_report_authority" | "forbidden" | "origin_rejected" | "certificate_change_forbidden" | "permission_denied";
                 };
             };
         };
@@ -1269,7 +2590,7 @@ export interface components {
                     /** @constant */
                     status?: 404;
                     /** @enum {unknown} */
-                    code?: "not_found";
+                    code?: "not_found" | "capability_not_found";
                 };
             };
         };
@@ -1311,7 +2632,7 @@ export interface components {
                     /** @constant */
                     status?: 409;
                     /** @enum {unknown} */
-                    code?: "operation_conflict" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "stale_incarnation" | "last_control_node" | "node_has_reservations" | "node_identity_in_use" | "role_has_reservations" | "node_not_active";
+                    code?: "volume_shrink" | "volume_topology_unsupported" | "volume_quota" | "volume_contribution" | "volume_referenced" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "volume_report_stale" | "permanent_quota" | "permanent_busy" | "permanent_management_conflict" | "permanent_report_authority" | "permanent_report_stale" | "permanent_placement_stale" | "ephemeral_intent_conflict" | "ephemeral_transition" | "ephemeral_quota" | "ephemeral_policy_denied" | "ephemeral_unsatisfiable" | "ephemeral_admission_changed" | "operation_conflict" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "stale_incarnation" | "last_control_node" | "control_membership_required" | "node_has_reservations" | "node_has_direct_reservations" | "node_identity_in_use" | "role_has_reservations" | "node_not_active" | "failover_reserve_occupied" | "lease_key_already_issued" | "conflict" | "cancelled" | "control_checkpoint_required" | "control_leaf_key_inactive";
                 };
             };
         };
@@ -1325,13 +2646,15 @@ export interface components {
                     /** @constant */
                     status?: 410;
                     /** @enum {unknown} */
-                    code?: "cursor_expired";
+                    code?: "cursor_expired" | "capability_lease_ended";
                 };
             };
         };
         /** @description Resource version changed */
         Problem412: {
             headers: {
+                /** @description Current resource version on authorized permanent and volume mutations. */
+                ETag?: string;
                 [name: string]: unknown;
             };
             content: {
@@ -1371,18 +2694,24 @@ export interface components {
                 };
             };
         };
-        /** @description Invalid node budget. The field pointer identifies the offending budget. */
+        /** @description Invalid node budget or target capability refusal. */
         Problem422: {
             headers: {
                 [name: string]: unknown;
             };
             content: {
-                "application/problem+json": components["schemas"]["Problem"] & {
+                "application/problem+json": components["schemas"]["Problem"] & ({
                     /** @constant */
                     status?: 422;
                     /** @enum {unknown} */
+                    code?: "budget_cpu_exceeded" | "budget_memory_exceeded" | "budget_disk_exceeded" | "budget_gpu_memory_exceeded" | "invalid_failover_reserve" | "capability_unsupported" | "limit_exceeded" | "display_size_exceeded" | "integrity_mismatch";
+                } | {
+                    /** @enum {unknown} */
                     code?: "budget_cpu_exceeded" | "budget_memory_exceeded" | "budget_disk_exceeded" | "budget_gpu_memory_exceeded" | "invalid_failover_reserve";
-                };
+                } | {
+                    /** @enum {unknown} */
+                    code?: "capability_unsupported" | "limit_exceeded" | "display_size_exceeded" | "integrity_mismatch";
+                });
             };
         };
         /** @description WebSocket upgrade required */
@@ -1425,7 +2754,7 @@ export interface components {
                     /** @constant */
                     status?: 429;
                     /** @enum {unknown} */
-                    code?: "receipt_quota_exceeded" | "rate_limited";
+                    code?: "receipt_quota_exceeded" | "rate_limited" | "capability_busy";
                 };
             };
         };
@@ -1443,9 +2772,13 @@ export interface components {
                 };
             };
         };
-        /** @description Store unavailable */
+        /** @description The store, the clock required for ephemeral leases or service endpoints, or a capability session is unavailable, a lease claim should be retried, or the node holds no voter's authority for the write (`voter_required`). Retry with backoff; for `voter_required`, send the request to a control voter. */
         Problem503: {
             headers: {
+                /** @description For lease_key_claim_raced or loss_retention_full, wait this many seconds and retry using the same Operation-Id. */
+                "Retry-After"?: number;
+                /** @description The committed leader's API address for a control_leader_required response. */
+                "Canaveral-Leader"?: string;
                 [name: string]: unknown;
             };
             content: {
@@ -1453,7 +2786,35 @@ export interface components {
                     /** @constant */
                     status?: 503;
                     /** @enum {unknown} */
-                    code?: "unavailable";
+                    code?: "unavailable" | "ephemeral_clock_unavailable" | "service_clock_unavailable" | "capability_unavailable" | "capability_remote" | "capability_channel_lost" | "capability_publish_uncertain" | "lease_key_claim_raced" | "voter_required" | "loss_retention_full" | "control_quorum_unavailable" | "control_leader_required" | "control_leader_address_unavailable";
+                };
+            };
+        };
+        /** @description Target capability I/O failed */
+        Problem502: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["Problem"] & {
+                    /** @constant */
+                    status?: 502;
+                    /** @enum {unknown} */
+                    code?: "io" | "ssh_host_key_changed";
+                };
+            };
+        };
+        /** @description Capability deadline exceeded */
+        Problem504: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["Problem"] & {
+                    /** @constant */
+                    status?: 504;
+                    /** @enum {unknown} */
+                    code?: "deadline_exceeded";
                 };
             };
         };
@@ -1490,11 +2851,1898 @@ export interface components {
         Limit: number;
     };
     requestBodies: never;
-    headers: never;
+    headers: {
+        /** @description Current committed installation time. */
+        LogicalTime: number;
+        /** @description Absolute logical expiry or deadline. */
+        LogicalExpiry: number;
+        /** @description Seconds until expiry, floored at zero. */
+        RemainingSeconds: number;
+    };
     pathItems: never;
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    issueLeaseKey: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                requestId: components["schemas"]["Id"];
+                leaseId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EphemeralGeneration"];
+            };
+        };
+        responses: {
+            /** @description The current key must be kept private. A successful retry returns a newly generated key. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssuedLeaseKey"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getCapabilities: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                requestId: components["schemas"]["Id"];
+                leaseId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Agent contract version, supported operations and limits. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TargetCapabilities"];
+                };
+            };
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            410: components["responses"]["Problem410"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    invokeCapability: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Required for Lifecycle start, stop and restart. */
+                "Operation-Id"?: components["schemas"]["Id"];
+            };
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                requestId: components["schemas"]["Id"];
+                leaseId: components["schemas"]["Id"];
+                capabilityOperation: "files.list" | "files.stat" | "files.read" | "files.write" | "files.upload" | "files.download" | "files.delete" | "terminal.open" | "terminal.attach" | "terminal.resize" | "terminal.write" | "terminal.reconnect" | "terminal.close" | "commands.run" | "commands.inspect" | "commands.cancel" | "display.open" | "display.frames" | "display.close" | "input.pointer" | "input.keys" | "input.text" | "input.gestures" | "accessibility.tree" | "accessibility.query" | "accessibility.act" | "apps.install" | "apps.launch" | "apps.terminate" | "apps.list" | "network.tunnel" | "network.forward" | "lifecycle.start" | "lifecycle.stop" | "lifecycle.restart" | "lifecycle.snapshot" | "lifecycle.restore";
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CapabilityCall"];
+            };
+        };
+        responses: {
+            /** @description The contract-specific JSON result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            400: components["responses"]["Problem400"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            422: components["responses"]["Problem422"];
+            426: components["responses"]["Problem426"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            502: components["responses"]["Problem502"];
+            503: components["responses"]["Problem503"];
+            504: components["responses"]["Problem504"];
+        };
+    };
+    streamCapabilities: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                requestId: components["schemas"]["Id"];
+                leaseId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description WebSocket upgrade accepted. */
+            101: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            426: components["responses"]["Problem426"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    listVolumes: {
+        parameters: {
+            query?: {
+                /** @description nextCursor of the previous page, omitted for the first page. */
+                cursor?: components["parameters"]["ListCursor"];
+                limit?: components["parameters"]["Limit"];
+            };
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumePage"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getVolume: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeResource"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    createVolume: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VolumeSpec"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeResource"] | components["schemas"]["PermanentWriteReceipt"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    deleteVolume: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+                /** @description Strong ETag of the resource, including quotation marks. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deletion recorded. The resource remains visible until removal is confirmed. */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeResource"] | components["schemas"]["PermanentWriteReceipt"];
+                };
+            };
+            /** @description The volume had no provisioned copy or outstanding engine operation and was deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            412: components["responses"]["Problem412"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            428: components["responses"]["Problem428"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    growVolume: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+                /** @description Strong ETag of the resource, including quotation marks. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VolumeGrow"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeResource"] | components["schemas"]["PermanentWriteReceipt"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            412: components["responses"]["Problem412"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            422: components["responses"]["Problem422"];
+            428: components["responses"]["Problem428"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getVolumeRecovery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recovery status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeRecovery"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    clearVolumeHold: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VolumeRecoveryInput"];
+            };
+        };
+        responses: {
+            /** @description Recovery action recorded */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    discardVolumeCopy: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VolumeRecoveryInput"];
+            };
+        };
+        responses: {
+            /** @description Recovery action recorded */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    listVms: {
+        parameters: {
+            query?: {
+                /** @description nextCursor of the previous page, omitted for the first page. */
+                cursor?: components["parameters"]["ListCursor"];
+                limit?: components["parameters"]["Limit"];
+            };
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmPage"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getVm: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmResource"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    createVm: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VmWrite"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmResource"] | components["schemas"]["PermanentWriteReceipt"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    deleteVm: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+                /** @description Strong ETag of the resource, including quotation marks. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deletion recorded. The resource remains visible until removal is confirmed. */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmResource"] | components["schemas"]["PermanentWriteReceipt"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            412: components["responses"]["Problem412"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            428: components["responses"]["Problem428"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    editVm: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+                /** @description Strong ETag of the resource, including quotation marks. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PermanentPatch"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmResource"] | components["schemas"]["PermanentWriteReceipt"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            412: components["responses"]["Problem412"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            428: components["responses"]["Problem428"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    manageVm: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+                /** @description Strong ETag of the resource, including quotation marks. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PermanentManagement"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VmResource"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            412: components["responses"]["Problem412"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            428: components["responses"]["Problem428"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    listServices: {
+        parameters: {
+            query?: {
+                /** @description nextCursor of the previous page, omitted for the first page. */
+                cursor?: components["parameters"]["ListCursor"];
+                limit?: components["parameters"]["Limit"];
+            };
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServicePage"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getService: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceResource"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    createService: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ServiceWrite"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceResource"] | components["schemas"]["PermanentWriteReceipt"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    deleteService: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+                /** @description Strong ETag of the resource, including quotation marks. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deletion recorded. The resource remains visible until removal is confirmed. */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceResource"] | components["schemas"]["PermanentWriteReceipt"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            412: components["responses"]["Problem412"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            428: components["responses"]["Problem428"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    editService: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+                /** @description Strong ETag of the resource, including quotation marks. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PermanentPatch"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceResource"] | components["schemas"]["PermanentWriteReceipt"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            412: components["responses"]["Problem412"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            428: components["responses"]["Problem428"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    manageService: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+                /** @description Strong ETag of the resource, including quotation marks. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PermanentManagement"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceResource"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            412: components["responses"]["Problem412"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            428: components["responses"]["Problem428"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    listRoutes: {
+        parameters: {
+            query?: {
+                /** @description nextCursor of the previous page, omitted for the first page. */
+                cursor?: components["parameters"]["ListCursor"];
+                limit?: components["parameters"]["Limit"];
+            };
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutePage"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getRoute: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RouteResource"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    createRoute: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RouteWrite"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RouteResource"] | components["schemas"]["PermanentWriteReceipt"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    deleteRoute: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+                /** @description Strong ETag of the resource, including quotation marks. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deletion recorded. The resource remains visible until removal is confirmed. */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RouteResource"] | components["schemas"]["PermanentWriteReceipt"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            412: components["responses"]["Problem412"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            428: components["responses"]["Problem428"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    editRoute: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+                /** @description Strong ETag of the resource, including quotation marks. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PermanentPatch"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RouteResource"] | components["schemas"]["PermanentWriteReceipt"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            412: components["responses"]["Problem412"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            428: components["responses"]["Problem428"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    manageRoute: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+                /** @description Strong ETag of the resource, including quotation marks. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PermanentManagement"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RouteResource"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            412: components["responses"]["Problem412"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            428: components["responses"]["Problem428"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    listEphemeral: {
+        parameters: {
+            query?: {
+                /** @description nextCursor of the previous page, omitted for the first page. */
+                cursor?: components["parameters"]["ListCursor"];
+                limit?: components["parameters"]["Limit"];
+            };
+            header?: never;
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    "Canaveral-Logical-Time": components["headers"]["LogicalTime"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EphemeralPage"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getEphemeral: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                requestId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    "Canaveral-Logical-Time": components["headers"]["LogicalTime"];
+                    "Canaveral-Expires-At": components["headers"]["LogicalExpiry"];
+                    "Canaveral-Remaining-Seconds": components["headers"]["RemainingSeconds"];
+                    /** @description Strong, quoted resource version. */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EphemeralRequest"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    submitEphemeral: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                requestId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EphemeralSubmit"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    "Canaveral-Logical-Time": components["headers"]["LogicalTime"];
+                    "Canaveral-Expires-At": components["headers"]["LogicalExpiry"];
+                    "Canaveral-Remaining-Seconds": components["headers"]["RemainingSeconds"];
+                    /** @description Strong, quoted resource version. */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EphemeralRequest"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    cancelEphemeral: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                requestId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EphemeralGeneration"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    "Canaveral-Logical-Time": components["headers"]["LogicalTime"];
+                    "Canaveral-Expires-At": components["headers"]["LogicalExpiry"];
+                    "Canaveral-Remaining-Seconds": components["headers"]["RemainingSeconds"];
+                    /** @description Strong, quoted resource version. */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EphemeralRequest"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    renewEphemeral: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                requestId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EphemeralRenew"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    "Canaveral-Logical-Time": components["headers"]["LogicalTime"];
+                    "Canaveral-Expires-At": components["headers"]["LogicalExpiry"];
+                    "Canaveral-Remaining-Seconds": components["headers"]["RemainingSeconds"];
+                    /** @description Strong, quoted resource version. */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EphemeralRequest"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    releaseEphemeral: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                requestId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EphemeralGeneration"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    "Canaveral-Logical-Time": components["headers"]["LogicalTime"];
+                    "Canaveral-Expires-At": components["headers"]["LogicalExpiry"];
+                    "Canaveral-Remaining-Seconds": components["headers"]["RemainingSeconds"];
+                    /** @description Strong, quoted resource version. */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EphemeralRequest"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    explainEphemeral: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                requestId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EphemeralPlacement"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getOrganisationEphemeralPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EphemeralPolicy"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    setOrganisationEphemeralPolicy: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                organisationId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EphemeralPolicy"];
+            };
+        };
+        responses: {
+            /** @description Policy stored. Counts report over-limit waiting requests and held slots. Held slots include permanent resources. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EphemeralPolicyImpact"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getProjectEphemeralPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EphemeralPolicy"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    setProjectEphemeralPolicy: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EphemeralPolicy"];
+            };
+        };
+        responses: {
+            /** @description Policy stored. Counts report over-limit waiting requests and held slots. Held slots include permanent resources. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EphemeralPolicyImpact"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getOrganisationEphemeralCeiling: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EphemeralPolicy"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    setOrganisationEphemeralCeiling: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                organisationId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EphemeralPolicy"];
+            };
+        };
+        responses: {
+            /** @description Policy stored. Counts report over-limit waiting requests and held slots. Held slots include permanent resources. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EphemeralPolicyImpact"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getEphemeralQueue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EphemeralQueue"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            410: components["responses"]["Problem410"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
     getInstallation: {
         parameters: {
             query?: never;
@@ -1622,6 +4870,42 @@ export interface operations {
             503: components["responses"]["Problem503"];
         };
     };
+    manageControlMembership: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ControlMembershipRequest"];
+            };
+        };
+        responses: {
+            /** @description The committed phase position. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ControlMembershipReceipt"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            413: components["responses"]["Problem413"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
     explainPlacement: {
         parameters: {
             query: {
@@ -1633,7 +4917,7 @@ export interface operations {
                 diskBytes: number;
                 gpuMemoryBytes: number;
                 organisationId?: components["schemas"]["Id"];
-                workloadKind?: "general" | "macos_guest" | "ios_simulator";
+                workloadKind?: "general" | "macos_guest" | "ios_simulator" | "windows_guest" | "isolated_service";
                 preemptible?: boolean;
                 /** @description Simulate an eligible permanent failover. */
                 failover?: boolean;
@@ -1960,6 +5244,12 @@ export interface operations {
             /** @description Resource created */
             201: {
                 headers: {
+                    /** @description Current committed installation time. Present when setup was issued. */
+                    "Canaveral-Logical-Time": components["headers"]["LogicalTime"];
+                    /** @description Absolute logical expiry or deadline. Present when setup was issued. */
+                    "Canaveral-Expires-At": components["headers"]["LogicalExpiry"];
+                    /** @description Seconds until expiry */
+                    "Canaveral-Remaining-Seconds": components["headers"]["RemainingSeconds"];
                     /** @description Strong, quoted resource version. */
                     ETag?: string;
                     [name: string]: unknown;
@@ -2119,6 +5409,9 @@ export interface operations {
             /** @description Resource created */
             201: {
                 headers: {
+                    "Canaveral-Logical-Time": components["headers"]["LogicalTime"];
+                    "Canaveral-Expires-At": components["headers"]["LogicalExpiry"];
+                    "Canaveral-Remaining-Seconds": components["headers"]["RemainingSeconds"];
                     /** @description Strong, quoted resource version. */
                     ETag?: string;
                     [name: string]: unknown;
@@ -2245,6 +5538,7 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    "Canaveral-Logical-Time": components["headers"]["LogicalTime"];
                     [name: string]: unknown;
                 };
                 content: {
@@ -2277,6 +5571,9 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    "Canaveral-Logical-Time": components["headers"]["LogicalTime"];
+                    "Canaveral-Expires-At": components["headers"]["LogicalExpiry"];
+                    "Canaveral-Remaining-Seconds": components["headers"]["RemainingSeconds"];
                     /** @description Strong, quoted resource version. */
                     ETag?: string;
                     [name: string]: unknown;
@@ -2317,6 +5614,9 @@ export interface operations {
             /** @description Operation completed */
             204: {
                 headers: {
+                    "Canaveral-Logical-Time": components["headers"]["LogicalTime"];
+                    "Canaveral-Expires-At": components["headers"]["LogicalExpiry"];
+                    "Canaveral-Remaining-Seconds": components["headers"]["RemainingSeconds"];
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -2356,6 +5656,9 @@ export interface operations {
             /** @description Operation completed */
             204: {
                 headers: {
+                    "Canaveral-Logical-Time": components["headers"]["LogicalTime"];
+                    "Canaveral-Expires-At": components["headers"]["LogicalExpiry"];
+                    "Canaveral-Remaining-Seconds": components["headers"]["RemainingSeconds"];
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -3098,6 +6401,9 @@ export interface operations {
             /** @description Resource created */
             201: {
                 headers: {
+                    "Canaveral-Logical-Time": components["headers"]["LogicalTime"];
+                    "Canaveral-Expires-At": components["headers"]["LogicalExpiry"];
+                    "Canaveral-Remaining-Seconds": components["headers"]["RemainingSeconds"];
                     /** @description Cookie delivery only. Sets cnv_session with HttpOnly, SameSite=Strict, Path=/api/v1 and Secure under TLS. */
                     "Set-Cookie"?: string;
                     "Cache-Control"?: "no-store";
@@ -3321,6 +6627,7 @@ export interface operations {
             /** @description Success */
             200: {
                 headers: {
+                    "Canaveral-Logical-Time": components["headers"]["LogicalTime"];
                     [name: string]: unknown;
                 };
                 content: {
@@ -3357,6 +6664,9 @@ export interface operations {
             /** @description Success */
             201: {
                 headers: {
+                    "Canaveral-Logical-Time": components["headers"]["LogicalTime"];
+                    "Canaveral-Expires-At": components["headers"]["LogicalExpiry"];
+                    "Canaveral-Remaining-Seconds": components["headers"]["RemainingSeconds"];
                     ETag?: string;
                     [name: string]: unknown;
                 };

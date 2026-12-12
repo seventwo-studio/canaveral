@@ -13,6 +13,8 @@ export default defineConfig({
   preserveOutput: process.env.CI ? "never" : "always",
   workers: 1,
   forbidOnly: true,
+  // Coverage credits only a single passing first attempt (script/core/web-evidence.mjs).
+  retries: 0,
   projects: [
     { name: "sdk", testMatch: "**/sdk.spec.ts" },
     ...displays.flatMap(({ name, viewport }) =>

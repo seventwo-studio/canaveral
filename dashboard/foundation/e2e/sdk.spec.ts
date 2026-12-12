@@ -39,9 +39,29 @@ test("TypeScript SDK HTTP methods against the real daemon", async () => {
         throw error;
       }
     }).toBe("Test node");
-
     const local = (await operator.getNode({ nodeId })).data;
-    const changedIdentity = (await operator.rotateNodeIdentity({ nodeId, version: local.version,
+    await expect(operator.removeNode({ nodeId, version: local.version }))
+      .rejects.toMatchObject({ status: 409, code: "last_control_node" });
+    await expect(operator.rotateNodeIdentity({
+      nodeId, version: local.version + 1000, body: { meshPublicKey: "unused", endpoints: [] },
+    })).rejects.toMatchObject({ status: 412, code: "version_conflict" });
+    const defaults = await operator.getNodeDefaults();
+    expect((await operator.setNodeDefaults({ version: defaults.data.version, body: {
+      roles: defaults.data.roles, budgets: defaults.data.budgets,
+    } })).data.roles).toEqual(defaults.data.roles);
+    const preview = (await operator.explainPlacement({
+      architecture: local.inventory.architecture, role: "vm", bucket: "permanent",
+      cpuMillicores: 1, memoryBytes: 0, diskBytes: 0, gpuMemoryBytes: 0, excludedNodes: [nodeId],
+    })).data;
+    expect(preview.decision).toMatchObject({ kind: "blocked" });
+    const joinToken = (await operator.createJoinToken({ body: { token: generateCredential("join"), ttlSeconds: 900, name: "SDK token" } })).data;
+    expect(joinToken.state).toBe("available");
+    expect((await collectPages(cursor => operator.listJoinTokens({ cursor, limit: 1 }))).items.some(item => item.id === joinToken.id))
+      .toBe(true);
+    await operator.revokeJoinToken({ joinTokenId: joinToken.id, version: joinToken.version });
+
+    const identityNode = (await operator.getNode({ nodeId })).data;
+    const changedIdentity = (await operator.rotateNodeIdentity({ nodeId, version: identityNode.version,
       body: { meshPublicKey: "sdk-fixture-mesh", endpoints: [enrolment] } })).data;
     expect(changedIdentity.cluster.identity.endpoints).toEqual([enrolment]);
     const usage = (await operator.getNodeUsage({ nodeId })).data;
@@ -54,14 +74,14 @@ test("TypeScript SDK HTTP methods against the real daemon", async () => {
     await expect(operator.removeNode({ nodeId, version: changedIdentity.version }))
       .rejects.toMatchObject({ status: 409, code: "last_control_node" });
 
-    const defaults = (await operator.getNodeDefaults()).data;
-    const roles = { ...defaults.roles, host: ["vm" as const] };
-    const configured = (await operator.setNodeDefaults({ version: defaults.version, body: { budgets: defaults.budgets, roles } })).data;
+    const nextDefaults = (await operator.getNodeDefaults()).data;
+    const roles = { ...nextDefaults.roles, host: ["vm" as const] };
+    const configured = (await operator.setNodeDefaults({ version: nextDefaults.version, body: { budgets: nextDefaults.budgets, roles } })).data;
     expect(configured.roles).toEqual(roles);
     const placement = { architecture: local.inventory.architecture, role: "vm" as const, bucket: "permanent" as const,
       cpuMillicores: 1, memoryBytes: 0, diskBytes: 0, gpuMemoryBytes: 0, excludedNodes: [nodeId] };
-    const preview = (await operator.explainPlacement(placement)).data;
-    expect(preview.nodes.find(item => item.node.nodeId === nodeId)?.decision)
+    const placementPreview = (await operator.explainPlacement(placement)).data;
+    expect(placementPreview.nodes.find(item => item.node.nodeId === nodeId)?.decision)
       .toEqual({ kind: "blocked", reason: "node_excluded" });
 
     const tokenRequest = { operationId: randomUUID(), joinTokenId: randomUUID(), body: { token: generateCredential("join") } };
@@ -84,12 +104,12 @@ test("TypeScript SDK HTTP methods against the real daemon", async () => {
     expect(composeJoinString(material, offerSecret)
       === offer.joinString, "SDK offer must match the CLI bytes").toBe(true);
 
-    const expiresAt = Math.floor(Date.now() / 1000) + 3600;
-    const first = { id: randomUUID(), token: generateCredential("setup"), expiresAt };
+    const ttlSeconds = 3600;
+    const first = { id: randomUUID(), token: generateCredential("setup"), ttlSeconds };
     const created = await operator.createOrganisation({ body: { name: "SDK organisation", setup: first } });
     const org = { organisationId: created.data.id };
     expect(created.data.ownerSetup).toBe("pending");
-    const replacement = { token: generateCredential("setup"), expiresAt };
+    const replacement = { token: generateCredential("setup"), ttlSeconds };
     await operator.issueFirstOwnerSetup({ ...org, body: replacement });
     await operator.redeemSetup({ body: { token: replacement.token } });
     const summary = await operator.getOrganisation(org);
@@ -101,10 +121,10 @@ test("TypeScript SDK HTTP methods against the real daemon", async () => {
     expect((await collectPages(cursor => operator.listOrganisations({ cursor, limit: 1 }))).items.some(item => item.id === org.organisationId))
       .toBe(true);
 
-    const initial = { id: randomUUID(), token: generateCredential("setup"), expiresAt };
+    const initial = { id: randomUUID(), token: generateCredential("setup"), ttlSeconds };
     const seat = (await operator.createOrganisationMember({ ...org, body: { role: "member", setup: initial } })).data;
     const member = { ...org, organisationMemberId: seat.id };
-    const invite = { token: generateCredential("setup"), expiresAt };
+    const invite = { token: generateCredential("setup"), ttlSeconds };
     const setupId = randomUUID();
     await operator.issueSetupCredential({ ...org, setupId, body: { ...invite, memberId: seat.id } });
     expect((await operator.listSetupAudit(org)).data.items.some(item => item.id === setupId)).toBe(true);

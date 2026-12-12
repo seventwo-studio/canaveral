@@ -1,3 +1,4 @@
+import { createServer } from "node:net";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -11,6 +12,18 @@ const execute = promisify(execFile);
 
 const defaultBinary = fileURLToPath(new URL("../../../target/debug/canaverald", import.meta.url));
 const dashboard = fileURLToPath(new URL("../dist", import.meta.url));
+
+// Replication requires a fixed address at first boot. Reserve a loopback
+// port until immediately before spawning the disposable controller.
+async function replicationAddress() {
+  const listener = createServer();
+  listener.listen(0, "127.0.0.1");
+  await once(listener, "listening");
+  const address = listener.address();
+  await new Promise<void>(resolve => listener.close(() => resolve()));
+  if (!address || typeof address === "string") throw new Error("Missing replication address");
+  return "127.0.0.1:" + address.port;
+}
 
 export async function withDaemon(
   run: (daemon: { origin: string; setup: string; enrolment?: string; cli(token: string, args: string[]): Promise<unknown> }) => Promise<void>,
@@ -30,7 +43,7 @@ export async function withDaemon(
       .filter(([name]) => !name.startsWith("CANAVERAL_CORE_")));
     const daemon = spawn(binary, ["--output", "json", "serve", "--config", config,
       "--bind", "127.0.0.1:0", "--state-dir", state, "--runtime-dir", join(root, "run"),
-      ...dashboardArgs, ...(enrol ? ["--enrolment-bind", "127.0.0.1:0"] : []),
+      ...dashboardArgs, ...(enrol ? ["--enrolment-bind", "127.0.0.1:0", "--replication-bind", await replicationAddress()] : []),
       "--control", "true", "--host", "true"], {
       env: { ...env, RUST_LOG: "info" }, stdio: ["ignore", "ignore", "pipe"],
     });

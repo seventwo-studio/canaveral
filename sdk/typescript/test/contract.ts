@@ -5,6 +5,15 @@ import addFormats from "ajv-formats";
 import { parse } from "yaml";
 
 interface Schema { $ref?: string; type?: string }
+
+// Query parameters arrive as text. Arrays use OpenAPI's default form style
+// without explode, so they are one comma-separated value.
+function parameterValue(schema: Schema, value: string): unknown {
+  if (schema.type === "integer") return Number(value);
+  if (schema.type === "boolean") return value === "true" ? true : value === "false" ? false : value;
+  if (schema.type === "array") return value.split(",");
+  return value;
+}
 interface Parameter {
   $ref?: string;
   name: string;
@@ -84,6 +93,13 @@ const entries = Object.entries(contract.paths).flatMap(([path, item]) =>
 
 export const operationIds = entries.map(({ operation }) => operation.operationId);
 
+// Operations the client does not wrap yet. The core coverage map records each one under
+// `uncovered` as `sdk-method:<operationId>` until a method and its test land.
+const coverage: { uncovered?: { capability?: string }[] } =
+  parse(readFileSync(new FileURL("../../../script/core/coverage.yaml", import.meta.url), "utf8"));
+export const unwrappedOperationIds = (coverage.uncovered ?? [])
+  .flatMap(({ capability }) => capability?.startsWith("sdk-method:") ? [capability.slice("sdk-method:".length)] : []);
+
 function dereference<T>(item: T & { $ref?: string }, values: Record<string, T>): T {
   return item.$ref ? values[item.$ref.split("/").at(-1)!]! : item;
 }
@@ -104,12 +120,7 @@ function request(input: string | URL | Request, init?: RequestInit): ValidatedRe
     const value = parameter.in === "path" ? params[name]
       : parameter.in === "query" ? url.searchParams.get(name) : headers.get(name);
     if (value != null) {
-      const { type } = dereference(schema, contract.components.schemas);
-      const decoded = parameter.in !== "query" ? value
-        : type === "array" ? value.split(",")
-        : type === "boolean" && (value === "true" || value === "false") ? value === "true"
-        : type === "integer" ? Number(value) : value;
-      validate(schema, decoded, `${operation} ${name}`);
+      validate(schema, parameterValue(schema, value), `${operation} ${name}`);
     } else if (parameter.required) {
       throw new ContractError(`${operation} missing ${name}`);
     }

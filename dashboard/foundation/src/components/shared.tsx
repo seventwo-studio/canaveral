@@ -15,7 +15,10 @@ import type { OneTimeCredential } from "./credential";
 export const uuidPattern = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 export const setupPattern = "cnv_setup_[A-Za-z0-9_\\-]{42}[AEIMQUYcgkosw048]";
 export const value = (form: FormData, key: string) => String(form.get(key) ?? "").trim();
-export const invitationExpiry = () => Math.floor(Date.now() / 1000) + 23 * 60 * 60;
+/** How long an invitation credential lasts, counted by the daemon from when it applies the request. */
+export const invitationTtlSeconds = 23 * 60 * 60;
+/** When an invitation issued now expires, for display. The daemon's clock decides the exact time. */
+export const invitationExpiry = () => Math.floor(Date.now() / 1000) + invitationTtlSeconds;
 export const intent = () => ({ operationId: crypto.randomUUID() });
 
 export function problem(error: unknown): string {
@@ -51,6 +54,12 @@ export function problem(error: unknown): string {
     }
   }
   if (error instanceof InputError) return error.message;
+  if (error instanceof UncertainMutationError && error.reason === "refused") {
+    return error.status === 401
+      ? "The change may already have been applied, and the retry was refused because the session ended. Sign in again, then reload to check."
+      : "The change may already have been applied, and the retry was refused. Reload to check before trying again.";
+  }
+  if (error instanceof UncertainMutationError) return "The response was lost, so the change may already have been applied. Reload to check before trying again.";
   return "Could not reach Canaveral. Check the connection and try again.";
 }
 

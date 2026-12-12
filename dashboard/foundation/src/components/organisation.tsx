@@ -4,7 +4,7 @@ import { useLiveView } from "../lib/live";
 import { DateTime, CopyId, enumLabel, normaliseName, personLabel } from "./presentation";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
-import { Connection, Details, Empty, Field, intent, invitationExpiry, Loading, Mutation, NotAvailable, resourceUnavailable, Picker, Section, value, ViewError } from "./shared";
+import { Connection, Details, Empty, Field, intent, invitationExpiry, invitationTtlSeconds, Loading, Mutation, NotAvailable, resourceUnavailable, Picker, Section, value, ViewError } from "./shared";
 
 import { invitationCredential } from "./credential";
 
@@ -73,9 +73,9 @@ export function Organisation({ client, membership, checkAccount, signedOut, open
         prepare={form => {
           const token = generateCredential("setup");
           const request = { organisationId, ...intent(), setupId: crypto.randomUUID(),
-            body: { memberId: member.id, token, expiresAt: invitationExpiry(),
+            body: { memberId: member.id, token, ttlSeconds: invitationTtlSeconds,
               note: value(form, "note") || undefined } };
-          return { submit: () => client.issueSetupCredential(request), credential: invitationCredential(token, orgName, member.role, request.body.expiresAt) };
+          return { submit: () => client.issueSetupCredential(request), credential: invitationCredential(token, orgName, member.role, invitationExpiry()) };
         }}><Field label="Note (optional)" name="note" maxLength={128} /></Mutation>}
       <Mutation title={pending ? "Revoke invitation" : "Remove member"} subject={pending ? undefined : label(member, true)} rowAction danger changed={changed}
         description={pending ? "Revoke the credential and remove this pending seat." : `They will lose access to ${orgName}.`}
@@ -138,13 +138,13 @@ export function Organisation({ client, membership, checkAccount, signedOut, open
         </Section>
         <Section title="Invitations" action={<Mutation title="Create invitation" rowAction changed={changed}
           description="Reserve a seat and issue a credential valid for up to 24 hours." prepare={form => {
-            const setup = { id: crypto.randomUUID(), token: generateCredential("setup"), expiresAt: invitationExpiry() };
+            const setup = { id: crypto.randomUUID(), token: generateCredential("setup"), ttlSeconds: invitationTtlSeconds };
             const request = { organisationId, ...intent(), organisationMemberId: crypto.randomUUID(), body: {
               role: value(form, "role") as Schemas["OrganisationRole"], setup,
             } };
             return {
               submit: () => client.createOrganisationMember(request),
-              credential: invitationCredential(setup.token, orgName, request.body.role, setup.expiresAt),
+              credential: invitationCredential(setup.token, orgName, request.body.role, invitationExpiry()),
             };
           }}>
           <Picker label="Role" name="role" options={organisationRoles} />

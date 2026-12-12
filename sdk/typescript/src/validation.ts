@@ -6,6 +6,7 @@ export interface Rule {
   c?: unknown;
   e?: readonly unknown[];
   r?: readonly string[];
+  /** Required property indexes are encoded as -index - 1. */
   o?: Record<string, number>;
   p?: string;
   f?: string;
@@ -13,9 +14,12 @@ export interface Rule {
   h?: number;
   n?: number;
   m?: number;
+  d?: number;
   a?: number;
   j?: number;
   q?: number;
+  x?: number;
+  v?: number;
   u?: boolean;
   b?: string;
   i?: number;
@@ -41,7 +45,8 @@ function project(index: number, value: unknown): unknown {
     case "array": if (!Array.isArray(value)) return invalid; break;
     case "integer":
       if (typeof value !== "number" || !Number.isSafeInteger(value)
-          || value < (rule.n ?? -Infinity) || value > (rule.m ?? Infinity)) return invalid;
+          || value < (rule.n ?? -Infinity) || value > (rule.m ?? Infinity)
+          || (rule.d !== undefined && value % rule.d !== 0)) return invalid;
       break;
     case "string": {
       if (typeof value !== "string") return invalid;
@@ -62,8 +67,37 @@ function project(index: number, value: unknown): unknown {
       break;
     }
   }
+  // Sibling constraints still apply alongside allOf/anyOf/oneOf. Budget
+  // problems, for example, constrain status before branching on field/code.
+  let properties: Record<string, unknown> | undefined;
+  if (object(value)) {
+    if (rule.q !== undefined && Object.keys(value).length < rule.q) return invalid;
+    if (rule.x !== undefined && Object.keys(value).length > rule.x) return invalid;
+    if (rule.r?.some(key => !Object.hasOwn(value, key))) return invalid;
+    if (rule.o) {
+      properties = {};
+      for (const [key, child] of Object.entries(rule.o)) {
+        if (!Object.hasOwn(value, key)) {
+          if (child < 0) return invalid;
+          continue;
+        }
+        const item = project(child < 0 ? -child - 1 : child, value[key]);
+        if (item === invalid) return invalid;
+        properties[key] = item;
+      }
+    }
+    if (rule.v !== undefined) {
+      properties ??= {};
+      for (const [field, raw] of Object.entries(value)) {
+        if (rule.o && Object.hasOwn(rule.o, field)) continue;
+        const item = project(rule.v, raw);
+        if (item === invalid) return invalid;
+        Object.defineProperty(properties, field, { value: item, enumerable: true });
+      }
+    }
+  }
   if (rule.all) {
-    const result: Record<string, unknown> = {};
+    const result: Record<string, unknown> = { ...properties };
     for (const part of rule.all) {
       const projected = project(part, value);
       if (projected === invalid) return invalid;
@@ -74,7 +108,9 @@ function project(index: number, value: unknown): unknown {
   // Response unions are disjoint after the watch-specific resource dispatch.
   if (rule.any || rule.one) {
     const candidates = (rule.any ?? rule.one!).map(part => project(part, value)).filter(item => item !== invalid);
-    return candidates.length && (!rule.one || candidates.length === 1) ? candidates[0] : invalid;
+    if (!candidates.length || (rule.one && candidates.length !== 1)) return invalid;
+    const selected = candidates[0];
+    return properties && object(selected) ? { ...properties, ...selected } : selected;
   }
   if (Array.isArray(value)) {
     if (value.length < (rule.j ?? 0) || value.length > (rule.a ?? Infinity)
@@ -84,17 +120,7 @@ function project(index: number, value: unknown): unknown {
     return items.includes(invalid) ? invalid : items;
   }
   if (object(value)) {
-    if (rule.q !== undefined && Object.keys(value).length < rule.q) return invalid;
-    if (rule.r?.some(key => !Object.hasOwn(value, key))) return invalid;
-    if (!rule.o) return value;
-    const result: Record<string, unknown> = {};
-    for (const [key, child] of Object.entries(rule.o)) {
-      if (!Object.hasOwn(value, key)) continue;
-      const item = project(child, value[key]);
-      if (item === invalid) return invalid;
-      result[key] = item;
-    }
-    return result;
+    return properties ?? value;
   }
   return value;
 }

@@ -23,6 +23,7 @@ npm --prefix dashboard/foundation run size
 ```
 
 Package the complete dashboard `dist/` directory. The production build derives `licenses.txt` from the rendered modules and bundled stylesheet assets and checks the licence allowlist. The size check enforces 512 KiB raw and 160 KiB gzip, including notices.
+Production JavaScript uses the pinned Terser minifier with two compression passes.
 Use `npm --prefix sdk/typescript run docs:api` to generate the separate API
 reference in `sdk/typescript/build/api/`.
 The dashboard's 0.9 counterparts include the ported Button, Input, Badge

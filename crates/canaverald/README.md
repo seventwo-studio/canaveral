@@ -77,8 +77,8 @@ Use `serve --config PATH` or `CANAVERAL_CORE_CONFIG` to select the file.
 
 Both roles default to enabled. The host collects inventory without starting
 workloads and reports it using the local node identity. The control role
-serves the API. With the control role disabled there is no listener. This
-phase provides local role supervision on a single node.
+serves the API. A host-only daemon must enrol before starting. An enrolled
+host runs without a local control store or tenant API listener.
 
 The default listener is `http://127.0.0.1:8080`. Set both PEM paths for TLS.
 A non-loopback listener requires TLS. Set `--origin` to the exact address
@@ -131,12 +131,42 @@ scripts, fonts, images and connections from its configured origin,
 including the WebSocket. It permits inline style elements for the dashboard's
 dialog scroll locking and disallows inline style attributes.
 
-The integration build with the `installer` feature exposes
-`install [--allow-state-format-change]` and
-`uninstall [--purge | --purge-all-state-without-confirmation]`.
-Uninstall keeps state by default. `--purge` prompts for the installation
-name. Installation reports the location of the protected setup credential
-file when one is pending.
+## Install and remove the system service
+
+The default build includes the installer. On Apple silicon macOS or Linux
+with systemd, run the verified release executable from a directory outside
+the service installation.
+
+```sh
+sudo ./canaverald install
+```
+
+The installer creates the service account, starts the service on
+`127.0.0.1:8080` and reports the protected setup file's path when it is
+pending. Run the same command to verify or repair the installed version.
+To upgrade, run `sudo ./canaverald-next install` with the newer release.
+The installer checks the state formats and restores the previous binary and
+service definition if activation fails. Use `--allow-state-format-change`
+for a deliberate format change. The installer then copies the stopped state
+first and restores the copy if the upgrade rolls back.
+
+Choose one removal mode and run it from the external release executable.
+
+```sh
+sudo ./canaverald uninstall
+sudo ./canaverald uninstall --purge
+sudo ./canaverald uninstall --purge-all-state-without-confirmation
+```
+
+Ordinary uninstall keeps state and the service account. Interactive purge
+requires the current installation name from a healthy, installed daemon.
+The last command purges without prompting.
+
+The fixture tests generate both service definitions, run the installed daemon
+on ephemeral loopback ports, and verify health, restart and removal against a
+fake system root. Native account provisioning, launchd and systemd behavior,
+permissions under the dedicated account, and cold-boot recovery require the
+[hardware trial](../canaveral-install/TRIAL.md).
 
 ## Paths
 
@@ -171,8 +201,9 @@ is removed durably once the credential is redeemed or expires. The state
 owner can explicitly read a pending credential with `setup-credential`.
 Pass `--state-dir` when the daemon uses a custom directory.
 
-`canaverald --state-format-version` prints the state's format version
-without accessing state or configuration.
+`canaverald --state-format-version` prints the state's SQLite schema, Raft
+log format and snapshot format as `schema=N raft=N snapshot=TAG`, without
+accessing state or configuration.
 
 `status` gets installation, node and local control diagnostics through the API.
 `status --local` uses filesystem permissions and works without a session or
@@ -199,7 +230,26 @@ Apache-2.0).
 To measure sequential read and write round trips on a warm connection, run
 `cargo test -p canaverald --release --test durable durable_request_latency -- --ignored --nocapture`.
 
+## Start a one-voter control replica
+
+A fresh control daemon uses a standalone store and advances the logical
+clock by default. To provision a one-voter replica, set
+`serve --replication-bind ADDRESS:PORT` (or `replication_bind` in the
+configuration file) on a fresh state directory. Use a specific IP address
+and a nonzero port. The daemon writes its replication identity and keys
+before creating the store and seals provisioning before serving.
+
+The bind is fixed at creation. On restart, omit it or repeat the saved
+address. Startup refuses missing replica provisioning, a missing provisioned
+database, and requests to open a standalone store with a replication bind.
+
+Replicated mode freezes the logical clock until same-term leader commands
+land ([#206](https://github.com/seventwo-studio/canaveral/issues/206)).
+Credentials, leases and holds do not expire, and clock-driven ephemeral
+maintenance pauses.
+
 ## Enrol an inventory-only member
+
 
 Start the control daemon with `serve --enrolment-bind ADDRESS:PORT` to
 enable the dedicated TLS listener. The tenant API still uses its own
@@ -207,11 +257,12 @@ listener and authentication. Choose an address the member can reach. The
 daemon advertises a concrete bound address at first boot. Set
 `--enrolment-advertise ADDRESS:PORT` (or `CANAVERAL_CORE_ENROLMENT_ADVERTISE`,
 or `enrolment_advertise` in the config file) when members reach a different
-address. A wildcard listener needs an explicit advertised address. A
+address. A wildcard listener needs an explicit advertised address. A standalone
+daemon advertises its bound enrolment address without provisioning a replica. A
 provisioned daemon reuses its recorded enrolment address on restart.
 The operator can inspect `canaverald join-token material` before running
 `canaverald join-token create`. The API returns `enrolment_unavailable` if
-it has no advertised address to give to joining nodes. The output contains
+it has no advertised address to give to joining nodes. Use `node usage NODE_ID` for current bucket totals. The join offer contains
 metadata and the complete join string. Protect that string like a setup
 credential. The list returns metadata without the secret.
 
@@ -220,7 +271,9 @@ The joining machine reads the string from standard input or
 user-only. Run `canaverald serve --state-dir PATH` on that machine after join
 succeeds. It reads the saved node identity and reports inventory over mTLS.
 It runs without a tenant API or replica. Join can resume an incomplete
-attempt with the original join string. To enrol a removed ID with a fresh
+attempt with the original join string, also after the token has expired
+once the token has bound this node's key: the resumed request proves
+possession of that key. A new claim needs an unexpired token. To enrol a removed ID with a fresh
 token, use `join --node-id UUID --previous-incarnation N` in a fresh state
 directory. The recovery path for previous workloads and data is separate.
 
@@ -261,6 +314,17 @@ Set the renewal window below the configured lifetime for normal operation.
 Keep clocks synchronised within 60 seconds. A certificate outside its
 validity interval produces a clock-synchronisation diagnostic.
 
+The logical clock driver requires a standalone Raft voter. On a replicated store, even with one voter,
+the clock stands still until the store can prove the issuing node
+led the term that committed the tick. Leases, sessions, setup credentials,
+join tokens, preemption holds and notices do not expire while it stands
+still. Refusal windows do not reopen. The daemon refuses new ephemeral
+submissions, renewals and placement explanations with
+`ephemeral_clock_unavailable` (503) when the store cannot advance time. A
+retried submission or renewal whose operation already committed still
+returns its recorded outcome: the receipt is looked up before the clock
+check.
+
 The listener permits up to 32 simultaneous TLS handshakes, four per IPv4
 /24 or IPv6 /64, with a two-second deadline. It then allows up to six
 seconds for a 16 KiB request and 128 KiB reply. The post-handshake pools
@@ -295,18 +359,18 @@ no copy of the token. Only one daemon or join operation can own the state
 directory at a time. The daemon checks the state directory and its parents
 for trusted ownership and refuses symlink traversal through the data tree.
 Whole-directory backups include private keys. Exclude `control-ca.json`,
-`node-enrolment.json`, `replica-bootstrap.json` and any protected join offer or bootstrap credential
+`node-enrolment.json` and any protected join offer or bootstrap credential
 files from backups intended to contain cluster state only.
 
-A fresh control daemon provisions a one-voter replica. It writes the
+A fresh daemon uses a standalone store unless `--replication-bind`
+provisions a one-voter replica. It writes the
 local key and installation/node marker before creating the SQLite store.
 After committing bootstrap and publishing its CA, it seals the local
 provision before opening the API. On restart a sealed provision requires
 the original database and identity marker. A missing database or a
 missing provision on a replicated store makes startup fail closed.
-`--replication-bind` sets the address at provisioning. The default is
-an ephemeral loopback port for a standalone installation. An advertised
-replication peer needs a stable address.
+`--replication-bind` sets the address at provisioning. First provisioning requires a concrete nonzero port; later starts reuse it. Choose a stable
+reachable address when provisioning nodes on different machines.
 
 Replication can read the current installation ID, node records and
 enrolled keys with `QueryKind::LocalCluster`. A
@@ -328,9 +392,132 @@ pins. On its next report the member confirms the position it persisted.
 the last set each confirmed. The response also reports any pending
 membership intent visible at the read position.
 
-Earlier enrolment state without a checkpoint continues to use its original
-overlapping-authority rule until it first receives a checkpoint matching
-its existing pins.
+Earlier enrolment state without a checkpoint keeps its authorities and endpoints
+unchanged until it receives a checkpoint matching its existing pins.
+
+To admit a control learner, first enrol the node and grant it control in
+the node's roles. On that node, stop the host daemon and run
+`canaverald control-request --replication-address ADDRESS:PORT` with its state
+directory and advertised enrolment addresses. This writes the node's CA
+locally and returns the public `AddLearner` change. The operator then submits
+it as a membership intent. Start the learner with its committed
+`--replication-bind` after applying the intent. The learner verifies the
+admission against its enrolled pins before opening its store. Later starts
+use the durable replica identity and require its database. If the process
+crashes after sealing `identity.json` and before creating the learner
+database, the operator must withdraw or remove that admission and enrol a
+fresh incarnation. The sealed directory cannot be reused as an empty learner.
+The store checks the enrolled identity, leaf key, control role and any
+recorded CA at admission and promotion. Withdraw a pending admission before
+editing its candidate in a way that would disqualify it. Change a voter's or
+trusted learner's control authority through membership, which removes the
+domain role and CA in the same commit when that authority leaves the bundle.
+
+`canaverald --operation-id ID node membership REQUEST.json` submits one phase.
+Use `{"action":"prepare","expectedRevision":REVISION,"change":CHANGE}` to
+prepare, `{"action":"apply","expectedRevision":REVISION}` to apply and
+`{"action":"withdraw","intentPosition":POSITION}` to withdraw. Reuse
+the operation ID across phases and after a lost response. If the operation
+entered joint consensus, use the pending joint revision to resume it.
+When the pending intent shows `checkpointRequired`, submit
+`{"action":"archive","position":POSITION}` to collect and commit its quorum
+signatures. Repeat for each position shown, then apply at the joint revision.
+An archive can be replayed after its response is lost. A returning member
+can verify the retained signatures from a reachable control endpoint it can
+authenticate even after the signers leave. If it cannot reach a source for
+the retained chain, it keeps its existing pins.
+Withdrawal is available before joint consensus. A transition specifies the
+new voters and the disposition of each departing voter. Committing it clears
+the domain control role and CA for a peer that loses signing authority.
+A learner remains a Raft member after demotion, even if it loses its CA.
+Commit `RemoveLearner` before deleting that node or enrolling a replacement
+incarnation.
+
+The daemon collects and commits signatures only on an explicit
+`archive` action. A failed collection returns an unavailable problem with
+its reason and missing signer IDs. `node control-set` shows the latest
+failure observed by the answering daemon for the current blocker.
+
+Commit each learner's HTTP API address with `UpdateEndpoints` before
+promotion. The first voter uses its concrete API bind address unless
+`--api-advertise` sets a different one. First provisioning requires one of
+these concrete addresses. Ordinary application writes use
+Raft forwarding with the original operation ID. A membership write on a
+follower returns `control_leader_required` and the committed leader's API
+address, or `control_leader_address_unavailable` when a verified remote
+leader has no committed address. The local leader can repair its own address.
+When a quorum cannot be confirmed, membership writes are refused. Reads of
+the control set require ReadIndex.
+A forwarded write can return 503 after it commits. Retry the same request
+with the same operation ID so the leader can return the existing receipt.
+
+Control key rotation needs a durable replacement private key before the
+overlap is committed. A restart must recover both keys during the overlap.
+Switch the local leaf to the new key and prove it is active before retiring
+the old pin. The HTTP API currently rejects both pin changes.
+
+The current ephemeral guard, `require_ephemeral_clock`, refuses joint or
+multi-voter configurations. The production gate leaves durable admission
+disabled, so the permit cannot submit a command yet. The queue integration
+must enable durable admission on every replica and classify the tick as a
+leader-proven command. That design permits several voters. A
+`LeaderCommandReceipt` alone does not establish a current-term commit.
+
 Workload recovery, WireGuard and the proof-authorized TLS key replacement
 exchange are separate. The domain supports deliberate replacement of the
 enrolled TLS key independently from ordinary renewal.
+
+### Protected execution heartbeats
+
+Ordinary renewal is disabled in production. It requires a fixed epoch and
+roster, a committed admission for the exact execution, and a live supervisor
+already controlling that execution. A scheduler reservation alone provides
+no execution authority. The production member path has no supervisor
+mailbox attached. Protected placement will submit the leader-proven
+admission, attach the mailbox and retire the admission when execution
+ends. A replica with renewal disabled can still apply the leader's
+admissions and renewals. It refuses to originate or sign them.
+
+The host renews over the enrolled mutual-TLS connection on a five-second
+cadence. It divides the contact budget among the advertised endpoints,
+rotates the starting endpoint and prefers the most recent endpoint that
+answered over authenticated TLS. The worker counts failures by condition
+and logs the first occurrence and subsequent powers of two. It checks
+follower hints against the verified voter roster and endpoints.
+
+The host observes the leader term and remembers it before sending the
+heartbeat. The control listener queues up to 64 authenticated submissions in
+order of admission, including the active writer. A full lane returns `busy`
+and reserves no place.
+Waiting ends when the connection closes or the advertised budget expires.
+The host divides 4.75 seconds among its endpoints and sends the remaining
+time for the current endpoint, allowing time to receive the reply. A timed-out
+submission may still finish committing and keeps its daemon turn until the
+store finishes. The store queues up to eight commands, including the active
+write. A full store queue returns `unavailable` with an explicit
+`not_submitted` marker, so the host keeps its prior submission state.
+After uncertain delivery a retry in that term can recover the exact retained
+confirmation or make the first proposal for a heartbeat that never applied.
+The store keeps the latest confirmation per execution generation, capped at
+512 per epoch. Retirement frees that generation's slot. Once the ledger
+recognizes a heartbeat whose confirmation is gone, the retry expires and the
+worker asks the supervisor for a fresh challenge. Replicated execution state
+rejects reused challenges with different contents and non-increasing
+challenges or send stamps for new requests. A newer term may confirm the
+identical request again. The grant carries the applied position and the
+issuing voter's committed CA signature. After checking quorum and the committed
+confirmation, the signer waits up to 20 ms for progress on the same boot clock.
+
+The host enforces the request age bound in the lease refinement model. The
+send stamp belongs to the host's suspend-counting clock, so the control
+node cannot compare it with its own clock. Each grant preserves that
+stamp, and the supervisor checks its age using the original local clock
+before applying the grant. Late replies convey zero execution authority.
+
+Acceptance still open through the daemon includes forced historical
+membership replay, snapshot installation during signing, and leadership
+cuts inside each store signing boundary. The daemon test covers term
+observation, proposal delivery and confirmation held across a leadership
+change. It also checks that a roster edit cannot take effect between pin
+and signing. Native controller clock jumps and reboot during signing
+remain untested.

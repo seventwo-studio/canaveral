@@ -25,6 +25,7 @@ pub enum CredentialKind {
     Join,
     Session,
     ProjectKey,
+    LeaseKey,
 }
 
 impl CredentialKind {
@@ -34,6 +35,7 @@ impl CredentialKind {
             Self::Join => "cnv_join_",
             Self::Session => "cnv_session_",
             Self::ProjectKey => "cnv_key_",
+            Self::LeaseKey => "cnv_lease_",
         }
     }
 
@@ -113,6 +115,14 @@ impl fmt::Debug for Verifier {
 pub struct Fingerprint([u8; 32]);
 
 impl Fingerprint {
+    pub fn into_bytes(self) -> [u8; 32] {
+        self.0
+    }
+
+    pub fn bytes(self) -> [u8; 32] {
+        self.0
+    }
+
     /// Hash canonical, validated intent. Never pass a password or raw token.
     pub fn of(canonical_intent: &[u8]) -> Self {
         Self(Sha256::digest(canonical_intent).into())

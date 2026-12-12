@@ -1,3 +1,10 @@
+#![cfg(unix)]
+
+use canaveral_domain::{
+    Actor, Applied, Command as StoreCommand, CommandV2, CredentialKind, Mutation, Query, QueryKind,
+    SetupGrant, Store, View,
+};
+use canaveral_store::{OpenOptions, SqliteStore};
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
 use std::{
@@ -92,7 +99,19 @@ struct Daemon {
     logs: tokio::task::JoinHandle<()>,
 }
 
+fn replication_address() -> SocketAddr {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
 impl Daemon {
+    fn replicated_command(work: &WorkingDirectory, port: u16) -> Command {
+        let mut command = Self::command(work, port);
+        command.args(["--replication-bind", &replication_address().to_string()]);
+        command
+    }
     fn command(work: &WorkingDirectory, port: u16) -> Command {
         let mut command = Self::base_command(work, port);
         command.arg("--runtime-dir").arg(work.path().join("run"));
@@ -306,7 +325,10 @@ async fn acknowledged_cli_writes_survive_sigkill() {
     .expect("running daemon did not report store health");
     assert_eq!(local["storePresent"], true);
     assert_eq!(local["formatVersion"], 2);
-    assert_eq!(local["schemaVersion"], 12);
+    assert_eq!(
+        local["schemaVersion"],
+        canaveral_store::STATE_FORMAT_VERSION
+    );
     assert_eq!(local["daemonRunning"], true);
     assert!(local["lastApplied"].is_u64());
     assert!(local["sizeBytes"].as_u64().unwrap() > 0);
@@ -811,9 +833,17 @@ fn state_format_version_is_a_standalone_probe() {
         .unwrap();
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
-    let expected = canaveral_store::STATE_FORMAT_VERSION;
-    assert_eq!(expected, 12);
-    assert_eq!(output.stdout, format!("{expected}\n").as_bytes());
+    let (schema, raft) = (
+        canaveral_store::STATE_FORMAT_VERSION,
+        canaveral_store::RAFT_FORMAT_VERSION,
+    );
+    assert_eq!((schema, raft), (44, 41));
+    let snapshot = canaveral_store::SNAPSHOT_FORMAT;
+    assert_eq!(snapshot, "CNVSNP36");
+    assert_eq!(
+        output.stdout,
+        format!("schema={schema} raft={raft} snapshot={snapshot}\n").as_bytes()
+    );
     assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
 }
 
@@ -847,18 +877,47 @@ fn verbose_version_reports_dashboard_embedding() {
 #[tokio::test]
 async fn provisioned_replica_refuses_to_bootstrap_after_database_loss() {
     let work = WorkingDirectory::new();
-    let mut daemon = Daemon::start(&work, 0).await;
     let state = work.path().join("state");
+    let provision_file = state.join("replica-bootstrap.json");
+    for bind in ["0.0.0.0:47123", "[::]:47123", "127.0.0.1:0"] {
+        assert_startup_refused(
+            Daemon::command(&work, 0).args(["--replication-bind", bind]),
+            "replication bind requires a specific IP address and a nonzero port",
+        )
+        .await;
+        assert!(!provision_file.exists());
+        assert!(!state.join("control-ca.json").exists());
+        assert!(!state.join("store/state.sqlite3").exists());
+    }
+    let bind = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let process = Daemon::command(&work, 0)
+        .args(["--replication-bind", &bind.to_string()])
+        .spawn()
+        .unwrap();
+    let mut daemon = Daemon::from_child(process).await;
     let marker = state.join("identity.json");
     let original = std::fs::read(&marker).unwrap();
     let provision: Value =
-        serde_json::from_slice(&std::fs::read(state.join("replica-bootstrap.json")).unwrap())
-            .unwrap();
+        serde_json::from_slice(&std::fs::read(&provision_file).unwrap()).unwrap();
     assert_eq!(provision["ready"], true);
+    assert_eq!(provision["bind"], bind.to_string());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&original).unwrap()["replicated"],
+        true
+    );
     assert!(daemon.setup_path().await.is_file());
     daemon.stop("-TERM").await;
 
-    let provision_file = state.join("replica-bootstrap.json");
+    assert_startup_refused(
+        Daemon::command(&work, 0).args(["--replication-bind", "127.0.0.1:0"]),
+        "replication bind is fixed at creation",
+    )
+    .await;
+    Daemon::start(&work, 0).await.stop("-TERM").await;
+
     let held = work.path().join("held-provision");
     std::fs::rename(&provision_file, &held).unwrap();
     let missing_provision = timeout(TIMEOUT, Daemon::command(&work, 0).output())
@@ -868,7 +927,23 @@ async fn provisioned_replica_refuses_to_bootstrap_after_database_loss() {
     assert!(!missing_provision.status.success());
     assert!(String::from_utf8_lossy(&missing_provision.stderr)
         .contains("replicated store provisioning is missing"));
+    let ca = state.join("control-ca.json");
+    let held_ca = work.path().join("held-ca");
+    std::fs::rename(&ca, &held_ca).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    let missing_all_provisioning = timeout(TIMEOUT, Daemon::command(&work, 0).output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!missing_all_provisioning.status.success());
+    assert!(String::from_utf8_lossy(&missing_all_provisioning.stderr)
+        .contains("store replication mode does not match local provisioning"));
+    assert!(!marker.exists());
+    std::fs::rename(&held_ca, &ca).unwrap();
     std::fs::rename(&held, &provision_file).unwrap();
+    std::fs::write(&marker, &original).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
 
     let database = state.join("store/state.sqlite3");
     std::fs::remove_file(&database).unwrap();
@@ -881,6 +956,105 @@ async fn provisioned_replica_refuses_to_bootstrap_after_database_loss() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("missing"));
     assert!(!database.exists());
     assert_eq!(std::fs::read(marker).unwrap(), original);
+}
+
+async fn assert_startup_refused(command: &mut Command, diagnostic: &str) {
+    let result = timeout(TIMEOUT, command.output()).await.unwrap().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(stderr.contains(diagnostic), "{stderr}");
+}
+
+#[tokio::test]
+async fn fresh_daemon_is_standalone_and_expires_setup_credentials() {
+    let work = WorkingDirectory::new();
+    let mut daemon = Daemon::start(&work, 0).await;
+    let setup_path = daemon.setup_path().await;
+    let state = work.path().join("state");
+    assert!(!state.join("replica-bootstrap.json").exists());
+    daemon.stop("-TERM").await;
+
+    assert_startup_refused(
+        Daemon::command(&work, 0).args(["--replication-bind", "127.0.0.1:47123"]),
+        "a standalone store cannot set a replication address",
+    )
+    .await;
+    assert!(!state.join("replica-bootstrap.json").exists());
+
+    // Install a short-lived setup grant so the running daemon can expire it.
+    let store = SqliteStore::open(&state.join("store/state.sqlite3"), OpenOptions::default())
+        .await
+        .unwrap();
+    assert!(store.ephemeral_clock_available().await.unwrap());
+    let clock = || Query {
+        actor: Actor::Internal,
+        at: 0,
+        kind: QueryKind::Clock,
+    };
+    let View::Clock(at) = store.read(clock()).await.unwrap().unwrap().value else {
+        panic!("clock view expected");
+    };
+    let kind = CredentialKind::Setup;
+    let token = format!(
+        "{}AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+        kind.prefix()
+    );
+    let verifier = kind.verifier(&token).unwrap();
+    let expires_at = at + 2;
+    let result = store
+        .propose(StoreCommand::V2(CommandV2 {
+            actor: Actor::Internal,
+            at,
+            if_match: None,
+            operation: None,
+            mutation: Mutation::RefreshOperatorSetup {
+                setup: SetupGrant {
+                    id: Uuid::new_v4(),
+                    verifier,
+                    expires_at,
+                },
+            },
+        }))
+        .await
+        .unwrap();
+    assert_eq!(result, Applied::Empty.into());
+    store.shutdown().await.unwrap();
+    std::fs::write(&setup_path, token).unwrap();
+
+    let daemon = Daemon::start(&work, 0).await;
+    timeout(TIMEOUT, async {
+        while setup_path.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("expired setup credential file was not removed");
+    daemon.stop("-TERM").await;
+
+    let store = SqliteStore::open(&state.join("store/state.sqlite3"), OpenOptions::default())
+        .await
+        .unwrap();
+    let View::Clock(at) = store.read(clock()).await.unwrap().unwrap().value else {
+        panic!("clock view expected");
+    };
+    assert!(at >= expires_at);
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unenrolled_host_only_startup_requires_enrolment() {
+    let work = WorkingDirectory::new();
+    assert_startup_refused(
+        Command::new(BIN)
+            .args(["serve", "--control", "false", "--host", "true", "--config"])
+            .arg(&work.config)
+            .arg("--state-dir")
+            .arg(work.path().join("state"))
+            .kill_on_drop(true),
+        "a host-only daemon must enrol before starting",
+    )
+    .await;
+    assert!(!work.path().join("state/store").exists());
 }
 
 #[tokio::test]
@@ -902,6 +1076,1154 @@ async fn join_material_requires_an_advertised_endpoint() {
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["code"], "enrolment_unavailable");
     daemon.stop("-TERM").await;
+
+    let work = WorkingDirectory::new();
+    let mut daemon = Daemon::from_child(
+        Daemon::command(&work, 0)
+            .args(["--enrolment-bind", "127.0.0.1:0"])
+            .spawn()
+            .unwrap(),
+    )
+    .await;
+    daemon.login(&work).await;
+    let session: Value = serde_json::from_slice(&std::fs::read(&work.session).unwrap()).unwrap();
+    let client = reqwest::Client::new();
+    let material = timeout(TIMEOUT, async {
+        loop {
+            let response = client
+                .get(format!(
+                    "{}/api/v1/installation/join-material",
+                    daemon.origin()
+                ))
+                .bearer_auth(session["token"].as_str().unwrap())
+                .send()
+                .await
+                .unwrap();
+            if response.status().is_success() {
+                break response.json::<Value>().await.unwrap();
+            }
+            assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(material["endpoints"], json!([daemon.enrolment.unwrap()]));
+    assert!(!material["authorities"].as_array().unwrap().is_empty());
+    let offer = daemon.cli(&work, &["join-token", "create"]).await;
+    assert!(offer["joinString"].as_str().unwrap().starts_with("cnv1."));
+    let marker: Value =
+        serde_json::from_slice(&std::fs::read(work.path().join("state/identity.json")).unwrap())
+            .unwrap();
+    assert_ne!(marker["replicated"], true);
+    daemon.stop("-TERM").await;
+}
+
+#[tokio::test]
+async fn addressless_leader_can_commit_its_api_address() {
+    use canaveral_store::replication::{
+        ControlEndpoints, MembershipChange, MembershipIntent, PeerIdentity,
+    };
+
+    let work = WorkingDirectory::new();
+    let mut daemon =
+        Daemon::from_child(Daemon::replicated_command(&work, 0).spawn().unwrap()).await;
+    daemon.login(&work).await;
+    let address = daemon.address;
+    daemon.stop("-TERM").await;
+    let store = open_fixture_replica(&work).await;
+    let identity = PeerIdentity::from_marker(store.marker(), 1);
+    let revision = store.view().await.unwrap().committed.revision.unwrap();
+    let operation_id = Uuid::new_v4();
+    store
+        .prepare_membership(MembershipIntent {
+            operation_id,
+            expected_revision: revision,
+            change: MembershipChange::UpdateEndpoints {
+                identity,
+                endpoints: ControlEndpoints::default(),
+                leaf_spki: None,
+            },
+        })
+        .await
+        .unwrap();
+    store
+        .apply_membership(operation_id, revision)
+        .await
+        .unwrap();
+    assert_eq!(store.leader_barrier().await.unwrap().api_address, None);
+    store.shutdown().await.unwrap();
+
+    let daemon = Daemon::start(&work, address.port()).await;
+    let status = daemon.cli(&work, &["node", "control-set"]).await;
+    let current = &status["current"];
+    let expected =
+        json!({"term":current["term"],"index":current["index"],"leader":current["leader"]});
+    let request = work.path().join("restore-address.json");
+    let operation = Uuid::new_v4().to_string();
+    let args = [
+        "node",
+        "membership",
+        request.to_str().unwrap(),
+        "--operation-id",
+        &operation,
+    ];
+    std::fs::write(&request, json!({"action":"prepare","expectedRevision":expected,"change":
+        {"UpdateEndpoints":{"identity":identity,"endpoints":{"replication":[],"enrolment":[],"api":address},"leaf_spki":null}}}).to_string()).unwrap();
+    daemon.cli(&work, &args).await;
+    std::fs::write(
+        &request,
+        json!({"action":"apply","expectedRevision":expected}).to_string(),
+    )
+    .unwrap();
+    daemon.cli(&work, &args).await;
+    daemon.stop("-TERM").await;
+    let store = open_fixture_replica(&work).await;
+    assert_eq!(
+        store.leader_barrier().await.unwrap().api_address,
+        Some(address)
+    );
+    store.shutdown().await.unwrap();
+}
+
+async fn join_replication_fixture(
+    leader: &Daemon,
+    control: &WorkingDirectory,
+    host: &WorkingDirectory,
+) -> String {
+    let offer = leader.cli(control, &["join-token", "create"]).await;
+    let file = host.path().join("offer");
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&file)
+        .unwrap()
+        .write_all(offer["joinString"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let joined = Command::new(BIN)
+        .args(["--output", "json", "join", "--state-dir"])
+        .arg(host.path().join("state"))
+        .arg("--offer-file")
+        .arg(&file)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        joined.status.success(),
+        "join failed: {}",
+        String::from_utf8_lossy(&joined.stderr)
+    );
+    let joined: Value = serde_json::from_slice(&joined.stdout).unwrap();
+    joined["nodeId"].as_str().unwrap().to_owned()
+}
+
+async fn learner_request(host: &WorkingDirectory, address: SocketAddr) -> Value {
+    let request = Command::new(BIN)
+        .args(["--output", "json", "control-request", "--state-dir"])
+        .arg(host.path().join("state"))
+        .args(["--replication-address", &address.to_string()])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        request.status.success(),
+        "control request failed: {}",
+        String::from_utf8_lossy(&request.stderr)
+    );
+    serde_json::from_slice(&request.stdout).unwrap()
+}
+
+async fn start_reporting_host(host: &WorkingDirectory) -> Child {
+    let mut child = Daemon::command(host, 0).spawn().unwrap();
+    let mut logs = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut observed = Vec::new();
+    timeout(TIMEOUT, async {
+        while let Some(line) = logs.next_line().await.unwrap() {
+            observed.push(line.clone());
+            if observed.len() > 32 {
+                observed.remove(0);
+            }
+            let Ok(log) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if log["fields"]["message"] == "node inventory contact established" {
+                return;
+            }
+        }
+        panic!("the returning host exited before reporting inventory");
+    })
+    .await
+    .unwrap_or_else(|error| {
+        panic!(
+            "the returning host did not report inventory: {error}; logs: {}",
+            observed.join("\n")
+        )
+    });
+    child
+}
+
+#[tokio::test]
+async fn store_rolls_back_control_authority_removal() {
+    use canaveral_domain::{
+        Actor, Applied, Command, CommandV2, CredentialKind, ErrorCode, Fingerprint, Mutation,
+        NodeActor, NodeRoles, Operation, Outcome, Store,
+    };
+    use canaveral_store::replication::{
+        MembershipChange, MembershipDomainEffect, MembershipIntent,
+    };
+
+    let control = WorkingDirectory::new();
+    let host = WorkingDirectory::new();
+    let mut daemon = Daemon::from_child(
+        Daemon::replicated_command(&control, 0)
+            .args(["--enrolment-bind", "127.0.0.1:0"])
+            .spawn()
+            .unwrap(),
+    )
+    .await;
+    daemon.login(&control).await;
+    let candidate = join_replication_fixture(&daemon, &control, &host).await;
+    let shown = daemon.cli(&control, &["node", "show", &candidate]).await;
+    let version = shown["version"].as_u64().unwrap().to_string();
+    let roles = control.path().join("roles.json");
+    std::fs::write(&roles, br#"{"control":true,"host":[]}"#).unwrap();
+    daemon
+        .cli(
+            &control,
+            &[
+                "node",
+                "update",
+                &candidate,
+                "--version",
+                &version,
+                "--roles-file",
+                roles.to_str().unwrap(),
+            ],
+        )
+        .await;
+    let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let change = learner_request(&host, reserved.local_addr().unwrap()).await;
+    daemon.stop("-TERM").await;
+
+    let session: Value = serde_json::from_slice(&std::fs::read(&control.session).unwrap()).unwrap();
+    let actor = Actor::Session(
+        CredentialKind::Session
+            .verifier(session["token"].as_str().unwrap())
+            .unwrap(),
+    );
+    let store = open_fixture_replica(&control).await;
+    let revision = store.view().await.unwrap().committed.revision.unwrap();
+    let operation = Uuid::new_v4();
+    let change: MembershipChange = serde_json::from_value(change).unwrap();
+    let MembershipChange::AddLearner {
+        peer,
+        ca,
+        leaf_spki,
+        ..
+    } = &change
+    else {
+        panic!("expected a learner request");
+    };
+    let snapshot = store.read_control_snapshot().await.unwrap().unwrap();
+    let current_ca = snapshot
+        .nodes
+        .iter()
+        .find(|row| row.id == store.identity().node_id)
+        .and_then(|row| row.cluster.control_ca.clone())
+        .unwrap();
+    let mut enrolled = snapshot
+        .nodes
+        .into_iter()
+        .find(|row| row.id == peer.identity.node_id)
+        .unwrap();
+    let effect = canaverald::ControlDomainEffect;
+    let eligible = |node: &canaveral_domain::Node| {
+        effect.eligible_learner(Some(node), peer, ca, leaf_spki.as_deref())
+    };
+    assert!(eligible(&enrolled));
+    let mut stale = enrolled.clone();
+    stale.cluster.state = canaveral_domain::NodeState::Removed;
+    assert!(!eligible(&stale));
+    stale = enrolled.clone();
+    stale.cluster.incarnation += 1;
+    assert!(!eligible(&stale));
+    enrolled.cluster.control_ca = Some(current_ca);
+    assert!(!canaverald::ControlDomainEffect.eligible_learner(
+        Some(&enrolled),
+        peer,
+        ca,
+        leaf_spki.as_deref()
+    ));
+    store
+        .prepare_membership(MembershipIntent {
+            operation_id: operation,
+            expected_revision: revision,
+            change,
+        })
+        .await
+        .unwrap();
+    store.apply_membership(operation, revision).await.unwrap();
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for node_id in [store.identity().node_id, candidate.parse().unwrap()] {
+        let node = NodeActor {
+            node_id,
+            incarnation: 1,
+        };
+        for (attempt, mutation) in [
+            Mutation::ConfigureNode {
+                node,
+                name: None,
+                roles: Some(NodeRoles::default()),
+                budgets: None,
+                tenancy: None,
+            },
+            Mutation::RemoveNode { node, force: false },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let before = store.read_control_snapshot().await.unwrap().unwrap();
+            let version = before
+                .nodes
+                .iter()
+                .find(|row| row.id == node_id)
+                .unwrap()
+                .version;
+            let id = Uuid::new_v4();
+            let command = Command::V2(CommandV2 {
+                actor,
+                at,
+                operation: Some(Operation {
+                    id,
+                    fingerprint: Fingerprint::of(b"withdraw control"),
+                }),
+                if_match: Some(version),
+                mutation,
+            });
+            assert!(matches!(
+                store.propose(command).await.unwrap(),
+                Outcome::V1(Applied::Rejected(ErrorCode::ControlMembershipRequired))
+            ));
+            let after = store.read_control_snapshot().await.unwrap().unwrap();
+            assert_eq!(before.nodes, after.nodes);
+            assert_eq!(before.cursor, after.cursor);
+            let renamed = store
+                .propose(Command::V2(CommandV2 {
+                    actor,
+                    at,
+                    operation: Some(Operation {
+                        id,
+                        fingerprint: Fingerprint::of(b"keep control"),
+                    }),
+                    if_match: Some(version),
+                    mutation: Mutation::ConfigureNode {
+                        node,
+                        name: Some(format!("Control fixture {attempt}")),
+                        roles: None,
+                        budgets: None,
+                        tenancy: None,
+                    },
+                }))
+                .await
+                .unwrap();
+            assert!(matches!(renamed, Outcome::V1(Applied::Resource(_))));
+        }
+    }
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn three_daemons_grow_and_fence_lost_quorum() {
+    let started = Instant::now();
+    let seed: u64 = std::env::var("CANAVERAL_TEST_SEED")
+        .map_or(Ok(1729), |value| value.parse())
+        .unwrap();
+    eprintln!("three-daemon scenario seed {seed}");
+    let control = WorkingDirectory::new();
+    let hosts = [WorkingDirectory::new(), WorkingDirectory::new()];
+    let start = |work: &WorkingDirectory, api: u16, raft: u16, join: u16| {
+        let raft = if raft == 0 {
+            replication_address().port()
+        } else {
+            raft
+        };
+        Daemon::command(work, api)
+            .args([
+                "--replication-bind",
+                &format!("127.0.0.1:{raft}"),
+                "--enrolment-bind",
+                &format!("127.0.0.1:{join}"),
+            ])
+            .spawn()
+            .unwrap()
+    };
+    let mut leader = Daemon::from_child(start(&control, 0, 0, 0)).await;
+    let provision: Value = serde_json::from_slice(
+        &std::fs::read(control.path().join("state/replica-bootstrap.json")).unwrap(),
+    )
+    .unwrap();
+    let bound: SocketAddr = provision["bind"].as_str().unwrap().parse().unwrap();
+    assert!(bound.ip().is_loopback());
+    let raft = bound.port();
+    leader.login(&control).await;
+    let offline_host = WorkingDirectory::new();
+    let offline_id = join_replication_fixture(&leader, &control, &offline_host).await;
+    let session: Value = serde_json::from_slice(&std::fs::read(&control.session).unwrap()).unwrap();
+    let token = session["token"].as_str().unwrap();
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap();
+    let submit = |addr: SocketAddr, op: Uuid, body: Value| {
+        client
+            .put(format!(
+                "http://{addr}/api/v1/installation/control-membership"
+            ))
+            .bearer_auth(token)
+            .header("Operation-Id", op.to_string())
+            .json(&body)
+            .send()
+    };
+    let revision = |status: Value| {
+        let current = &status["current"];
+        json!({"term":current["term"],"index":current["index"],"leader":current["leader"]})
+    };
+    let control_set = |addr| {
+        let client = &client;
+        async move {
+            timeout(TIMEOUT, async {
+                loop {
+                    let response = client
+                        .get(format!("http://{addr}/api/v1/installation/control-set"))
+                        .bearer_auth(token)
+                        .send()
+                        .await
+                        .unwrap();
+                    if response.status() == 200 {
+                        return response.json::<Value>().await.unwrap();
+                    }
+                    assert_eq!(response.status(), 503, "{}", response.text().await.unwrap());
+                    tokio::time::sleep(Duration::from_millis(70 + seed % 61)).await;
+                }
+            })
+            .await
+            .expect("control set did not reach a verified quorum")
+        }
+    };
+    let status = control_set(leader.address).await;
+    let leader_id = status["current"]["voterSets"][0][0].clone();
+    let expected = revision(status);
+    let request = control.path().join("membership.json");
+    let change = json!({"UpdateEndpoints": {
+        "identity": {"installation_id": leader.cli(&control, &["join-token","material"]).await["installationId"],
+            "node_id": leader_id, "incarnation": 1, "epoch": 1},
+        "endpoints": {"replication": [format!("127.0.0.1:{raft}")],
+            "enrolment": [leader.enrolment.unwrap().to_string()], "api": leader.address.to_string()},
+        "leaf_spki": null
+    }});
+    let operation = Uuid::new_v4().to_string();
+    std::fs::write(
+        &request,
+        json!({"action":"prepare","expectedRevision":expected,"change":change}).to_string(),
+    )
+    .unwrap();
+    let args = [
+        "node",
+        "membership",
+        request.to_str().unwrap(),
+        "--operation-id",
+        &operation,
+    ];
+    let pending = leader.cli(&control, &args).await;
+    std::fs::write(
+        &request,
+        json!({"action":"withdraw","intentPosition":pending["position"]}).to_string(),
+    )
+    .unwrap();
+    let withdrawn = leader.cli(&control, &args).await;
+    assert_eq!(withdrawn["withdrawn"], true);
+    assert_eq!(leader.cli(&control, &args).await, withdrawn);
+    let mut voters = vec![leader_id];
+    let roles = control.path().join("roles.json");
+    std::fs::write(&roles, br#"{"control":true,"host":[]}"#).unwrap();
+    let mut replicas = Vec::new();
+    for host in &hosts {
+        let id = join_replication_fixture(&leader, &control, host).await;
+        let id = id.as_str();
+        voters.push(json!(id));
+        let shown = leader.cli(&control, &["node", "show", id]).await;
+        let version = shown["version"].as_u64().unwrap().to_string();
+        leader
+            .cli(
+                &control,
+                &[
+                    "node",
+                    "update",
+                    id,
+                    "--version",
+                    &version,
+                    "--roles-file",
+                    roles.to_str().unwrap(),
+                ],
+            )
+            .await;
+        if replicas.is_empty() {
+            let voter = voters[0].as_str().unwrap();
+            let shown = leader.cli(&control, &["node", "show", voter]).await;
+            let endpoint = format!("{}/api/v1/nodes/{voter}", leader.origin());
+            let version = format!("\"{}\"", shown["version"]);
+            for request in [
+                client
+                    .patch(&endpoint)
+                    .json(&json!({"roles":{"control":false,"host":[]}})),
+                client.delete(&endpoint),
+            ] {
+                let response = request
+                    .bearer_auth(token)
+                    .header("If-Match", &version)
+                    .header("Operation-Id", Uuid::new_v4().to_string())
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 409);
+                assert_eq!(
+                    response.json::<Value>().await.unwrap()["code"],
+                    "control_membership_required"
+                );
+            }
+        }
+        // Learner admission must commit its Raft address before it can start.
+        // The API and enrolment listeners can use the ports they actually bind.
+        let reservation = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        let raft = address.port();
+        let change = learner_request(host, address).await;
+        let expected = revision(control_set(leader.address).await);
+        if replicas.is_empty() {
+            let mut foreign_pin = change.clone();
+            foreign_pin["AddLearner"]["leaf_spki"] = json!([0]);
+            let refused = submit(
+                leader.address,
+                Uuid::new_v4(),
+                json!({"action":"prepare","expectedRevision":expected,"change":foreign_pin}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(refused.status(), 404);
+            let probe = Uuid::new_v4();
+            let prepared = submit(
+                leader.address,
+                probe,
+                json!({"action":"prepare","expectedRevision":expected,"change":change}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(prepared.status(), 200);
+            let prepared: Value = prepared.json().await.unwrap();
+            let shown = leader.cli(&control, &["node", "show", id]).await;
+            let refused = client
+                .patch(format!("{}/api/v1/nodes/{id}", leader.origin()))
+                .bearer_auth(token)
+                .header("If-Match", format!("\"{}\"", shown["version"]))
+                .header("Operation-Id", Uuid::new_v4().to_string())
+                .json(&json!({"roles":{"control":false,"host":[]}}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(refused.status(), 403, "{}", refused.text().await.unwrap());
+            assert_eq!(refused.json::<Value>().await.unwrap()["code"], "forbidden");
+            let refused = client
+                .delete(format!("{}/api/v1/nodes/{id}", leader.origin()))
+                .bearer_auth(token)
+                .header("If-Match", format!("\"{}\"", shown["version"]))
+                .header("Operation-Id", Uuid::new_v4().to_string())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(refused.status(), 403, "{}", refused.text().await.unwrap());
+            assert_eq!(refused.json::<Value>().await.unwrap()["code"], "forbidden");
+            assert_eq!(leader.cli(&control, &["node", "show", id]).await, shown);
+            let cancelled = submit(
+                leader.address,
+                probe,
+                json!({"action":"withdraw","intentPosition":prepared["position"]}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(cancelled.status(), 200);
+        }
+        let op = Uuid::new_v4();
+        let prepared = submit(
+            leader.address,
+            op,
+            json!({"action":"prepare","expectedRevision":expected,"change":change}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.status(), 200, "{}", prepared.text().await.unwrap());
+        let applied = submit(
+            leader.address,
+            op,
+            json!({"action":"apply","expectedRevision":expected}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.status(), 200, "{}", applied.text().await.unwrap());
+        let admission: Value = applied.json().await.unwrap();
+        let restart_before_catch_up = replicas.is_empty();
+        let leader_api = leader.address.port();
+        let leader_enrolment = leader.enrolment.unwrap().port();
+        if restart_before_catch_up {
+            // Persist the verified admission over enrolment TLS before
+            // bringing up any Raft listener for the learner.
+            let mut member = start_reporting_host(host).await;
+            member.kill().await.unwrap();
+            let record: Value = serde_json::from_slice(
+                &std::fs::read(host.path().join("state/node-enrolment.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(record["checkpoint"]["position"], admission["position"]);
+            leader.kill().await;
+        }
+        drop(reservation);
+        let mut daemon = Daemon::from_child(start(host, 0, raft, 0)).await;
+        let join = daemon.enrolment.unwrap().port();
+        if restart_before_catch_up {
+            let learner_api = daemon.address.port();
+            assert!(host.local_status().await["lastApplied"].is_null());
+            daemon.kill().await;
+            daemon = Daemon::from_child(start(host, learner_api, raft, join)).await;
+            assert!(host.local_status().await["lastApplied"].is_null());
+            leader =
+                Daemon::from_child(start(&control, leader_api, bound.port(), leader_enrolment))
+                    .await;
+            timeout(TIMEOUT, async {
+                loop {
+                    if host.local_status().await["lastApplied"]
+                        .as_u64()
+                        .is_some_and(|index| {
+                            index >= admission["position"]["index"].as_u64().unwrap()
+                        })
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("restarted learner did not catch up");
+        }
+        let expected = revision(control_set(leader.address).await);
+        let change = json!({"UpdateEndpoints": {
+            "identity": change["AddLearner"]["peer"]["identity"],
+            "endpoints": {
+                "replication": [format!("127.0.0.1:{raft}")],
+                "enrolment": [format!("127.0.0.1:{join}")],
+                "api": daemon.address.to_string()
+            },
+            "leaf_spki": null
+        }});
+        let op = Uuid::new_v4();
+        let staged = submit(
+            leader.address,
+            op,
+            json!({"action":"prepare","expectedRevision":expected,"change":change}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(staged.status(), 200, "{}", staged.text().await.unwrap());
+        let applied = submit(
+            leader.address,
+            op,
+            json!({"action":"apply","expectedRevision":expected}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.status(), 200, "{}", applied.text().await.unwrap());
+        replicas.push((daemon, raft, join));
+    }
+
+    let follow = |live: Vec<SocketAddr>, op, body: Value| {
+        let submit = &submit;
+        async move {
+            let mut candidates = live.iter().copied().cycle();
+            let mut target = candidates.next().unwrap();
+            timeout(TIMEOUT, async {
+                loop {
+                    match submit(target, op, body.clone()).await {
+                        Ok(response) if response.status() != 503 => return response,
+                        Ok(response) => {
+                            let hint = response
+                                .headers()
+                                .get("canaveral-leader")
+                                .and_then(|value| value.to_str().ok())
+                                .and_then(|value| value.parse::<SocketAddr>().ok());
+                            target = hint
+                                .filter(|address| live.contains(address))
+                                .unwrap_or_else(|| candidates.next().unwrap());
+                        }
+                        Err(error) if error.is_connect() || error.is_timeout() => {
+                            target = candidates.next().unwrap();
+                        }
+                        Err(error) => panic!("membership request failed: {error}"),
+                    }
+                    tokio::time::sleep(Duration::from_millis(70 + seed % 61)).await;
+                }
+            })
+            .await
+            .expect("membership request could not reach a verified leader")
+        }
+    };
+    let ca_files: std::collections::BTreeMap<_, _> = std::iter::once((&leader, &control))
+        .chain(
+            replicas
+                .iter()
+                .zip(&hosts)
+                .map(|((daemon, _, _), work)| (daemon, work)),
+        )
+        .map(|(daemon, work)| (daemon.address, work.path().join("state/control-ca.json")))
+        .collect();
+    let finalize = |live: Vec<SocketAddr>, op, expected: Value, mut probe_failure| {
+        let control_set = &control_set;
+        let follow = &follow;
+        let submit = &submit;
+        let ca_files = &ca_files;
+        async move {
+            let mut committed_archive = false;
+            timeout(TIMEOUT, async {
+                loop {
+                    let current = control_set(live[0]).await;
+                    let retry = current["pending"]["jointRevision"]
+                        .as_object()
+                        .map_or_else(|| expected.clone(), |value| json!(value));
+                    let applied = follow(
+                        live.clone(),
+                        op,
+                        json!({"action":"apply","expectedRevision":retry}),
+                    )
+                    .await;
+                    if applied.status() == 200 {
+                        assert!(committed_archive, "finalized without a committed archive");
+                        break;
+                    }
+                    let answering: SocketAddr = format!(
+                        "{}:{}",
+                        applied.url().host_str().unwrap(),
+                        applied.url().port().unwrap()
+                    )
+                    .parse()
+                    .unwrap();
+                    assert_eq!(applied.status(), 409, "{}", applied.text().await.unwrap());
+                    let problem: Value = applied.json().await.unwrap();
+                    if problem["code"] == "control_checkpoint_required" {
+                        let current = control_set(live[0]).await;
+                        let position = &current["pending"]["checkpointRequired"];
+                        assert!(position.is_object());
+                        let archive = json!({"action":"archive","position":position});
+                        if probe_failure {
+                            let ca = &ca_files[&answering];
+                            let held = ca.with_extension("held");
+                            std::fs::rename(ca, &held).unwrap();
+                            let refused = submit(answering, op, archive.clone()).await;
+                            std::fs::rename(&held, ca).unwrap();
+                            let refused = refused.unwrap();
+                            assert_eq!(refused.status(), 503);
+                            let problem: Value = refused.json().await.unwrap();
+                            assert_eq!(problem["code"], "unavailable");
+                            assert!(problem["detail"]
+                                .as_str()
+                                .unwrap()
+                                .contains("local_ca_unavailable"));
+                            let report = control_set(answering).await;
+                            let failure = &report["pending"]["archiveFailure"];
+                            assert_eq!(&failure["position"], position);
+                            assert_eq!(failure["reason"], "local_ca_unavailable");
+                            assert!(!failure["missingSigners"].as_object().unwrap().is_empty());
+                            probe_failure = false;
+                        }
+                        let archived = follow(live.clone(), op, archive.clone()).await;
+                        if archived.status() == 200 {
+                            let receipt: Value = archived.json().await.unwrap();
+                            assert_eq!(&receipt["position"], position);
+                            let replay = follow(live.clone(), op, archive).await;
+                            assert_eq!(replay.status(), 200, "{}", replay.text().await.unwrap());
+                            assert_eq!(replay.json::<Value>().await.unwrap(), receipt);
+                            committed_archive = true;
+                        } else {
+                            assert_eq!(
+                                archived.status(),
+                                409,
+                                "{}",
+                                archived.text().await.unwrap()
+                            );
+                            let problem = archived.json::<Value>().await.unwrap();
+                            assert_eq!(problem["code"], "control_checkpoint_required");
+                        }
+                    } else {
+                        assert_eq!(problem["code"], "operation_conflict");
+                    }
+                    tokio::time::sleep(Duration::from_millis(70 + seed % 61)).await;
+                }
+            })
+            .await
+            .expect("voter transition did not finish");
+        }
+    };
+    let mut live = vec![leader.address];
+    live.extend(replicas.iter().map(|(daemon, _, _)| daemon.address));
+    let expected = revision(control_set(leader.address).await);
+    let op = Uuid::new_v4();
+    let prepared = follow(
+        live.clone(),
+        op,
+        json!({"action":"prepare","expectedRevision":expected,
+        "change":{"Transition":{"voters":voters,"departing":{}}}}),
+    )
+    .await;
+    assert_eq!(prepared.status(), 200, "{}", prepared.text().await.unwrap());
+    finalize(live.clone(), op, expected.clone(), true).await;
+    let before = control_set(leader.address).await;
+    assert!(before["awaitingConfirmation"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|host| host["nodeId"] == offline_id));
+    let mut returning = start_reporting_host(&offline_host).await;
+    let checkpoint_file = offline_host.path().join("state/node-enrolment.json");
+    let mut verified: Value =
+        serde_json::from_slice(&std::fs::read(&checkpoint_file).unwrap()).unwrap();
+    assert_eq!(
+        verified["checkpoint"]["voterSets"],
+        before["current"]["voterSets"]
+    );
+    returning.kill().await.unwrap();
+    let mut relay_endpoint = None;
+    for (follower, _, _) in &replicas {
+        timeout(TIMEOUT, async {
+            loop {
+                let response = submit(
+                    follower.address,
+                    op,
+                    json!({"action":"apply","expectedRevision":expected}),
+                )
+                .await
+                .unwrap();
+                let status = response.status();
+                let address = response.headers().get("canaveral-leader").cloned();
+                if status == 200 {
+                    break;
+                }
+                let problem: Value = response.json().await.unwrap();
+                assert_eq!(status, 503, "{problem}");
+                match problem["code"].as_str().unwrap() {
+                    "control_leader_required" => {
+                        let address = address.unwrap().to_str().unwrap().parse().unwrap();
+                        assert_ne!(address, follower.address);
+                        assert!(live.contains(&address));
+                        relay_endpoint = follower.enrolment;
+                        break;
+                    }
+                    "control_quorum_unavailable" => {
+                        tokio::time::sleep(Duration::from_millis(100)).await
+                    }
+                    _ => panic!("unexpected follower response {problem}"),
+                }
+            }
+        })
+        .await
+        .expect("follower did not verify the leader");
+        let organisation = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let member = Uuid::new_v4();
+        let create = |addr| {
+            client
+                .put(format!("http://{addr}/api/v1/organisations/{organisation}"))
+                .bearer_auth(token)
+                .header("Operation-Id", operation.to_string())
+                .json(
+                    &json!({"name":"A forwarded organisation","firstOwnerId":member,"setup":null}),
+                )
+                .send()
+        };
+        let applied = create(follower.address).await.unwrap();
+        assert_eq!(applied.status(), 201, "{}", applied.text().await.unwrap());
+        let body = applied.json::<Value>().await.unwrap();
+        let replay = create(leader.address).await.unwrap();
+        assert_eq!(replay.status(), 201, "{}", replay.text().await.unwrap());
+        assert_eq!(replay.json::<Value>().await.unwrap(), body);
+    }
+    let relay_endpoint = relay_endpoint.expect("no committed follower offered enrolment");
+    // Keep the verified trust set and force this report through the follower.
+    verified["endpoints"] = json!([relay_endpoint]);
+    std::fs::write(&checkpoint_file, serde_json::to_vec(&verified).unwrap()).unwrap();
+    let mut reporting_via_follower = start_reporting_host(&offline_host).await;
+    reporting_via_follower.kill().await.unwrap();
+    if seed & 2 != 0 {
+        replicas.swap(0, 1);
+    }
+    let (mut second, second_raft, second_enrolment) = replicas.pop().unwrap();
+    let (survivor, _, _) = replicas.pop().unwrap();
+    leader.kill().await;
+    second.kill().await;
+    let unavailable = submit(
+        survivor.address,
+        op,
+        json!({"action":"apply","expectedRevision":expected}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unavailable.status(), 503);
+    assert_eq!(
+        unavailable.json::<Value>().await.unwrap()["code"],
+        "control_quorum_unavailable"
+    );
+    let host = &hosts[if seed & 2 != 0 { 0 } else { 1 }];
+    second = Daemon::from_child(start(
+        host,
+        second.address.port(),
+        second_raft,
+        second_enrolment,
+    ))
+    .await;
+    timeout(TIMEOUT, async {
+        loop {
+            let response = client
+                .get(format!("{}/api/v1/installation", survivor.origin()))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap();
+            if response.status() == 200 {
+                break;
+            }
+            assert_eq!(response.status(), 503, "{}", response.text().await.unwrap());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("restarting the second voter did not restore quorum");
+    leader = Daemon::from_child(start(
+        &control,
+        leader.address.port(),
+        raft,
+        leader.enrolment.unwrap().port(),
+    ))
+    .await;
+    timeout(TIMEOUT, async {
+        loop {
+            let response = client
+                .get(format!("{}/api/v1/installation", leader.origin()))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap();
+            if response.status() == 200 {
+                break;
+            }
+            assert_eq!(response.status(), 503, "{}", response.text().await.unwrap());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the original leader could not reopen the committed replica");
+    leader.kill().await;
+    let active = timeout(TIMEOUT, async {
+        loop {
+            let response = submit(
+                survivor.address,
+                op,
+                json!({"action":"apply","expectedRevision":expected}),
+            )
+            .await
+            .unwrap();
+            if response.status() == 200 {
+                break survivor.address;
+            }
+            if let Some(address) = response.headers().get("canaveral-leader") {
+                let address: SocketAddr = address.to_str().unwrap().parse().unwrap();
+                if address == second.address {
+                    break address;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("no live control leader");
+    let get = |relative: &str| {
+        client
+            .get(format!("http://{active}/api/v1{relative}"))
+            .bearer_auth(token)
+            .send()
+    };
+    let retired = voters[0].as_str().unwrap();
+    let before = revision(control_set(active).await);
+    let live = vec![active, survivor.address, second.address];
+    let demotion = Uuid::new_v4();
+    let departure = json!({"Transition":{"voters":&voters[1..],
+        "departing":{(retired):{"RetainLearner":{"keep_ca":false}}}}});
+    let prepared = follow(
+        live.clone(),
+        demotion,
+        json!({"action":"prepare","expectedRevision":before,"change":departure}),
+    )
+    .await;
+    assert_eq!(prepared.status(), 200, "{}", prepared.text().await.unwrap());
+    finalize(live, demotion, before, false).await;
+    let node: Value = get(&format!("/nodes/{retired}"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(node["cluster"]["roles"]["control"], false);
+    assert_eq!(node["cluster"]["controlCa"], Value::Null);
+    let material: Value = get("/installation/join-material")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let status: Value = get("/installation/control-set")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(status["progress"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|peer| peer["nodeId"] == retired));
+    let delete_retired = || {
+        client
+            .delete(format!("http://{active}/api/v1/nodes/{retired}"))
+            .bearer_auth(token)
+            .header("If-Match", format!("\"{}\"", node["version"]))
+            .header("Operation-Id", Uuid::new_v4().to_string())
+            .send()
+    };
+    let refused = delete_retired().await.unwrap();
+    assert_eq!(refused.status(), 409);
+    let problem: Value = refused.json().await.unwrap();
+    assert_eq!(problem["code"], "control_membership_required");
+    assert!(problem["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Remove the learner"));
+    let active_daemon = if active == survivor.address {
+        &survivor
+    } else {
+        &second
+    };
+    let replacement = WorkingDirectory::new();
+    let mut local_session = session.clone();
+    local_session["origin"] = json!(active_daemon.origin());
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&replacement.session)
+        .unwrap()
+        .write_all(&serde_json::to_vec(&local_session).unwrap())
+        .unwrap();
+    let offer = active_daemon
+        .cli(&replacement, &["join-token", "create"])
+        .await;
+    let offer_file = replacement.path().join("offer");
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&offer_file)
+        .unwrap()
+        .write_all(offer["joinString"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let join_replacement = || {
+        let mut command = Command::new(BIN);
+        command
+            .args(["--output", "json", "join", "--state-dir"])
+            .arg(replacement.path().join("state"))
+            .arg("--offer-file")
+            .arg(&offer_file)
+            .args(["--node-id", retired, "--previous-incarnation", "1"])
+            .kill_on_drop(true);
+        command
+    };
+    let refused = timeout(TIMEOUT, join_replacement().output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&refused.stderr).unwrap()["code"],
+        "invalid_credentials"
+    );
+    let expected = revision(status);
+    let remove = Uuid::new_v4();
+    let change = json!({"RemoveLearner":{"identity":{"installation_id":material["installationId"],
+        "node_id":retired,"incarnation":1,"epoch":1}}});
+    let prepared = submit(
+        active,
+        remove,
+        json!({"action":"prepare","expectedRevision":expected,"change":change}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prepared.status(), 200, "{}", prepared.text().await.unwrap());
+    let applied = submit(
+        active,
+        remove,
+        json!({"action":"apply","expectedRevision":expected}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied.status(), 200, "{}", applied.text().await.unwrap());
+    let status: Value = get("/installation/control-set")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(status["progress"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|peer| peer["nodeId"] != retired));
+    assert_eq!(delete_retired().await.unwrap().status(), 204);
+    let joined = timeout(TIMEOUT, join_replacement().output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        joined.status.success(),
+        "replacement enrolment failed: {}",
+        String::from_utf8_lossy(&joined.stderr)
+    );
+    let replacement: Value = serde_json::from_slice(&joined.stdout).unwrap();
+    assert_eq!(replacement["nodeId"], retired);
+    assert_eq!(replacement["incarnation"], 2);
+    second.stop("-TERM").await;
+    survivor.stop("-TERM").await;
+    eprintln!(
+        "three-daemon growth and quorum fencing: {:?}",
+        started.elapsed()
+    );
 }
 
 // Runs only while the control daemon is stopped.
@@ -922,13 +2244,11 @@ async fn open_fixture_replica(control: &WorkingDirectory) -> canaveral_store::Sq
     let transport = MemoryNetwork::new(0, std::sync::Arc::new(TokioClock))
         .attach(PeerIdentity::from_marker(local, 1))
         .unwrap();
-    let store = SqliteStore::open_replicated(
-        path.join("store/state.sqlite3"),
-        local,
-        ReplicationOptions::new(transport),
-    )
-    .await
-    .unwrap();
+    let mut options = ReplicationOptions::new(transport);
+    options.membership_domain_effect = Some(std::sync::Arc::new(canaverald::ControlDomainEffect));
+    let store = SqliteStore::open_replicated(path.join("store/state.sqlite3"), local, options)
+        .await
+        .unwrap();
     timeout(TIMEOUT, async {
         loop {
             if store
@@ -949,9 +2269,9 @@ async fn open_fixture_replica(control: &WorkingDirectory) -> canaveral_store::Sq
 // Stage a real intent without changing the voter set.
 async fn prepare_fixture_learner(
     control: &WorkingDirectory,
+    change: Value,
 ) -> canaveral_store::replication::MembershipIntent {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    use canaveral_store::replication::{MembershipChange, MembershipIntent, Peer, PeerIdentity};
+    use canaveral_store::replication::MembershipIntent;
     let store = open_fixture_replica(control).await;
     let revision = store
         .read_control_snapshot()
@@ -959,25 +2279,10 @@ async fn prepare_fixture_learner(
         .unwrap()
         .unwrap()
         .membership;
-    let key = rcgen::KeyPair::generate().unwrap();
-    let mut params = rcgen::CertificateParams::default();
-    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
-    let cert = params.self_signed(&key).unwrap();
     let intent = MembershipIntent {
         operation_id: Uuid::new_v4(),
         expected_revision: revision,
-        change: MembershipChange::AddLearner {
-            peer: Peer {
-                identity: PeerIdentity {
-                    node_id: Uuid::new_v4(),
-                    ..PeerIdentity::from_marker(store.marker(), 1)
-                },
-                addresses: Vec::new(),
-            },
-            ca: canaveral_domain::PublicControlCa::from_base64(&STANDARD.encode(cert.der()))
-                .unwrap(),
-            endpoints: Vec::new(),
-        },
+        change: serde_json::from_value(change).unwrap(),
     };
     store.prepare_membership(intent.clone()).await.unwrap();
     store.shutdown().await.unwrap();
@@ -988,9 +2293,12 @@ async fn prepare_fixture_learner(
 async fn joined_daemon_reports_over_mtls_and_survives_restart() {
     let control = WorkingDirectory::new();
     let member = WorkingDirectory::new();
+    let replication = replication_address();
     let start_control = |port: u16, enrolment: u16| {
         Daemon::command(&control, port)
             .args([
+                "--replication-bind",
+                &replication.to_string(),
                 "--enrolment-bind",
                 &format!("127.0.0.1:{enrolment}"),
                 "--node-certificate-seconds",
@@ -1209,12 +2517,33 @@ async fn joined_daemon_reports_over_mtls_and_survives_restart() {
     );
 
     let mut staged_position = None;
+    let learner = WorkingDirectory::new();
+    let learner_address = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     for round in 0..3 {
         if round == 1 {
+            let learner_id = join_replication_fixture(&daemon, &control, &learner).await;
+            let shown = daemon.cli(&control, &["node", "show", &learner_id]).await;
+            let version = shown["version"].as_u64().unwrap().to_string();
+            std::fs::write(&roles, br#"{"control":true,"host":[]}"#).unwrap();
+            daemon
+                .cli(
+                    &control,
+                    &[
+                        "node",
+                        "update",
+                        &learner_id,
+                        "--version",
+                        &version,
+                        "--roles-file",
+                        roles.to_str().unwrap(),
+                    ],
+                )
+                .await;
+            let change = learner_request(&learner, learner_address.local_addr().unwrap()).await;
             let api_port = daemon.address.port();
             let enrolment_port = daemon.enrolment.unwrap().port();
             daemon.stop("-TERM").await;
-            let intent = prepare_fixture_learner(&control).await;
+            let intent = prepare_fixture_learner(&control, change).await;
             daemon = Daemon::from_child(start_control(api_port, enrolment_port)).await;
             let status = daemon.cli(&control, &["node", "control-set"]).await;
             assert_eq!(
@@ -1370,6 +2699,19 @@ async fn enrolment_configuration_rejects_bad_intervals() {
 #[tokio::test]
 async fn enrolment_advertisement_requires_a_concrete_address() {
     let work = WorkingDirectory::new();
+    let result = timeout(
+        TIMEOUT,
+        Daemon::command(&work, 0)
+            .args(["--api-advertise", "127.0.0.1:0"])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains(
+        "advertised API address requires a control listener and a concrete address and port"
+    ));
     for (advertise, bind) in [
         ("127.0.0.1:1000", None),
         ("127.0.0.1:0", Some("127.0.0.1:0")),
