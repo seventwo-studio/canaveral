@@ -1142,7 +1142,8 @@ export function commandScopeIssues(commands, { scopes = config, always = [], tra
       if (program === 'source' || program === '.') return args.length ? script(args[0], 'shell', via, state) : undefined;
       if (program.includes('/')) return script(head, 'program', via, state);
     }
-    function shell(text, via, cwd = '.') {
+    // `cwd` is undefined after a `cd` the check cannot resolve; nested code keeps it.
+    function shell(text, via, cwd) {
       run(lexShell(text), via, { cwd });
     }
     // Walk a token list, keeping the working directory and skipping syntax
@@ -1206,7 +1207,7 @@ export function commandScopeIssues(commands, { scopes = config, always = [], tra
       }
       flush();
     }
-    for (const text of runs) shell(text);
+    for (const text of runs) shell(text, undefined, '.');
   }
   for (const path of Object.keys(declared)) {
     if (read && !covering.has(path)) issues.push(`Declared opaque script ${path} covers nothing the scope check cannot read`);

@@ -403,7 +403,10 @@ The check reports a script it cannot resolve to a tracked file, a script run
 from a working directory it cannot resolve, a program that is not a literal
 (`"$tool"`, `"${command[@]}"`, `eval`), a Cargo command with a computed
 package or subcommand, and a `child_process` function passed as a value,
-aliased other than by `promisify` or loaded any other way. A job that runs on
+aliased other than by `promisify` or loaded any other way. Nested code (`bash -c`,
+a here-document fed to a shell, a followed script) starts in its caller's
+working directory, so after a `cd` the check cannot resolve, a relative script
+it runs is reported too. A job that runs on
 every event needs no area and is not checked.
 
 A file whose unread forms are known to stay within some areas is declared in
