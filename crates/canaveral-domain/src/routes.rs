@@ -381,6 +381,360 @@ route!(
     [ReadInstallationDiagnostics]
 );
 route!(
+    LIST_EPHEMERAL,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests",
+    "listEphemeral",
+    "QueryKind::List(Ephemeral)",
+    [ReadEphemeral]
+);
+route!(
+    GET_EPHEMERAL,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}",
+    "getEphemeral",
+    "QueryKind::Get(Ephemeral)",
+    [ReadEphemeral]
+);
+route!(
+    SUBMIT_EPHEMERAL,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}",
+    "submitEphemeral",
+    "Mutation::SubmitEphemeral",
+    [UseEphemeral]
+);
+route!(
+    CANCEL_EPHEMERAL,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/cancel",
+    "cancelEphemeral",
+    "Mutation::CancelEphemeral",
+    [UseEphemeral]
+);
+route!(
+    RENEW_EPHEMERAL,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/renew",
+    "renewEphemeral",
+    "Mutation::RenewEphemeral",
+    [UseEphemeral]
+);
+route!(
+    RELEASE_EPHEMERAL,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/release",
+    "releaseEphemeral",
+    "Mutation::ReleaseEphemeral",
+    [UseEphemeral]
+);
+route!(
+    ISSUE_LEASE_KEY,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/key",
+    "issueLeaseKey",
+    "Mutation::IssueLeaseKey",
+    [UseEphemeral]
+);
+route!(
+    GET_CAPABILITIES,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities",
+    "getCapabilities",
+    "QueryKind::LeaseTarget",
+    [InvokeCapability]
+);
+route!(
+    INVOKE_CAPABILITY,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities/{capabilityOperation}",
+    "invokeCapability",
+    "CapabilityHop::invoke",
+    [InvokeCapability]
+);
+route!(
+    STREAM_CAPABILITIES,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capability-stream",
+    "streamCapabilities",
+    "CapabilityHop::invoke",
+    [InvokeCapability]
+);
+route!(
+    EXPLAIN_EPHEMERAL,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/placement",
+    "explainEphemeral",
+    "QueryKind::ExplainEphemeral",
+    [ReadEphemeral]
+);
+route!(
+    GET_ORG_EPHEMERAL_POLICY,
+    "GET",
+    "/organisations/{organisationId}/ephemeral-policy",
+    "getOrganisationEphemeralPolicy",
+    "QueryKind::EphemeralPolicy",
+    [ManageOrganisationEphemeral]
+);
+route!(
+    SET_ORG_EPHEMERAL_POLICY,
+    "PUT",
+    "/organisations/{organisationId}/ephemeral-policy",
+    "setOrganisationEphemeralPolicy",
+    "Mutation::SetEphemeralPolicy",
+    [ManageOrganisationEphemeral]
+);
+route!(
+    GET_PROJECT_EPHEMERAL_POLICY,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-policy",
+    "getProjectEphemeralPolicy",
+    "QueryKind::EphemeralPolicy",
+    [ManageProjectEphemeral]
+);
+route!(
+    SET_PROJECT_EPHEMERAL_POLICY,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-policy",
+    "setProjectEphemeralPolicy",
+    "Mutation::SetEphemeralPolicy",
+    [ManageProjectEphemeral]
+);
+route!(
+    GET_EPHEMERAL_QUEUE,
+    "GET",
+    "/ephemeral-queue",
+    "getEphemeralQueue",
+    "QueryKind::EphemeralQueue",
+    [ReadNode]
+);
+route!(
+    GET_ORG_EPHEMERAL_CEILING,
+    "GET",
+    "/organisations/{organisationId}/ephemeral-ceiling",
+    "getOrganisationEphemeralCeiling",
+    "QueryKind::EphemeralCeiling",
+    [EditOrganisation]
+);
+route!(
+    SET_ORG_EPHEMERAL_CEILING,
+    "PUT",
+    "/organisations/{organisationId}/ephemeral-ceiling",
+    "setOrganisationEphemeralCeiling",
+    "Mutation::SetEphemeralCeiling",
+    [EditOrganisation]
+);
+route!(
+    LIST_VM,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/vms",
+    "listVms",
+    "QueryKind::List(Permanent)",
+    [ReadPermanent]
+);
+route!(
+    GET_VM,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}",
+    "getVm",
+    "QueryKind::Get(Permanent)",
+    [ReadPermanent]
+);
+route!(
+    CREATE_VM,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}",
+    "createVm",
+    "Mutation::CreatePermanent",
+    [WritePermanent]
+);
+route!(
+    EDIT_VM,
+    "PATCH",
+    "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}",
+    "editVm",
+    "Mutation::EditPermanent",
+    [WritePermanent]
+);
+route!(
+    DELETE_VM,
+    "DELETE",
+    "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}",
+    "deleteVm",
+    "Mutation::DeletePermanent",
+    [WritePermanent]
+);
+route!(
+    MANAGE_VM,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}/management",
+    "manageVm",
+    "Mutation::ManagePermanent",
+    [ManagePermanent]
+);
+route!(
+    LIST_SERVICE,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/services",
+    "listServices",
+    "QueryKind::List(Permanent)",
+    [ReadPermanent]
+);
+route!(
+    GET_SERVICE,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}",
+    "getService",
+    "QueryKind::Get(Permanent)",
+    [ReadPermanent]
+);
+route!(
+    CREATE_SERVICE,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}",
+    "createService",
+    "Mutation::CreatePermanent",
+    [WritePermanent]
+);
+route!(
+    EDIT_SERVICE,
+    "PATCH",
+    "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}",
+    "editService",
+    "Mutation::EditPermanent",
+    [WritePermanent]
+);
+route!(
+    DELETE_SERVICE,
+    "DELETE",
+    "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}",
+    "deleteService",
+    "Mutation::DeletePermanent",
+    [WritePermanent]
+);
+route!(
+    MANAGE_SERVICE,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/services/{resourceId}/management",
+    "manageService",
+    "Mutation::ManagePermanent",
+    [ManagePermanent]
+);
+route!(
+    LIST_ROUTE,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/routes",
+    "listRoutes",
+    "QueryKind::List(Permanent)",
+    [ReadPermanent]
+);
+route!(
+    GET_ROUTE,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}",
+    "getRoute",
+    "QueryKind::Get(Permanent)",
+    [ReadPermanent]
+);
+route!(
+    CREATE_ROUTE,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}",
+    "createRoute",
+    "Mutation::CreatePermanent",
+    [WritePermanent]
+);
+route!(
+    EDIT_ROUTE,
+    "PATCH",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}",
+    "editRoute",
+    "Mutation::EditPermanent",
+    [WritePermanent]
+);
+route!(
+    DELETE_ROUTE,
+    "DELETE",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}",
+    "deleteRoute",
+    "Mutation::DeletePermanent",
+    [WritePermanent]
+);
+route!(
+    MANAGE_ROUTE,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/management",
+    "manageRoute",
+    "Mutation::ManagePermanent",
+    [ManagePermanent]
+);
+route!(
+    LIST_VOLUMES,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/volumes",
+    "listVolumes",
+    "QueryKind::List(Volumes)",
+    [ReadVolume]
+);
+route!(
+    GET_VOLUME,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}",
+    "getVolume",
+    "QueryKind::Get(Volumes)",
+    [ReadVolume]
+);
+route!(
+    CREATE_VOLUME,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}",
+    "createVolume",
+    "Mutation::CreateVolume",
+    [WriteVolume]
+);
+route!(
+    GROW_VOLUME,
+    "PATCH",
+    "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}",
+    "growVolume",
+    "Mutation::GrowVolume",
+    [WriteVolume]
+);
+route!(
+    DELETE_VOLUME,
+    "DELETE",
+    "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}",
+    "deleteVolume",
+    "Mutation::DeleteVolume",
+    [WriteVolume]
+);
+
+route!(
+    GET_VOLUME_RECOVERY,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/recovery",
+    "getVolumeRecovery",
+    "QueryKind::VolumeRecovery",
+    [EditNode]
+);
+route!(
+    CLEAR_VOLUME_HOLD,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/clear-hold",
+    "clearVolumeHold",
+    "Mutation::ClearVolumeHold",
+    [EditNode]
+);
+route!(
+    DISCARD_VOLUME_COPY,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/discard-copy",
+    "discardVolumeCopy",
+    "Mutation::DiscardVolumeCopy",
+    [EditNode]
+);
+
+route!(
     GET_CONTROL_SET,
     "GET",
     "/installation/control-set",
@@ -398,6 +752,51 @@ route!(
 );
 pub const HTTP_ROUTES: &[HttpRoute] = &[
     CONTROL_MEMBERSHIP,
+    GET_CONTROL_SET,
+    GET_VOLUME_RECOVERY,
+    CLEAR_VOLUME_HOLD,
+    DISCARD_VOLUME_COPY,
+    LIST_VOLUMES,
+    GET_VOLUME,
+    CREATE_VOLUME,
+    GROW_VOLUME,
+    DELETE_VOLUME,
+    LIST_VM,
+    GET_VM,
+    CREATE_VM,
+    EDIT_VM,
+    DELETE_VM,
+    MANAGE_VM,
+    LIST_SERVICE,
+    GET_SERVICE,
+    CREATE_SERVICE,
+    EDIT_SERVICE,
+    DELETE_SERVICE,
+    MANAGE_SERVICE,
+    LIST_ROUTE,
+    GET_ROUTE,
+    CREATE_ROUTE,
+    EDIT_ROUTE,
+    DELETE_ROUTE,
+    MANAGE_ROUTE,
+    GET_ORG_EPHEMERAL_CEILING,
+    SET_ORG_EPHEMERAL_CEILING,
+    LIST_EPHEMERAL,
+    GET_EPHEMERAL,
+    SUBMIT_EPHEMERAL,
+    CANCEL_EPHEMERAL,
+    RENEW_EPHEMERAL,
+    RELEASE_EPHEMERAL,
+    ISSUE_LEASE_KEY,
+    GET_CAPABILITIES,
+    INVOKE_CAPABILITY,
+    STREAM_CAPABILITIES,
+    EXPLAIN_EPHEMERAL,
+    GET_ORG_EPHEMERAL_POLICY,
+    SET_ORG_EPHEMERAL_POLICY,
+    GET_PROJECT_EPHEMERAL_POLICY,
+    SET_PROJECT_EPHEMERAL_POLICY,
+    GET_EPHEMERAL_QUEUE,
     EXPLAIN_PLACEMENT,
     DELETE_NODE,
     ROTATE_NODE_IDENTITY,
@@ -408,7 +807,6 @@ pub const HTTP_ROUTES: &[HttpRoute] = &[
     REVOKE_JOIN_TOKEN,
     LIST_GRANT_CANDIDATES,
     GET_INSTALLATION_DIAGNOSTICS,
-    GET_CONTROL_SET,
     GET_INSTALLATION,
     EDIT_INSTALLATION,
     LIST_NODES,

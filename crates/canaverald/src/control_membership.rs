@@ -80,6 +80,7 @@ fn membership_error(error: MembershipError) -> MembershipRefusal {
             ErrorCode::Unavailable
         }
         MembershipError::StaleRevision
+        | MembershipError::Interrupted(_)
         | MembershipError::InProgress
         | MembershipError::IntentConflict
         | MembershipError::LearnerBehind
@@ -166,16 +167,16 @@ async fn execute_local(
                 .await
                 .map_err(membership_error)?;
             Ok(
-                json!({"operationId": id, "position": receipt.position, "withdrawn": receipt.withdrawn}),
+                json!({"operationId": id, "position": receipt.position, "withdrawn": receipt.aborted}),
             )
         }
         ControlMembershipRequest::Withdraw { intent_position } => {
             let receipt = store
-                .withdraw_membership(id, intent_position)
+                .abort_membership(id, intent_position)
                 .await
                 .map_err(membership_error)?;
             Ok(
-                json!({"operationId": id, "position": receipt.position, "withdrawn": receipt.withdrawn}),
+                json!({"operationId": id, "position": receipt.position, "withdrawn": receipt.aborted}),
             )
         }
         ControlMembershipRequest::Archive { position } => {

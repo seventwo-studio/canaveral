@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 24;
-pub(crate) const RAFT_FORMAT: u32 = 21;
+pub(crate) const SCHEMA_VERSION: u32 = 44;
+pub(crate) const RAFT_FORMAT: u32 = 41;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -56,6 +56,11 @@ struct Connections {
     append_flushed: tokio::sync::watch::Sender<Option<crate::raft::LogId>>,
     #[cfg(test)]
     size_probe_failures: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    size_probe_held: std::sync::atomic::AtomicBool,
+    /// Milliseconds by which apply holds the replies of membership entries.
+    #[cfg(test)]
+    membership_reply_delay: std::sync::atomic::AtomicU64,
 }
 
 pub(crate) struct Handle {
@@ -113,7 +118,7 @@ pub(crate) fn decode<T: DeserializeOwned>(data: &[u8]) -> StorageResult<T> {
 }
 
 impl Database {
-    pub(crate) fn open(path: PathBuf, mode: OpenMode) -> Result<Self, OpenError> {
+    pub(crate) fn open(path: PathBuf, mode: OpenMode, replicated: bool) -> Result<Self, OpenError> {
         let path = match fs::canonicalize(&path) {
             Ok(path) => path,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -242,6 +247,7 @@ impl Database {
             match mode {
                 OpenMode::Existing(expected) => {
                     let found = inspect_existing(&connection, expected)?;
+                    require_store_mode(&connection, replicated)?;
                     if bootstrap_pending(&connection, found.0)? {
                         return Err(OpenError::BootstrapPending);
                     }
@@ -252,7 +258,9 @@ impl Database {
                     if !bootstrap_pending(&connection, version)? {
                         return Err(OpenError::DatabaseExists);
                     }
-                    inspect_existing(&connection, OpenIdentity::InitialEpoch(options))?
+                    let found = inspect_existing(&connection, OpenIdentity::InitialEpoch(options))?;
+                    require_store_mode(&connection, replicated)?;
+                    found
                 }
                 OpenMode::EmptyMember(_) => unreachable!("checked as fresh"),
             }
@@ -270,6 +278,7 @@ impl Database {
                 version,
                 identity,
                 matches!(mode, OpenMode::Bootstrap(_)),
+                replicated,
             )?;
         }
         let directory = path.parent().ok_or_else(unavailable)?;
@@ -319,12 +328,35 @@ impl Database {
                 append_flushed: tokio::sync::watch::Sender::new(None),
                 #[cfg(test)]
                 size_probe_failures: Default::default(),
+                #[cfg(test)]
+                size_probe_held: Default::default(),
+                #[cfg(test)]
+                membership_reply_delay: Default::default(),
             }),
         })
     }
 
     pub(crate) fn marker(&self) -> StoreMarker {
         self.identity
+    }
+
+    /// Holds the apply replies of membership entries for `delay`, after
+    /// they commit and apply, so a caller's deadline can pass first.
+    #[cfg(test)]
+    pub(crate) fn delay_membership_replies(&self, delay: std::time::Duration) {
+        self.connections.membership_reply_delay.store(
+            u64::try_from(delay.as_millis()).unwrap(),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn membership_reply_delay(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.connections
+                .membership_reply_delay
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
     }
 
     pub(crate) fn loss_retention_limits(&self) -> crate::replication::LossRetentionLimits {
@@ -481,6 +513,7 @@ impl Database {
         self.connections.trust.subscribe()
     }
 
+    /// Publish the committed trust view to the transport after a state change.
     pub(crate) fn reconcile_trust(&self, connection: &Connection) -> StorageResult<()> {
         let Some(transport) = self
             .connections
@@ -662,6 +695,11 @@ impl Database {
         &self.connections.size_probe_failures
     }
 
+    #[cfg(test)]
+    pub(crate) fn size_probe_held(&self) -> &std::sync::atomic::AtomicBool {
+        &self.connections.size_probe_held
+    }
+
     pub(crate) async fn health(
         &self,
     ) -> StorageResult<(Option<u64>, u32, u64, Option<u64>, Option<u64>)> {
@@ -761,8 +799,6 @@ pub(crate) fn quick_check(db: &Connection) -> Result<(), OpenError> {
     }
 }
 
-// New stores stamp all versions together. No older application format
-// can migrate to this binary's format through a pending WAL transaction.
 fn inspect_checkpointed_format(path: &Path) -> Result<(), OpenError> {
     use std::fmt::Write as _;
     let mut uri = String::from("file:");
@@ -796,8 +832,10 @@ fn inspect_format(db: &Connection, version: u32) -> Result<(), OpenError> {
     };
     if version < SCHEMA_VERSION || raft_format != RAFT_FORMAT {
         return Err(OpenError::UnsupportedRaftFormat {
-            found: raft_format,
-            supported: RAFT_FORMAT,
+            found_schema: version,
+            expected_schema: SCHEMA_VERSION,
+            found_format: raft_format,
+            expected_format: RAFT_FORMAT,
         });
     }
     Ok(())
@@ -822,8 +860,27 @@ fn inspect_existing(
         }
         return Err(OpenError::ForeignDatabase);
     }
-    inspect_format(db, version)?;
+    require_supported_schema(version, SCHEMA_VERSION)?;
     quick_check(db)?;
+    let raft_format: u32 = match version {
+        0 => return Err(OpenError::InvalidSchema),
+        1 => 0,
+        _ => db
+            .query_row(
+                "SELECT raft_format FROM identity WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(open_sql)?,
+    };
+    if version < SCHEMA_VERSION || raft_format != RAFT_FORMAT {
+        return Err(OpenError::UnsupportedRaftFormat {
+            found_schema: version,
+            expected_schema: SCHEMA_VERSION,
+            found_format: raft_format,
+            expected_format: RAFT_FORMAT,
+        });
+    }
     let identity = read_identity(db, version)?;
     let (options, epoch) = match expected {
         OpenIdentity::InitialEpoch(options) => (options, 1),
@@ -931,16 +988,33 @@ fn bootstrap_pending(db: &Connection, version: u32) -> Result<bool, OpenError> {
     .map_err(open_sql)
 }
 
+fn require_store_mode(db: &Connection, replicated: bool) -> Result<(), OpenError> {
+    let recorded: bool = db
+        .query_row(
+            "SELECT replicated FROM identity WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(open_sql)?;
+    if recorded != replicated {
+        return Err(OpenError::StoreModeMismatch);
+    }
+    Ok(())
+}
+
 fn migrate(
     db: &mut Connection,
     version: u32,
     identity: StoreMarker,
     bootstrap: bool,
+    replicated: bool,
 ) -> Result<(), OpenError> {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Exclusive)
         .map_err(open_sql)?;
-    for next in version + 1..=SCHEMA_VERSION {
+    // Schema IDs 10 through 37 belong to other drafts.
+    // Existing stores must pass the format check before this initializer runs.
+    for next in (version + 1..=9).chain([38, 39, 40, 41, 42, 43, SCHEMA_VERSION]) {
         match next {
             1 => {
                 tx.execute_batch(include_str!("schema_v1.sql"))
@@ -964,19 +1038,69 @@ fn migrate(
                 tx.execute("UPDATE identity SET raft_format = 1", [])
                     .map_err(open_sql)?;
             }
-            5..=19 | 23 => {}
-            20 => {
-                tx.execute_batch(include_str!("schema_v20.sql"))
+            5 => {}
+            6 => {
+                tx.execute("UPDATE identity SET raft_format = 3", [])
                     .map_err(open_sql)?;
             }
-            21 => {
-                tx.execute_batch(include_str!("schema_v21.sql"))
+            // Placement holds, assignment commands, the scheduler receipt queue
+            // and assignment tenancy change the replicated values: Raft format 4.
+            7 => {
+                tx.execute("UPDATE identity SET raft_format = 4", [])
                     .map_err(open_sql)?;
             }
-            22 => {
-                tx.execute_batch(include_str!("schema_v22.sql"))
+            // The ordinary reservation limit and stored failover provenance
+            // change how a committed assignment applies: Raft format 5.
+            8 => {
+                tx.execute("UPDATE identity SET raft_format = 5", [])
                     .map_err(open_sql)?;
             }
+            // Ephemeral requests, leases, quotas and the replicated clock change
+            // the replicated values: Raft format 6.
+            9 => {
+                tx.execute("UPDATE identity SET raft_format = 6", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 38 / Raft 35 records the standalone or replicated store mode.
+            38 => {
+                tx.execute_batch("ALTER TABLE identity ADD COLUMN replicated INTEGER NOT NULL DEFAULT 0 CHECK (replicated IN (0,1));")
+                    .map_err(open_sql)?;
+                tx.execute("UPDATE identity SET replicated = ?1", [replicated])
+                    .map_err(open_sql)?;
+                tx.execute("UPDATE identity SET raft_format = 35", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 39 adds durable volume records in the existing records table.
+            39 => {
+                tx.execute("UPDATE identity SET raft_format = 36", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 40 adds control membership intents, effects, receipts and evidence.
+            40 => {
+                tx.execute("UPDATE identity SET raft_format = 37", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 41 adds service replica health, retiring spans and restart
+            // streaks, and the service probe, readiness and scale-down commands.
+            41 => {
+                tx.execute("UPDATE identity SET raft_format = 38", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 42 adds leaf pins, endpoint updates, departing-voter
+            // dispositions, domain-effect versions and trust checkpoint archives.
+            42 => {
+                tx.execute("UPDATE identity SET raft_format = 39", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 43 adds leader-proven internal commands: retained
+            // loss positions and pins, and durable renewal confirmations.
+            43 => {
+                tx.execute_batch(include_str!("schema_leader_command.sql"))
+                    .map_err(open_sql)?;
+                tx.execute("UPDATE identity SET raft_format = 40", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 44 adds protected execution admission and renewal records.
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;

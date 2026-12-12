@@ -44,12 +44,37 @@ GrantRace ==
     O("ack",2,1) \o O("commit",1,0) \o O("apply",1,0) \o
     T \o A("loss",1,0) \o Replicate(1,2) \o A("commit",1,0) \o A("apply",1,0)
 
+(* The leader's acknowledgements arrive, then it loses both directions to
+   the other voter before it commits and applies. FreshMajority then
+   withholds the grant; stale-sign sends it. *)
+StaleGrant ==
+    T \o A("heartbeat",1,0) \o A("request",1,0) \o A("grant-entry",1,0) \o
+    Replicate(1,2) \o A("flip",1,2) \o A("flip",2,1) \o Ticks2 \o
+    A("commit",1,0) \o A("apply",1,0) \o A("grant",1,0)
+
+(* The successor inherits a stored grant under its barrier. Applying it
+   records the cutoff but sends nothing, because the entry is not in the
+   successor's term; sign-inherited sends it. The later loss waits from
+   that cutoff and replaces the host. *)
 InheritedGrant ==
     T \o A("heartbeat",1,0) \o A("request",1,0) \o A("grant-entry",1,0) \o
     A("propose",1,2) \o A("store",1,2) \o VoteFor(2,1) \o A("barrier",2,0) \o
     Replicate(2,1) \o A("commit",2,0) \o A("apply",2,0) \o A("apply",2,0) \o
-    A("grant",2,0) \o Ticks3 \o A("loss",2,0) \o Replicate(2,1) \o
+    Ticks3 \o A("loss",2,0) \o Replicate(2,1) \o
     A("commit",2,0) \o A("apply",2,0) \o A("start",0,0)
+
+(* Zero-tick variant of StaleGrant with three voters. The leader is cut
+   off from both other voters in the same clock reading as the
+   acknowledgement, so FreshMajority passes and the isolated leader signs.
+   The host uses that grant; the other two voters elect a successor, which
+   inherits the grant, waits from its cutoff and replaces the host. *)
+SameTickGrant ==
+    T \o A("heartbeat",1,0) \o A("request",1,0) \o A("grant-entry",1,0) \o
+    Replicate(1,2) \o A("flip",1,2) \o A("flip",2,1) \o A("flip",1,3) \o
+    A("flip",3,1) \o A("commit",1,0) \o A("apply",1,0) \o A("grant",1,0) \o
+    VoteFor(2,3) \o A("barrier",2,0) \o Replicate(2,3) \o A("commit",2,0) \o
+    A("apply",2,0) \o A("apply",2,0) \o Ticks3 \o A("loss",2,0) \o
+    Replicate(2,3) \o A("commit",2,0) \o A("apply",2,0) \o A("start",0,0)
 
 DeposedHeartbeat ==
     A("flip",2,1) \o VoteFor(2,3) \o Ticks2 \o

@@ -234,7 +234,8 @@ pub(crate) fn retention_refusal(
 #[test]
 fn active_renewal_retention_refuses_new_keys_at_bound() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute_batch(include_str!("../schema_v22.sql")).unwrap();
+    db.execute_batch(include_str!("../schema_leader_command.sql"))
+        .unwrap();
     let tx = db.transaction().unwrap();
     for number in 1..=MAX_ACTIVE_RENEWAL_CONFIRMATIONS {
         tx.execute(
@@ -627,6 +628,8 @@ pub(crate) fn replay(
     Ok(exact(tx, key, request.authority.term, &request.command)?.map(|grant| grant.outcome))
 }
 
+/// False means the keyed receipt would exceed its quota. The caller must
+/// roll back the corresponding domain changes before rejecting the command.
 pub(crate) fn applied(
     tx: &Connection,
     db: &Database,
@@ -635,7 +638,7 @@ pub(crate) fn applied(
     request: &LeaderCommand,
     outcome: &Outcome,
     key: Option<Uuid>,
-) -> StorageResult<()> {
+) -> StorageResult<bool> {
     let mut state = read(tx)?;
     state.floor = Some(confirmation);
     stamp(&mut state, clock(db));
@@ -648,7 +651,7 @@ pub(crate) fn applied(
     };
     let removed = if let Some(key) = key {
         if !grant.bounded() {
-            return Err(StoreError::Corrupt);
+            return Ok(false);
         }
         let prior = active_grant(tx, key)?;
         save_active(tx, key, &grant)?;
@@ -666,7 +669,8 @@ pub(crate) fn applied(
     if let Some(position) = removed {
         state.evidence.remove(&position.index);
     }
-    save_raft_state(tx, STATE, &state)
+    save_raft_state(tx, STATE, &state)?;
+    Ok(true)
 }
 
 pub(super) fn agrees(state: &RaftState<Types>, roster: &Membership) -> bool {
@@ -682,7 +686,7 @@ fn frontier(
     let vote = state.vote_ref();
     let through = LogPosition::from_log_id(state.cluster_committed()?);
     (state.server_state.is_leader()
-        && super::local_voter(local, state)
+        && super::raft_voter(local, state.membership_state.effective())
         && vote.is_committed()
         && *vote.leader_id().node_id() == local.node_id
         && vote.leader_id().term() == confirmation.term

@@ -117,6 +117,14 @@ impl Member {
             leaf_spki: None,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_incarnation(self, incarnation: u64) -> Self {
+        Self {
+            incarnation,
+            ..self
+        }
+    }
 }
 
 const fn initial_incarnation() -> u64 {
@@ -184,16 +192,117 @@ pub(crate) async fn initialize(raft: &Node, member: Member) -> Result<(), crate:
         .map_err(|_| crate::OpenError::RaftStartup)
 }
 
+/// An internal clock tick, the only command that moves committed time.
+pub(crate) fn is_tick(Command::V2(command): &Command) -> bool {
+    command.actor == canaveral_domain::Actor::Internal
+        && matches!(
+            command.mutation,
+            canaveral_domain::Mutation::AdvanceClock { .. }
+        )
+}
+
+/// The membership of main's standalone store: exactly one voter, no
+/// learners, no joint change.
+fn standalone(membership: &Membership) -> bool {
+    let membership = membership.membership();
+    membership.get_joint_config().len() == 1
+        && membership.voter_ids().count() == 1
+        && membership.nodes().count() == 1
+}
+
 pub(crate) async fn is_only_voter(raft: &Node, id: Uuid) -> Result<bool, crate::OpenError> {
     raft.with_raft_state(move |state| state.membership_state.effective().voter_ids().eq([id]))
         .await
         .map_err(|_| crate::OpenError::RaftStartup)
 }
 
+pub(crate) async fn sole_voter(raft: &Node, id: Uuid) -> StorageResult<bool> {
+    raft.with_raft_state(move |state| {
+        [
+            state.membership_state.committed(),
+            state.membership_state.effective(),
+        ]
+        .into_iter()
+        .all(|membership| standalone(membership) && membership.voter_ids().eq([id]))
+    })
+    .await
+    .map_err(|_| StoreError::Unavailable)
+}
+
 pub(crate) fn running(raft: &Node) -> bool {
     let metrics = raft.metrics();
     let metrics = metrics.borrow_watched();
     metrics.running_state.is_ok() && metrics.state != openraft::ServerState::Shutdown
+}
+
+/// Of `targets`, those that this node, leading in `term`, has not seen store
+/// its log through `index`. `None` unless the metrics show this node leading
+/// in `term`.
+///
+/// The progress is the matched log id of the leader's own replication. A
+/// follower replies to an append only once the entries are flushed
+/// (openraft's `IOFlushed` reply condition, which this store's `append`
+/// signals after its SQLite commit), and a leader starts every term with no
+/// match, so a match is this leader's confirmation in this term. Its log
+/// holds every committed entry and is not truncated while it leads, so a
+/// match at or past a committed entry's index means the follower stores that
+/// entry. This reads acknowledged replication, not a lease or the clock.
+pub(crate) fn unmatched(
+    raft: &Node,
+    local: Uuid,
+    term: u64,
+    targets: &std::collections::BTreeSet<Uuid>,
+    index: u64,
+) -> Option<std::collections::BTreeSet<Uuid>> {
+    let metrics = raft.metrics();
+    let lagging = unmatched_in(&metrics.borrow_watched(), local, term, targets, index);
+    lagging
+}
+
+fn unmatched_in(
+    metrics: &openraft::RaftMetrics<Types>,
+    local: Uuid,
+    term: u64,
+    targets: &std::collections::BTreeSet<Uuid>,
+    index: u64,
+) -> Option<std::collections::BTreeSet<Uuid>> {
+    use openraft::vote::RaftLeaderId;
+    let vote = &metrics.vote;
+    let leading = metrics.state == openraft::ServerState::Leader
+        && vote.is_committed()
+        && vote.leader_id().term() == term
+        && *vote.leader_id().node_id() == local;
+    let matched = metrics.replication.as_ref().filter(|_| leading)?;
+    Some(
+        targets
+            .iter()
+            .filter(|id| {
+                !matched
+                    .get(id)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|log| log.index >= index)
+            })
+            .copied()
+            .collect(),
+    )
+}
+
+/// Returns once [`unmatched`] is empty. The caller bounds the wait.
+pub(crate) async fn await_matched(
+    raft: &Node,
+    local: Uuid,
+    term: u64,
+    targets: &std::collections::BTreeSet<Uuid>,
+    index: u64,
+) {
+    let mut changes = raft.metrics();
+    loop {
+        let done = unmatched_in(&changes.borrow_watched(), local, term, targets, index)
+            .is_some_and(|lagging| lagging.is_empty());
+        if done || changes.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 pub(crate) const VOTE: &str = "vote";
@@ -226,6 +335,13 @@ impl SizeMonitor {
         Self(tokio::spawn(async move {
             loop {
                 clock.sleep(Duration::from_secs(2)).await;
+                #[cfg(test)]
+                if db
+                    .size_probe_held()
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    continue;
+                }
                 let ready = db.snapshot_build().ready_for_trigger();
                 let sized = if !ready {
                     if let Some(threshold) = threshold {
@@ -805,17 +921,23 @@ impl RaftStateMachine<Types> for Backend {
                 Payload::Membership(_)
                     | Payload::Control(..)
                     | Payload::Normal(
-                        Prepared::MembershipIntent(_) | Prepared::WithdrawMembership { .. }
+                        Prepared::MembershipIntent(_) | Prepared::MembershipAbort { .. }
                     )
             )
         });
         let marker = self.0.marker();
         let replayable = self.0.gate().is_some_and(|(_, gate)| {
             entries.iter().all(|(entry, _)| {
-                matches!(&entry.payload, Payload::Normal(Prepared::Command(command))
+                matches!(&entry.payload, Payload::Normal(Prepared::Command { command, .. })
                     if gate.retired_renewal_execution_key(command).is_none())
             })
         });
+        #[cfg(test)]
+        let reply_delay = entries
+            .iter()
+            .any(|(entry, _)| matches!(entry.payload, Payload::Membership(_)))
+            .then(|| self.0.membership_reply_delay())
+            .filter(|delay| !delay.is_zero());
         let responses = self
             .0
             .run(move |handle| {
@@ -858,15 +980,52 @@ impl RaftStateMachine<Types> for Backend {
                     let roster_may_change = matches!(
                         entry.payload,
                         Payload::Membership(_) | Payload::Control(..)
-                            | Payload::Normal(Prepared::MembershipIntent(_) | Prepared::WithdrawMembership { .. })
+                            | Payload::Normal(Prepared::MembershipIntent(_) | Prepared::MembershipAbort { .. })
                     );
                     let outcome = match entry.payload {
-                        Payload::Normal(Prepared::Command(command)) => {
-                            if database.gate().is_some_and(|(_, gate)| gate.requires_leader_proof(&command) || gate.requires_single_voter(&command) || gate.is_renewal(&command) || gate.loss_subject(&command).is_some()) {
-                                Some(crate::replication::rejected_leader_command())
+                        Payload::Normal(Prepared::Command { command, forwarded_by }) => {
+                            let admitted = match forwarded_by {
+                                // A bare clock tick applies only where main's
+                                // standalone clock runs: a membership of one
+                                // voter and nothing else. Every replica
+                                // judges it from the membership applied
+                                // before it, so they agree. Replicated
+                                // ticking needs same-term evidence and a
+                                // baseline reset first (#198); until then a
+                                // tick inherited in a replicated log moves
+                                // nothing.
+                                None if is_tick(&command) => {
+                                    let membership: Option<Membership> =
+                                        raft_state(&tx, MEMBERSHIP)?;
+                                    membership.is_some_and(|membership| standalone(&membership))
+                                }
+                                None => true,
+                                Some(peer) => {
+                                    let membership: Membership = raft_state(&tx, MEMBERSHIP)?
+                                        .ok_or(StoreError::Corrupt)?;
+                                    crate::replication::admission::permitted(
+                                        &command,
+                                        peer,
+                                        &membership,
+                                    )
+                                }
+                            };
+                            Some(if database.gate().is_some_and(|(_, gate)| gate.requires_leader_proof(&command) || gate.requires_single_voter(&command) || gate.is_renewal(&command) || gate.loss_subject(&command).is_some()) {
+                                // A command that needs leader proof applies
+                                // only through its confirmation entry.
+                                crate::replication::rejected_leader_command()
+                            } else if admitted {
+                                let outcome = apply_domain_command(&database, &tx, Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), *command, None)?;
+                                // Every test checks the whole ephemeral state
+                                // after each command, as the domain does.
+                                #[cfg(test)]
+                                crate::tests::assert_ephemeral_invariants(&tx, &outcome);
+                                outcome
                             } else {
-                                Some(apply_domain_command(&database, &tx, Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), *command, None)?)
-                            }
+                                // The forwarding member lost the authority it
+                                // was admitted with. Nothing applies.
+                                Applied::Rejected(ErrorCode::Forbidden).into()
+                            })
                         }
                         Payload::Normal(Prepared::LeaderIntent(request)) => {
                             if database.gate().is_some_and(|(_, gate)| gate.loss_subject(&request.command).is_some()) {
@@ -929,21 +1088,35 @@ impl RaftStateMachine<Types> for Backend {
                                 } else if let Some(code) = crate::replication::renewal::retention_refusal(&tx, renewal_key)? {
                                     Applied::Rejected(code).into()
                                 } else {
-                                    let outcome = apply_domain_command(&database, &tx, rows, request.command.clone(), None)?;
+                                    // The exact receipt size includes the domain outcome.
+                                    if renewal_key.is_some() {
+                                        tx.execute_batch("SAVEPOINT keyed_renewal").map_err(sql_error)?;
+                                    }
+                                    let mut quota_refused = false;
+                                    let mut outcome = apply_domain_command(&database, &tx, rows, request.command.clone(), None)?;
                                     if renewal && !matches!(outcome, Outcome::V1(Applied::Rejected(_))) {
-                                        crate::replication::renewal::applied(
+                                        retained = crate::replication::renewal::applied(
                                             &tx, &database, intent,
                                             position, &request, &outcome, renewal_key,
                                         )?;
-                                        retained = true;
+                                        if !retained {
+                                            tx.execute_batch("ROLLBACK TO keyed_renewal").map_err(sql_error)?;
+                                            quota_refused = true;
+                                            outcome = Applied::Rejected(canaveral_domain::ErrorCode::ReceiptQuotaExceeded).into();
+                                        }
                                     }
-                                    gate.apply_leader_command(
-                                        request.authority,
-                                        crate::replication::LogPosition::from_log_id(&entry.log_id),
-                                        &request.command,
-                                        &outcome,
-                                        &mut crate::replication::GateState::new(&tx),
-                                    ).map_err(|_| StoreError::Unavailable)?;
+                                    if renewal_key.is_some() {
+                                        tx.execute_batch("RELEASE keyed_renewal").map_err(sql_error)?;
+                                    }
+                                    if !quota_refused {
+                                        gate.apply_leader_command(
+                                            request.authority,
+                                            crate::replication::LogPosition::from_log_id(&entry.log_id),
+                                            &request.command,
+                                            &outcome,
+                                            &mut crate::replication::GateState::new(&tx),
+                                        ).map_err(|_| StoreError::Unavailable)?;
+                                    }
                                     outcome
                                 };
                                 if renewal && !retained {
@@ -963,15 +1136,20 @@ impl RaftStateMachine<Types> for Backend {
                             crate::replication::apply_trust_archive(&tx, *archive)?;
                             None
                         }
+                        Payload::Normal(Prepared::MembershipAbort {
+                            operation_id,
+                            intent_position,
+                        }) => {
+                            crate::replication::abort_control_intent(
+                                &tx, entry.log_id, operation_id, intent_position,
+                            )?;
+                            None
+                        }
                         Payload::Normal(Prepared::MembershipIntent(intent)) => {
                             let eligible = crate::replication::commit_control_intent(
                                 &tx, entry.log_id, marker, *intent, database.membership_domain_effect(),
                             )?;
                             (!eligible).then(|| Applied::Rejected(ErrorCode::Forbidden).into())
-                        }
-                        Payload::Normal(Prepared::WithdrawMembership { operation_id, intent_position }) => {
-                            crate::replication::withdraw_control_intent(&tx, entry.log_id, operation_id, intent_position)?;
-                            None
                         }
                         Payload::Membership(ref membership) | Payload::Control(ref membership, _) => {
                             let effect = match entry.payload {
@@ -1072,6 +1250,10 @@ impl RaftStateMachine<Types> for Backend {
             })
             .await
             .map_err(io_error)?;
+        #[cfg(test)]
+        if let Some(delay) = reply_delay {
+            tokio::time::sleep(delay).await;
+        }
         for (outcome, responder) in responses {
             if let Some(responder) = responder {
                 responder.send(outcome);
@@ -1131,10 +1313,15 @@ pub(crate) fn io_error(error: StoreError) -> io::Error {
     }
 }
 
-/// Serialize the domain command, but never render it into Raft diagnostics.
+/// A domain command in the log, with the replication member that forwarded
+/// it. Serialize it, but never render it into Raft diagnostics.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(from = "EncodedCommand", into = "EncodedCommand")]
 pub(crate) enum Prepared {
-    Command(Box<Command>),
+    Command {
+        command: Box<Command>,
+        forwarded_by: Option<crate::replication::PeerIdentity>,
+    },
     LeaderIntent(Box<crate::replication::LeaderCommand>),
     LeaderConfirmation {
         intent: crate::replication::LogPosition,
@@ -1143,10 +1330,118 @@ pub(crate) enum Prepared {
     MembershipIntent(Box<crate::replication::MembershipIntent>),
     ArchiveTrust(Box<crate::replication::TrustCheckpointArchive>),
     ReleaseLossRetention(Box<crate::replication::loss_retention::Release>),
-    WithdrawMembership {
+    MembershipAbort {
         operation_id: Uuid,
         intent_position: crate::replication::LogPosition,
     },
+}
+
+impl Prepared {
+    pub(crate) fn local(command: Command) -> Self {
+        Self::Command {
+            command: Box::new(command),
+            forwarded_by: None,
+        }
+    }
+}
+
+/// A local command keeps the bare command encoding.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum EncodedCommand {
+    Forwarded {
+        forwarded_by: crate::replication::PeerIdentity,
+        command: Command,
+    },
+    Local(Command),
+    LeaderIntent {
+        leader_intent: Box<crate::replication::LeaderCommand>,
+    },
+    LeaderConfirmation {
+        leader_confirmation: (
+            crate::replication::LogPosition,
+            Box<crate::replication::LeaderCommand>,
+        ),
+    },
+    ArchiveTrust {
+        archive_trust: Box<crate::replication::TrustCheckpointArchive>,
+    },
+    ReleaseLossRetention {
+        release_loss_retention: Box<crate::replication::loss_retention::Release>,
+    },
+    MembershipAbort {
+        membership_abort: (Uuid, crate::replication::LogPosition),
+    },
+    MembershipIntent {
+        membership_intent: Box<crate::replication::MembershipIntent>,
+    },
+}
+
+impl From<EncodedCommand> for Prepared {
+    fn from(encoded: EncodedCommand) -> Self {
+        match encoded {
+            EncodedCommand::Forwarded {
+                forwarded_by,
+                command,
+            } => Self::Command {
+                command: Box::new(command),
+                forwarded_by: Some(forwarded_by),
+            },
+            EncodedCommand::Local(command) => Self::local(command),
+            EncodedCommand::LeaderIntent { leader_intent } => Self::LeaderIntent(leader_intent),
+            EncodedCommand::LeaderConfirmation {
+                leader_confirmation: (intent, request),
+            } => Self::LeaderConfirmation { intent, request },
+            EncodedCommand::ArchiveTrust { archive_trust } => Self::ArchiveTrust(archive_trust),
+            EncodedCommand::ReleaseLossRetention {
+                release_loss_retention,
+            } => Self::ReleaseLossRetention(release_loss_retention),
+            EncodedCommand::MembershipAbort {
+                membership_abort: (operation_id, intent_position),
+            } => Self::MembershipAbort {
+                operation_id,
+                intent_position,
+            },
+            EncodedCommand::MembershipIntent { membership_intent } => {
+                Self::MembershipIntent(membership_intent)
+            }
+        }
+    }
+}
+
+impl From<Prepared> for EncodedCommand {
+    fn from(prepared: Prepared) -> Self {
+        match prepared {
+            Prepared::Command {
+                command,
+                forwarded_by: Some(forwarded_by),
+            } => Self::Forwarded {
+                forwarded_by,
+                command: *command,
+            },
+            Prepared::Command {
+                command,
+                forwarded_by: None,
+            } => Self::Local(*command),
+            Prepared::LeaderIntent(leader_intent) => Self::LeaderIntent { leader_intent },
+            Prepared::LeaderConfirmation { intent, request } => Self::LeaderConfirmation {
+                leader_confirmation: (intent, request),
+            },
+            Prepared::ArchiveTrust(archive_trust) => Self::ArchiveTrust { archive_trust },
+            Prepared::ReleaseLossRetention(release_loss_retention) => Self::ReleaseLossRetention {
+                release_loss_retention,
+            },
+            Prepared::MembershipAbort {
+                operation_id,
+                intent_position,
+            } => Self::MembershipAbort {
+                membership_abort: (operation_id, intent_position),
+            },
+            Prepared::MembershipIntent(membership_intent) => {
+                Self::MembershipIntent { membership_intent }
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for Prepared {

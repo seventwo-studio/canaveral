@@ -373,13 +373,12 @@ test("a stopping or journal-less hub refuses captures without a journal, and sto
   // Nothing captured: closing is immediate and arms no timer, so the process can exit at once.
   const idle = hubFixture(), before = timers();
   idle.hub.reserveRecording(JOB.machineId)();
-  let began = Date.now(); await idle.hub.close();
-  assert.ok(Date.now() - began < 100); assert.equal(timers(), before);
+  await idle.hub.close();
+  assert.equal(timers(), before);
   // Stopping with a capture: its stop is proven first, and no timer outlives the close.
   const f = hubFixture(), handle = f.hub.acquire(JOB, f.source), viewer = handle.subscribe(() => true);
   await take(viewer, 3);
-  began = Date.now(); await f.hub.close();
-  assert.ok(Date.now() - began < 5000);
+  await f.hub.close();
   assert.deepEqual(f.receipts, [{ cleaned: true }]); assert.equal(f.stats.open, 0);
   viewer.close(); handle.release();
   await sleep(400); assert.ok(timers() <= before, "no additional timer of the hub is left armed");

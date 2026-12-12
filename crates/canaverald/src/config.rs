@@ -4,7 +4,9 @@ use crate::{
     local_status::{self, Monitor},
     node_enrolment, private_file,
 };
-use canaveral_domain::ErrorCode;
+use canaveral_domain::{
+    Actor, Command, CommandV2, ErrorCode, Mutation, Query, QueryKind, Store, View,
+};
 use canaveral_store::{OpenError, OpenOptions, SnapshotLimits, SqliteStore, StoreMarker};
 use canaverald::{
     initialise_durable, serve_with_diagnostics, Bootstrap, BoundListener, Diagnostics, Limits,
@@ -326,6 +328,9 @@ impl Serve {
         };
         let mut enrolment = node_enrolment::Listener::new(enrolment_bind);
         enrolment.bind().await;
+        let local_enrolment_address = enrolment.bound_address().and_then(|bound| {
+            enrolment_advertise.or_else(|| (!bound.ip().is_unspecified()).then_some(bound))
+        });
         let (store, replication) = match &mut replica {
             Some(replica) => {
                 let enrolment_endpoints = replica.record_enrolment(
@@ -414,7 +419,8 @@ impl Serve {
                         .local_addr()
                         .map_err(|_| local("could not read listener address"))?;
                     tracing::info!(%address, "control role listening");
-                    let mut diagnostics = Diagnostics::sqlite(&store, host, started);
+                    let mut diagnostics = Diagnostics::sqlite(&store, host, started, bootstrap.node.actor().incarnation);
+                    diagnostics.enrolment_address = local_enrolment_address;
                     if replication.is_some() {
                         let directory = state.clone();
                         diagnostics = diagnostics.with_replication(Arc::new(move |store, id, request| {
@@ -449,8 +455,9 @@ impl Serve {
                 let result = tokio::select! {
                     _ = monitor.run(&store, Some(path.as_path())) => Err(local("local status monitor stopped")),
                     result = control_plane => result,
-                    _ = inventory => Err(local("host role stopped")),
                     _ = replica_transport => Err(local("replication trust refresh stopped")),
+                    _ = inventory => Err(local("host role stopped")),
+                    () = drive_clock(&*store, change_signal.as_ref()), if replica.is_none() => Err(local("clock driver stopped")),
                 };
                 let _ = stop_enrolment.send(());
                 result
@@ -467,6 +474,69 @@ impl Serve {
             .map_err(|_| local("could not close the durable store"));
         result.and(close)
     }
+}
+
+async fn drive_clock(store: &impl Store, signal: Option<&canaverald::ChangeSignal>) {
+    // Standalone stores can advance the clock without term-bound leader evidence.
+    let mut previous = tokio::time::Instant::now();
+    loop {
+        tokio::time::sleep_until(previous + std::time::Duration::from_secs(1)).await;
+        let Some(elapsed_seconds) = clock_step(&mut previous, tokio::time::Instant::now()) else {
+            continue;
+        };
+        if !matches!(store.ephemeral_clock_available().await, Ok(true)) {
+            continue;
+        }
+        if let Ok(Ok(reply)) = store
+            .read(Query {
+                actor: Actor::Internal,
+                at: 0,
+                kind: QueryKind::Clock,
+            })
+            .await
+        {
+            if let View::Clock(expected_at) = reply.value {
+                let result = store
+                    .propose(Command::V2(CommandV2 {
+                        actor: Actor::Internal,
+                        at: 0,
+                        if_match: None,
+                        operation: None,
+                        mutation: Mutation::AdvanceClock {
+                            expected_at,
+                            elapsed_seconds,
+                        },
+                    }))
+                    .await;
+                if result.is_ok() {
+                    if let Ok(Ok(after)) = store
+                        .read(Query {
+                            actor: Actor::Internal,
+                            at: 0,
+                            kind: QueryKind::Clock,
+                        })
+                        .await
+                    {
+                        if after.cursor != reply.cursor {
+                            if let Some(signal) = signal {
+                                signal.notify();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn clock_step(previous: &mut tokio::time::Instant, observed: tokio::time::Instant) -> Option<u8> {
+    let elapsed = observed.duration_since(*previous).as_secs();
+    if elapsed == 0 {
+        return None;
+    }
+    // Consume this interval even if the caller cannot commit the tick.
+    *previous += std::time::Duration::from_secs(elapsed);
+    Some(elapsed.min(5) as u8)
 }
 
 fn read_settings(path: Option<PathBuf>, default: &Path) -> Result<Settings, Failure> {
@@ -601,6 +671,23 @@ impl Signals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_step_consumes_elapsed_time_even_when_a_tick_fails() {
+        use std::time::Duration;
+        let start = tokio::time::Instant::now();
+        let observed = |ms| start + Duration::from_millis(ms);
+        let mut baseline = start;
+        assert_eq!(clock_step(&mut baseline, observed(999)), None);
+        // The first proposal fails; no later proposal can reuse its second.
+        assert_eq!(clock_step(&mut baseline, observed(1_000)), Some(1));
+        assert_eq!(clock_step(&mut baseline, observed(1_999)), None);
+        // A stall consumes all seven intervening seconds but contributes five.
+        assert_eq!(clock_step(&mut baseline, observed(8_125)), Some(5));
+        assert_eq!(clock_step(&mut baseline, observed(8_999)), None);
+        assert_eq!(clock_step(&mut baseline, observed(9_000)), Some(1));
+        assert_eq!(baseline, observed(9_000));
+    }
 
     #[tokio::test]
     async fn daemon_reapplies_snapshot_limits_on_startup() {

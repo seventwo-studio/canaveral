@@ -7,6 +7,8 @@ use uuid::Uuid;
 #[cfg(any(target_os = "macos", feature = "testing"))]
 pub mod apple;
 pub mod apple_protocol;
+mod engine_store;
+pub mod firecracker;
 #[cfg(target_os = "linux")]
 pub mod qemu;
 #[cfg(any(test, target_os = "linux"))]
@@ -28,6 +30,64 @@ pub struct BootDisk {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MacOsRestoreImage {
+    #[serde(default, skip_serializing_if = "MacOsRestoreStaging::is_default")]
+    pub staging_policy: MacOsRestoreStaging,
+    pub path: PathBuf,
+    pub sha256: [u8; 32],
+}
+
+/// Controls whether a restore stage may duplicate the source's disk usage.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MacOsRestoreStaging {
+    #[default]
+    CopyFallback,
+    CloneOnly,
+}
+
+impl MacOsRestoreStaging {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PinnedWindowsMedia {
+    pub path: PathBuf,
+    pub sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WindowsFirmware {
+    pub code: PinnedWindowsMedia,
+    pub variables_template: PinnedWindowsMedia,
+    #[serde(default = "secure_boot_default")]
+    pub secure_boot: bool,
+}
+
+fn secure_boot_default() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WindowsBoot {
+    pub firmware: WindowsFirmware,
+    pub installer: PinnedWindowsMedia,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drivers: Option<PinnedWindowsMedia>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<PinnedWindowsMedia>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowsPhase {
+    Install,
+    Run,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Boot {
     Kernel {
         kernel: PathBuf,
@@ -35,13 +95,34 @@ pub enum Boot {
         command_line: String,
     },
     Efi,
+    Windows(Box<WindowsBoot>),
     MacOs,
+    MacOsRestore {
+        restore: MacOsRestoreImage,
+    },
+}
+
+impl Boot {
+    pub fn is_windows(&self) -> bool {
+        matches!(self, Self::Windows(_))
+    }
+
+    pub fn is_macos(&self) -> bool {
+        matches!(self, Self::MacOs | Self::MacOsRestore { .. })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Network {
     None,
+    Isolated,
     NamedAttachment(String),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum AdditionalDevice {
+    Graphics,
+    UsbController,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -54,6 +135,28 @@ pub struct VmSpec {
     pub network: Network,
     pub serial_log: bool,
     pub agent_channel: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_devices: Vec<AdditionalDevice>,
+}
+
+impl VmSpec {
+    /// Platform-neutral Windows shape check. The Linux backend separately
+    /// validates local files, installed engines and accelerator availability.
+    pub fn validate_windows(&self) -> Result<()> {
+        if !self.boot.is_windows() || self.architecture != Architecture::X86_64 {
+            return Err(DriverError::Refused(ErrorCode::WrongGuestOs));
+        }
+        if self.vcpus < 2
+            || self.memory_mib < 4096
+            || self.agent_channel
+            || self.serial_log
+            || self.network == Network::Isolated
+            || !self.additional_devices.is_empty()
+        {
+            return Err(DriverError::Refused(ErrorCode::UnsupportedOrInvalidVmSpec));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
@@ -138,6 +241,10 @@ pub enum VmState {
     Stopped,
     Running,
     Paused,
+    Installing,
+    Installed,
+    InstallFailed,
+    InstallCancelled,
     Suspended,
     LaunchUnknown,
     ExitedUnverified,
@@ -343,6 +450,13 @@ pub enum ErrorCode {
     DeadlineUnsupported,
     ProtectedHelperProtocolUnsupported,
     ExitNotAcknowledgeable,
+    FirecrackerEngineUnverified,
+    FirecrackerIdentityExhausted,
+    FirecrackerIdentityRangeInvalid,
+    FirecrackerIdentityInUse,
+    FirecrackerIdentityLookupFailed,
+    LegacyIsolatedAttachment,
+    SandboxHostCredentialsNotAccepted,
     HypervisorDidNotChangeState,
     InstanceAlreadyRunning,
     InstanceDirectoryIsNotPrivate,
@@ -360,6 +474,24 @@ pub enum ErrorCode {
     KvmRequiresANativeGuestArchitecture,
     LaunchNotConfirmedWithinStartupWindow,
     LaunchPending,
+    MacOsGuestLimitReached,
+    MacOsSlotJournalUnavailable,
+    MacOsInstallRequired,
+    MacOsInstallFailed,
+    MacOsInstallOutcomeUnavailable,
+    MacOsRestoreCloneUnavailable,
+    MacOsRestoreRequired,
+    MacOsRestoreUnverified,
+    MacOsRestoreUnsupported,
+    MacOsRestoreTimedOut,
+    WrongGuestOs,
+    WindowsFirmwareUnavailable,
+    WindowsHardwareUnavailable,
+    WindowsMediaUnverified,
+    SwtpmUnavailable,
+    WindowsInstallUnconfirmed,
+    WindowsInstallHaltUnverified,
+    WindowsTpmStateUnverified,
     LaunchWasCancelled,
     NoLiveInstanceToArm,
     PowerdownUnconfirmed,

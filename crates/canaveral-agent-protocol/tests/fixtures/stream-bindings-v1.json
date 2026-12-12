@@ -1,0 +1,260 @@
+[
+  {
+    "sender": "node",
+    "message": {
+      "type": "request",
+      "id": 1,
+      "request": {
+        "version": 1,
+        "operation": "display.frames",
+        "arguments": {
+          "view": 3,
+          "cursor": 0,
+          "control": 1
+        }
+      }
+    }
+  },
+  {
+    "sender": "agent",
+    "message": {
+      "type": "reply",
+      "id": 1,
+      "reply": {
+        "status": "ok",
+        "value": {}
+      }
+    }
+  },
+  {
+    "sender": "node",
+    "message": {
+      "type": "stream_open",
+      "id": 1,
+      "binding": {
+        "purpose": "display_control",
+        "request": 1,
+        "view": 3,
+        "cursor": 0
+      }
+    }
+  },
+  {
+    "sender": "agent",
+    "message": {
+      "type": "stream_ready",
+      "id": 1
+    }
+  },
+  {
+    "sender": "node",
+    "message": {
+      "type": "stream_credit",
+      "id": 1,
+      "bytes": 1024
+    }
+  },
+  {
+    "sender": "agent",
+    "message": {
+      "type": "stream_event",
+      "id": 1,
+      "event": 0,
+      "notification": {
+        "event": "display_frame",
+        "details": {
+          "sequence": 0,
+          "width": 800,
+          "height": 600,
+          "mime": "image/png",
+          "manifest": {
+            "bytes": 40960,
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+          }
+        }
+      }
+    }
+  },
+  {
+    "sender": "node",
+    "message": {
+      "type": "request",
+      "id": 2,
+      "request": {
+        "version": 1,
+        "operation": "network.forward",
+        "arguments": {
+          "port": 8443,
+          "control": 2
+        }
+      }
+    }
+  },
+  {
+    "sender": "agent",
+    "message": {
+      "type": "reply",
+      "id": 2,
+      "reply": {
+        "status": "ok",
+        "value": {}
+      }
+    }
+  },
+  {
+    "sender": "node",
+    "message": {
+      "type": "stream_open",
+      "id": 2,
+      "binding": {
+        "purpose": "forward_control",
+        "request": 2,
+        "port": 8443
+      }
+    }
+  },
+  {
+    "sender": "agent",
+    "message": {
+      "type": "stream_ready",
+      "id": 2
+    }
+  },
+  {
+    "sender": "node",
+    "message": {
+      "type": "stream_credit",
+      "id": 2,
+      "bytes": 2048
+    }
+  },
+  {
+    "sender": "agent",
+    "message": {
+      "type": "stream_event",
+      "id": 2,
+      "event": 0,
+      "notification": {
+        "event": "forward_connection"
+      }
+    }
+  },
+  {
+    "sender": "node",
+    "message": {
+      "type": "stream_open",
+      "id": 3,
+      "binding": {
+        "purpose": "forward_connection",
+        "control": 2,
+        "event": 0
+      }
+    }
+  },
+  {
+    "sender": "agent",
+    "message": {
+      "type": "stream_ready",
+      "id": 3
+    }
+  },
+  {
+    "sender": "agent",
+    "message": {
+      "type": "stream_event",
+      "id": 2,
+      "event": 1,
+      "notification": {
+        "event": "forward_connection"
+      }
+    }
+  },
+  {
+    "sender": "node",
+    "message": {
+      "type": "stream_event_reject",
+      "id": 2,
+      "event": 1
+    }
+  },
+  {
+    "sender": "node",
+    "message": {
+      "type": "stream_open",
+      "id": 4,
+      "binding": {
+        "purpose": "display_frame",
+        "control": 1,
+        "event": 0
+      }
+    }
+  },
+  {
+    "sender": "agent",
+    "message": {
+      "type": "stream_ready",
+      "id": 4
+    }
+  },
+  {
+    "sender": "node",
+    "message": {
+      "type": "stream_open",
+      "id": 5,
+      "binding": {
+        "purpose": "terminal",
+        "terminal": {
+          "session": 6,
+          "cursor": 0
+        }
+      }
+    }
+  },
+  {
+    "sender": "agent",
+    "message": {
+      "type": "stream_ready",
+      "id": 5
+    }
+  },
+  {
+    "sender": "node",
+    "message": {
+      "type": "stream_open",
+      "id": 6,
+      "binding": {
+        "purpose": "transfer",
+        "source": "node",
+        "transfer": 9,
+        "manifest": null
+      }
+    }
+  },
+  {
+    "sender": "agent",
+    "message": {
+      "type": "stream_ready",
+      "id": 6
+    }
+  },
+  {
+    "sender": "node",
+    "message": {
+      "type": "stream_open",
+      "id": 7,
+      "binding": {
+        "purpose": "transfer",
+        "source": "agent",
+        "transfer": 10,
+        "manifest": null
+      }
+    }
+  },
+  {
+    "sender": "agent",
+    "message": {
+      "type": "stream_ready",
+      "id": 7
+    }
+  }
+]

@@ -136,6 +136,32 @@ pub async fn serve<S: Store + 'static>(
     serve_with_diagnostics(listener, store, shutdown, None).await
 }
 
+/// Run HTTP and an injected workload engine on the same standalone node.
+pub async fn serve_with_workloads<S, D>(
+    listener: BoundListener,
+    store: Arc<S>,
+    shutdown: impl Future<Output = ()>,
+    diagnostics: Option<Diagnostics<S>>,
+    mut reconciler: crate::reconcile::Reconciler<D>,
+) -> Result<(), ServerError>
+where
+    S: Store + 'static,
+    D: crate::workload_host::WorkloadDriver,
+{
+    if !store
+        .ephemeral_clock_available()
+        .await
+        .map_err(|error| io::Error::other(format!("read workload clock authority: {error:?}")))?
+    {
+        return Err(ErrorCode::ServiceClockUnavailable.code().into());
+    }
+    let signal = listener.change_signal();
+    tokio::select! {
+        result = serve_with_diagnostics(listener, Arc::clone(&store), shutdown, diagnostics) => result,
+        () = reconciler.run(&*store, &signal) => unreachable!("reconciliation runs until cancellation"),
+    }
+}
+
 /// Serve with local diagnostics supplied by the control process.
 pub async fn serve_with_diagnostics<S: Store + 'static>(
     listener: BoundListener,
@@ -261,7 +287,10 @@ fn connection_refusal() -> Vec<u8> {
     ).into_bytes()
 }
 
-async fn accept_resilient<T, F, Attempt>(mut accept: F, retry_at: &mut tokio::time::Instant) -> T
+pub(crate) async fn accept_resilient<T, F, Attempt>(
+    mut accept: F,
+    retry_at: &mut tokio::time::Instant,
+) -> T
 where
     F: FnMut() -> Attempt,
     Attempt: Future<Output = io::Result<T>>,

@@ -1342,7 +1342,8 @@ async fn report(
                 node.id == subject.node_id
                     && node.cluster.control_set_confirmation.as_ref() == Some(&confirmation)
             }) {
-                propose(
+                // A diagnostic confirmation must not block inventory or certificate renewal.
+                let _ = propose(
                     store.as_ref(),
                     signal,
                     Actor::Node(subject.actor()),
@@ -1352,7 +1353,7 @@ async fn report(
                     },
                     None,
                 )
-                .await?;
+                .await;
             }
         }
     }
@@ -1541,7 +1542,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn listener_handshake_pool_admits_32_and_refuses_33() {
+    async fn listener_handshake_pool_holds_32_permits() {
         let directory = tempfile::tempdir().unwrap();
         let store = Arc::new(
             SqliteStore::create(
@@ -1921,6 +1922,156 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tls_enrolment_recovers_a_lost_activation_reply_after_token_expiry() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("store.sqlite3");
+        let (store, operator) = fixture(temp.path(), &db).await;
+        let installed = store.identity();
+        async fn issue_token(store: &SqliteStore, operator: Actor, at: u64, credential: &str) {
+            let id = Uuid::new_v4();
+            let Outcome::V1(applied) = store
+                .propose(Command::V2(CommandV2 {
+                    actor: operator,
+                    at,
+                    if_match: None,
+                    operation: operation(id.as_bytes()),
+                    mutation: Mutation::CreateJoinToken {
+                        id,
+                        verifier: CredentialKind::Join.verifier(credential).unwrap(),
+                        ttl_seconds: Some(60),
+                        name: None,
+                        roles: None,
+                    },
+                }))
+                .await
+                .unwrap();
+            assert!(matches!(applied, Applied::Resource(Resource::JoinToken(_))));
+        }
+        let token = CredentialKind::Join.generate().unwrap();
+        let unused = CredentialKind::Join.generate().unwrap();
+        issue_token(&store, operator, now(), &token).await;
+        issue_token(&store, operator, now(), &unused).await;
+        let authority = control_identity(&store, temp.path(), true, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let trusted = vec![authority.certificate.clone()];
+        let test_peers = TestPeers::default();
+        let (endpoint, stop, transport) =
+            test_listener(&store, temp.path(), Arc::clone(&test_peers)).await;
+
+        let bound_key = key().unwrap();
+        let other_key = key().unwrap();
+        let node_id = Uuid::new_v4();
+        let operation_id = Uuid::new_v4();
+        let inventory = canaverald::inventory(temp.path(), false).await.unwrap();
+        let claim = |tls: &rustls::ClientConnection, key: &KeyPair, node_id: Uuid, token: &str| {
+            let exporter = tls.export_keying_material([0; 32], EXPORTER, None).unwrap();
+            let mut message = Request::Enrol {
+                installation_id: installed.installation_id,
+                node_id,
+                operation_id,
+                previous_incarnation: None,
+                name: "Late reply".into(),
+                inventory: inventory.clone(),
+                mesh_public_key: format!("mesh-{node_id}"),
+                token: token.to_owned(),
+                proof: String::new(),
+                csr: STANDARD.encode(csr(key, node_id).unwrap()),
+            };
+            message.sign(&exporter, key).unwrap();
+            message
+        };
+
+        // The control activates the node, and the member loses the reply.
+        let mut lost = connect(&[endpoint], &trusted, None).await.unwrap();
+        let first = claim(lost.get_ref().1, &bound_key, node_id, &token);
+        write_frame(&mut lost, &first, REQUEST_LIMIT).await.unwrap();
+        drop(lost);
+        let activated = tokio::time::timeout(DEADLINE, async {
+            loop {
+                let snapshot = cluster(&*store).await.unwrap();
+                if let Some(node) = snapshot
+                    .nodes
+                    .into_iter()
+                    .find(|node| node.id == node_id && node.cluster.state == NodeState::Active)
+                {
+                    return node;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("activation was not committed");
+        let (store, endpoint, stop, transport) =
+            restart_test_control(store, temp.path(), &db, stop, transport, test_peers).await;
+
+        // Advance the committed clock past the 60-second token TTL. Only
+        // internal clock ticks move committed time; a command's own
+        // timestamp is ignored.
+        canaveral_domain::testing::tick_to(&*store, now() + 120).await;
+        issue_token(
+            &store,
+            operator,
+            now(),
+            &CredentialKind::Join.generate().unwrap(),
+        )
+        .await;
+
+        let mut late = connect(&[endpoint], &trusted, None).await.unwrap();
+        let new_claim = claim(late.get_ref().1, &bound_key, Uuid::new_v4(), &unused);
+        assert!(matches!(
+            exchange(&mut late, &new_claim).await,
+            Err(Failure::Api(ErrorCode::InvalidCredentials))
+        ));
+        let mut wrong = connect(&[endpoint], &trusted, None).await.unwrap();
+        let replay = claim(wrong.get_ref().1, &other_key, node_id, &token);
+        assert!(matches!(
+            exchange(&mut wrong, &replay).await,
+            Err(Failure::Api(ErrorCode::InvalidCredentials))
+        ));
+
+        let mut retry = connect(&[endpoint], &trusted, None).await.unwrap();
+        let replay = claim(retry.get_ref().1, &bound_key, node_id, &token);
+        let (issued, _) = exchange(&mut retry, &replay).await.unwrap();
+        let issued = issued.unwrap();
+        assert_eq!(issued.subject.node_id, node_id);
+        assert_eq!(issued.subject.incarnation, activated.cluster.incarnation);
+        let (_, enrolled, _) = decode_claim(&leaf_der(&issued.certificate).unwrap()).unwrap();
+        assert_eq!(enrolled, public_key(&bound_key));
+        let current = cluster(&*store)
+            .await
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|node| node.id == node_id)
+            .unwrap();
+        assert_eq!(current.version, activated.version);
+        let mut mtls = connect(&[endpoint], &trusted, Some((&bound_key, &issued)))
+            .await
+            .unwrap();
+        let reported = exchange(
+            &mut mtls,
+            &Request::Report {
+                inventory,
+                renew: false,
+                confirmed: None,
+            },
+        )
+        .await;
+        assert!(reported.is_ok(), "{:?}", reported.err());
+
+        let _ = stop.send(());
+        transport.await.unwrap();
+        Arc::try_unwrap(store)
+            .ok()
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn tls_enrolment_recovers_lost_reply_and_rejects_other_claims() {
         let temp = tempfile::tempdir().unwrap();
         let db = temp.path().join("store.sqlite3");
@@ -1969,11 +2120,11 @@ mod tests {
                 .unwrap();
             assert!(matches!(applied, Applied::Resource(Resource::JoinToken(_))));
         }
+        canaveral_domain::testing::tick_to(&*store, now() + 120).await;
         let Outcome::V1(applied) = store
             .propose(Command::V2(CommandV2 {
                 actor: operator,
-                // Advance the committed clock past the 60-second token TTL.
-                at: now() + 120,
+                at: now(),
                 if_match: Some(1),
                 operation: operation(b"revoke"),
                 mutation: Mutation::RevokeJoinToken { id: revoked_id },
@@ -2216,7 +2367,7 @@ mod tests {
                 expired_leaf
             )
             .await,
-            trusted
+            (trusted.clone(), false)
         );
 
         let alternate = alternate_authority(&store, operator, &control_authority, &inventory).await;
@@ -2243,17 +2394,20 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(removed, Applied::Empty));
+        // The member re-anchors with a surviving pinned control and renews its
+        // certificate. It cannot verify that the removal was committed, so it
+        // keeps its pins rather than adopt the narrower bundle it was offered.
         let changed_state = tempfile::tempdir().unwrap();
         assert_eq!(
             recover_fixture(
                 changed_state.path(),
                 endpoint,
-                with_alternate,
+                with_alternate.clone(),
                 &original_key,
                 old_leaf
             )
             .await,
-            trusted
+            (with_alternate, true)
         );
 
         for (subject, key) in [

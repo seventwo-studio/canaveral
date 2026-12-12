@@ -26,7 +26,7 @@ fd=3,set=1
 -device
 virtio-blk-pci,drive=boot,bootindex=0
 -chardev
-file,id=serial,path=/private/vm/serial.log,append=on
+stdio,id=serial,signal=off
 -serial
 chardev:serial
 -chardev

@@ -204,7 +204,7 @@ impl Replication {
                 let vote = state.vote_ref();
                 let membership = state.membership_state.effective();
                 if !state.server_state.is_leader()
-                    || !super::local_voter(local, state)
+                    || !super::raft_voter(local, state.membership_state.effective())
                     || !vote.is_committed()
                     || *vote.leader_id().node_id() != local.node_id
                 {

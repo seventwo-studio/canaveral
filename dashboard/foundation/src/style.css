@@ -1,0 +1,228 @@
+@import "tailwindcss";
+@font-face {
+  font-family: "Geist Mono";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2")
+    format("woff2");
+}
+@custom-variant dark (&:is(.dark *));
+@theme inline {
+  --text-ui: 0.8125rem;
+  --text-ui--line-height: 1.25rem;
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  --font-mono: "Geist Mono", monospace;
+  --font-display: var(--font-sans);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-sheet: var(--sheet);
+  --color-sheet-foreground: var(--sheet-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-surface: var(--destructive-surface);
+  --color-destructive-action: var(--destructive-action);
+  --color-destructive-action-foreground: var(--destructive-action-foreground);
+  --color-success: var(--success);
+  --color-success-surface: var(--success-surface);
+  --color-warning: var(--warning);
+  --color-warning-surface: var(--warning-surface);
+  --color-state-ready: var(--state-ready);
+  --color-state-pending: var(--state-pending);
+  --color-raised: var(--raised);
+  --color-media: var(--media);
+  --color-media-foreground: var(--media-foreground);
+  --color-media-muted-foreground: var(--media-muted-foreground);
+  --color-console: var(--console);
+  --color-poster: var(--poster);
+  --color-selected-edge: var(--selected-edge);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --radius-sm: calc(var(--radius) - 2px);
+  --radius-md: var(--radius);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 2px);
+}
+/* Colour roles. Each role has one value per appearance; components use the role, never a
+   literal colour. The light values are the dashboard's original palette. */
+:root {
+  color-scheme: light;
+  --radius: 0.375rem;
+  /* Surfaces: canvas, grouped panels (card), selected controls on a track (raised), blocking
+     dialogs and sheets (sheet), and menus and tooltips that belong to an opener (popover). */
+  --background: #ffffff;
+  --foreground: #202020;
+  --card: var(--background);
+  --card-foreground: var(--foreground);
+  --popover: var(--background);
+  --popover-foreground: var(--foreground);
+  --sheet: var(--background);
+  --sheet-foreground: var(--foreground);
+  --raised: var(--background);
+  --primary: #242424;
+  --primary-foreground: #ffffff;
+  --secondary: #f2f2f2;
+  --secondary-foreground: var(--foreground);
+  --muted: #f7f7f7;
+  --muted-foreground: #666666;
+  --accent: #eeeeee;
+  --accent-foreground: var(--foreground);
+  /* States. Text roles meet 4.5:1 on their surface role. */
+  --destructive: #b42318;
+  --destructive-surface: #fcecea;
+  --destructive-action: #b42318;
+  --destructive-action-foreground: #ffffff;
+  --success: #456b2f;
+  --success-surface: #edf6e6;
+  --warning: var(--state-pending);
+  --warning-surface: #fbf2db;
+  --state-ready: #24734b;
+  --state-pending: #815500;
+  /* The brand mark, and the darker brand fill behind small white action labels. */
+  --brand: #ea4b0b;
+  --brand-foreground: #ffffff;
+  --brand-action: #bd3900;
+  --brand-action-hover: #a43100;
+  --brand-action-foreground: #ffffff;
+  --border: #e3e3e3;
+  --input: #858585;
+  --ring: #616161;
+  /* Edge of a selected segment, drawn in dark only. Light carries selection with tone and shadow. */
+  --selected-edge: transparent;
+  --sidebar: #f8f8f8;
+  --sidebar-foreground: #353535;
+  --sidebar-primary: var(--brand);
+  --sidebar-primary-foreground: var(--brand-foreground);
+  --sidebar-accent: #eaeaea;
+  --sidebar-accent-foreground: var(--foreground);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ring);
+  /* Remote displays, photographs and terminals keep their own dark field in both appearances;
+     --console is the field behind remote pixels and terminal text. */
+  --media: oklch(14.5% 0 0);
+  --media-foreground: oklch(92.2% 0 0);
+  --media-muted-foreground: oklch(87% 0 0);
+  --console: #090909;
+  /* Behind the launch photograph while it decodes. */
+  --poster: #000000;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+/* Dark appearance: the same roles composed for a dark canvas. Depth comes from tone rather than
+   shadow, so grouped and raised surfaces step lighter than the canvas. Neutrals carry the faint
+   warmth of the brand orange and never reach pure black or white. The class is set before first
+   paint by /appearance.js and kept current by src/lib/appearance.ts. */
+:root.dark {
+  color-scheme: dark;
+  --background: #151413;
+  --foreground: #ebe9e5;
+  --card: #1c1b1a;
+  --sheet: #211f1e;
+  --popover: #2a2826;
+  --raised: #34322f;
+  --primary: #e9e7e3;
+  --primary-foreground: #1a1918;
+  --secondary: #2a2927;
+  --muted: #232220;
+  --muted-foreground: #a29e98;
+  --accent: #2c2b29;
+  --destructive: #f58471;
+  --destructive-surface: #38201c;
+  --destructive-action: #b42318;
+  --destructive-action-foreground: #fff8f6;
+  --success: #8fcf8f;
+  --success-surface: #1b2a1d;
+  --warning-surface: #2d2414;
+  --state-ready: #62c08b;
+  --state-pending: #e2a64c;
+  --brand-foreground: #fff8f3;
+  --brand-action-hover: #c9420a;
+  --brand-action-foreground: #fff8f3;
+  --border: #302e2b;
+  /* Control boundaries reach 3:1 on every surface a control sits on (canvas to popover). */
+  --input: #7f7a74;
+  --ring: #a9a59f;
+  --selected-edge: #8c877f;
+  --sidebar: #1a1918;
+  --sidebar-foreground: #d9d6d1;
+  --sidebar-accent: #302e2c;
+}
+@media (prefers-contrast: more) {
+  :root.dark {
+    --muted-foreground: #c2beb8;
+    --border: #4d4a46;
+    --input: #9a958d;
+    --selected-edge: #b4afa7;
+  }
+}
+[data-header-primary],
+[data-slot="dialog-content"] button[type="submit"][data-slot="button"]:is(:not([data-variant]), [data-variant="default"]) {
+  background-color: var(--brand-action);
+  color: var(--brand-action-foreground);
+}
+[data-header-primary]:hover:enabled,
+[data-slot="dialog-content"] button[type="submit"][data-slot="button"]:is(:not([data-variant]), [data-variant="default"]):hover:enabled {
+  background-color: var(--brand-action-hover);
+}
+[data-slot="dialog-footer"] > button[type="submit"][data-slot="button"] {
+  flex-grow: 1;
+}
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground font-sans;
+  }
+  html {
+    scroll-padding-top: 4.5rem;
+  }
+}
+
+
+:is(button, input, select, a, textarea):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+:where(h1, h2, h3, code, dd, td, p) { overflow-wrap: anywhere; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+
+[data-slot="button"][aria-current="page"] {
+  background: var(--sidebar-accent);
+  color: var(--sidebar-accent-foreground);
+}
+
+@media (width < 48rem) {
+  button, select { min-height: 44px; }
+  button { min-width: 44px; }
+  [data-size="icon"], [data-slot="dialog-close"] { min-width: 44px; }
+}
+
+:is(h1, h2)[tabindex]:focus { outline: none; }
+:is(h1, h2)[tabindex]:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
+[data-slot="dialog-content"], [data-slot="dialog-content"] :is(button, input, label, select) { font-size: var(--text-ui); }
