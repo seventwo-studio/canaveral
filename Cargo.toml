@@ -9,3 +9,8 @@ edition = "2021"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 uuid = { version = "1", features = ["serde"] }
+
+# The installer tests repeatedly hash the real daemon image on both platforms.
+# Optimize the digest implementation while retaining the test profile's checks.
+[profile.test.package."sha2:0.10.9"]
+opt-level = 3
