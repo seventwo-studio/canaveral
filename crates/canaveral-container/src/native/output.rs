@@ -69,6 +69,7 @@ pub(super) struct Collector {
 }
 
 struct Capture {
+    rings: Rings,
     paths: [PathBuf; 2],
     stop: Option<oneshot::Sender<()>>,
     drain: JoinHandle<()>,
@@ -166,12 +167,16 @@ impl Collector {
         let rings = Rings::default();
         readers.insert(key.clone(), Arc::clone(&rings));
         let (stop, ending) = oneshot::channel();
-        let drain = self
-            .drain
-            .spawn(drain(endpoints, rings, ending, pipe::Receiver::try_read));
+        let drain = self.drain.spawn(drain(
+            endpoints,
+            Arc::clone(&rings),
+            ending,
+            pipe::Receiver::try_read,
+        ));
         tasks.insert(
             key,
             Capture {
+                rings,
                 paths,
                 stop: Some(stop),
                 drain,
@@ -190,7 +195,20 @@ impl Collector {
             if let Some(stop) = capture.stop.take() {
                 let _ = stop.send(());
             }
-            let _ = tokio::time::timeout(Duration::from_millis(100), &mut capture.drain).await;
+            if !matches!(
+                tokio::time::timeout(Duration::from_millis(100), &mut capture.drain).await,
+                Ok(Ok(()))
+            ) {
+                capture.drain.abort();
+                for ring in capture
+                    .rings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter_mut()
+                {
+                    ring.mark_truncated();
+                }
+            }
         }
     }
 

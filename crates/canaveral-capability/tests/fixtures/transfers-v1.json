@@ -1,0 +1,54 @@
+{
+  "upload": [
+    {
+      "step": "begin",
+      "path": "x",
+      "manifest": {
+        "bytes": 40000,
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "replace": false,
+      "mode": 416
+    },
+    {
+      "step": "chunk",
+      "transfer": 1,
+      "offset": 0,
+      "data": "YQ=="
+    },
+    {
+      "step": "status",
+      "transfer": 1
+    },
+    {
+      "step": "finish",
+      "transfer": 1
+    },
+    {
+      "step": "abort",
+      "transfer": 1
+    },
+    {
+      "step": "unknown"
+    }
+  ],
+  "download": [
+    {
+      "step": "open",
+      "path": "x"
+    },
+    {
+      "step": "read",
+      "transfer": 1,
+      "offset": 0,
+      "limit": 10
+    },
+    {
+      "step": "close",
+      "transfer": 1
+    },
+    {
+      "step": "unknown"
+    }
+  ]
+}

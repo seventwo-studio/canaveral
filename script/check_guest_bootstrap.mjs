@@ -19,16 +19,7 @@ try {
     symlinkSync(join(root, 'VirtualMachines', 'Sources', target), join(scratch, 'Sources', target));
   }
   writeFileSync(join(scratch, 'Tests', 'BootstrapTests', 'GuestBootstrapTests.swift'), readFileSync(join(root, 'VirtualMachines/Tests/CanaveralMachineTests/GuestBootstrapTests.swift')));
-  writeFileSync(join(scratch, 'Package.swift'), `// swift-tools-version: 6.0
-import PackageDescription
-let package = Package(name: "BootstrapChecks", platforms: [.macOS("26.0")], targets: [
-.target(name: "CanaveralGuestPTYSupport"),
-.target(name: "CanaveralVMCore", dependencies: ["CanaveralGuestPTYSupport"]),
-.target(name: "CanaveralGuestDesktop", dependencies: ["CanaveralVMCore"]),
-.target(name: "CanaveralMachines", dependencies: ["CanaveralVMCore"], exclude: ["DesktopModel.swift", "DesktopsView.swift", "Views.swift"]),
-.testTarget(name: "BootstrapTests", dependencies: ["CanaveralVMCore", "CanaveralMachines", "CanaveralGuestDesktop"])
-])
-`);
+  writeFileSync(join(scratch, 'Package.swift'), readFileSync(join(root, 'script/fixtures/BootstrapChecks.swift')));
   writeFileSync(join(scratch, 'Tests', 'BootstrapTests', 'GuestTLSTests.swift'), readFileSync(join(root, 'VirtualMachines/Tests/CanaveralMachineTests/GuestTLSTests.swift')));
   const coordination = join(root, 'coordination');
   run(process.execPath, ['--test', '--test-name-pattern=real provider', 'dist/test/control/guest-bootstrap.test.js'], coordination);

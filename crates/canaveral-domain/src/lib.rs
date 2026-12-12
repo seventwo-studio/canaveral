@@ -7,6 +7,7 @@ mod authorization;
 mod cluster;
 mod credentials;
 mod ephemeral;
+mod host_contact;
 mod lease;
 mod model;
 mod permanent;
@@ -19,15 +20,16 @@ mod wire;
 pub use apply::{
     apply, committed_host_networks, committed_project_network, disjoint_workload_range,
     host_project_networks, project_member_address, read_view, routed_project_slices, scan_changes,
-    validate_setup_note, HostProjectNetwork, Maintenance, ProjectNetwork, ProjectNetworkSlice,
-    PruneTarget, Reader, ReceiptBudget, ReceiptKey, ReceiptPrincipal, Record, RecordKey,
-    RetiredProjectAddress, SetupRecord, Transaction, MAX_HOST_PROJECT_NETWORKS, PRUNE_LIMIT,
-    RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
+    validate_setup_note, HostProjectNetwork, LeaseCredential, Maintenance, ProjectNetwork,
+    ProjectNetworkSlice, PruneTarget, Reader, ReceiptBudget, ReceiptKey, ReceiptPrincipal,
+    ReceiptQueue, Record, RecordKey, RetiredProjectAddress, SetupRecord, Transaction,
+    MAX_HOST_PROJECT_NETWORKS, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
 pub use authorization::*;
 pub use cluster::*;
 pub use credentials::*;
 pub use ephemeral::*;
+pub use host_contact::HostContact;
 pub use lease::*;
 pub use model::*;
 pub use permanent::*;

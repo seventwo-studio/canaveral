@@ -47,11 +47,12 @@ impl<'db> Rows<'db> {
             _ => Err(StoreError::Corrupt),
         }
     }
+}
 
+impl Rows<'_> {
     pub(crate) fn control_state(&self) -> StorageResult<crate::replication::ControlState> {
         crate::replication::control_state(self.connection)
     }
-
     pub(crate) fn applied_membership(
         &self,
     ) -> StorageResult<Option<(crate::raft::LogId, crate::raft::Membership)>> {

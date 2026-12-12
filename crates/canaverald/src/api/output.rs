@@ -453,6 +453,8 @@ mod tests {
             },
             None,
             Some(Diagnostics {
+                incarnation: controller.incarnation,
+                enrolment_address: None,
                 node_id: controller.node_id,
                 started: std::time::Instant::now(),
                 host_enabled: false,

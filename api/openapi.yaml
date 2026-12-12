@@ -5,8 +5,8 @@ info:
   description: |
     Canaveral's versioned phase 0 API. Requests and successful responses use JSON
     except for empty results and the WebSocket upgrade. Errors use RFC 9457
-    problem details. Use Operation-Id on every mutation and preserve it across
-    retries of the same intent. Browser cookie mutations require the configured
+    problem details. Use Operation-Id on control plane mutations and preserve it
+    across retries. Target mutations use their capability request number. Browser cookie mutations require the configured
     Origin. A foreign object and a missing object have the same problem body.
     Resource ETags are quoted versions. For lists, nextCursor resumes the same
     collection. watchCursor is the page's change checkpoint where applicable.
@@ -24,6 +24,244 @@ info:
 servers:
   - url: /api/v1
 paths:
+  /organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/key:
+    put:
+      operationId: issueLeaseKey
+      x-domain-binding: Mutation::IssueLeaseKey
+      summary: Claim the lease key
+      description: |
+        The body names the request generation, as for cancel, renew and release. A claim
+        naming another generation of this request ID returns ephemeral_transition and changes
+        nothing.
+        Only the submitter can claim the key. After issuance, a claim with the same or a
+        different Operation-Id returns lease_key_already_issued. The server cannot recover
+        the raw key if the 201 response was lost. A timed-out claim may have committed.
+        Each handler pins its previous verifier
+        digest at admission and may propose up to three times while that digest is unchanged.
+        If another handler supersedes that digest, or all attempts race, the response is
+        lease_key_claim_raced with Retry-After. Retry with the same Operation-Id. If
+        that returns lease_key_already_issued and the client has no working key, it must
+        release the lease and request a new one to get a key. A refusal recorded in a
+        claim receipt keeps that outcome.
+        A receipt with a conflicting fingerprint returns operation_conflict.
+      x-authorization:
+        - action: use_ephemeral
+          actors: [project_owner, member, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: leaseId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EphemeralGeneration'}
+      responses:
+        "201":
+          description: The current key must be kept private. A successful retry returns a newly generated key.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IssuedLeaseKey'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities:
+    get:
+      operationId: getCapabilities
+      x-domain-binding: QueryKind::LeaseTarget
+      summary: Discover a lease's target capabilities
+      description: |
+        The returned channel identifies the host's session and must accompany every operation.
+        Two advertisement requests per lease may run concurrently. Excess requests return
+        capability_busy with Retry-After.
+      x-authorization:
+        - action: invoke_capability
+          actors: [lease_key]
+          scope: project
+      security:
+        - leaseKey: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: leaseId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      responses:
+        "200":
+          description: Agent contract version, supported operations and limits.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TargetCapabilities'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities/{capabilityOperation}:
+    put:
+      operationId: invokeCapability
+      x-domain-binding: CapabilityHop::invoke
+      summary: Invoke a target operation
+      description: |
+        Use the capability contract's typed arguments and ordered mutation number. A retry uses
+        the original channel and mutation. A missing target file or handle returns capability_not_found.
+        Lease authority failures use concealed not_found. Use the capability WebSocket for files.upload,
+        files.download, commands.inspect, terminal.attach, terminal.reconnect and terminal.write.
+        Use the Network WebSocket for network.tunnel and network.forward.
+        Directory creation uses files.write as its path and files.mkdir as its request operation.
+        Lifecycle start, stop and restart require Operation-Id and empty arguments.
+        Omit the ordered mutation number for Lifecycle. After the channel changes,
+        rediscover it and resend the same operation and Operation-Id to recover its receipt.
+        If the effect is uncertain, the host holds further Lifecycle effects while it observes
+        the same execution. Snapshot and restore are reserved and return capability_unsupported.
+      x-authorization:
+        - action: invoke_capability
+          actors: [lease_key]
+          scope: project
+      security:
+        - leaseKey: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: leaseId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - in: path
+          name: capabilityOperation
+          required: true
+          schema:
+            type: string
+            enum: [files.list, files.stat, files.read, files.write, files.upload, files.download, files.delete, terminal.open, terminal.attach, terminal.resize, terminal.write, terminal.reconnect, terminal.close, commands.run, commands.inspect, commands.cancel, display.open, display.frames, display.close, input.pointer, input.keys, input.text, input.gestures, accessibility.tree, accessibility.query, accessibility.act, apps.install, apps.launch, apps.terminate, apps.list, network.tunnel, network.forward, lifecycle.start, lifecycle.stop, lifecycle.restart, lifecycle.snapshot, lifecycle.restore]
+        - in: header
+          name: Operation-Id
+          required: false
+          description: Required for Lifecycle start, stop and restart.
+          schema: {$ref: '#/components/schemas/Id'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CapabilityCall'}
+      responses:
+        "200":
+          description: The contract-specific JSON result.
+          content:
+            application/json:
+              schema: {}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "422": {$ref: '#/components/responses/Problem422'}
+        "426": {$ref: '#/components/responses/Problem426'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "502": {$ref: '#/components/responses/Problem502'}
+        "503": {$ref: '#/components/responses/Problem503'}
+        "504": {$ref: '#/components/responses/Problem504'}
+  /organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capability-stream:
+    get:
+      operationId: streamCapabilities
+      x-domain-binding: CapabilityHop::invoke
+      summary: Exchange capability requests and results over WebSocket
+      description: |
+        Negotiate canaveral.capability.v1. Send one CapabilityCall JSON text frame at a time
+        and wait for its CapabilityFrame response before sending another. Use the last
+        acknowledged cursor when reconnecting on the same channel. A disconnected in-flight
+        mutation may have completed. Retry it with its original channel and mutation number.
+        Only text requests refresh the five-minute idle deadline. The daemon accepts at most
+        four sockets per lease and 32 in total. Remote targets are refused before upgrading.
+        Server-initiated ends send a problem frame and then Close. Code 4400 means correct the
+        request or framing. Code 4408 means reconnect after idle timeout. Code 4410 means stop
+        using the ended or revoked credential. Code 4412 means rediscover the channel before
+        sending new work. Code 1013 means retry with backoff.
+        For TCP negotiate canaveral.network.v1 and send one NetworkOpen frame within five
+        seconds. network.tunnel dials a guest port and network.forward opens a guest listener.
+        Both are pinned to 127.0.0.1. Open a new WebSocket with accept and its opaque ticket to
+        attach an incoming connection. The listener can reject the ticket. An open event
+        confirms readiness. Binary frames contain between 1 and 32768 bytes and must fit
+        within available send credit. A half_close event ends only its sender's direction.
+        A clean close follows delivery to both local sockets. Close on a listener invalidates
+        its tickets and waits for the guest to close the listener and its connections.
+        Close on a data stream cancels it. Problem frames precede abnormal closes, including
+        cancellation and channel loss. Tickets are single use and scoped to their live lease and channel.
+        Network shares the same socket admission and live lease checks. Network streams
+        have no Operation-Id, resume cursor, or replay.
+        For Display negotiate canaveral.display.v1 and send one DisplaySubscribe frame
+        within five seconds. Wait for open and grant 4194304 bytes to receive one current
+        image. Buffer the binary chunks after frame and present the PNG only after frame_end
+        and successful verification of the bytes and SHA-256 manifest. Resize precedes
+        the first image with new dimensions. Send close to end the subscription. Send
+        display.close on the capability PUT route to release the view.
+      x-authorization:
+        - action: invoke_capability
+          actors: [lease_key]
+          scope: project
+      security:
+        - leaseKey: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: leaseId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      x-websocket-request: {$ref: '#/components/schemas/CapabilityCall'}
+      x-websocket-response: {$ref: '#/components/schemas/CapabilityFrame'}
+      x-websocket-subprotocols:
+        canaveral.capability.v1:
+          request: {$ref: '#/components/schemas/CapabilityCall'}
+          response: {$ref: '#/components/schemas/CapabilityFrame'}
+        canaveral.network.v1:
+          firstRequest: {$ref: '#/components/schemas/NetworkOpen'}
+          control: {$ref: '#/components/schemas/NetworkControl'}
+          event: {$ref: '#/components/schemas/NetworkEvent'}
+          problem: {$ref: '#/components/schemas/CapabilityFrame'}
+          binary: true
+        canaveral.display.v1:
+          firstRequest: {$ref: "#/components/schemas/DisplaySubscribe"}
+          control: {$ref: "#/components/schemas/DisplayControl"}
+          event: {$ref: "#/components/schemas/DisplayEvent"}
+          problem: {$ref: "#/components/schemas/CapabilityFrame"}
+          binary: true
+      x-websocket-refusals:
+        "4400": [invalid_request, limit_exceeded, display_size_exceeded]
+        "4404": [not_found, capability_not_found]
+        "4408": deadline_exceeded
+        "4410": capability_lease_ended
+        "4412": capability_channel_lost
+        "1013": [ephemeral_clock_unavailable, unavailable]
+      responses:
+        "101":
+          description: WebSocket upgrade accepted.
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "426": {$ref: '#/components/responses/Problem426'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
   /organisations/{organisationId}/projects/{projectId}/volumes:
     parameters:
       - {$ref: "#/components/parameters/organisationId"}
@@ -1276,6 +1514,7 @@ paths:
       operationId: cancelEphemeral
       x-domain-binding: Mutation::CancelEphemeral
       summary: Cancel a waiting ephemeral request
+      description: Before the queue deadline the request becomes cancelled. At or after the deadline, compared with the committed logical clock at apply, it becomes deadline_passed instead. Either way it stops charging waiting quota.
       x-authorization:
         - action: use_ephemeral
           actors: [project_owner, member, project_key]
@@ -1289,6 +1528,11 @@ paths:
         - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
         - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
         - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EphemeralGeneration'}
       responses:
         "200":
           description: Success
@@ -1322,6 +1566,7 @@ paths:
       operationId: renewEphemeral
       x-domain-binding: Mutation::RenewEphemeral
       summary: Renew an ephemeral lease
+      description: ttlSeconds is the remaining time from the committed logical clock at apply. A lease whose deadline has been reached cannot be renewed.
       x-authorization:
         - action: use_ephemeral
           actors: [project_owner, member, project_key]
@@ -1373,6 +1618,7 @@ paths:
       operationId: releaseEphemeral
       x-domain-binding: Mutation::ReleaseEphemeral
       summary: Release an ephemeral lease
+      description: Before the lease deadline the lease becomes released. At or after the deadline, compared with the committed logical clock at apply, it becomes expired instead. Quota and capacity return when the host confirms destruction.
       x-authorization:
         - action: use_ephemeral
           actors: [project_owner, member, project_key]
@@ -1386,6 +1632,11 @@ paths:
         - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
         - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
         - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EphemeralGeneration'}
       responses:
         "200":
           description: Success
@@ -3683,6 +3934,11 @@ components:
       in: header
       name: Authorization
       description: Use ProjectKey followed by one space and the cnv_key_ token.
+    leaseKey:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: Use LeaseKey followed by one space and the cnv_lease_ token.
   parameters:
     nodeId:
       name: nodeId
@@ -3763,7 +4019,7 @@ components:
                   status:
                     const: 400
                   code:
-                    enum: [invalid_request, volume_size_invalid]
+                    enum: [volume_size_invalid, invalid_request, invalid_path]
     Problem401:
       description: Authentication required or credentials invalid
       content:
@@ -3787,7 +4043,7 @@ components:
                   status:
                     const: 403
                   code:
-                    enum: [forbidden, origin_rejected, certificate_change_forbidden, volume_report_authority]
+                    enum: [volume_report_authority, forbidden, origin_rejected, certificate_change_forbidden, permission_denied]
     Problem404:
       description: Resource not found
       content:
@@ -3799,7 +4055,7 @@ components:
                   status:
                     const: 404
                   code:
-                    enum: [not_found]
+                    enum: [not_found, capability_not_found]
     Problem405:
       description: Method not allowed
       content:
@@ -3835,7 +4091,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [operation_conflict, control_membership_required, control_checkpoint_required, control_leaf_key_inactive, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active, ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, volume_shrink, volume_topology_unsupported, volume_quota, volume_contribution, volume_referenced, volume_not_ready, volume_writer_busy, volume_detach_held, volume_report_stale, permanent_quota, permanent_busy, permanent_management_conflict, permanent_report_authority, permanent_report_stale]
+                    enum: [volume_shrink, volume_topology_unsupported, volume_quota, volume_contribution, volume_referenced, volume_not_ready, volume_writer_busy, volume_detach_held, volume_report_stale, permanent_quota, permanent_busy, permanent_management_conflict, permanent_report_authority, permanent_report_stale, permanent_placement_stale, ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, control_membership_required, node_has_reservations, node_has_direct_reservations, node_identity_in_use, role_has_reservations, node_not_active, failover_reserve_occupied, lease_key_already_issued, conflict, cancelled, control_checkpoint_required, control_leaf_key_inactive]
     Problem410:
       description: Cursor expired
       content:
@@ -3847,7 +4103,7 @@ components:
                   status:
                     const: 410
                   code:
-                    enum: [cursor_expired]
+                    enum: [cursor_expired, capability_lease_ended]
     Problem412:
       headers:
         ETag:
@@ -3889,16 +4145,21 @@ components:
                   code:
                     enum: [unsupported_media_type]
     Problem422:
-      description: Invalid node budget. The field pointer identifies the offending budget.
+      description: Invalid node budget or target capability refusal.
       content:
         application/problem+json:
           schema:
             allOf:
               - {$ref: '#/components/schemas/Problem'}
-              - required: [field]
-                properties:
+              - properties:
                   status: {const: 422}
-                  code: {enum: [budget_cpu_exceeded, budget_memory_exceeded, budget_disk_exceeded, budget_gpu_memory_exceeded, invalid_failover_reserve]}
+                  code: {enum: [budget_cpu_exceeded, budget_memory_exceeded, budget_disk_exceeded, budget_gpu_memory_exceeded, invalid_failover_reserve, capability_unsupported, limit_exceeded, display_size_exceeded, integrity_mismatch]}
+                anyOf:
+                  - required: [field]
+                    properties:
+                      code: {enum: [budget_cpu_exceeded, budget_memory_exceeded, budget_disk_exceeded, budget_gpu_memory_exceeded, invalid_failover_reserve]}
+                  - properties:
+                      code: {enum: [capability_unsupported, limit_exceeded, display_size_exceeded, integrity_mismatch]}
     Problem426:
       description: WebSocket upgrade required
       content:
@@ -3934,7 +4195,7 @@ components:
                   status:
                     const: 429
                   code:
-                    enum: [receipt_quota_exceeded, rate_limited]
+                    enum: [receipt_quota_exceeded, rate_limited, capability_busy]
       headers:
         Retry-After:
           schema:
@@ -3955,10 +4216,20 @@ components:
                   code:
                     enum: [internal]
     Problem503:
-      description: The store or the clock required for ephemeral leases or service endpoints is unavailable.
+      description: >-
+        The store, the clock required for ephemeral leases or service
+        endpoints, or a capability session is unavailable, a
+        lease claim should be retried, or the node holds no voter's authority
+        for the write (`voter_required`). Retry with backoff; for
+        `voter_required`, send the request to a control voter.
       headers:
+        Retry-After:
+          description: For lease_key_claim_raced or loss_retention_full, wait this many seconds and retry using the same Operation-Id.
+          required: false
+          schema: {type: integer, minimum: 1}
         Canaveral-Leader:
           description: The committed leader's API address for a control_leader_required response.
+          required: false
           schema: {type: string}
       content:
         application/problem+json:
@@ -3969,7 +4240,27 @@ components:
                   status:
                     const: 503
                   code:
-                    enum: [unavailable, control_quorum_unavailable, control_leader_required, control_leader_address_unavailable, ephemeral_clock_unavailable, service_clock_unavailable]
+                    enum: [unavailable, ephemeral_clock_unavailable, service_clock_unavailable, capability_unavailable, capability_remote, capability_channel_lost, capability_publish_uncertain, lease_key_claim_raced, voter_required, loss_retention_full, control_quorum_unavailable, control_leader_required, control_leader_address_unavailable]
+    Problem502:
+      description: Target capability I/O failed
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - {$ref: '#/components/schemas/Problem'}
+              - properties:
+                  status: {const: 502}
+                  code: {enum: [io, ssh_host_key_changed]}
+    Problem504:
+      description: Capability deadline exceeded
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - {$ref: '#/components/schemas/Problem'}
+              - properties:
+                  status: {const: 504}
+                  code: {enum: [deadline_exceeded]}
     JoinMaterialUnavailable:
       description: Store unavailable or no enrolment endpoint is advertised.
       content:
@@ -3981,6 +4272,231 @@ components:
                   status: {const: 503}
                   code: {enum: [unavailable, enrolment_unavailable]}
   schemas:
+    IssuedLeaseKey:
+      type: object
+      additionalProperties: false
+      required: [leaseKey]
+      properties:
+        leaseKey: {type: string, pattern: '^cnv_lease_[A-Za-z0-9_-]{43}$'}
+    CapabilityOperation:
+      type: string
+      enum: [files.list, files.stat, files.read, files.write, files.upload, files.download, files.delete, files.mkdir, terminal.open, terminal.attach, terminal.resize, terminal.write, terminal.reconnect, terminal.close, commands.run, commands.inspect, commands.cancel, display.open, display.frames, display.close, input.pointer, input.keys, input.text, input.gestures, accessibility.tree, accessibility.query, accessibility.act, apps.install, apps.launch, apps.terminate, apps.list, network.tunnel, network.forward, lifecycle.start, lifecycle.stop, lifecycle.restart, lifecycle.snapshot, lifecycle.restore]
+    CapabilityCall:
+      type: object
+      additionalProperties: false
+      required: [channel, request]
+      properties:
+        channel: {$ref: '#/components/schemas/Id'}
+        request:
+          type: object
+          additionalProperties: false
+          required: [version, operation, arguments]
+          properties:
+            version: {const: 1}
+            operation: {$ref: '#/components/schemas/CapabilityOperation'}
+            mutation: {type: integer, minimum: 1, maximum: 18446744073709551615}
+            arguments: {type: object, description: Operation-specific arguments from the capability contract.}
+    CapabilityFrame:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type, value]
+          properties:
+            type: {const: result}
+            value: {}
+        - type: object
+          additionalProperties: false
+          required: [type, problem]
+          properties:
+            type: {const: problem}
+            problem: {$ref: '#/components/schemas/Problem'}
+    TargetCapabilities:
+      type: object
+      additionalProperties: false
+      required: [channel, advertisement]
+      properties:
+        channel: {$ref: '#/components/schemas/Id'}
+        fileTransferRoute:
+          type: string
+          enum: [managed_agent, ssh]
+          description: Selected file transfer transport when a provider is available. Managed-agent bulk data is reserved for a later protocol version.
+        advertisement:
+          type: object
+          additionalProperties: false
+          required: [version, operations, limits]
+          properties:
+            version: {const: 1}
+            operations:
+              type: array
+              uniqueItems: true
+              items: {$ref: '#/components/schemas/CapabilityOperation'}
+            limits:
+              type: object
+              description: Readers may ignore additional advertised limit fields.
+              additionalProperties: true
+              properties:
+                list_entries: {type: integer, minimum: 0}
+                list_bytes: {type: integer, minimum: 0}
+                directory_scan_entries: {type: integer, minimum: 0}
+                file_bytes: {type: integer, minimum: 0}
+                transfer_bytes: {type: integer, minimum: 0}
+                chunk_bytes: {type: integer, minimum: 0}
+                concurrent_transfers: {type: integer, minimum: 0}
+                concurrent_commands: {type: integer, minimum: 0}
+                concurrent_terminals: {type: integer, minimum: 0}
+                process_output_bytes: {type: integer, minimum: 0}
+                terminal_replay_bytes: {type: integer, minimum: 0}
+                timeout_ms: {type: integer, minimum: 0}
+                idle_ms: {type: integer, minimum: 0}
+                absolute_ms: {type: integer, minimum: 0}
+                env_entries: {type: integer, minimum: 0}
+                env_bytes: {type: integer, minimum: 0}
+                stdin_bytes: {type: integer, minimum: 0}
+                reconnect_ms: {type: integer, minimum: 0}
+                receipts: {type: integer, minimum: 0}
+                network: {$ref: '#/components/schemas/NetworkLimits'}
+              required: [list_entries, list_bytes, directory_scan_entries, file_bytes, transfer_bytes, chunk_bytes, concurrent_transfers, concurrent_commands, concurrent_terminals, process_output_bytes, terminal_replay_bytes, timeout_ms, idle_ms, absolute_ms, env_entries, env_bytes, stdin_bytes, reconnect_ms, receipts]
+    NetworkLimits:
+      type: object
+      description: Listener count cannot exceed stream count. Connect, accept and idle deadlines cannot exceed the absolute lifetime.
+      additionalProperties: false
+      required: [endpoint, listeners, streams, window_bytes, connect_ms, accept_ms, idle_ms, lifetime_ms]
+      properties:
+        endpoint: {const: ipv4_loopback}
+        listeners: {type: integer, minimum: 1, maximum: 4}
+        streams: {type: integer, minimum: 1, maximum: 16}
+        window_bytes: {type: integer, minimum: 1, maximum: 32768}
+        connect_ms: {type: integer, minimum: 1, maximum: 5000}
+        accept_ms: {type: integer, minimum: 1, maximum: 10000}
+        idle_ms: {type: integer, minimum: 1, maximum: 900000}
+        lifetime_ms: {type: integer, minimum: 1, maximum: 3600000}
+    DisplaySubscribe:
+      type: object
+      additionalProperties: false
+      required: [channel, request]
+      properties:
+        channel: {$ref: '#/components/schemas/Id'}
+        request:
+          type: object
+          additionalProperties: false
+          required: [version, operation, arguments]
+          properties:
+            version: {const: 1}
+            operation: {const: display.frames}
+            arguments:
+              type: object
+              additionalProperties: false
+              required: [view, cursor, control]
+              properties:
+                view: {type: integer, minimum: 1, maximum: 18446744073709551615}
+                cursor: {type: integer, minimum: 0, maximum: 18446744073709551615}
+                control: {type: integer, minimum: 1, maximum: 18446744073709551615}
+    DisplayControl:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: {const: close}
+        - type: object
+          additionalProperties: false
+          required: [type, bytes]
+          properties:
+            type: {const: credit}
+            bytes: {const: 4194304}
+    DisplayEvent:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: {const: open}
+        - type: object
+          additionalProperties: false
+          required: [type, sequence]
+          properties:
+            type: {const: frame_end}
+            sequence: {type: integer, minimum: 1, maximum: 18446744073709551615}
+        - type: object
+          additionalProperties: false
+          required: [type, width, height]
+          properties:
+            type: {const: resize}
+            width: {type: integer, minimum: 1, maximum: 1280}
+            height: {type: integer, minimum: 1, maximum: 1024}
+        - type: object
+          additionalProperties: false
+          required: [type, frame]
+          properties:
+            type: {const: frame}
+            frame:
+              type: object
+              additionalProperties: false
+              required: [sequence, width, height, mime, manifest]
+              properties:
+                sequence: {type: integer, minimum: 1, maximum: 18446744073709551615}
+                width: {type: integer, minimum: 1, maximum: 1280}
+                height: {type: integer, minimum: 1, maximum: 1024}
+                mime: {const: image/png}
+                manifest:
+                  type: object
+                  additionalProperties: false
+                  required: [bytes, sha256]
+                  properties:
+                    bytes: {type: integer, minimum: 1, maximum: 4194304}
+                    sha256: {type: string, pattern: '^[a-f0-9]{64}$'}
+    NetworkOpen:
+      type: object
+      additionalProperties: false
+      required: [channel, request]
+      properties:
+        channel: {$ref: '#/components/schemas/Id'}
+        request:
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [operation, port]
+              properties:
+                operation: {enum: [network.tunnel, network.forward]}
+                port: {type: integer, minimum: 1, maximum: 65535}
+            - type: object
+              additionalProperties: false
+              required: [operation, ticket]
+              properties:
+                operation: {const: accept}
+                ticket: {$ref: '#/components/schemas/Id'}
+    NetworkControl:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: {enum: [half_close, close]}
+        - type: object
+          additionalProperties: false
+          required: [type, ticket]
+          properties:
+            type: {const: reject}
+            ticket: {$ref: '#/components/schemas/Id'}
+    NetworkEvent:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: {enum: [open, half_close, close]}
+        - type: object
+          additionalProperties: false
+          required: [type, bytes]
+          properties:
+            type: {const: credit}
+            bytes: {type: integer, minimum: 1, maximum: 32768}
+        - type: object
+          additionalProperties: false
+          required: [type, ticket]
+          properties:
+            type: {const: incoming}
+            ticket: {$ref: '#/components/schemas/Id'}
     ImageRef:
       type: object
       required: [ id ]
@@ -4188,13 +4704,13 @@ components:
           host_draining,
           host_not_enrolled,
           mesh_admission_missing,
-          volume_host_mismatch,
-          capacity_held,
           project_network_pool_exhausted,
           project_host_slices_exhausted,
           project_host_addresses_exhausted,
           host_project_network_limit,
           project_network_cleanup_pending,
+          volume_host_mismatch,
+          capacity_held,
           architecture_mismatch,
           insufficient_budget,
           image_source_not_allowed,
@@ -4718,9 +5234,10 @@ components:
       description: Durable request. A refused submission returns this resource with a refusal reason.
       type: object
       additionalProperties: false
-      required: [id, project, spec, createdAt, version, state, refusal, lease]
+      required: [id, generation, project, spec, createdAt, version, state, refusal, lease]
       properties:
         id: {$ref: '#/components/schemas/Id'}
+        generation: {$ref: '#/components/schemas/EphemeralGenerationNumber'}
         project: {$ref: '#/components/schemas/ProjectScope'}
         spec: {$ref: '#/components/schemas/EphemeralSpec'}
         createdAt: {$ref: '#/components/schemas/Timestamp'}
@@ -4746,9 +5263,25 @@ components:
     EphemeralRenew:
       type: object
       additionalProperties: false
-      required: [ttlSeconds]
+      required: [ttlSeconds, generation]
       properties:
-        ttlSeconds: {type: integer, minimum: 1, maximum: 86400, description: Nominal remaining lease duration at apply time. With the issuer margin, it must extend the deadline within its lifetime limit.}
+        ttlSeconds: {type: integer, minimum: 1, maximum: 86400, description: "Nominal remaining lease duration at apply time. With the issuer margin, it must extend the deadline within its lifetime limit."}
+        generation: {$ref: '#/components/schemas/EphemeralGenerationNumber'}
+    EphemeralGeneration:
+      description: Names the request generation the command acts on.
+      type: object
+      additionalProperties: false
+      required: [generation]
+      properties:
+        generation: {$ref: '#/components/schemas/EphemeralGenerationNumber'}
+    EphemeralGenerationNumber:
+      description: >-
+        Identifies one request among all the project has submitted under any request ID.
+        Generations start at 1 and are never reused. A cancel, renew or release naming another
+        generation than the request's current one returns ephemeral_transition and changes nothing.
+      type: integer
+      minimum: 1
+      maximum: 9007199254740991
     EphemeralPage:
       type: object
       additionalProperties: false
@@ -5165,7 +5698,7 @@ components:
           type: integer
           const: 1024
           readOnly: true
-          description: Maximum number of simultaneous reservations on this node.
+          description: Maximum number of simultaneous ordinary reservations on this node, which is every reservation except failover claims. Failover claims do not count toward it and are never refused by it; they remain subject to capacity, the failover reserve and the other admission checks.
         tenancy: {$ref: "#/components/schemas/NodeTenancy"}
     NodeTenancy:
       oneOf:
@@ -5188,7 +5721,9 @@ components:
         name: {"$ref":"#/components/schemas/Name"}
         roles: {"$ref":"#/components/schemas/NodeRoles"}
         budgets: {"$ref":"#/components/schemas/NodeBudgets"}
-        tenancy: {$ref: "#/components/schemas/NodeTenancy"}
+        tenancy:
+          description: A node dedicated to one organisation runs that organisation's containers directly. It can become shared only once no such direct reservation remains, otherwise the change returns node_has_direct_reservations; drain the node first. It cannot be dedicated to another organisation while any reservation of a different organisation remains (node_has_reservations).
+          $ref: "#/components/schemas/NodeTenancy"
       minProperties: 1
     NodeDefaults:
       type: "object"
@@ -5291,6 +5826,26 @@ components:
         - volume_detach_held
         - volume_report_stale
         - volume_report_authority
+        - lease_key_already_issued
+        - lease_key_claim_raced
+        - capability_not_found
+        - capability_unsupported
+        - capability_unavailable
+        - capability_remote
+        - capability_busy
+        - capability_lease_ended
+        - capability_channel_lost
+        - capability_publish_uncertain
+        - ssh_host_key_changed
+        - invalid_path
+        - permission_denied
+        - conflict
+        - limit_exceeded
+        - display_size_exceeded
+        - integrity_mismatch
+        - cancelled
+        - deadline_exceeded
+        - io
         - invalid_request
         - unauthenticated
         - invalid_credentials
@@ -5325,6 +5880,7 @@ components:
         - stale_incarnation
         - last_control_node
         - node_has_reservations
+        - node_has_direct_reservations
         - node_not_active
         - no_eligible_node
         - node_affinity_mismatch
@@ -5343,6 +5899,7 @@ components:
         - insufficient_disk
         - insufficient_gpu_memory
         - insufficient_failover_reserve
+        - failover_reserve_occupied
         - budget_cpu_exceeded
         - budget_memory_exceeded
         - budget_disk_exceeded
@@ -5353,6 +5910,7 @@ components:
         - permanent_management_conflict
         - permanent_report_authority
         - permanent_report_stale
+        - permanent_placement_stale
         - ephemeral_intent_conflict
         - ephemeral_transition
         - ephemeral_quota
@@ -5363,6 +5921,8 @@ components:
         - ephemeral_admission_changed
         - internal
         - unavailable
+        - voter_required
+        - loss_retention_full
         - control_quorum_unavailable
         - control_leader_required
         - control_leader_address_unavailable
@@ -5520,6 +6080,25 @@ components:
               anyOf:
                 - {type: integer, minimum: 0}
                 - {type: "null"}
+        lossRetention:
+          type: object
+          description: The answering replica's held loss prefix and latest durable voter evidence.
+          additionalProperties: false
+          required: [condition, oldestRetainedSlot, resolvingSlot, entries, bytes, warningBytes, maxBytes, warning, votersWithoutProof]
+          properties:
+            condition: {type: string, enum: [loss_retention_held]}
+            oldestRetainedSlot: {type: integer, minimum: 1}
+            resolvingSlot: {type: integer, minimum: 1}
+            entries: {type: integer, minimum: 0}
+            bytes: {type: integer, minimum: 0}
+            warningBytes: {type: integer, minimum: 1}
+            maxBytes: {type: integer, minimum: 1}
+            warning: {type: boolean}
+            votersWithoutProof:
+              type: array
+              uniqueItems: true
+              maxItems: 32
+              items: {$ref: "#/components/schemas/Id"}
     NodeInventory:
       type: object
       additionalProperties: false

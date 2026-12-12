@@ -1,5 +1,5 @@
 use super::{AGENT_CHANNEL, FIRMWARE_VARS, OVERLAY, QMP_SOCKET};
-use crate::{Architecture, Boot, Network, VmSpec};
+use crate::{Architecture, Boot, Network, VmSpec, WindowsPhase};
 use serde_json::json;
 use std::{
     io,
@@ -68,7 +68,8 @@ pub(super) fn validate(spec: &VmSpec, directory: &Path) -> io::Result<()> {
             }
         }
         Boot::Efi => {}
-        Boot::MacOs => return Err(io::ErrorKind::Unsupported.into()),
+        Boot::Windows(_) => super::windows::validate(spec, directory)?,
+        Boot::MacOs | Boot::MacOsRestore { .. } => return Err(io::ErrorKind::Unsupported.into()),
     }
     Ok(())
 }
@@ -79,13 +80,23 @@ pub(super) fn build(
     software: bool,
     firmware: Option<&Path>,
     base_fd: i32,
+    windows: Option<(WindowsPhase, uuid::Uuid)>,
 ) -> io::Result<Vec<String>> {
     validate(spec, directory)?;
-    let (machine, qemu_cpu) = match (spec.architecture, software) {
+    let (mut machine, mut qemu_cpu) = match (spec.architecture, software) {
         (Architecture::X86_64, true) => ("q35", "max"),
         (Architecture::Aarch64, true) => ("virt", "max"),
         (Architecture::X86_64, false) => ("q35", "host"),
         (Architecture::Aarch64, false) => ("virt", "host"),
+    };
+    if let Boot::Windows(request) = &spec.boot {
+        machine = super::windows::machine(request);
+        qemu_cpu = super::windows::CPU;
+    }
+    let disk_index = if windows.is_some_and(|(phase, _)| phase == WindowsPhase::Install) {
+        1
+    } else {
+        0
     };
     let mut arguments = vec![
         "-nodefaults".into(),
@@ -96,7 +107,12 @@ pub(super) fn build(
         "none".into(),
         "-S".into(),
         "-accel".into(),
-        if software { "tcg" } else { "kvm" }.into(),
+        if software && !spec.boot.is_windows() {
+            "tcg"
+        } else {
+            "kvm"
+        }
+        .into(),
         "-machine".into(),
         machine.into(),
         "-cpu".into(),
@@ -125,7 +141,11 @@ pub(super) fn build(
         })
         .to_string(),
         "-device".into(),
-        "virtio-blk-pci,drive=boot,bootindex=0".into(),
+        if spec.boot.is_windows() {
+            format!("ide-hd,bus=ide.0,drive=boot,bootindex={disk_index}")
+        } else {
+            "virtio-blk-pci,drive=boot,bootindex=0".into()
+        },
     ];
     if spec.serial_log {
         arguments.extend([
@@ -154,7 +174,12 @@ pub(super) fn build(
             "-netdev".into(),
             format!("tap,id=link,ifname={name},script=no,downscript=no"),
             "-device".into(),
-            "virtio-net-pci,netdev=link".into(),
+            if spec.boot.is_windows() {
+                "e1000e,netdev=link"
+            } else {
+                "virtio-net-pci,netdev=link"
+            }
+            .into(),
         ]);
     }
     match &spec.boot {
@@ -186,7 +211,11 @@ pub(super) fn build(
                 ),
             ]);
         }
-        Boot::MacOs => return Err(io::ErrorKind::Unsupported.into()),
+        Boot::Windows(request) => {
+            let (phase, id) = windows.ok_or(io::ErrorKind::InvalidInput)?;
+            super::windows::extend_qemu_args(&mut arguments, request, directory, phase, id)?;
+        }
+        Boot::MacOs | Boot::MacOsRestore { .. } => return Err(io::ErrorKind::Unsupported.into()),
     }
     Ok(arguments)
 }
@@ -234,7 +263,7 @@ mod tests {
     #[test]
     fn kernel_kvm_arguments() {
         let spec = spec();
-        let actual = build(&spec, Path::new("/private/vm"), false, None, 3).unwrap();
+        let actual = build(&spec, Path::new("/private/vm"), false, None, 3, None).unwrap();
         assert_eq!(actual.join("\n") + "\n", include_str!("kernel-kvm.txt"));
     }
 
@@ -250,6 +279,7 @@ mod tests {
             true,
             Some(Path::new("/images/uefi.fd")),
             3,
+            None,
         )
         .unwrap();
         assert_eq!(actual.join("\n") + "\n", include_str!("firmware-tcg.txt"));
@@ -259,9 +289,9 @@ mod tests {
     fn rejects_options_and_artifact_collisions() {
         let mut invalid = spec();
         invalid.network = Network::NamedAttachment("tap0,script=/bad".into());
-        assert!(build(&invalid, Path::new("/private/vm"), false, None, 3).is_err());
+        assert!(build(&invalid, Path::new("/private/vm"), false, None, 3, None).is_err());
         let mut invalid = spec();
         invalid.disk.base = "/private/vm/boot.qcow2".into();
-        assert!(build(&invalid, Path::new("/private/vm"), false, None, 3).is_err());
+        assert!(build(&invalid, Path::new("/private/vm"), false, None, 3, None).is_err());
     }
 }

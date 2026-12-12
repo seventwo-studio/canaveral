@@ -25,6 +25,9 @@ use std::{
 use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
+mod capabilities;
+mod capability_display;
+mod capability_network;
 pub(crate) mod input;
 mod output;
 
@@ -40,6 +43,11 @@ pub struct ApiConfig {
 pub(crate) struct State<S> {
     pub store: Arc<S>,
     pub diagnostics: Option<Diagnostics<S>>,
+    pub capabilities: Arc<dyn crate::CapabilityHop>,
+    pub capability_sockets: Arc<capabilities::SocketAdmission>,
+    pub capability_clock: Arc<crate::capability_host::ClockProgress>,
+    pub capability_node: Option<NodeActor>,
+    pub capability_remote_files: bool,
     pub archive_failure: std::sync::Mutex<Option<crate::control_membership::ArchiveFailure>>,
     pub config: ApiConfig,
     pub sealer: Sealer,
@@ -92,6 +100,23 @@ impl<S: Store> State<S> {
         }
     }
 
+    /// The committed outcome of `command`'s operation, without proposing it.
+    /// `None` means the operation has not committed and would be new work.
+    pub async fn replay(&self, command: CommandV2) -> ApiResult<Option<Applied>> {
+        let View::Replay(outcome) = self
+            .read(command.actor, QueryKind::Replay(Box::new(command)))
+            .await?
+            .value
+        else {
+            return Err(ErrorCode::Internal.into());
+        };
+        match outcome {
+            None => Ok(None),
+            Some(Outcome::V1(Applied::Rejected(code))) => Err(code.into()),
+            Some(Outcome::V1(applied)) => Ok(Some(applied)),
+        }
+    }
+
     pub async fn owner(&self, actor: Actor) -> ApiResult<Owner> {
         match actor {
             Actor::Session(_) => match self.read(actor, QueryKind::Session).await?.value {
@@ -108,8 +133,6 @@ impl<S: Store> State<S> {
 enum Endpoint {
     Installation,
     Diagnostics,
-    ControlSet,
-    ControlMembership,
     Volumes,
     Volume,
     VolumeRecovery,
@@ -118,6 +141,8 @@ enum Endpoint {
     PermanentList(PermanentKind),
     PermanentItem(PermanentKind),
     PermanentManagement(PermanentKind),
+    ControlSet,
+    ControlMembership,
     Nodes,
     Placement,
     EphemeralRequests,
@@ -126,6 +151,10 @@ enum Endpoint {
     RenewEphemeral,
     ReleaseEphemeral,
     ExplainEphemeral,
+    LeaseKey,
+    CapabilityAdvertisement,
+    CapabilityInvoke,
+    CapabilityStream,
     OrganisationEphemeralPolicy,
     OrganisationEphemeralCeiling,
     ProjectEphemeralPolicy,
@@ -229,6 +258,10 @@ routes! {
     GET "/organisations/{organisationId}/ephemeral-ceiling" => OrganisationEphemeralCeiling,
     PUT "/organisations/{organisationId}/ephemeral-ceiling" => OrganisationEphemeralCeiling,
     GET "/ephemeral-queue" => EphemeralQueue,
+    PUT "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/key" => LeaseKey,
+    GET "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities" => CapabilityAdvertisement,
+    PUT "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities/{capabilityOperation}" => CapabilityInvoke,
+    GET "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capability-stream" => CapabilityStream,
     GET "/nodes/{nodeId}" => Node,
     GET "/nodes/{nodeId}/usage" => NodeUsage,
     GET "/installation/join-material" => JoinMaterial,
@@ -290,9 +323,58 @@ pub(crate) async fn router_with_shutdown<S: Store + 'static>(
     shutdown: Option<tokio::sync::watch::Receiver<()>>,
     diagnostics: Option<Diagnostics<S>>,
 ) -> Result<Router, ErrorCode> {
+    make_router(store, config, shutdown, diagnostics, None, None).await
+}
+
+/// Build an API with the local host's connector supplied by its supervisor.
+pub async fn router_with_connector<S: Store + 'static>(
+    store: Arc<S>,
+    config: ApiConfig,
+    node: NodeActor,
+    connector: Arc<dyn crate::TargetConnector>,
+    shutdown: tokio::sync::watch::Receiver<()>,
+) -> Result<Router, ErrorCode> {
+    let local = crate::capability_channel::LocalCapabilityHop::start(
+        store.clone(),
+        node,
+        connector,
+        config.change_signal.clone(),
+        shutdown.clone(),
+    )
+    .await;
+    make_router(store, config, Some(shutdown), None, Some(local), None).await
+}
+
+/// Build the control API using the session registry shared with the host listener.
+pub async fn router_with_capability_channel<S: Store + 'static>(
+    mut config: ApiConfig,
+    local: Arc<crate::capability_channel::LocalCapabilityHop<S>>,
+    channel: crate::capability_channel::Client<S>,
+) -> Result<Router, ErrorCode> {
+    config.change_signal = local.changes.clone();
+    make_router(
+        local.store.clone(),
+        config,
+        local.shutdown.clone(),
+        None,
+        Some(local),
+        Some(channel),
+    )
+    .await
+}
+
+async fn make_router<S: Store + 'static>(
+    store: Arc<S>,
+    config: ApiConfig,
+    shutdown: Option<tokio::sync::watch::Receiver<()>>,
+    diagnostics: Option<Diagnostics<S>>,
+    local: Option<Arc<crate::capability_channel::LocalCapabilityHop<S>>>,
+    remote: Option<crate::capability_channel::Client<S>>,
+) -> Result<Router, ErrorCode> {
     let limits = config.limits;
     let dashboard = Dashboard::new(config.dashboard.clone(), &config.origin, config.secure);
-    let state = build_state(store, config, shutdown, diagnostics).await?;
+    let state =
+        build_state_with_connector(store, config, shutdown, diagnostics, local, remote).await?;
     let missing = || async { crate::ApiError(ErrorCode::NotFound) };
     let api = register()
         .fallback(missing)
@@ -309,11 +391,23 @@ pub(crate) async fn router_with_shutdown<S: Store + 'static>(
         .fallback(move |request| async move { dashboard.serve(request).await }))
 }
 
-pub(crate) async fn build_state<S: Store>(
+#[cfg(test)]
+pub(crate) async fn build_state<S: Store + 'static>(
     store: Arc<S>,
     config: ApiConfig,
     shutdown: Option<tokio::sync::watch::Receiver<()>>,
     diagnostics: Option<Diagnostics<S>>,
+) -> Result<Arc<State<S>>, ErrorCode> {
+    build_state_with_connector(store, config, shutdown, diagnostics, None, None).await
+}
+
+async fn build_state_with_connector<S: Store + 'static>(
+    store: Arc<S>,
+    config: ApiConfig,
+    shutdown: Option<tokio::sync::watch::Receiver<()>>,
+    diagnostics: Option<Diagnostics<S>>,
+    local: Option<Arc<crate::capability_channel::LocalCapabilityHop<S>>>,
+    remote: Option<crate::capability_channel::Client<S>>,
 ) -> Result<Arc<State<S>>, ErrorCode> {
     if !config.limits.valid() {
         return Err(ErrorCode::InvalidRequest);
@@ -325,9 +419,39 @@ pub(crate) async fn build_state<S: Store>(
     .await
     .map_err(|_| ErrorCode::Internal)?
     .map_err(|_| ErrorCode::Internal)?;
+    let local = match local {
+        Some(local) => local,
+        None => {
+            let node = diagnostics.as_ref().map(|context| NodeActor {
+                node_id: context.node_id,
+                incarnation: context.incarnation,
+            });
+            let clock =
+                crate::capability_host::ClockProgress::start(&store, shutdown.clone()).await;
+            Arc::new(crate::capability_host::LocalCapabilityHop::new(
+                store.clone(),
+                node,
+                clock,
+                Arc::new(crate::capability_host::RefusingConnector),
+                config.change_signal.clone(),
+                shutdown.clone(),
+            ))
+        }
+    };
+    let capability_clock = local.clock.clone();
+    let node = local.node;
+    let capability_remote_files = remote
+        .as_ref()
+        .is_some_and(|client| client.has_data_route());
+    let capabilities = Arc::new(crate::capability_host::remote::RoutingHop { local, remote });
     Ok(Arc::new(State {
         archive_failure: std::sync::Mutex::new(None),
         store,
+        capabilities,
+        capability_sockets: Arc::default(),
+        capability_clock,
+        capability_node: node,
+        capability_remote_files,
         diagnostics,
         config,
         dummy,
@@ -378,6 +502,8 @@ struct Ids {
     project_member_id: Option<Uuid>,
     key_id: Option<Uuid>,
     session_id: Option<Uuid>,
+    lease_id: Option<Uuid>,
+    capability_operation: Option<String>,
 }
 
 fn required(id: Option<Uuid>) -> ApiResult<Uuid> {
@@ -491,6 +617,15 @@ async fn dispatch<S: Store + 'static>(
     if matches!(endpoint, Endpoint::Watch) {
         return watch::upgrade(state, parts).await;
     }
+    if matches!(
+        endpoint,
+        Endpoint::LeaseKey
+            | Endpoint::CapabilityAdvertisement
+            | Endpoint::CapabilityInvoke
+            | Endpoint::CapabilityStream
+    ) {
+        return capabilities::dispatch(state, endpoint, parts, body).await;
+    }
     let protected = expected != Method::GET;
     if protected {
         auth::origin(&parts.headers, &state.config.origin, false)?;
@@ -515,21 +650,25 @@ async fn dispatch<S: Store + 'static>(
         .await
         .map_err(|_| ErrorCode::InvalidRequest)?;
 
+    // Work that needs the logical clock is refused while the store cannot
+    // advance it. A read is refused at once. A command is refused only as new
+    // work: a retry of an operation that already committed replays its
+    // receipt first, as apply would.
     let requires_ephemeral_clock = matches!(
         endpoint,
         Endpoint::RenewEphemeral | Endpoint::ExplainEphemeral
     ) || (matches!(endpoint, Endpoint::EphemeralRequest)
         && protected);
-    if requires_ephemeral_clock
+    let clock_frozen = requires_ephemeral_clock
         && !state
             .store
             .ephemeral_clock_available()
             .await
-            .map_err(crate::ApiError::from)?
-    {
-        return Err(ErrorCode::EphemeralClockUnavailable.into());
-    }
+            .map_err(crate::ApiError::from)?;
     if expected == Method::GET {
+        if clock_frozen {
+            return Err(ErrorCode::EphemeralClockUnavailable.into());
+        }
         let mut response =
             get(&state, endpoint, &ids, credentials.actor, parts.uri.query()).await?;
         if matches!(
@@ -608,15 +747,21 @@ async fn dispatch<S: Store + 'static>(
         )
     };
     let fingerprint = input::fingerprint(&mutation, actor, if_match)?;
-    let outcome = state
-        .propose(CommandV2 {
-            actor,
-            at: now(),
-            operation: Some(Operation { id, fingerprint }),
-            if_match,
-            mutation,
-        })
-        .await?;
+    let command = CommandV2 {
+        actor,
+        at: now(),
+        operation: Some(Operation { id, fingerprint }),
+        if_match,
+        mutation,
+    };
+    let outcome = if clock_frozen {
+        state
+            .replay(command)
+            .await?
+            .ok_or(ErrorCode::EphemeralClockUnavailable)?
+    } else {
+        state.propose(command).await?
+    };
     let (outcome, expiry) = match outcome {
         Applied::Timed {
             outcome,
@@ -746,6 +891,10 @@ fn source(request: &Request) -> IpAddr {
 }
 
 pub(crate) async fn body<T: DeserializeOwned>(request: Request) -> ApiResult<T> {
+    bounded_body(request, 16 * 1024).await
+}
+
+async fn bounded_body<T: DeserializeOwned>(request: Request, limit: usize) -> ApiResult<T> {
     let kind = auth::single_header(
         request.headers(),
         header::CONTENT_TYPE.as_str(),
@@ -757,14 +906,13 @@ pub(crate) async fn body<T: DeserializeOwned>(request: Request) -> ApiResult<T> 
     {
         return Err(ErrorCode::UnsupportedMediaType.into());
     }
-    // A valid request contains at most one 1 KiB password, even before JSON escaping.
     let wait = request
         .extensions()
         .get::<Limits>()
         .copied()
         .unwrap_or_default()
         .body_timeout;
-    let bytes = tokio::time::timeout(wait, to_bytes(request.into_body(), 16 * 1024))
+    let bytes = tokio::time::timeout(wait, to_bytes(request.into_body(), limit))
         .await
         .map_err(|_| ErrorCode::RequestTimeout)?
         .map_err(|_| ErrorCode::PayloadTooLarge)?;
@@ -816,10 +964,6 @@ async fn get<S: Store>(
             object: endpoint.object(ids)?,
         },
         Endpoint::Placement => QueryKind::ExplainPlacement(placement_request(query)?),
-        Endpoint::NodeUsage => QueryKind::NodeUsage {
-            node_id: required(ids.node_id)?,
-        },
-        Endpoint::JoinMaterial => QueryKind::JoinMaterial,
         Endpoint::OrganisationEphemeralCeiling => QueryKind::EphemeralCeiling {
             organisation_id: ids.organisation()?,
         },
@@ -836,6 +980,10 @@ async fn get<S: Store>(
         Endpoint::ProjectEphemeralPolicy => QueryKind::EphemeralPolicy(EphemeralScope::Project {
             project: ids.project()?,
         }),
+        Endpoint::NodeUsage => QueryKind::NodeUsage {
+            node_id: required(ids.node_id)?,
+        },
+        Endpoint::JoinMaterial => QueryKind::JoinMaterial,
         Endpoint::Diagnostics => return diagnostics::get(state, actor).await,
         Endpoint::ControlSet => return diagnostics::control_set(state, actor).await,
         Endpoint::GrantCandidates => return grant_candidates(state, actor, ids, query).await,
@@ -860,7 +1008,6 @@ async fn get<S: Store>(
         }
         View::Me(me) => Ok(Json(me).into_response()),
         View::VolumeRecovery(status) => Ok(Json(status).into_response()),
-        View::Placement(explanation) => Ok(Json(explanation).into_response()),
         View::NodeUsage(usage) => Ok(Json(usage).into_response()),
         View::JoinMaterial(mut material) => {
             if let Some(probe) = state
@@ -869,12 +1016,19 @@ async fn get<S: Store>(
                 .and_then(|config| config.join_material)
             {
                 material = probe(&state.store).await?;
+            } else if let Some(address) = state
+                .diagnostics
+                .as_ref()
+                .and_then(|config| config.enrolment_address)
+            {
+                material.endpoints = vec![address];
             }
             if material.endpoints.is_empty() || material.authorities.is_empty() {
                 return Err(ErrorCode::EnrolmentUnavailable.into());
             }
             Ok(Json(material).into_response())
         }
+        View::Placement(explanation) => Ok(Json(explanation).into_response()),
         View::EphemeralPlacement(explanation) => Ok(Json(explanation).into_response()),
         View::EphemeralPolicy(policy) => Ok(Json(policy).into_response()),
         View::EphemeralQueue(summary) => Ok(Json(summary).into_response()),

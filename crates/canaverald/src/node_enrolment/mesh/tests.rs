@@ -100,7 +100,7 @@ impl<'a> Machine<'a> {
             InterfaceConfig {
                 scope,
                 node: subject.node_id,
-                private_key: [6; 32],
+                private_key: canaveral_mesh::PrivateKey::new([6; 32]),
                 overlay_addresses: [overlay_address(subject.installation_id, subject.node_id)]
                     .into(),
                 listen: "0.0.0.0:51820".parse().unwrap(),

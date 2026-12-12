@@ -117,7 +117,7 @@ management_path "$host_a" 192.0.2.4/30 192.0.2.2
 management_path "$host_b" 192.0.2.0/30 192.0.2.6
 
 ip netns exec "$host_a" "$daemon" --output json serve --state-dir "$control_dir" --runtime-dir "$control_dir/runtime" \
-  --bind 127.0.0.1:0 --replication-bind 127.0.0.1:0 --enrolment-bind 192.0.2.1:0 \
+  --bind 127.0.0.1:0 --replication-bind 127.0.0.1:27131 --enrolment-bind 192.0.2.1:0 \
   --mesh-advertise 198.18.124.1:51820 >"$scratch/control.log" 2>&1 &
 control_pid=$!
 pids+=("$control_pid")

@@ -91,6 +91,7 @@ pub enum Outcome {
     Superseded,
     ExclusionRecorded,
     CachePruned,
+    PruneFailed(PruneFailure),
     Observed(Observation),
     Held,
     Refused(Refusal),
@@ -128,6 +129,11 @@ pub enum ClearRefusal {
     /// This journal still accounts for a replica that is not destroyed, or
     /// for an operation that is still pending.
     ReplicasRemain,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum PruneFailure {
+    ImageReferenced,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

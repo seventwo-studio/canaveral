@@ -6,8 +6,8 @@ use crate::{
 };
 use std::{
     io::{self, Read, Write},
-    os::{fd::AsRawFd, unix::net::UnixStream},
-    path::{Path, PathBuf},
+    os::unix::net::UnixStream,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -26,7 +26,37 @@ pub struct Config {
     pub jail_ids: std::ops::RangeInclusive<u32>,
 }
 
-pub struct FirecrackerDriver(qemu::QemuDriver);
+pub struct FirecrackerDriver(
+    qemu::QemuDriver,
+    #[cfg(feature = "testing")] std::sync::Mutex<Option<AgentHook>>,
+);
+
+#[cfg(feature = "testing")]
+type AgentHook = (
+    std::sync::mpsc::SyncSender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+/// An agent connection held after its socket was pinned and connected
+/// under the instance lock, before the handshake. Dropping it releases the
+/// connection.
+#[cfg(feature = "testing")]
+pub struct AgentHold {
+    reached: std::sync::mpsc::Receiver<()>,
+    release: std::sync::mpsc::SyncSender<()>,
+}
+
+#[cfg(feature = "testing")]
+impl AgentHold {
+    /// Wait until the connection is held. Returns false after 30 seconds.
+    pub fn reached(&self) -> bool {
+        self.reached.recv_timeout(Duration::from_secs(30)).is_ok()
+    }
+
+    pub fn release(self) {
+        let _ = self.release.send(());
+    }
+}
 
 impl FirecrackerDriver {
     pub fn new(config: Config) -> Result<Self> {
@@ -58,17 +88,47 @@ impl FirecrackerDriver {
             },
             pool,
         )?;
-        Ok(Self(driver))
+        Ok(Self(
+            driver,
+            #[cfg(feature = "testing")]
+            Default::default(),
+        ))
     }
 
     /// Connect only to this owned instance's agent socket and jail identity.
+    /// Ownership refusals carry the [DriverError] as the error's inner value.
     pub fn connect_agent(
         &self,
         instance: &InstanceHandle,
         timeout: Duration,
     ) -> io::Result<UnixStream> {
-        let (endpoint, identity) = self.0.agent_endpoint(instance).map_err(io::Error::other)?;
-        connect_agent(&endpoint, identity, timeout)
+        let limit = wire::BootInstant::now()
+            .checked_add(timeout)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let stream = self.0.connect_agent_socket(instance, limit)?;
+        #[cfg(feature = "testing")]
+        {
+            let hook = self.1.lock().unwrap().take();
+            if let Some((reached, release)) = hook {
+                let _ = reached.send(());
+                let _ = release.recv();
+            }
+        }
+        handshake(stream, deadline)
+    }
+
+    /// Hold the next agent connection after it is connected and its peer
+    /// authenticated, with the instance lock released, until the hold is
+    /// released.
+    #[cfg(feature = "testing")]
+    pub fn hold_agent_after_connect(&self) -> AgentHold {
+        let (reached_send, reached) = std::sync::mpsc::sync_channel(1);
+        let (release, release_receive) = std::sync::mpsc::sync_channel(1);
+        *self.1.lock().unwrap() = Some((reached_send, release_receive));
+        AgentHold { reached, release }
     }
 
     #[cfg(feature = "testing")]
@@ -126,32 +186,8 @@ impl Driver for FirecrackerDriver {
 }
 
 /// Adapt the Firecracker host-side vsock handshake to an ordered byte stream.
-fn connect_agent(endpoint: &Path, identity: u32, timeout: Duration) -> io::Result<UnixStream> {
-    use rustix::fs::{fstat, openat2, FileType, Mode, OFlags, ResolveFlags, CWD};
-    let limit = wire::BootInstant::now()
-        .checked_add(timeout)
-        .ok_or(io::ErrorKind::InvalidInput)?;
-    let deadline = Instant::now()
-        .checked_add(timeout)
-        .ok_or(io::ErrorKind::InvalidInput)?;
-    let socket = openat2(
-        CWD,
-        endpoint,
-        OFlags::PATH | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::NO_SYMLINKS,
-    )?;
-    if FileType::from_raw_mode(fstat(&socket)?.st_mode) != FileType::Socket {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    // procfs refers to the pinned socket inode, even if the jail replaces
-    // the pathname between validation and connect.
-    let pinned = PathBuf::from(format!("/proc/self/fd/{}", socket.as_raw_fd()));
-    let mut stream = wire::connect(&pinned, limit)?;
-    let peer = rustix::net::sockopt::socket_peercred(&stream)?;
-    if peer.uid.as_raw() != identity || peer.gid.as_raw() != identity {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
+/// The stream is already bound to the authenticated listener.
+fn handshake(mut stream: UnixStream, deadline: Instant) -> io::Result<UnixStream> {
     stream.set_nonblocking(false)?;
     let remaining = || {
         deadline

@@ -1,10 +1,9 @@
 import CanaveralVMHelperCore
-import Darwin
 import Foundation
 import XCTest
 
 final class WatchdogProcessTests: XCTestCase {
-    func testRealParentExitReachesBlockedActorWatchdog() throws {
+    func testRealParentExitReachesObserverWithBlockedActor() throws {
         let (process, input, output) = try launch(["parent"])
         let ended = expectation(description: "parent-watch fixture closes stdout")
         DispatchQueue.global().async {
@@ -14,7 +13,7 @@ final class WatchdogProcessTests: XCTestCase {
                 try input.write(contentsOf: Data("exit\n".utf8))
                 try input.close()
                 let result = try output.readToEnd() ?? Data()
-                XCTAssertEqual(String(decoding: result, as: UTF8.self), "parent exit\nparent fallback\n")
+                XCTAssertEqual(String(decoding: result, as: UTF8.self), "parent exit\n")
             } catch {
                 XCTFail("Parent-watch fixture I/O failed: \(error)")
             }
@@ -79,7 +78,7 @@ final class WatchdogProcessTests: XCTestCase {
         process.waitUntilExit()
         XCTAssertEqual(process.terminationReason, .uncaughtSignal)
         XCTAssertEqual(process.terminationStatus, SIGKILL)
-        let proof = try Data(contentsOf: directory.appendingPathComponent("framework-stopped.json"))
+        let proof = try Data(contentsOf: directory.appendingPathComponent("relay-stopped.json"))
         XCTAssertEqual(try JSONDecoder().decode(UUID.self, from: proof), generation)
     }
 

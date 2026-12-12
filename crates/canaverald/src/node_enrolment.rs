@@ -34,6 +34,18 @@ pub(crate) use control::{listen, run_local_mesh, Listener};
 use member::recover_fixture;
 pub(crate) use member::{join, lock_state, run_member, Join, MemberState};
 
+#[derive(Debug)]
+pub(crate) enum HostEnrolmentFailure {
+    Retry(Failure),
+    Stop(Failure),
+}
+
+impl From<Failure> for HostEnrolmentFailure {
+    fn from(error: Failure) -> Self {
+        Self::Stop(error)
+    }
+}
+
 const FILE: &str = "node-enrolment.json";
 const SERVER_NAME: &str = "canaveral-enrolment";
 const EXPORTER: &[u8] = b"EXPORTER-Canaveral-Node-Enrolment-v1";

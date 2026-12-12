@@ -89,7 +89,7 @@ impl Journal {
     }
 
     /// Takes the lease lock without waiting. `Ok(None)` means a live holder has it.
-    pub fn lock(&self) -> Result<Option<File>> {
+    pub fn lock(&self) -> Result<Option<LeaseLock>> {
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -110,6 +110,25 @@ impl Journal {
                 Err(error.into())
             };
         }
-        Ok(Some(lock))
+        Ok(Some(LeaseLock(lock)))
+    }
+}
+
+/// A held lease lock. Dropping it releases the lock before the descriptor closes.
+pub struct LeaseLock(File);
+
+impl Drop for LeaseLock {
+    fn drop(&mut self) {
+        // A concurrent spawn holds a copy of the open file description between fork and
+        // exec, despite CLOEXEC. Closing only this descriptor would leave the flock held.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+#[cfg(test)]
+impl LeaseLock {
+    /// A duplicate of the locked description, as a forked child holds before exec.
+    pub fn inherited(&self) -> File {
+        self.0.try_clone().unwrap()
     }
 }
