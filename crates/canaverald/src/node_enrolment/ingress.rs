@@ -662,7 +662,9 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    // Snapshot requests await a challenge acknowledgement from a separate
+    // reactor thread. A paused runtime can skip to the timeout before it replies.
+    #[tokio::test]
     async fn ingress_driver_retries_after_a_withdrawal_journal_io_error() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("ingress-withdrawals.json");
