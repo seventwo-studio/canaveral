@@ -356,9 +356,7 @@ pub(crate) fn admit(
             entry.payload,
             Payload::Membership(_)
                 | Payload::Control(..)
-                | Payload::Normal(
-                    Prepared::MembershipIntent(_) | Prepared::WithdrawMembership { .. }
-                )
+                | Payload::Normal(Prepared::MembershipIntent(_) | Prepared::MembershipAbort { .. })
         )
     }) {
         return Ok(false);
@@ -479,7 +477,7 @@ pub(crate) fn admit(
             params![position, encode(&assigned)?, confirmation, timing],
         ).map_err(sql_error)?;
         if confirmation && configuration.voter_sets[0].contains(&marker.node_id) {
-            let digest = assigned.entry.digest.into_bytes();
+            let digest = assigned.entry.digest.bytes();
             let pin = HistoricalLossPin { subject, assigned };
             tx.execute(
                 "INSERT INTO loss_pins VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",

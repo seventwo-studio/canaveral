@@ -135,7 +135,7 @@ pub(crate) fn gate_entries(entries: &[Entry]) -> Vec<GateEntry<'_>> {
         .iter()
         .map(|entry| {
             let (command, voter_sets, leader_command) = match &entry.payload {
-                crate::raft::Payload::Normal(raft::Prepared::Command(command)) => {
+                crate::raft::Payload::Normal(raft::Prepared::Command { command, .. }) => {
                     (Some(command.as_ref()), None, None)
                 }
                 crate::raft::Payload::Normal(raft::Prepared::LeaderIntent(request)) => (

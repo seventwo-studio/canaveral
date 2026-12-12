@@ -1,12 +1,26 @@
 use crate::{
-    ControlCaIssuer, Fingerprint, JoinToken, NodeActor, NodeBudgets, NodeCluster, NodeDefaults,
-    NodeRoles, NodeTenancy, PasswordHash, PlacementHold, PlacementRequest, PublicControlCa,
-    PublicNodeIdentity, Verifier,
+    ControlCaIssuer, EphemeralAdmission, EphemeralPolicy, EphemeralPreemption, EphemeralRequest,
+    EphemeralScope, EphemeralSpec, Fingerprint, JoinToken, LeaseScope, NodeActor, NodeBudgets,
+    NodeCluster, NodeDefaults, NodeRoles, NodeTenancy, PasswordHash, PermanentKind,
+    PermanentManager, PermanentResource, PermanentSpec, PlacementHold, PlacementRequest,
+    PublicControlCa, PublicNodeIdentity, ReplicaReport, Verifier,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub type Timestamp = u64;
+
+/// Maximum elapsed seconds represented by one committed clock tick.
+pub const CLOCK_TICK_CAP: u8 = 5;
+
+/// The clock may charge one in-flight tick and one accumulating interval
+/// measured before issuance. Allow for both at every relative deadline.
+pub const fn issuer_deadline(at: Timestamp, duration: u64) -> Option<Timestamp> {
+    match at.checked_add(duration) {
+        Some(nominal) => nominal.checked_add(2 * CLOCK_TICK_CAP as u64),
+        None => None,
+    }
+}
 pub type Version = u64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -25,12 +39,67 @@ pub struct ProjectScope {
 pub enum Collection {
     Nodes,
     JoinTokens,
+    Permanent {
+        project: ProjectScope,
+        resource_kind: PermanentKind,
+    },
+    Volumes {
+        project: ProjectScope,
+    },
+    LiveVolumes {
+        project: ProjectScope,
+    },
+    VolumeReferences {
+        project: ProjectScope,
+        volume_id: Uuid,
+    },
+    VolumeEngineFloors {
+        node_id: Uuid,
+    },
+    PermanentReconcile,
+    PermanentRuns {
+        node: NodeActor,
+    },
+    PermanentLive {
+        project: ProjectScope,
+        resource_kind: PermanentKind,
+    },
+    Ephemeral {
+        project: ProjectScope,
+    },
+    EphemeralWaiting,
+    EphemeralTerminal,
+    EphemeralHoldDeadline,
+    EphemeralRank {
+        organisation_id: Option<Uuid>,
+    },
+    EphemeralShapes {
+        project: ProjectScope,
+    },
+    EphemeralShapeQueue {
+        project: ProjectScope,
+        shape: Uuid,
+    },
+    EphemeralPriority {
+        project: ProjectScope,
+        priority: u8,
+    },
     Organisations,
-    OrganisationMembers { organisation_id: Uuid },
-    Projects { organisation_id: Uuid },
-    ProjectMembers { project: ProjectScope },
-    ProjectKeys { project: ProjectScope },
-    SetupCredentials { organisation_id: Uuid },
+    OrganisationMembers {
+        organisation_id: Uuid,
+    },
+    Projects {
+        organisation_id: Uuid,
+    },
+    ProjectMembers {
+        project: ProjectScope,
+    },
+    ProjectKeys {
+        project: ProjectScope,
+    },
+    SetupCredentials {
+        organisation_id: Uuid,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -59,6 +128,10 @@ pub enum ProjectRole {
 pub enum KeyAction {
     #[serde(rename = "project:read")]
     ProjectRead,
+    #[serde(rename = "ephemeral:use")]
+    EphemeralUse,
+    #[serde(rename = "permanent:write")]
+    PermanentWrite,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -120,6 +193,10 @@ pub struct VirtualisationInventory {
     pub apple_virtualization: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nested: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_uefi: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_vtpm: Option<bool>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -280,6 +357,9 @@ pub enum Resource {
     Node(Node),
     NodeDefaults(NodeDefaults),
     JoinToken(JoinToken),
+    Ephemeral(Box<EphemeralRequest>),
+    Permanent(Box<PermanentResource>),
+    Volume(Box<crate::Volume>),
     Organisation(Organisation),
     OrganisationMember(OrganisationMember),
     Project(Project),
@@ -296,6 +376,9 @@ impl Resource {
             Self::Node(value) => value.version,
             Self::NodeDefaults(value) => value.version,
             Self::JoinToken(value) => value.version,
+            Self::Permanent(value) => value.version,
+            Self::Volume(value) => value.version,
+            Self::Ephemeral(value) => value.version,
             Self::Organisation(value) => value.version,
             Self::OrganisationMember(value) => value.version,
             Self::Project(value) => value.version,
@@ -312,6 +395,9 @@ impl Resource {
             Self::Node(value) => value.version = version,
             Self::NodeDefaults(value) => value.version = version,
             Self::JoinToken(value) => value.version = version,
+            Self::Permanent(value) => value.version = version,
+            Self::Volume(value) => value.version = version,
+            Self::Ephemeral(value) => value.version = version,
             Self::Organisation(value) => value.version = version,
             Self::OrganisationMember(value) => value.version = version,
             Self::Project(value) => value.version = version,
@@ -406,6 +492,119 @@ pub struct SetupGrant {
     rename_all_fields = "camelCase"
 )]
 pub enum Mutation {
+    RemotePlacement {
+        controller: NodeActor,
+        time: crate::PlacementTime,
+        action: Box<crate::RemotePlacement>,
+    },
+    CreateVolume {
+        object: Object,
+        spec: crate::VolumeSpec,
+    },
+    GrowVolume {
+        object: Object,
+        size_bytes: u64,
+    },
+    DeleteVolume {
+        object: Object,
+    },
+    AllocateVolume {
+        object: Object,
+        copy_id: Uuid,
+        node: NodeActor,
+        expected_ledger: Version,
+    },
+    GrantVolumeAttachments {
+        work: crate::PermanentWork,
+    },
+    RefreshPermanentVolumes {
+        object: Object,
+        replica: u16,
+    },
+    BeginVolumeOperation {
+        object: Object,
+        copy_id: Uuid,
+        generation: Version,
+        epoch: Version,
+        operation: crate::VolumeOperation,
+    },
+    ReportVolume {
+        object: Object,
+        report: crate::VolumeReport,
+    },
+    DiscardVolumeCopy {
+        object: Object,
+        copy_id: Uuid,
+        epoch: Version,
+    },
+    ClearVolumeHold {
+        object: Object,
+        copy_id: Uuid,
+        epoch: Version,
+    },
+
+    CreatePermanent {
+        object: Object,
+        spec: Box<PermanentSpec>,
+        manager: PermanentManager,
+    },
+    EditPermanent {
+        object: Object,
+        patch: serde_json::Value,
+        manager: PermanentManager,
+    },
+    DeletePermanent {
+        object: Object,
+    },
+    ManagePermanent {
+        object: Object,
+        manager: PermanentManager,
+    },
+    PermitPermanentReport {
+        object: Object,
+        replica: u16,
+        generation: Version,
+        node: NodeActor,
+    },
+    ReportPermanent {
+        object: Object,
+        report: ReplicaReport,
+    },
+    SetPermanentProtection {
+        object: Object,
+        protection: crate::PermanentProtection,
+    },
+    UpdatePermanentRun {
+        work: crate::PermanentWork,
+        update: crate::PermanentRunUpdate,
+    },
+    FencePermanentExecution {
+        object: Object,
+        replica: u16,
+        permit_id: Version,
+    },
+    ReportServiceProbe {
+        work: crate::PermanentWork,
+        report: crate::ServiceProbeReport,
+    },
+    RefreshServiceReadiness {
+        work: crate::PermanentWork,
+    },
+    FinishServiceScaleDown {
+        object: Object,
+        replica: u16,
+    },
+    ConfirmPermanentRemoval {
+        object: Object,
+    },
+    RelativeTime {
+        seconds: Option<u32>,
+        mutation: Box<Mutation>,
+    },
+    AdvanceClock {
+        expected_at: Timestamp,
+        elapsed_seconds: u8,
+    },
     Initialise {
         installation_id: Uuid,
         node_id: Uuid,
@@ -419,6 +618,7 @@ pub enum Mutation {
     },
     ObserveHost {
         node: NodeActor,
+        received_at: Timestamp,
         previous_revision: Version,
         inventory: NodeInventory,
     },
@@ -487,11 +687,22 @@ pub enum Mutation {
         node: NodeActor,
         identity: PublicNodeIdentity,
     },
+    AssignPermanent {
+        object: Object,
+        replica: u16,
+        generation: Version,
+        node: NodeActor,
+        expected_revision: Version,
+    },
     Assign {
         node: NodeActor,
         expected_revision: Version,
         workload_id: Uuid,
         request: PlacementRequest,
+        /// The permanent slot this placement is for. Required exactly when
+        /// `workload_id` is a permanent slot identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slot: Option<crate::PermanentSlot>,
     },
     SetPlacementHold {
         node: NodeActor,
@@ -594,6 +805,90 @@ pub enum Mutation {
         expires_at: Timestamp,
     },
     SignOut,
+    SetEphemeralCeiling {
+        organisation_id: Uuid,
+        policy: EphemeralPolicy,
+    },
+    SetEphemeralPolicy {
+        scope: EphemeralScope,
+        policy: EphemeralPolicy,
+    },
+    SubmitEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+        spec: EphemeralSpec,
+    },
+    CancelEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+        generation: u64,
+    },
+    AdmitEphemeral {
+        expected: EphemeralAdmission,
+        lease_id: Uuid,
+    },
+    ReadyEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+        generation: u64,
+        lease_id: Uuid,
+    },
+    RenewEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+        generation: u64,
+        deadline: Timestamp,
+    },
+    ReleaseEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+        generation: u64,
+    },
+    /// Claims the lease key of `scope`. Like the other client lifecycle
+    /// commands it names the request generation it acts on.
+    IssueLeaseKey {
+        scope: LeaseScope,
+        generation: u64,
+        previous: Option<Fingerprint>,
+        verifier: Verifier,
+    },
+    ExpireEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+        generation: u64,
+    },
+    NoticeEphemeralPreemption {
+        trigger: EphemeralPreemption,
+    },
+    /// Withdraws the failover hold `hold_id` on `node`. A hold that has
+    /// already gone leaves the node alone, even if a later hold for the same
+    /// workload stands there.
+    CancelEphemeralPreemption {
+        node: NodeActor,
+        workload_id: Uuid,
+        hold_id: Uuid,
+    },
+    /// Ends the lease under the notice that hold `hold_id` issued, and only
+    /// while that notice is still the current one.
+    FinishEphemeralPreemption {
+        project: ProjectScope,
+        request_id: Uuid,
+        generation: u64,
+        lease_id: Uuid,
+        hold_id: Uuid,
+    },
+    FailEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+        generation: u64,
+        lease_id: Uuid,
+    },
+    DestroyEphemeral {
+        project: ProjectScope,
+        request_id: Uuid,
+        generation: u64,
+        lease_id: Uuid,
+    },
     AdmitProtectedExecution {
         admission: crate::LeaseAdmission,
     },
@@ -635,6 +930,31 @@ pub enum Command {
 pub enum Applied {
     Resource(Resource),
     Session(Session),
+    /// The hold a preemption command took or found for its trigger, or none
+    /// when the trigger fits without one or no node can be freed for it.
+    EphemeralHold(Option<crate::EphemeralHoldGrant>),
+    PermanentPermit(crate::ReportPermit),
+    VolumeDispatch(crate::VolumeDispatch),
+    PermanentReceipt {
+        version: Version,
+    },
+    PermanentVersionConflict {
+        version: Version,
+    },
+    /// A terminal command's fixed-size outcome: the version of the resource
+    /// its write produced, or the current version when the fact was already
+    /// recorded.
+    Recorded {
+        version: Version,
+    },
+    Timed {
+        outcome: Box<Applied>,
+        expires_at: Timestamp,
+    },
+    EphemeralPolicyChanged {
+        waiting: u32,
+        held: u32,
+    },
     Empty,
     Rejected(#[serde(with = "applied_error")] ErrorCode),
 }
@@ -660,6 +980,17 @@ macro_rules! errors {
 }
 
 errors! {
+    VolumeSizeInvalid => ("volume_size_invalid", 400, "Invalid logical volume size"),
+    VolumeShrink => ("volume_shrink", 409, "A volume cannot shrink"),
+    VolumeTopologyUnsupported => ("volume_topology_unsupported", 409, "Volume placement class is unsupported"),
+    VolumeQuota => ("volume_quota", 409, "Volume logical quota exceeded"),
+    VolumeContribution => ("volume_contribution", 409, "Node volume contribution exceeded"),
+    VolumeReferenced => ("volume_referenced", 409, "Volume is referenced by a workload"),
+    VolumeNotReady => ("volume_not_ready", 409, "A required volume is unready"),
+    VolumeWriterBusy => ("volume_writer_busy", 409, "The volume already has a writer"),
+    VolumeDetachHeld => ("volume_detach_held", 409, "Volume detach is unconfirmed"),
+    VolumeReportStale => ("volume_report_stale", 409, "Stale volume report"),
+    VolumeReportAuthority => ("volume_report_authority", 403, "Volume report authority refused"),
     InvalidRequest => ("invalid_request", 400, "Invalid request"),
     Unauthenticated => ("unauthenticated", 401, "Authentication required"),
     InvalidCredentials => ("invalid_credentials", 401, "Invalid credentials"),
@@ -694,6 +1025,7 @@ errors! {
     StaleIncarnation => ("stale_incarnation", 409, "Node incarnation changed"),
     LastControlNode => ("last_control_node", 409, "At least one control node is required"),
     NodeHasReservations => ("node_has_reservations", 409, "Node still has reservations"),
+    NodeHasDirectReservations => ("node_has_direct_reservations", 409, "Node still runs containers outside an organisation VM"),
     NodeNotActive => ("node_not_active", 409, "Node is not active"),
     NoRole => ("no_role", 409, "Node lacks the requested role"),
     ArchitectureMismatch => ("architecture_mismatch", 409, "Node architecture does not match"),
@@ -712,13 +1044,49 @@ errors! {
     PreemptionRequired => ("preemption_required", 409, "Placement requires preempting ephemeral reservations"),
     NodeDraining => ("node_draining", 409, "Node is draining"),
     InsufficientFailoverReserve => ("insufficient_failover_reserve", 409, "Insufficient failover reserve"),
+    FailoverReserveOccupied => ("failover_reserve_occupied", 409, "Non-preemptible usage would occupy the failover reserve"),
     BudgetCpuExceeded => ("budget_cpu_exceeded", 422, "Budget and headroom exceed node CPU"),
     BudgetMemoryExceeded => ("budget_memory_exceeded", 422, "Budget and headroom exceed node memory"),
     BudgetDiskExceeded => ("budget_disk_exceeded", 422, "Budget and headroom exceed node disk"),
     BudgetGpuMemoryExceeded => ("budget_gpu_memory_exceeded", 422, "Budget and headroom exceed node GPU memory"),
     InvalidFailoverReserve => ("invalid_failover_reserve", 422, "Failover reserve exceeds the ephemeral budget"),
+    PermanentQuota => ("permanent_quota", 409, "Permanent capacity exceeds policy"),
+    PermanentBusy => ("permanent_busy", 409, "Outstanding execution must be cleared first"),
+    PermanentManagementConflict => ("permanent_management_conflict", 409, "Resource management must be resolved first"),
+    PermanentReportAuthority => ("permanent_report_authority", 409, "Node has no current observation authority"),
+    PermanentReportStale => ("permanent_report_stale", 409, "Observation is outside the current generation or order"),
+    PermanentPlacementStale => ("permanent_placement_stale", 409, "Placement no longer matches the live slot, generation or spec"),
+    ServiceClockUnavailable => ("service_clock_unavailable", 503, "Service clock unavailable"),
+    EphemeralIntentConflict => ("ephemeral_intent_conflict", 409, "Request ID already has a different intent"),
+    EphemeralTransition => ("ephemeral_transition", 409, "Request or lease transition is invalid"),
+    EphemeralQuota => ("ephemeral_quota", 409, "Ephemeral quota exceeded"),
+    EphemeralClockUnavailable => ("ephemeral_clock_unavailable", 503, "Ephemeral clock unavailable"),
+    EphemeralPolicyDenied => ("ephemeral_policy_denied", 409, "Request is outside ephemeral policy"),
+    EphemeralUnsatisfiable => ("ephemeral_unsatisfiable", 409, "No configured node can fit an empty placement"),
+    EphemeralAdmissionChanged => ("ephemeral_admission_changed", 409, "Fair admission candidate or revision changed"),
+    LeaseKeyClaimRaced => ("lease_key_claim_raced", 503, "Lease key claim raced with another proposal"),
+    LeaseKeyAlreadyIssued => ("lease_key_already_issued", 409, "Lease key already issued"),
+    CapabilityNotFound => ("capability_not_found", 404, "Capability resource not found"),
+    CapabilityUnsupported => ("capability_unsupported", 422, "Capability operation unsupported"),
+    CapabilityUnavailable => ("capability_unavailable", 503, "Target capability session unavailable"),
+    CapabilityRemote => ("capability_remote", 503, "Target is on another node"),
+    CapabilityBusy => ("capability_busy", 429, "Target capability session at capacity"),
+    CapabilityLeaseEnded => ("capability_lease_ended", 410, "Capability lease ended"),
+    CapabilityChannelLost => ("capability_channel_lost", 503, "Target capability channel lost"),
+    CapabilityPublishUncertain => ("capability_publish_uncertain", 503, "Capability upload publication is uncertain"),
+    CapabilityInvalidPath => ("invalid_path", 400, "Invalid capability path"),
+    CapabilityPermissionDenied => ("permission_denied", 403, "Capability permission denied"),
+    CapabilityConflict => ("conflict", 409, "Capability state conflict"),
+    CapabilityLimitExceeded => ("limit_exceeded", 422, "Capability limit exceeded"),
+    CapabilityDisplaySizeExceeded => ("display_size_exceeded", 422, "Display dimensions exceed the view limit"),
+    CapabilityIntegrityMismatch => ("integrity_mismatch", 422, "Capability transfer integrity mismatch"),
+    CapabilityCancelled => ("cancelled", 409, "Capability operation cancelled"),
+    CapabilityDeadlineExceeded => ("deadline_exceeded", 504, "Capability deadline exceeded"),
+    CapabilityIo => ("io", 502, "Target capability I/O failed"),
+    CapabilitySshHostKeyChanged => ("ssh_host_key_changed", 502, "SSH host key changed"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
+    VoterRequired => ("voter_required", 503, "Send the request to a control voter"),
     LossRetentionFull => ("loss_retention_full", 503, "Loss retention limit reached"),
     ControlQuorumUnavailable => ("control_quorum_unavailable", 503, "Control quorum unavailable"),
     ControlLeaderRequired => ("control_leader_required", 503, "Retry on the control leader"),

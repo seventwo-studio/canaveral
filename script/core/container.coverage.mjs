@@ -1,0 +1,52 @@
+export const rustRuns = [
+  {
+    job: 'core/container',
+    command: 'cargo test -p canaveral-container --lib --locked',
+    targets: ['canaveral_container'],
+    platformJob: true,
+  },
+  {
+    job: 'core/container-native',
+    command: 'cargo test -p canaveral-container --lib --locked',
+    targets: ['canaveral_container'],
+    platformJob: true,
+  },
+  {
+    job: 'core/container-native',
+    command: 'cargo test -p canaveral-container --features native-fixture --test containerd_native --locked',
+    targets: ['containerd_native'],
+    customTargets: ['containerd_native'],
+    requiredSetup: { containerd_native: ['CNV_CONTAINER_FIXTURE'] },
+    platformJob: true,
+  },
+];
+
+export function derive(add, rustMembers) {
+  const contract = 'crates/canaveral-container/src/lib.rs';
+  const spec = 'crates/canaveral-container/src/spec.rs';
+  add('container-operation', rustMembers(contract, 'pub trait ContainerRuntime', /^    fn (\w+)\b/gm));
+  for (const [kind, type] of [
+    ['container-lifecycle', 'Lifecycle'],
+    ['container-readiness', 'Readiness'],
+    ['container-effect', 'Effect'],
+    ['container-outcome', 'Outcome'],
+    ['container-refusal', 'Refusal'],
+    ['container-error', 'Error'],
+  ]) {
+    add(kind, rustMembers(contract, `pub enum ${type}\\b`, /^    ([A-Z]\w*)[ {(,]/gm));
+  }
+  const registry = 'crates/canaveral-container/src/registry.rs';
+  const publicMethods = /^    pub (?:async )?fn (\w+)\b/gm;
+  const registryMethods = ['RegistryClient', 'RegistryReference', 'ResolvedImage', 'PulledImage']
+    .flatMap(type => rustMembers(registry, 'impl ' + type + '\\b', publicMethods)
+      .map(method => type + '.' + method));
+  registryMethods.push(...rustMembers(registry, 'pub trait RegistryCredentials', /^    fn (\w+)\b/gm)
+    .map(method => 'RegistryCredentials.' + method));
+  registryMethods.push(...rustMembers('crates/canaveral-container/src/runtime.rs', 'impl Runtime\\b', publicMethods)
+    .filter(method => method === 'create_with_registry_images')
+    .map(method => 'Runtime.' + method));
+  add('registry-operation', registryMethods);
+  add('registry-error', rustMembers(registry, 'pub enum PullError', /^    ([A-Z]\w*)[,(]/gm));
+  add('registry-limit', rustMembers(registry, 'pub struct PullLimits', /^    pub (\w+):/gm));
+  add('container-limit', rustMembers(spec, 'pub struct Limits\\b', /^    pub (\w+):/gm));
+}

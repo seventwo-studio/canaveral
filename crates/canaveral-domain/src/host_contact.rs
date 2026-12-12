@@ -42,7 +42,6 @@ pub(crate) fn observe(
     if current.cluster.incarnation != node.incarnation
         || current.cluster.state != NodeState::Active
         || current.cluster.roles.host.is_empty()
-        || current.cluster.placement.draining
         || current.cluster.placement.fenced
     {
         return Ok(Err(ErrorCode::Forbidden));
@@ -54,7 +53,12 @@ pub(crate) fn observe(
         if expected != revision {
             return Ok(Err(ErrorCode::VersionConflict));
         }
-        if last_report_at.is_some_and(|last| at.saturating_sub(last) < MIN_INTERVAL) {
+        // A controller change or a backwards clock step starts a new interval.
+        // The revision check above still rejects replayed observations.
+        if last_report_at
+            .and_then(|last| at.checked_sub(last))
+            .is_some_and(|elapsed| elapsed < MIN_INTERVAL)
+        {
             return Ok(Err(ErrorCode::RateLimited));
         }
         last_report_at = Some(at);

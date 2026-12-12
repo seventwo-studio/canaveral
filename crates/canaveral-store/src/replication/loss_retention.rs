@@ -88,7 +88,7 @@ pub(super) fn admit_local(
                 }
                 true
             }
-            Payload::Normal(Prepared::LeaderConfirmation { .. } | Prepared::Command(_)) => {
+            Payload::Normal(Prepared::LeaderConfirmation { .. } | Prepared::Command { .. }) => {
                 entry.log_id.index == held.last_slot
             }
             _ => false,
@@ -136,6 +136,18 @@ pub(crate) struct Release {
     authority: LeaderCommandAuthority,
     through: LogId,
     witnesses: BTreeMap<Uuid, Progress>,
+}
+
+#[cfg(test)]
+impl Release {
+    /// A release with no witnesses, for encoding and relay-class tests.
+    pub(crate) fn fixture(authority: LeaderCommandAuthority, through: LogId) -> Self {
+        Self {
+            authority,
+            through,
+            witnesses: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]

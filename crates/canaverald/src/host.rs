@@ -19,6 +19,10 @@ impl NodeIdentity {
     pub fn from_local_replica(actor: NodeActor) -> Self {
         Self(actor)
     }
+
+    pub fn actor(self) -> NodeActor {
+        self.0
+    }
 }
 
 pub struct Bootstrap {
@@ -91,8 +95,10 @@ async fn initialise_inner(
     let at = now();
     let inventory = inventory(state_directory, host_enabled).await?;
     prepare_setup(&token)?;
-    let result = propose(
+    let result = propose_at(
         store,
+        Actor::Internal,
+        at,
         Mutation::Initialise {
             installation_id: identity.installation_id,
             node_id: identity.node_id,
@@ -102,7 +108,7 @@ async fn initialise_inner(
             operator_setup: SetupGrant {
                 id: Uuid::new_v4(),
                 verifier: auth::token_verifier(CredentialKind::Setup, &token, ErrorCode::Internal)?,
-                expires_at: at + MAX_SETUP_LIFETIME,
+                expires_at: issuer_deadline(at, MAX_SETUP_LIFETIME).ok_or(ErrorCode::Internal)?,
             },
         },
     )
@@ -147,15 +153,16 @@ async fn local_node(store: &impl Store, node_id: Uuid) -> ApiResult<Option<NodeI
     }
 }
 
-async fn propose(store: &impl Store, mutation: Mutation) -> ApiResult<Applied> {
-    propose_as(store, Actor::Internal, mutation).await
-}
-
-async fn propose_as(store: &impl Store, actor: Actor, mutation: Mutation) -> ApiResult<Applied> {
+async fn propose_at(
+    store: &impl Store,
+    actor: Actor,
+    at: Timestamp,
+    mutation: Mutation,
+) -> ApiResult<Applied> {
     let Outcome::V1(result) = store
         .propose(Command::V2(CommandV2 {
             actor,
-            at: now(),
+            at,
             operation: None,
             if_match: None,
             mutation,
@@ -181,9 +188,10 @@ impl NodeIdentity {
             timer.tick().await;
             let result = async {
                 let inventory = inventory(state_directory, true).await?;
-                propose_as(
+                propose_at(
                     store,
                     Actor::Node(self.0),
+                    now(),
                     Mutation::ReportInventory {
                         node_id: self.0.node_id,
                         incarnation: self.0.incarnation,
@@ -246,6 +254,8 @@ fn diagnostics() -> (u64, Option<String>, Option<String>, VirtualisationInventor
             kvm: None,
             apple_virtualization: sysctl("kern.hv_support").map(|value| value == "1"),
             nested: None,
+            windows_uefi: None,
+            windows_vtpm: None,
         },
     )
 }
@@ -289,6 +299,8 @@ fn diagnostics() -> (u64, Option<String>, Option<String>, VirtualisationInventor
             kvm: Some(Path::new("/dev/kvm").exists()),
             apple_virtualization: None,
             nested,
+            windows_uefi: None,
+            windows_vtpm: None,
         },
     )
 }
@@ -335,5 +347,58 @@ fn probe(directory: &Path, probes: bool) -> NodeInventory {
         virtualisation,
         disk,
         health,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bootstrap_setup_keeps_the_issuer_margin() {
+        let store = MemoryStore::default();
+        let state_directory = tempfile::tempdir().unwrap();
+        let setup = initialise(
+            &store,
+            state_directory.path(),
+            "Installation",
+            "Node",
+            false,
+        )
+        .await
+        .unwrap()
+        .setup_credential
+        .unwrap();
+        let actor = Actor::Setup(CredentialKind::Setup.verifier(&setup).unwrap());
+        let View::Clock(issued) = store
+            .read(Query {
+                actor: Actor::Internal,
+                at: 0,
+                kind: QueryKind::Clock,
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+        else {
+            panic!("missing committed clock");
+        };
+        let check = || {
+            store.read(Query {
+                actor,
+                at: u64::MAX,
+                kind: QueryKind::CheckSetup,
+            })
+        };
+        // Fast-forward the nominal lifetime, then commit two real clock ticks
+        // using the maximum interval that could have accrued before issuance.
+        testing::advance_memory_fixture_clock(&store, issued + 86_400);
+        testing::tick_to(&store, issued + 86_409).await;
+        assert_eq!(check().await.unwrap().unwrap().value, View::SetupUsable);
+        testing::tick_to(&store, issued + 86_410).await;
+        assert!(matches!(
+            check().await,
+            Ok(Err(ErrorCode::InvalidCredentials))
+        ));
     }
 }

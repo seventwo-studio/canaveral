@@ -40,6 +40,8 @@ struct Authority {
 struct Cluster {
     installation_id: Uuid,
     revision: u64,
+    epoch: u64,
+    mesh_revision: u64,
     nodes: Vec<Node>,
     checkpoint: Option<Checkpoint>,
 }
@@ -127,6 +129,8 @@ async fn cluster(store: &impl Store) -> Result<Cluster, Failure> {
     Ok(Cluster {
         installation_id,
         revision: reply.cursor.0,
+        epoch: EPOCH,
+        mesh_revision: reply.cursor.0,
         nodes,
         checkpoint: None,
     })
@@ -151,6 +155,8 @@ async fn cluster_for(store: &SqliteStore, replicated: bool) -> Result<Cluster, F
     Ok(Cluster {
         installation_id: applied.installation_id,
         revision: applied.cursor.0,
+        epoch: applied.epoch,
+        mesh_revision: applied.applied.index,
         nodes: applied.nodes,
         checkpoint: Some(checkpoint),
     })
@@ -342,9 +348,15 @@ impl Authority {
     fn server_key(&self) -> Result<Arc<rustls::sign::CertifiedKey>, Failure> {
         let key = key()?;
         let mut params = leaf_params(3600, now())?;
-        params.subject_alt_names = vec![SanType::DnsName(
-            SERVER_NAME.try_into().map_err(|_| crypto_error())?,
-        )];
+        let subject = SubjectId {
+            installation_id: self.installation,
+            node_id: self.node.node_id,
+            incarnation: self.node.incarnation,
+        };
+        params.subject_alt_names = vec![
+            SanType::DnsName(SERVER_NAME.try_into().map_err(|_| crypto_error())?),
+            SanType::URI(subject.uri().try_into().map_err(|_| crypto_error())?),
+        ];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         let server = params
             .signed_by(&key, &self.issuer()?)
@@ -794,6 +806,10 @@ struct Admission {
     reanchors: std::sync::Mutex<Window>,
     members: std::sync::Mutex<MemberWindow>,
     checkpoints: std::sync::Mutex<MemberWindow>,
+    mesh: std::sync::Mutex<MemberWindow>,
+    placement: std::sync::Mutex<MemberWindow>,
+    placement_attestations: std::sync::Mutex<BTreeMap<Uuid, MeshPlacementAdmission>>,
+    mesh_read_back: std::sync::Mutex<BTreeMap<Uuid, (u64, u64)>>,
 }
 
 impl Default for Admission {
@@ -803,7 +819,57 @@ impl Default for Admission {
             reanchors: Window::new(REANCHOR_QUOTA).into(),
             members: std::sync::Mutex::default(),
             checkpoints: MemberWindow::new(control_proof::RETAINED_STEPS).into(),
+            mesh: std::sync::Mutex::default(),
+            placement: MemberWindow::new(32).into(),
+            placement_attestations: std::sync::Mutex::default(),
+            mesh_read_back: std::sync::Mutex::default(),
         }
+    }
+}
+
+impl Admission {
+    async fn attest_placement(
+        &self,
+        grant: MeshPlacementAdmission,
+        clock: u64,
+        commit: impl std::future::Future<Output = Result<Applied, Failure>>,
+    ) -> Result<(), Failure> {
+        if !self.recent_placement_attestation(grant, clock) {
+            commit.await?;
+            self.remember_placement_attestation(grant);
+        }
+        Ok(())
+    }
+
+    fn recent_placement_attestation(&self, grant: MeshPlacementAdmission, clock: u64) -> bool {
+        self.placement_attestations
+            .lock()
+            .expect("placement attestation lock")
+            .get(&grant.node.node_id)
+            .is_some_and(|before| {
+                before.node == grant.node
+                    && before.controller == grant.controller
+                    && before.identity_revision == grant.identity_revision
+                    && before.observed.boot == grant.observed.boot
+                    && clock < before.expires_at
+                    && grant
+                        .observed
+                        .elapsed_nanos
+                        .checked_sub(before.observed.elapsed_nanos)
+                        // A normal two-second poll can reuse the grant even with scheduling jitter.
+                        .is_some_and(|age| age < 2_500_000_000)
+            })
+    }
+
+    fn remember_placement_attestation(&self, grant: MeshPlacementAdmission) {
+        let mut attestations = self
+            .placement_attestations
+            .lock()
+            .expect("placement attestation lock");
+        if attestations.len() >= canaveral_mesh::MAX_PEERS {
+            attestations.clear();
+        }
+        attestations.insert(grant.node.node_id, grant);
     }
 }
 
@@ -995,6 +1061,36 @@ async fn connection(
         .export_keying_material([0; 32], EXPORTER, None)
         .map_err(|_| crypto_error())?;
     let request = read_frame(&mut stream, REQUEST_LIMIT).await?;
+    if let Request::PlacementV1 { request } = request {
+        let reply = match peer {
+            Some(chain) => match placement_reply(&mut stream, services, &chain, request).await {
+                Ok(reply) => Reply::PlacementV1 { reply },
+                Err(Failure::Api(code)) => Reply::Rejected { code },
+                Err(_) => Reply::Rejected {
+                    code: ErrorCode::Unavailable,
+                },
+            },
+            None => Reply::Rejected {
+                code: ErrorCode::InvalidCredentials,
+            },
+        };
+        return write_frame(&mut stream, &reply, placement::REPLY_BYTES).await;
+    }
+    if let Request::MeshV1 { request } = request {
+        let reply = match peer {
+            Some(chain) => match mesh_reply(services, &chain, &request).await {
+                Ok(plan) => Reply::MeshV1 { plan },
+                Err(Failure::Api(code)) => Reply::Rejected { code },
+                Err(_) => Reply::Rejected {
+                    code: ErrorCode::Unavailable,
+                },
+            },
+            None => Reply::Rejected {
+                code: ErrorCode::InvalidCredentials,
+            },
+        };
+        return write_frame(&mut stream, &reply, mesh::REPLY_BYTES).await;
+    }
     if let Request::Checkpoint { anchor } = request {
         let reply = match peer {
             Some(chain) if replicated => match checkpoint_reply(services, &chain, anchor).await {
@@ -1094,6 +1190,320 @@ async fn connection(
         },
     };
     write_frame(&mut stream, &reply, REPLY_LIMIT).await
+}
+
+async fn placement_reply(
+    stream: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    services: Services<'_>,
+    chain: &[CertificateDer<'_>],
+    request: placement::Request,
+) -> Result<placement::Reply, Failure> {
+    let store = services.store;
+    let current = cluster_for(store, services.replicated).await?;
+    let (leaf, intermediates) = chain.split_first().ok_or_else(crypto_error)?;
+    let (subject, enrolment_key) = current.authenticate(leaf)?;
+    Admission::node_request(&services.limits.placement, subject.node_id)?;
+    current
+        .client_verifier()?
+        .verify_client_cert(leaf, intermediates, UnixTime::now())
+        .map_err(|_| Failure::Api(ErrorCode::InvalidCredentials))?;
+    if current.epoch != EPOCH || !current.authorities().contains(&services.ca.certificate) {
+        return Err(Failure::Api(ErrorCode::Unavailable));
+    }
+    let controller = services.ca.node;
+    let result = match request {
+        placement::Request::Poll { nonce, after } => {
+            if nonce.is_nil() {
+                return Err(Failure::Api(ErrorCode::InvalidRequest));
+            }
+            let Some(node) = current.nodes.iter().find(|node| node.id == subject.node_id) else {
+                return Err(Failure::Api(ErrorCode::InvalidCredentials));
+            };
+            let observed = crate::remote_placement::boot_time()?;
+            let clock = placement::committed_clock(store).await?;
+            let challenge = Uuid::new_v4();
+            write_frame(
+                stream,
+                &Reply::PlacementV1 {
+                    reply: placement::Reply::Challenge {
+                        nonce,
+                        challenge,
+                        controller,
+                        recipient: subject,
+                    },
+                },
+                REPLY_LIMIT,
+            )
+            .await?;
+            let answer: placement::Proof = read_frame(stream, REQUEST_LIMIT).await?;
+            if answer.challenge != challenge || !(10_000..=20_000).contains(&answer.remaining_ms) {
+                return Err(Failure::Api(ErrorCode::Unavailable));
+            }
+            let grant = MeshPlacementAdmission {
+                node: subject.actor(),
+                identity_revision: node.cluster.identity.revision,
+                controller,
+                observed,
+                expires_at: clock
+                    .checked_add(5)
+                    .ok_or(Failure::Api(ErrorCode::Unavailable))?,
+            };
+            // Only reuse a recent committed write. The dispatch read below
+            // still checks the live grant, revision, boot and both clocks.
+            services
+                .limits
+                .attest_placement(
+                    grant,
+                    clock,
+                    crate::remote_placement::submit(
+                        store,
+                        services.replicated,
+                        controller,
+                        RemotePlacement::AttestMesh {
+                            node: grant.node,
+                            identity_revision: grant.identity_revision,
+                            observed: grant.observed,
+                            expires_at: grant.expires_at,
+                        },
+                        services.signal,
+                    ),
+                )
+                .await?;
+            let snapshot = store
+                .read(Query {
+                    actor: Actor::Node(subject.actor()),
+                    at: 0,
+                    kind: QueryKind::RemoteDispatch {
+                        after,
+                        enrolment_key,
+                        controller,
+                        time: crate::remote_placement::boot_time()?,
+                    },
+                })
+                .await
+                .map_err(|_| Failure::Api(ErrorCode::Unavailable))?
+                .map_err(Failure::Api)?;
+            let View::RemoteDispatch {
+                dispatch,
+                next_after,
+            } = snapshot.value
+            else {
+                return Err(crypto_error());
+            };
+            placement::Reply::Dispatch {
+                nonce,
+                controller,
+                recipient: subject,
+                epoch: current.epoch,
+                revision: snapshot.cursor.0,
+                dispatch,
+                next_after,
+            }
+        }
+        placement::Request::Report { nonce, progress } => {
+            if nonce.is_nil() || progress.work.node() != subject.actor() {
+                return Err(Failure::Api(ErrorCode::PermanentReportAuthority));
+            }
+            crate::remote_placement::submit(
+                store,
+                services.replicated,
+                controller,
+                RemotePlacement::Report {
+                    progress,
+                    enrolment_key,
+                },
+                services.signal,
+            )
+            .await?;
+            placement::Reply::Reported {
+                nonce,
+                recipient: subject,
+                progress,
+            }
+        }
+    };
+    Ok(result)
+}
+
+async fn mesh_reply(
+    services: Services<'_>,
+    chain: &[CertificateDer<'_>],
+    request: &mesh::Request,
+) -> Result<mesh::Plan, Failure> {
+    let current = cluster_for(services.store, services.replicated).await?;
+    let (leaf, intermediates) = chain.split_first().ok_or_else(crypto_error)?;
+    let (subject, key) = current.authenticate(leaf)?;
+    Admission::node_request(&services.limits.mesh, subject.node_id)?;
+    current
+        .client_verifier()?
+        .verify_client_cert(leaf, intermediates, UnixTime::now())
+        .map_err(|_| Failure::Api(ErrorCode::InvalidCredentials))?;
+    if !current.authorities().contains(&services.ca.certificate) {
+        return Err(Failure::Api(ErrorCode::Unavailable));
+    }
+    let current = publish_mesh(
+        services.store,
+        services.replicated,
+        services.signal,
+        current,
+        subject,
+        request,
+    )
+    .await?;
+    let plan =
+        issue_authenticated_mesh(&current, subject, &key, &services.ca.certificate, request)?;
+    if let Some(applied) = request.applied {
+        let mut acknowledgements = services
+            .limits
+            .mesh_read_back
+            .lock()
+            .expect("mesh read-back lock");
+        if acknowledgements.len() >= canaveral_mesh::MAX_PEERS {
+            acknowledgements.clear();
+        }
+        let identity_and_revision = (subject.incarnation, applied);
+        if acknowledgements
+            .get(&subject.node_id)
+            .is_none_or(|&before| before < identity_and_revision)
+        {
+            acknowledgements.insert(subject.node_id, identity_and_revision);
+            tracing::info!(node = %subject.node_id, incarnation = subject.incarnation, revision = applied, "member reported mesh read-back");
+        }
+    }
+    Ok(plan)
+}
+
+async fn publish_mesh(
+    store: &SqliteStore,
+    replicated: bool,
+    signal: Option<&ChangeSignal>,
+    current: Cluster,
+    subject: SubjectId,
+    request: &mesh::Request,
+) -> Result<Cluster, Failure> {
+    let node = current
+        .nodes
+        .iter()
+        .find(|node| {
+            node.id == subject.node_id
+                && node.cluster.incarnation == subject.incarnation
+                && node.cluster.state == NodeState::Active
+                && (node.cluster.roles.control || !node.cluster.roles.host.is_empty())
+        })
+        .ok_or(Failure::Api(ErrorCode::InvalidCredentials))?;
+    let Some(identity) = mesh::replacement(node, request)? else {
+        return Ok(current);
+    };
+    let actor = subject.actor();
+    let mutation = Mutation::RotateNodeIdentity {
+        node: actor,
+        identity,
+    };
+    let fingerprint = serde_json::to_vec(&mutation)
+        .map(|bytes| Fingerprint::of(&bytes))
+        .map_err(|_| crypto_error())?;
+    let command = Command::V2(CommandV2 {
+        actor: Actor::Node(actor),
+        at: now(),
+        operation: Some(Operation {
+            id: request.nonce,
+            fingerprint,
+        }),
+        if_match: Some(node.version),
+        mutation,
+    });
+    match store.propose(command).await {
+        Ok(Outcome::V1(Applied::Resource(Resource::Node(_)))) => {}
+        Ok(Outcome::V1(Applied::Rejected(code))) => return Err(Failure::Api(code)),
+        _ => return Err(Failure::Api(ErrorCode::Unavailable)),
+    }
+    if let Some(signal) = signal {
+        signal.notify();
+    }
+    cluster_for(store, replicated).await
+}
+
+fn issue_authenticated_mesh(
+    current: &Cluster,
+    subject: SubjectId,
+    enrolled_key: &str,
+    authority: &PublicControlCa,
+    request: &mesh::Request,
+) -> Result<mesh::Plan, Failure> {
+    // The enrolment key or control CA can change during publication.
+    current.check_identity(subject, enrolled_key)?;
+    if !current.authorities().contains(authority) {
+        return Err(Failure::Api(ErrorCode::Unavailable));
+    }
+    issue_mesh(current, subject, request)
+}
+
+fn issue_mesh(
+    current: &Cluster,
+    subject: SubjectId,
+    request: &mesh::Request,
+) -> Result<mesh::Plan, Failure> {
+    if request
+        .floor
+        .is_some_and(|floor| floor > current.mesh_revision)
+    {
+        return Err(Failure::Api(ErrorCode::Unavailable));
+    }
+    mesh::Plan::project(
+        subject,
+        canaveral_mesh::Scope {
+            installation: current.installation_id,
+            epoch: current.epoch,
+        },
+        current.mesh_revision,
+        &current.nodes,
+        request,
+    )
+}
+
+pub(crate) async fn run_local_mesh(
+    store: &SqliteStore,
+    directory: &Path,
+    runtime: &Path,
+    config: mesh::Config,
+    replicated: bool,
+    signal: Option<&ChangeSignal>,
+) {
+    let identity = store.identity();
+    if config.advertise.is_none() || !cfg!(target_os = "linux") {
+        std::future::pending::<()>().await;
+        return;
+    }
+    let subject = loop {
+        if let Ok(current) = cluster_for(store, replicated).await {
+            if let Some(node) = current
+                .nodes
+                .iter()
+                .find(|node| node.id == identity.node_id)
+            {
+                break SubjectId {
+                    installation_id: identity.installation_id,
+                    node_id: identity.node_id,
+                    incarnation: node.cluster.incarnation,
+                };
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    };
+    mesh::drive(
+        config,
+        directory,
+        runtime,
+        subject,
+        None,
+        |request| async move {
+            let current = cluster_for(store, replicated).await?;
+            let current =
+                publish_mesh(store, replicated, signal, current, subject, &request).await?;
+            issue_mesh(&current, subject, &request)
+        },
+    )
+    .await;
 }
 
 async fn renewal_reply(
@@ -1342,7 +1752,8 @@ async fn report(
                 node.id == subject.node_id
                     && node.cluster.control_set_confirmation.as_ref() == Some(&confirmation)
             }) {
-                propose(
+                // A diagnostic confirmation must not block inventory or certificate renewal.
+                let _ = propose(
                     store.as_ref(),
                     signal,
                     Actor::Node(subject.actor()),
@@ -1352,7 +1763,7 @@ async fn report(
                     },
                     None,
                 )
-                .await?;
+                .await;
             }
         }
     }
@@ -1378,6 +1789,7 @@ async fn report(
         };
         Mutation::ObserveHost {
             node: subject.actor(),
+            received_at: now(),
             previous_revision: current.map_or(0, |contact| contact.revision),
             inventory,
         }
@@ -1421,6 +1833,920 @@ mod renewal_replication_tests;
 mod tests {
     use super::*;
     use crate::node_enrolment::member::{connect, exchange};
+
+    async fn enrol_host(
+        store: &SqliteStore,
+        operator: Actor,
+        inventory: &NodeInventory,
+        endpoint: SocketAddr,
+        trusted: &[PublicControlCa],
+        mesh_key: [u8; 32],
+        (role, previous): (HostRole, Option<NodeActor>),
+    ) -> (KeyPair, Issued) {
+        let token = CredentialKind::Join.generate().unwrap();
+        let verifier = CredentialKind::Join.verifier(&token).unwrap();
+        propose(
+            store,
+            None,
+            operator,
+            Mutation::CreateJoinToken {
+                id: Uuid::new_v4(),
+                verifier,
+                ttl_seconds: None,
+                name: None,
+                roles: Some(NodeRoles {
+                    control: false,
+                    host: [role].into(),
+                }),
+            },
+            operation(b"create mesh fixture token"),
+        )
+        .await
+        .unwrap();
+        let signing = key().unwrap();
+        let node_id = previous.map_or_else(Uuid::new_v4, |node| node.node_id);
+        let mut connection = connect(&[endpoint], trusted, None).await.unwrap();
+        let exporter = connection
+            .get_ref()
+            .1
+            .export_keying_material([0; 32], EXPORTER, None)
+            .unwrap();
+        let mut request = Request::Enrol {
+            installation_id: store.identity().installation_id,
+            operation_id: Uuid::new_v4(),
+            node_id,
+            previous_incarnation: previous.map(|node| node.incarnation),
+            name: "Mesh fixture host".into(),
+            inventory: inventory.clone(),
+            mesh_public_key: STANDARD.encode(mesh_key),
+            token,
+            csr: STANDARD.encode(csr(&signing, node_id).unwrap()),
+            proof: String::new(),
+        };
+        request.sign(&exporter, &signing).unwrap();
+        let (issued, _) = exchange(&mut connection, &request).await.unwrap();
+        (signing, issued.unwrap())
+    }
+
+    #[tokio::test]
+    async fn mesh_plans_follow_committed_rotation_and_removal_over_mtls() {
+        use mesh::tests::Machine;
+        use std::cell::Cell;
+        let directory = tempfile::tempdir().unwrap();
+        let (store, operator) = fixture(directory.path(), &directory.path().join("store")).await;
+        let authority = control_identity(&store, directory.path(), true, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let trusted = [authority.certificate.clone()];
+        let (endpoint, stop, task) =
+            test_listener(&store, directory.path(), TestPeers::default()).await;
+        let inventory = canaverald::inventory(directory.path(), true).await.unwrap();
+
+        async fn fetch(
+            endpoint: SocketAddr,
+            trusted: &[PublicControlCa],
+            key: &KeyPair,
+            leaf: &Issued,
+            request: mesh::Request,
+        ) -> Result<mesh::Plan, Failure> {
+            let mut member = connect(&[endpoint], trusted, Some((key, leaf))).await?;
+            write_frame(&mut member, &Request::MeshV1 { request }, REQUEST_LIMIT).await?;
+            match read_frame(&mut member, mesh::REPLY_BYTES).await? {
+                Reply::MeshV1 { plan } => Ok(plan),
+                Reply::Rejected { code } => Err(Failure::Api(code)),
+                _ => Err(crypto_error()),
+            }
+        }
+
+        let (a_key, a) = enrol_host(
+            &store,
+            operator,
+            &inventory,
+            endpoint,
+            &trusted,
+            [14; 32],
+            (HostRole::Vm, None),
+        )
+        .await;
+        let (b_key, b) = enrol_host(
+            &store,
+            operator,
+            &inventory,
+            endpoint,
+            &trusted,
+            [15; 32],
+            (HostRole::Vm, None),
+        )
+        .await;
+        let a_directory = tempfile::tempdir().unwrap();
+        let b_directory = tempfile::tempdir().unwrap();
+        let clock = Cell::new(Duration::from_secs(3));
+        let mut a_mesh = Machine::fresh(a_directory.path(), a.subject, &clock);
+        let mut b_mesh = Machine::fresh(b_directory.path(), b.subject, &clock);
+        let a_addr = "192.0.2.14:51820".parse().unwrap();
+        let b_addr = "192.0.2.15:51820".parse().unwrap();
+        let request = a_mesh.request([14; 32], a_addr);
+        let mut visitor = connect(&[endpoint], &trusted, None).await.unwrap();
+        write_frame(
+            &mut visitor,
+            &Request::MeshV1 {
+                request: request.clone(),
+            },
+            REQUEST_LIMIT,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_frame(&mut visitor, mesh::REPLY_BYTES).await.unwrap(),
+            Reply::Rejected {
+                code: ErrorCode::InvalidCredentials
+            }
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                match fetch(endpoint, &trusted, &a_key, &a, request.clone()).await {
+                    Ok(plan) => break plan,
+                    Err(Failure::Network | Failure::Local(_)) => {
+                        // The handshake uses the listener's periodically
+                        // refreshed membership snapshot.
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(error) => panic!("mesh admission failed: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("TLS snapshot did not observe the enrolled hosts");
+        b_mesh.request([15; 32], b_addr);
+        assert!(b_mesh.receive(first.clone()).is_err());
+        a_mesh.receive(first).unwrap();
+        assert!(a_mesh.peers().is_empty());
+        let reply = fetch(
+            endpoint,
+            &trusted,
+            &b_key,
+            &b,
+            b_mesh.request([15; 32], b_addr),
+        )
+        .await
+        .unwrap();
+        b_mesh.receive(reply).unwrap();
+
+        // Model the snapshot read after publish racing a committed change
+        // of enrollment key, while preserving the original TLS identity.
+        let current = cluster(&*store).await.unwrap();
+        let leaf = leaf_der(&b.certificate).unwrap();
+        let (subject, enrolled) = current.authenticate(&leaf).unwrap();
+        let mut request = b_mesh.request([15; 32], b_addr);
+        request.floor = Some(current.mesh_revision);
+        assert!(issue_authenticated_mesh(
+            &current,
+            subject,
+            &enrolled,
+            &authority.certificate,
+            &request
+        )
+        .is_ok());
+        request.floor = Some(current.mesh_revision + 1);
+        assert!(matches!(
+            issue_mesh(&current, subject, &request),
+            Err(Failure::Api(ErrorCode::Unavailable))
+        ));
+        request.floor = Some(current.mesh_revision);
+        let mut changed = cluster(&*store).await.unwrap();
+        let current_node = changed
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == subject.node_id)
+            .unwrap();
+        current_node.cluster.identity.enrolment_public_key = Some(public_key(&key().unwrap()));
+        assert!(matches!(
+            issue_authenticated_mesh(
+                &changed,
+                subject,
+                &enrolled,
+                &authority.certificate,
+                &request
+            ),
+            Err(Failure::Api(ErrorCode::InvalidCredentials))
+        ));
+        assert!(issue_mesh(&changed, subject, &request).is_ok());
+        changed
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == subject.node_id)
+            .unwrap()
+            .cluster
+            .state = NodeState::Removed;
+        assert!(matches!(
+            publish_mesh(&store, false, None, changed, subject, &request).await,
+            Err(Failure::Api(ErrorCode::InvalidCredentials))
+        ));
+
+        let reply = fetch(
+            endpoint,
+            &trusted,
+            &a_key,
+            &a,
+            a_mesh.request([14; 32], a_addr),
+        )
+        .await
+        .unwrap();
+        a_mesh.receive(reply).unwrap();
+        assert_eq!(a_mesh.peers(), [b.subject.node_id].into());
+        assert_eq!(b_mesh.peers(), [a.subject.node_id].into());
+        assert!(a_mesh.packet(b.subject.node_id, [15; 32], 1));
+        assert!(b_mesh.packet(a.subject.node_id, [14; 32], 1));
+
+        let mut rotation = a_mesh.request([16; 32], a_addr);
+        rotation.previous_public = Some([14; 32]);
+        let plan = fetch(endpoint, &trusted, &a_key, &a, rotation)
+            .await
+            .unwrap();
+        a_mesh.receive(plan).unwrap();
+        assert!(fetch(
+            endpoint,
+            &trusted,
+            &a_key,
+            &a,
+            a_mesh.request([14; 32], a_addr)
+        )
+        .await
+        .is_err());
+        let plan = fetch(
+            endpoint,
+            &trusted,
+            &b_key,
+            &b,
+            b_mesh.request([15; 32], b_addr),
+        )
+        .await
+        .unwrap();
+        b_mesh.receive(plan).unwrap();
+        assert!(!b_mesh.packet(a.subject.node_id, [14; 32], 1));
+        assert!(b_mesh.packet(a.subject.node_id, [16; 32], 1));
+
+        clock.set(Duration::from_secs(23));
+        assert!(!b_mesh.packet(a.subject.node_id, [16; 32], 1));
+        let mut connection = connect(&[endpoint], &trusted, Some((&b_key, &b)))
+            .await
+            .unwrap();
+        exchange(
+            &mut connection,
+            &Request::Report {
+                inventory,
+                renew: false,
+                confirmed: None,
+            },
+        )
+        .await
+        .unwrap();
+        let version = cluster(&*store)
+            .await
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|node| node.id == a.subject.node_id)
+            .unwrap()
+            .version;
+        let removed = store
+            .propose(Command::V2(CommandV2 {
+                actor: operator,
+                at: now(),
+                operation: operation(b"remove mesh fixture host"),
+                if_match: Some(version),
+                mutation: Mutation::RemoveNode {
+                    node: a.subject.actor(),
+                    force: false,
+                },
+            }))
+            .await
+            .unwrap();
+        assert!(matches!(removed, Outcome::V1(Applied::Empty)));
+        let plan = fetch(
+            endpoint,
+            &trusted,
+            &b_key,
+            &b,
+            b_mesh.request([15; 32], b_addr),
+        )
+        .await
+        .unwrap();
+        b_mesh.receive(plan).unwrap();
+        assert!(b_mesh.peers().is_empty());
+        assert!(!b_mesh.packet(a.subject.node_id, [16; 32], 1));
+        assert!(fetch(
+            endpoint,
+            &trusted,
+            &a_key,
+            &a,
+            a_mesh.request([16; 32], a_addr)
+        )
+        .await
+        .is_err());
+        let _ = stop.send(());
+        task.await.unwrap();
+        Arc::try_unwrap(store)
+            .ok()
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_recent_unexpired_attestation_skips_the_mesh_write() {
+        let limits = Admission::default();
+        let node = |id| NodeActor {
+            node_id: Uuid::from_u128(id),
+            incarnation: 1,
+        };
+        let observed = PlacementTime {
+            boot: Uuid::from_u128(7),
+            elapsed_nanos: 100,
+        };
+        let grant = MeshPlacementAdmission {
+            node: node(1),
+            controller: node(2),
+            identity_revision: 3,
+            expires_at: 15,
+            observed,
+        };
+        assert!(!limits.recent_placement_attestation(grant, 10));
+        let writes = std::cell::Cell::new(0);
+        let commit = |result| {
+            let writes = &writes;
+            async move {
+                writes.set(writes.get() + 1);
+                result
+            }
+        };
+        assert!(limits
+            .attest_placement(grant, 10, commit(Err(Failure::Network)))
+            .await
+            .is_err());
+        assert!(!limits.recent_placement_attestation(grant, 10));
+        limits
+            .attest_placement(grant, 10, commit(Ok(Applied::Empty)))
+            .await
+            .unwrap();
+        limits
+            .attest_placement(grant, 14, commit(Ok(Applied::Empty)))
+            .await
+            .unwrap();
+        assert_eq!(writes.get(), 2);
+        assert!(limits.recent_placement_attestation(grant, 14));
+        assert!(!limits.recent_placement_attestation(grant, 15));
+        for (elapsed, recent) in [(99, false), (2_500_000_099, true), (2_500_000_100, false)] {
+            let candidate = MeshPlacementAdmission {
+                observed: PlacementTime {
+                    elapsed_nanos: elapsed,
+                    ..observed
+                },
+                ..grant
+            };
+            assert_eq!(limits.recent_placement_attestation(candidate, 10), recent);
+        }
+        for changed in [
+            MeshPlacementAdmission {
+                node: NodeActor {
+                    incarnation: 2,
+                    ..grant.node
+                },
+                ..grant
+            },
+            MeshPlacementAdmission {
+                controller: node(3),
+                ..grant
+            },
+            MeshPlacementAdmission {
+                identity_revision: 4,
+                ..grant
+            },
+            MeshPlacementAdmission {
+                observed: PlacementTime {
+                    boot: Uuid::from_u128(8),
+                    ..observed
+                },
+                ..grant
+            },
+        ] {
+            assert!(!limits.recent_placement_attestation(changed, 10));
+        }
+    }
+
+    #[tokio::test]
+    async fn two_hosts_pull_durable_service_placement_over_mtls() {
+        use crate::node_enrolment::member::{contact_placement, MemberState};
+        use crate::remote_placement::{boot_time, submit, PlacementReconciler};
+        use std::{
+            cell::Cell,
+            future::{ready, Future},
+            pin::Pin,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        struct Executor(AtomicUsize);
+        impl placement::Executor for Executor {
+            fn start<'a>(
+                &'a self,
+                _: &'a RemoteDispatch,
+            ) -> Pin<Box<dyn Future<Output = RemoteResult> + Send + 'a>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(ready(RemoteResult::Started))
+            }
+
+            fn observe<'a>(
+                &'a self,
+                _: &'a RemoteDispatch,
+            ) -> Pin<Box<dyn Future<Output = RemoteResult> + Send + 'a>> {
+                Box::pin(ready(RemoteResult::Probe {
+                    sample: ServiceProbeReport {
+                        version: 1,
+                        container: 0,
+                        sequence: 1,
+                        passed: true,
+                    },
+                }))
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("store");
+        let (store, operator) = fixture(directory.path(), &db).await;
+        let authority = control_identity(&store, directory.path(), true, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let controller = authority.node;
+        let trusted = [authority.certificate.clone()];
+        let (endpoint, stop, listener) =
+            test_listener(&store, directory.path(), TestPeers::default()).await;
+        let mut inventory = canaverald::inventory(directory.path(), true).await.unwrap();
+        inventory.platform = HostPlatform::Linux;
+        inventory.architecture = "aarch64".into();
+
+        let project = ProjectScope {
+            organisation_id: Uuid::new_v4(),
+            project_id: Uuid::new_v4(),
+        };
+        let object = Object {
+            collection: Collection::Permanent {
+                project,
+                resource_kind: PermanentKind::Service,
+            },
+            id: Uuid::new_v4(),
+        };
+        let image_id = Uuid::new_v4();
+        let resources = Resources {
+            cpu_millicores: 1,
+            memory_bytes: 4096,
+            disk_bytes: 0,
+            gpu_memory_bytes: 0,
+        };
+        let spec = PermanentSpec {
+            schema_version: 1,
+            name: "remote-fixture".into(),
+            workload: PermanentConfig::Service(ServiceSpec {
+                architecture: "aarch64".into(),
+                replicas: 1,
+                containers: vec![ServiceContainer {
+                    name: "web".into(),
+                    image: ImageRef { id: image_id },
+                    resources,
+                    ports: vec![ServicePort {
+                        name: "http".into(),
+                        port: 8080,
+                    }],
+                    health_check: Some(HealthCheck {
+                        port: "http".into(),
+                        interval_seconds: 1,
+                        timeout_seconds: 1,
+                        success_threshold: 1,
+                        failure_threshold: 1,
+                    }),
+                    restart_policy: RestartPolicy::Never,
+                    volumes: vec![],
+                    secrets: vec![],
+                }],
+            }),
+        };
+        for (command, label) in [
+            (
+                Mutation::CreateOrganisation {
+                    organisation_id: project.organisation_id,
+                    name: "Fixture organisation".into(),
+                    first_owner_id: Uuid::new_v4(),
+                    setup: None,
+                },
+                "organisation",
+            ),
+            (
+                Mutation::CreateProject {
+                    project,
+                    name: "Fixture project".into(),
+                    first_owner_id: Uuid::new_v4(),
+                },
+                "project",
+            ),
+            (
+                Mutation::CreatePermanent {
+                    object,
+                    spec: Box::new(spec),
+                    manager: PermanentManager::Direct,
+                },
+                "service",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    propose(
+                        store.as_ref(),
+                        None,
+                        operator,
+                        command,
+                        operation(label.as_bytes())
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{label}: {error}")),
+                    Applied::Resource(_)
+                ),
+                "{label}"
+            );
+        }
+        let mut hosts = Vec::new();
+        for (octet, private) in [(21, [21; 32]), (22, [22; 32])] {
+            let (signing, certificate) = enrol_host(
+                &store,
+                operator,
+                &inventory,
+                endpoint,
+                &trusted,
+                private,
+                (HostRole::Container, None),
+            )
+            .await;
+            let subject = certificate.subject;
+            let current = cluster(&*store).await.unwrap();
+            let version = current
+                .nodes
+                .iter()
+                .find(|node| node.id == subject.node_id)
+                .unwrap()
+                .version;
+            assert!(matches!(
+                store
+                    .propose(Command::V2(CommandV2 {
+                        actor: operator,
+                        at: now(),
+                        if_match: Some(version),
+                        operation: operation(subject.node_id.as_bytes()),
+                        mutation: Mutation::ConfigureNode {
+                            node: subject.actor(),
+                            name: None,
+                            roles: None,
+                            budgets: Some(NodeBudgets {
+                                permanent: resources,
+                                ..NodeBudgets::default()
+                            }),
+                            tenancy: Some(NodeTenancy::Dedicated {
+                                organisation_id: project.organisation_id
+                            }),
+                        },
+                    }))
+                    .await
+                    .unwrap(),
+                Outcome::V1(Applied::Resource(_))
+            ));
+            let current = cluster(&*store).await.unwrap();
+            publish_mesh(
+                &store,
+                false,
+                None,
+                current,
+                subject,
+                &mesh::Request {
+                    nonce: Uuid::new_v4(),
+                    public_key: private,
+                    endpoint: SocketAddr::from(([192, 0, 2, octet], 51820)),
+                    publish_new_key: true,
+                    previous_public: None,
+                    floor: None,
+                    applied: None,
+                },
+            )
+            .await
+            .unwrap();
+            hosts.push((signing, certificate));
+        }
+        hosts.sort_by_key(|(_, certificate)| certificate.subject.node_id);
+        let [(first_key, first), (second_key, second)] = hosts.as_slice() else {
+            unreachable!()
+        };
+        let (probe, mut probes) = mesh::probe_channel();
+        let probe_task = tokio::spawn(async move {
+            while let Some((target, response)) = probes.recv().await {
+                assert_eq!(target, controller.node_id);
+                let _ = response.send(Some(15_000));
+            }
+        });
+        let poll = || placement::Request::Poll {
+            nonce: Uuid::new_v4(),
+            after: None,
+        };
+        for (signing, certificate) in &hosts {
+            let state =
+                MemberState::placement_fixture(endpoint, trusted[0].clone(), certificate.clone());
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    match contact_placement(&state, signing, poll(), probe.clone()).await {
+                        Ok(placement::Reply::Dispatch { dispatch: None, .. }) => break,
+                        Err(Failure::Network | Failure::Local(_)) => {
+                            tokio::time::sleep(Duration::from_millis(25)).await
+                        }
+                        _ => panic!("unexpected initial dispatch"),
+                    }
+                }
+            })
+            .await
+            .expect("TLS snapshot did not observe host");
+        }
+        let mut reconciler = PlacementReconciler::new(controller);
+        assert!(reconciler.step(&store, false, None, None).await.unwrap());
+        let reply = store
+            .read(Query {
+                actor: Actor::Node(controller),
+                at: 0,
+                kind: QueryKind::PermanentExecution { object, replica: 0 },
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(reply.value, View::PermanentExecution(view) if view.permit.is_none()
+            && view.resource.conditions.iter().any(|entry| entry.reason == "registry_resolution_unconfirmed"))
+        );
+        let blob = RegistryBlob {
+            digest: format!("sha256:{}", "bc".repeat(32)),
+            size: 900,
+            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+        };
+        let images: ServiceImages = [(
+            image_id,
+            RegistryImageDescriptor {
+                name: RegistryRepository {
+                    registry: "registry.example".into(),
+                    repository: "fixture/hello".into(),
+                },
+                root: blob.clone(),
+                manifest: blob,
+                platform: RegistryPlatform::Arm64,
+            },
+        )]
+        .into();
+        submit(
+            &store,
+            false,
+            controller,
+            RemotePlacement::ResolveImages {
+                object,
+                generation: 1,
+                images: Some(images.clone()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        for _ in 0..4 {
+            reconciler.step(&store, false, None, None).await.unwrap();
+        }
+        let state = MemberState::placement_fixture(endpoint, trusted[0].clone(), first.clone());
+        let Ok(placement::Reply::Dispatch {
+            dispatch: Some(dispatch),
+            ..
+        }) = contact_placement(&state, first_key, poll(), probe.clone()).await
+        else {
+            panic!("host lost its offer");
+        };
+        assert_eq!(dispatch.images, images);
+        assert_eq!(dispatch.work.node(), first.subject.actor());
+        let other = MemberState::placement_fixture(endpoint, trusted[0].clone(), second.clone());
+        assert!(matches!(
+            contact_placement(&other, second_key, poll(), probe.clone()).await,
+            Ok(placement::Reply::Dispatch { dispatch: None, .. })
+        ));
+        assert!(matches!(
+            contact_placement(
+                &other,
+                second_key,
+                placement::Request::Report {
+                    nonce: Uuid::new_v4(),
+                    progress: RemoteProgress {
+                        work: dispatch.work,
+                        sequence: 1,
+                        result: RemoteResult::Accepted
+                    },
+                },
+                probe.clone()
+            )
+            .await,
+            Err(Failure::Api(ErrorCode::PermanentReportAuthority))
+        ));
+
+        let (store, endpoint, stop, listener) = restart_test_control(
+            store,
+            directory.path(),
+            &db,
+            stop,
+            listener,
+            TestPeers::default(),
+        )
+        .await;
+        let state = MemberState::placement_fixture(endpoint, trusted[0].clone(), first.clone());
+        let path = tempfile::tempdir().unwrap();
+        let mut host = placement::Member::open(path.path(), first.subject).unwrap();
+        let executor = Executor(0.into());
+        let lose_ack = Cell::new(true);
+        let mut turn = |request, probe| {
+            let state = &state;
+            let lose_ack = &lose_ack;
+            async move {
+                let response = contact_placement(state, first_key, request, probe).await?;
+                if matches!(response, placement::Reply::Reported { .. }) && lose_ack.replace(false)
+                {
+                    return Err(Failure::Network);
+                }
+                Ok(response)
+            }
+        };
+        assert!(matches!(
+            host.pass(&probe, Some(&executor), &mut turn).await,
+            Err(Failure::Network)
+        ));
+        assert!(!lose_ack.get());
+        assert_eq!(executor.0.load(Ordering::SeqCst), 0);
+        let mut host = placement::Member::open(path.path(), first.subject).unwrap();
+        host.pass(&probe, Some(&executor), &mut turn).await.unwrap();
+        let mut host = placement::Member::open(path.path(), first.subject).unwrap();
+        host.pass(&probe, Some(&executor), &mut turn).await.unwrap();
+        assert_eq!(executor.0.load(Ordering::SeqCst), 1);
+
+        let snapshot = store
+            .read(Query {
+                actor: Actor::Node(first.subject.actor()),
+                at: 0,
+                kind: QueryKind::RemoteDispatch {
+                    after: None,
+                    controller,
+                    time: boot_time().unwrap(),
+                    enrolment_key: public_key(first_key),
+                },
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(snapshot.value, View::RemoteDispatch { dispatch: Some(current), .. } if current.images == images
+            && current.progress.is_some_and(|p| p.work == dispatch.work && p.result == RemoteResult::Started))
+        );
+
+        host.pass(&probe, Some(&executor), &mut turn).await.unwrap();
+        host.pass(&probe, Some(&executor), &mut turn).await.unwrap();
+        let readiness = store
+            .read(Query {
+                actor: Actor::Node(controller),
+                at: 0,
+                kind: QueryKind::ServiceEndpoints {
+                    object,
+                    consumer: None,
+                    after: None,
+                    limit: 1,
+                },
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(readiness.value, View::ServiceEndpoints(page) if page.items.len() == 1
+            && page.items[0].execution == dispatch.work && page.items[0].port == 8080)
+        );
+
+        // Withdraw the idle host and enrol the same node again with a fresh
+        // key. Neither incarnation may use the other host's execution permit.
+        let retired = second.subject.actor();
+        let old_state =
+            MemberState::placement_fixture(endpoint, trusted[0].clone(), second.clone());
+        let version = cluster(store.as_ref())
+            .await
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|node| node.id == retired.node_id)
+            .unwrap()
+            .version;
+        assert_eq!(
+            store
+                .propose(Command::V2(CommandV2 {
+                    actor: operator,
+                    at: now(),
+                    if_match: Some(version),
+                    operation: operation(b"withdraw idle placement fixture host"),
+                    mutation: Mutation::RemoveNode {
+                        node: retired,
+                        force: false
+                    },
+                }))
+                .await
+                .unwrap(),
+            Outcome::V1(Applied::Empty)
+        );
+        assert!(
+            contact_placement(&old_state, second_key, poll(), probe.clone())
+                .await
+                .is_err()
+        );
+        let (replacement_key, replacement) = enrol_host(
+            &store,
+            operator,
+            &inventory,
+            endpoint,
+            &trusted,
+            [23; 32],
+            (HostRole::Container, Some(retired)),
+        )
+        .await;
+        assert_eq!(replacement.subject.node_id, retired.node_id);
+        assert_eq!(replacement.subject.incarnation, retired.incarnation + 1);
+        assert!(
+            contact_placement(&old_state, second_key, poll(), probe.clone())
+                .await
+                .is_err()
+        );
+        publish_mesh(
+            &store,
+            false,
+            None,
+            cluster(store.as_ref()).await.unwrap(),
+            replacement.subject,
+            &mesh::Request {
+                nonce: Uuid::new_v4(),
+                public_key: [23; 32],
+                endpoint: "192.0.2.23:51820".parse().unwrap(),
+                publish_new_key: true,
+                previous_public: None,
+                floor: None,
+                applied: None,
+            },
+        )
+        .await
+        .unwrap();
+        let replacement_state =
+            MemberState::placement_fixture(endpoint, trusted[0].clone(), replacement);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                match contact_placement(&replacement_state, &replacement_key, poll(), probe.clone())
+                    .await
+                {
+                    Ok(placement::Reply::Dispatch { dispatch: None, .. }) => break,
+                    Err(Failure::Network | Failure::Local(_)) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await
+                    }
+                    _ => panic!("replacement received stale placement"),
+                }
+            }
+        })
+        .await
+        .expect("TLS snapshot did not observe the new incarnation");
+        assert!(matches!(
+            contact_placement(
+                &replacement_state,
+                &replacement_key,
+                placement::Request::Report {
+                    nonce: Uuid::new_v4(),
+                    progress: RemoteProgress {
+                        work: dispatch.work,
+                        sequence: 1,
+                        result: RemoteResult::Accepted
+                    },
+                },
+                probe.clone(),
+            )
+            .await,
+            Err(Failure::Api(ErrorCode::PermanentReportAuthority))
+        ));
+
+        probe_task.abort();
+        let _ = probe_task.await;
+        let _ = stop.send(());
+        listener.await.unwrap();
+        Arc::try_unwrap(store)
+            .ok()
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn legacy_leaf_can_renew_into_matching_dual_identity() {
@@ -1569,7 +2895,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn listener_handshake_pool_admits_32_and_refuses_33() {
+    async fn listener_handshake_pool_holds_32_permits() {
         let directory = tempfile::tempdir().unwrap();
         let store = Arc::new(
             SqliteStore::create(
@@ -1949,6 +3275,156 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tls_enrolment_recovers_a_lost_activation_reply_after_token_expiry() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("store.sqlite3");
+        let (store, operator) = fixture(temp.path(), &db).await;
+        let installed = store.identity();
+        async fn issue_token(store: &SqliteStore, operator: Actor, at: u64, credential: &str) {
+            let id = Uuid::new_v4();
+            let Outcome::V1(applied) = store
+                .propose(Command::V2(CommandV2 {
+                    actor: operator,
+                    at,
+                    if_match: None,
+                    operation: operation(id.as_bytes()),
+                    mutation: Mutation::CreateJoinToken {
+                        id,
+                        verifier: CredentialKind::Join.verifier(credential).unwrap(),
+                        ttl_seconds: Some(60),
+                        name: None,
+                        roles: None,
+                    },
+                }))
+                .await
+                .unwrap();
+            assert!(matches!(applied, Applied::Resource(Resource::JoinToken(_))));
+        }
+        let token = CredentialKind::Join.generate().unwrap();
+        let unused = CredentialKind::Join.generate().unwrap();
+        issue_token(&store, operator, now(), &token).await;
+        issue_token(&store, operator, now(), &unused).await;
+        let authority = control_identity(&store, temp.path(), true, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let trusted = vec![authority.certificate.clone()];
+        let test_peers = TestPeers::default();
+        let (endpoint, stop, transport) =
+            test_listener(&store, temp.path(), Arc::clone(&test_peers)).await;
+
+        let bound_key = key().unwrap();
+        let other_key = key().unwrap();
+        let node_id = Uuid::new_v4();
+        let operation_id = Uuid::new_v4();
+        let inventory = canaverald::inventory(temp.path(), false).await.unwrap();
+        let claim = |tls: &rustls::ClientConnection, key: &KeyPair, node_id: Uuid, token: &str| {
+            let exporter = tls.export_keying_material([0; 32], EXPORTER, None).unwrap();
+            let mut message = Request::Enrol {
+                installation_id: installed.installation_id,
+                node_id,
+                operation_id,
+                previous_incarnation: None,
+                name: "Late reply".into(),
+                inventory: inventory.clone(),
+                mesh_public_key: format!("mesh-{node_id}"),
+                token: token.to_owned(),
+                proof: String::new(),
+                csr: STANDARD.encode(csr(key, node_id).unwrap()),
+            };
+            message.sign(&exporter, key).unwrap();
+            message
+        };
+
+        // The control activates the node, and the member loses the reply.
+        let mut lost = connect(&[endpoint], &trusted, None).await.unwrap();
+        let first = claim(lost.get_ref().1, &bound_key, node_id, &token);
+        write_frame(&mut lost, &first, REQUEST_LIMIT).await.unwrap();
+        drop(lost);
+        let activated = tokio::time::timeout(DEADLINE, async {
+            loop {
+                let snapshot = cluster(&*store).await.unwrap();
+                if let Some(node) = snapshot
+                    .nodes
+                    .into_iter()
+                    .find(|node| node.id == node_id && node.cluster.state == NodeState::Active)
+                {
+                    return node;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("activation was not committed");
+        let (store, endpoint, stop, transport) =
+            restart_test_control(store, temp.path(), &db, stop, transport, test_peers).await;
+
+        // Advance the committed clock past the 60-second token TTL. Only
+        // internal clock ticks move committed time; a command's own
+        // timestamp is ignored.
+        canaveral_domain::testing::tick_to(&*store, now() + 120).await;
+        issue_token(
+            &store,
+            operator,
+            now(),
+            &CredentialKind::Join.generate().unwrap(),
+        )
+        .await;
+
+        let mut late = connect(&[endpoint], &trusted, None).await.unwrap();
+        let new_claim = claim(late.get_ref().1, &bound_key, Uuid::new_v4(), &unused);
+        assert!(matches!(
+            exchange(&mut late, &new_claim).await,
+            Err(Failure::Api(ErrorCode::InvalidCredentials))
+        ));
+        let mut wrong = connect(&[endpoint], &trusted, None).await.unwrap();
+        let replay = claim(wrong.get_ref().1, &other_key, node_id, &token);
+        assert!(matches!(
+            exchange(&mut wrong, &replay).await,
+            Err(Failure::Api(ErrorCode::InvalidCredentials))
+        ));
+
+        let mut retry = connect(&[endpoint], &trusted, None).await.unwrap();
+        let replay = claim(retry.get_ref().1, &bound_key, node_id, &token);
+        let (issued, _) = exchange(&mut retry, &replay).await.unwrap();
+        let issued = issued.unwrap();
+        assert_eq!(issued.subject.node_id, node_id);
+        assert_eq!(issued.subject.incarnation, activated.cluster.incarnation);
+        let (_, enrolled, _) = decode_claim(&leaf_der(&issued.certificate).unwrap()).unwrap();
+        assert_eq!(enrolled, public_key(&bound_key));
+        let current = cluster(&*store)
+            .await
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|node| node.id == node_id)
+            .unwrap();
+        assert_eq!(current.version, activated.version);
+        let mut mtls = connect(&[endpoint], &trusted, Some((&bound_key, &issued)))
+            .await
+            .unwrap();
+        let reported = exchange(
+            &mut mtls,
+            &Request::Report {
+                inventory,
+                renew: false,
+                confirmed: None,
+            },
+        )
+        .await;
+        assert!(reported.is_ok(), "{:?}", reported.err());
+
+        let _ = stop.send(());
+        transport.await.unwrap();
+        Arc::try_unwrap(store)
+            .ok()
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn tls_enrolment_recovers_lost_reply_and_rejects_other_claims() {
         let temp = tempfile::tempdir().unwrap();
         let db = temp.path().join("store.sqlite3");
@@ -1997,11 +3473,11 @@ mod tests {
                 .unwrap();
             assert!(matches!(applied, Applied::Resource(Resource::JoinToken(_))));
         }
+        canaveral_domain::testing::tick_to(&*store, now() + 120).await;
         let Outcome::V1(applied) = store
             .propose(Command::V2(CommandV2 {
                 actor: operator,
-                // Advance the committed clock past the 60-second token TTL.
-                at: now() + 120,
+                at: now(),
                 if_match: Some(1),
                 operation: operation(b"revoke"),
                 mutation: Mutation::RevokeJoinToken { id: revoked_id },
@@ -2244,7 +3720,7 @@ mod tests {
                 expired_leaf
             )
             .await,
-            trusted
+            (trusted.clone(), false)
         );
 
         let alternate = alternate_authority(&store, operator, &control_authority, &inventory).await;
@@ -2271,17 +3747,20 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(removed, Applied::Empty));
+        // The member re-anchors with a surviving pinned control and renews its
+        // certificate. It cannot verify that the removal was committed, so it
+        // keeps its pins rather than adopt the narrower bundle it was offered.
         let changed_state = tempfile::tempdir().unwrap();
         assert_eq!(
             recover_fixture(
                 changed_state.path(),
                 endpoint,
-                with_alternate,
+                with_alternate.clone(),
                 &original_key,
                 old_leaf
             )
             .await,
-            trusted
+            (with_alternate, true)
         );
 
         for (subject, key) in [

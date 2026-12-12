@@ -1,5 +1,8 @@
 use canaveral_domain::Command;
-use canaveral_store::{replication::LeaderCommandReceipt, SqliteStore};
+use canaveral_store::{
+    replication::{LeaderCommandAuthority, LeaderCommandReceipt},
+    SqliteStore,
+};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
@@ -43,13 +46,10 @@ impl EphemeralClockPermit {
         self.revision
     }
 
-    /// Submit a command registered by the store's single-voter classifier.
-    /// The store revalidates the authority at the assigned log index.
-    pub async fn propose(
-        self,
+    pub async fn authority(
+        &self,
         store: &SqliteStore,
-        command: Command,
-    ) -> Result<LeaderCommandReceipt, ControlFeatureRefusal> {
+    ) -> Result<LeaderCommandAuthority, ControlFeatureRefusal> {
         let authority = store
             .leader_command_authority()
             .await
@@ -57,6 +57,17 @@ impl EphemeralClockPermit {
         if authority.membership != self.revision {
             return Err(ControlFeatureRefusal::ControlStateUnavailable);
         }
+        Ok(authority)
+    }
+
+    /// Submit a command registered by the store's single-voter classifier.
+    /// The store revalidates the authority at the assigned log index.
+    pub async fn propose(
+        self,
+        store: &SqliteStore,
+        command: Command,
+    ) -> Result<LeaderCommandReceipt, ControlFeatureRefusal> {
+        let authority = self.authority(store).await?;
         store
             .propose_leader_command(authority, command)
             .await

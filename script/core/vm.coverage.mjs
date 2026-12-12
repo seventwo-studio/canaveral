@@ -13,6 +13,14 @@ export const rustRuns = [
     platformJob: true,
   },
   {
+    job: 'core/vm-firecracker',
+    command: 'cargo test -p canaveral-vm --features testing --test firecracker_native --locked',
+    targets: ['firecracker_native'],
+    customTargets: ['firecracker_native'],
+    requiredSetup: { firecracker_native: ['CNV_FC_STORE', 'CNV_FC_FIXTURE_NS'] },
+    platformJob: true,
+  },
+  {
     job: 'core/apple-helper',
     command: 'cargo test -p canaveral-vm --features testing --lib --test apple_native --locked',
     targets: ['canaveral_vm', 'apple_native'],
@@ -38,6 +46,7 @@ export function derive(add, rustMembers, read) {
   for (const [kind, name, key] of [
     ['state', 'VmState', 'vm_states'],
     ['state', 'StopOutcome', 'stop_outcomes'],
+    ['state', 'WindowsPhase', 'windows_phases'],
     ['error', 'ErrorCode', 'error_codes'],
   ]) {
     const variants = rustMembers(source, `pub enum ${name}`, /^    ([A-Z]\w*),/gm);
