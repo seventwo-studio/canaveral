@@ -435,6 +435,9 @@ impl Serve {
         };
         let mut enrolment = node_enrolment::Listener::new(enrolment_bind);
         enrolment.bind().await;
+        let local_enrolment_address = enrolment.bound_address().and_then(|bound| {
+            enrolment_advertise.or_else(|| (!bound.ip().is_unspecified()).then_some(bound))
+        });
         if ordinary_renewal.enabled() && enrolment.bound_address().is_none() {
             return Err(local("ordinary_renewal_requires_enrolment_listener"));
         }
@@ -531,7 +534,7 @@ impl Serve {
             let inventory = async {
                 if host && first_host.is_none() {
                     bootstrap.node.report(&*store, &state, change_signal.clone()).await;
-                    tracing::error!(condition = "local_inventory_stopped", "local inventory reporting stopped");
+                    return Err(local("host role stopped"));
                 }
                 std::future::pending::<Result<(), Failure>>().await
             };
@@ -541,7 +544,8 @@ impl Serve {
                         .local_addr()
                         .map_err(|_| local("could not read listener address"))?;
                     tracing::info!(%address, "control role listening");
-                    let mut diagnostics = Diagnostics::sqlite(&store, host, started);
+                    let mut diagnostics = Diagnostics::sqlite(&store, host, started, bootstrap.node.actor().incarnation);
+                    diagnostics.enrolment_address = local_enrolment_address;
                     if replication.is_some() {
                         let directory = state.clone();
                         diagnostics = diagnostics.with_replication(Arc::new(move |store, id, request| {
@@ -606,6 +610,9 @@ impl Serve {
                         }
                     }
                     control_mesh().await;
+                    if first_host.is_none() {
+                        return Err(local("local mesh supervision stopped"));
+                    }
                     tracing::error!(condition = "local_mesh_stopped", "local mesh supervision stopped");
                     std::future::pending::<Result<(), Failure>>().await
                 };

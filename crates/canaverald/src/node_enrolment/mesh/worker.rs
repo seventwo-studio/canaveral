@@ -12,6 +12,8 @@ pub(crate) struct Worker {
     bpffs: PathBuf,
     #[arg(long)]
     adapter_runtime: PathBuf,
+    #[arg(long)]
+    project_guard: Option<PathBuf>,
     #[arg(long, default_value = "cnvgin")]
     inside: String,
     #[arg(long, default_value = "cnvgout")]
@@ -140,7 +142,7 @@ impl Worker {
 mod native {
     use super::*;
     use canaveral_mesh::{
-        linux::{LinuxAdapter, LinuxClock, LinuxConfig},
+        linux::{LinuxAdapter, LinuxClock, LinuxConfig, RouteChanges},
         FileRevisionStore, InterfaceConfig, Path as MeshPath, PathEvidence, DIRECT_FRESHNESS,
     };
     use std::{
@@ -151,6 +153,7 @@ mod native {
     use tokio::net::{UdpSocket, UnixListener};
 
     const PROBE_INTERVAL: Duration = Duration::from_secs(3);
+    const ROUTE_HINT_INTERVAL: Duration = Duration::from_millis(500);
 
     fn io_error(stage: &'static str, error: io::Error) -> Failure {
         tracing::warn!(stage, %error, "mesh worker error");
@@ -207,7 +210,13 @@ mod native {
             REPLY_BYTES,
         )
         .await?;
-        let result = exchange(stream, &mut running, &mut paths).await;
+        let result = exchange(
+            stream,
+            &mut running,
+            &mut paths,
+            worker.project_guard.as_deref(),
+        )
+        .await;
         let _ = running.close();
         result
     }
@@ -236,7 +245,7 @@ mod native {
         let config = InterfaceConfig {
             scope,
             node: subject.node_id,
-            private_key,
+            private_key: canaveral_mesh::PrivateKey::new(private_key),
             overlay_addresses: [address].into(),
             listen: SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), listen_port),
         };
@@ -290,6 +299,7 @@ mod native {
             observed_revision: None,
             deadline: None,
             challenge: None,
+            retry: RepairRetry::default(),
         };
         Ok((running, Probes::bind(address, &interface)?))
     }
@@ -298,9 +308,15 @@ mod native {
         stream: &mut UnixStream,
         running: &mut NativeMesh,
         paths: &mut Probes,
+        project_guard: Option<&Path>,
     ) -> Result<(), Failure> {
         let mut poll = tokio::time::interval(PROBE_INTERVAL);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Route notifications prompt a check at most once per
+        // ROUTE_HINT_INTERVAL; one that arrives sooner is deferred to the end
+        // of that interval, never dropped.
+        let mut last_audit: Option<tokio::time::Instant> = None;
+        let mut deferred: Option<tokio::time::Instant> = None;
         let mut datagram = [0; 18];
         loop {
             // Read a frame to completion in a single future. Admission expiry
@@ -310,13 +326,55 @@ mod native {
                 tokio::pin!(next);
                 loop {
                     tokio::select! {
+                        // A ready frame (such as a newer plan) is served before a
+                        // due check, and the periodic check before notifications and
+                        // probe datagrams so neither can postpone it.
+                        biased;
                         call = &mut next => break call?,
+                        _ = poll.tick() => {
+                            last_audit = Some(tokio::time::Instant::now());
+                            deferred = None;
+                            paths.reconcile(running);
+                            paths.poll(running)?;
+                        }
+                        hint = route_hint(paths.routes.as_ref()) => match hint {
+                            Ok(true) => {
+                                let now = tokio::time::Instant::now();
+                                match last_audit.map(|last| last + ROUTE_HINT_INTERVAL) {
+                                    Some(next) if now < next => deferred = Some(next),
+                                    _ => {
+                                        last_audit = Some(now);
+                                        deferred = None;
+                                        paths.reconcile(running);
+                                    }
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                // Checks continue on the periodic tick.
+                                tracing::warn!(
+                                    condition = "mesh_route_notifications_unavailable",
+                                    %error,
+                                    "mesh route notifications stopped; checking every {} s",
+                                    PROBE_INTERVAL.as_secs()
+                                );
+                                paths.routes = None;
+                            }
+                        },
+                        () = audit_at(deferred) => {
+                            last_audit = Some(tokio::time::Instant::now());
+                            deferred = None;
+                            paths.reconcile(running);
+                        }
                         result = paths.socket.recv_from(&mut datagram) => {
                             if let Ok((17, source)) = result {
-                                paths.reply(running, source, &datagram[..17])?;
+                                if let Err(error) = paths.reply(running, source, &datagram[..17]) {
+                                    if !paths.reconcile(running) {
+                                        return Err(error);
+                                    }
+                                }
                             }
                         }
-                        _ = poll.tick() => paths.poll(running)?,
                     }
                 }
             };
@@ -329,9 +387,12 @@ mod native {
                         applied: running.applied,
                     },
                 },
-                Call::Apply { plan } => {
-                    if let Err(error) = running.receive(plan) {
-                        tracing::warn!(%error, "mesh plan did not open the gate");
+                Call::Apply { mut plan } => {
+                    if !guard_ready(project_guard, running.clock.boot_id()) {
+                        plan.project_networks.routes.clear();
+                    }
+                    if let Err(refusal) = running.receive(plan) {
+                        tracing::warn!(reason = %refusal, "mesh plan did not open the gate");
                         // A replay, mismatch or incomplete apply never opens
                         // a gate; stay connected to recover above the floor.
                         paths.status(running).into()
@@ -346,8 +407,35 @@ mod native {
                 }
                 Call::Status => paths.status(running).into(),
             };
-            write_frame(stream, &response, REPLY_BYTES).await?;
+            tokio::time::timeout(PROBE_INTERVAL, write_frame(stream, &response, REPLY_BYTES))
+                .await
+                .map_err(|_| unavailable())??;
         }
+    }
+
+    async fn audit_at(at: Option<tokio::time::Instant>) {
+        match at {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn route_hint(routes: Option<&RouteChanges>) -> io::Result<bool> {
+        match routes {
+            Some(routes) => routes.wait().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn guard_ready(path: Option<&Path>, boot: Uuid) -> bool {
+        let Some(path) = path.filter(|path| path.is_absolute()) else {
+            return false;
+        };
+        let approved = load::<ProjectGuard>(path).ok().flatten();
+        let identity = fs::metadata("/proc/self/ns/net").ok();
+        approved.zip(identity).is_some_and(|(guard, identity)| {
+            guard.boot == boot && guard.device == identity.dev() && guard.inode == identity.ino()
+        })
     }
 
     impl From<Status> for Response {
@@ -361,9 +449,17 @@ mod native {
         evidence: PathEvidence,
     }
 
+    #[derive(Default)]
+    struct Handshakes {
+        read: Option<(Duration, AppliedRevision)>,
+        last: BTreeMap<Uuid, Option<Duration>>,
+    }
+
     struct Probes {
         socket: UdpSocket,
         awaiting: BTreeMap<Uuid, Probe>,
+        routes: Option<RouteChanges>,
+        handshakes: Handshakes,
     }
 
     impl Probes {
@@ -379,33 +475,83 @@ mod native {
                 .map_err(|error| io_error("bind UDP probe to overlay address", error))?;
             socket.set_nonblocking(true).map_err(|_| unavailable())?;
             let socket = UdpSocket::from_std(socket.into()).map_err(|_| unavailable())?;
+            let routes = RouteChanges::bind(interface)
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        condition = "mesh_route_notifications_unavailable",
+                        %error,
+                        "mesh route notifications unavailable; checking every {} s",
+                        PROBE_INTERVAL.as_secs()
+                    );
+                })
+                .ok();
             Ok(Self {
                 socket,
                 awaiting: BTreeMap::new(),
+                handshakes: Handshakes::default(),
+                routes,
             })
         }
 
-        fn status(&self, running: &NativeMesh) -> Status {
+        fn status(&mut self, running: &NativeMesh) -> Status {
             let now = running.clock.now();
             let stamp = running.mesh.enforced();
+            // Status is read every half second; handshake times are a
+            // diagnostic, so the per-peer WireGuard reads run at most once per
+            // check interval or revision. Ages are still computed now.
+            if let Some(stamp) = stamp.filter(|&stamp| {
+                self.handshakes.read.is_none_or(|(at, read)| {
+                    read != stamp || now.saturating_sub(at) >= PROBE_INTERVAL
+                })
+            }) {
+                self.handshakes.last = running
+                    .peers()
+                    .into_iter()
+                    .map(|node| {
+                        let stats = running.mesh.peer_stats(node).ok().flatten();
+                        (node, stats.and_then(|stats| stats.last_handshake))
+                    })
+                    .collect();
+                self.handshakes.read = Some((now, stamp));
+            }
             let peers = stamp.map_or_else(Vec::new, |stamp| {
                 running
                     .peers()
                     .into_iter()
                     .map(|node| {
-                        let age = running
-                            .mesh
-                            .peer_stats(node)
-                            .ok()
+                        let age = self
+                            .handshakes
+                            .last
+                            .get(&node)
+                            .copied()
                             .flatten()
-                            .and_then(|stats| now.checked_sub(stats.last_handshake?));
+                            .and_then(|at| now.checked_sub(at));
                         PeerStatus {
                             node_id: node,
+                            node_incarnation: running
+                                .verified
+                                .as_ref()
+                                .and_then(|plan| plan.peers.get(&node))
+                                .map_or(0, |peer| peer.identity.incarnation),
                             overlay_address: overlay_address(running.subject.installation_id, node),
                             revision_applied: stamp.revision,
                             last_handshake_age_ms: age
                                 .and_then(|age| age.as_millis().try_into().ok()),
                             direct_path_verified: running.mesh.selected_path(node).is_some(),
+                            project_prefixes: running
+                                .verified
+                                .as_ref()
+                                .and_then(|plan| plan.project_prefixes.get(&node))
+                                .into_iter()
+                                .flatten()
+                                .copied()
+                                .collect(),
+                            endpoint: running
+                                .verified
+                                .as_ref()
+                                .and_then(|plan| plan.peers.get(&node))
+                                .and_then(|peer| peer.candidate_endpoints.first().copied()),
+                            underlay_route_missing: false,
                         }
                     })
                     .collect()
@@ -427,10 +573,26 @@ mod native {
                 kernel_deadline: running
                     .deadline
                     .map(|deadline| (running.clock.boot_id(), deadline)),
+                needs_operator: None,
             }
         }
 
+        fn reconcile(&mut self, running: &mut NativeMesh) -> bool {
+            let changed = running.reconcile();
+            if changed {
+                self.awaiting.clear();
+            }
+            changed
+        }
+
         fn poll(&mut self, running: &mut NativeMesh) -> Result<(), Failure> {
+            match self.poll_paths(running) {
+                Err(_) if self.reconcile(running) => Ok(()),
+                result => result,
+            }
+        }
+
+        fn poll_paths(&mut self, running: &mut NativeMesh) -> Result<(), Failure> {
             let now = running.clock.now();
             let Some(stamp) = running.mesh.enforced() else {
                 self.awaiting.clear();

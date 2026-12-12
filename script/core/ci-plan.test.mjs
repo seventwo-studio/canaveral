@@ -105,12 +105,12 @@ test('lease models and lab harness select their own core jobs when present', () 
   const validate = { jobs: { validate: {}, 'model-conformance': {}, rust: {} } };
   const core = { jobs: {
     'lease-proofs': {}, 'lease-projection': {}, 'lease-mutations': {},
-    'lease-witnesses': {}, lab: {}, foundation: {},
+    'lease-witnesses': {}, 'lab-linux': {}, 'lab-macos': {}, foundation: {},
   } };
   for (const [path, enabled] of [
     ['models/lease/proof.cfg', ['lease-proofs', 'lease-projection', 'lease-mutations', 'lease-witnesses']],
-    ['script/lab/apple', ['lab']],
-    ['script/lab/README.md', ['lab']],
+    ['script/lab/apple', ['lab-linux', 'lab-macos']],
+    ['script/lab/README.md', ['lab-linux', 'lab-macos']],
   ]) {
     const scope = classify([path], cargo);
     assert.equal(scope.full, false, path);
@@ -278,6 +278,11 @@ test('the scope check follows the scripts a job runs into the Cargo commands the
   assert.deepEqual(check({ legacy: ['cd "$(dirname "$0")"\nnode ../fixtures/verify.mjs'] }),
     ['Job legacy runs ../fixtures/verify.mjs from a working directory the scope check cannot resolve']);
   assert.deepEqual(check({ legacy: ['cd "$(dirname "$0")"\nnode ../fixtures/verify.mjs'] }, { always: ['legacy'] }), []);
+  // Nested shell code keeps the unresolved directory instead of restarting at the root.
+  for (const run of ['cd "$(dirname "$0")"\nbash -c "node fixtures/verify.mjs"', 'cd "$(dirname "$0")"\nbash <<EOF\nnode fixtures/verify.mjs\nEOF']) {
+    assert.deepEqual(check({ legacy: [run] }),
+      ['Job legacy runs fixtures/verify.mjs from a working directory the scope check cannot resolve'], run);
+  }
   // The coverage checker's Cargo commands are proven to be steps of the same job instead.
   assert.deepEqual(check({ mesh: ['node script/core/check-coverage.mjs --job mesh'] }), []);
 });

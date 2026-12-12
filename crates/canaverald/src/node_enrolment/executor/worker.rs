@@ -1,4 +1,4 @@
-use super::{endpoints, liveness, recovery, *};
+use super::{liveness, project_endpoints, recovery, *};
 use canaveral_container::{self as containers, registry, ContainerRuntime};
 use canaveral_network as network;
 use canaveral_supervisor::{self as ss, renewal as wire};
@@ -13,8 +13,57 @@ use std::{
 };
 
 mod driver;
+mod routed;
 use driver::{ContainerDriver, Phase};
 use recovery::{ArmedDeadline, NaturalExit};
+
+/// A launch milestone: `taken` when the worker takes a queued intent (with
+/// how long it was queued), then `authorized`, `images_pulled`,
+/// `images_ready`, `created`, `network_attached` and `task_started`, each
+/// with the milliseconds since it was taken.
+const LAUNCH_PHASE: &str = "host_executor_launch_phase";
+/// How an execution's end was reported: `exited` for a natural exit, which
+/// control counts toward the restart back-off, `absent` for a proven stop
+/// such as containment after an executor restart, which it does not, or
+/// `refused` when nothing started.
+const EXIT_CLASSIFIED: &str = "host_executor_exit_classified";
+
+/// The milestones of one launch.
+struct LaunchClock {
+    permit: u64,
+    taken: std::time::Instant,
+}
+
+impl LaunchClock {
+    fn take(queue: &Queue, work: PermanentWork) -> Self {
+        let queued_ms = fs::metadata(queue.path(work, "intent"))
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|queued| queued.elapsed().ok())
+            .map(|queued| u64::try_from(queued.as_millis()).unwrap_or(u64::MAX));
+        tracing::info!(
+            condition = LAUNCH_PHASE,
+            permit = work.permit.id,
+            phase = "taken",
+            queued_ms,
+            "container launch milestone"
+        );
+        Self {
+            permit: work.permit.id,
+            taken: std::time::Instant::now(),
+        }
+    }
+
+    fn reached(&self, phase: &'static str) {
+        tracing::info!(
+            condition = LAUNCH_PHASE,
+            permit = self.permit,
+            phase,
+            since_taken_ms = u64::try_from(self.taken.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "container launch milestone"
+        );
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -33,6 +82,7 @@ struct Settings {
     image_cache_bytes: u64,
     image_bytes: u64,
     range: network::Range,
+    routed_network: Option<routed::Settings>,
     ctr: Tool,
     shim: Tool,
     runc: Tool,
@@ -49,6 +99,82 @@ struct Settings {
 struct Tool {
     path: PathBuf,
     sha256: String,
+}
+
+impl Settings {
+    fn cgroups(&self) -> containers::CgroupBudget {
+        containers::CgroupBudget {
+            parent: self.cgroup_parent.clone(),
+            limits: containers::Limits {
+                cpu_millis: self.cpu_millis,
+                memory_bytes: self.memory_bytes,
+                processes: self.process_limit,
+            },
+        }
+    }
+
+    fn container_runtime(&self) -> Result<containers::Runtime, Failure> {
+        let organisation =
+            containers::Id::try_from(self.organisation).map_err(engine_unavailable)?;
+        containers::Runtime::open(
+            &self.runtime_root,
+            containers::ContainerdConfig {
+                organisation,
+                supervisor_key: None,
+                cgroups: self.cgroups(),
+                image_disk: containers::ImageDiskBudget {
+                    root: self.image_root.clone(),
+                    max_cache_bytes: self.image_cache_bytes,
+                    max_image_bytes: self.image_bytes,
+                },
+                socket: self.containerd_socket.clone(),
+                version: self.containerd_version.clone(),
+                ctr: self.ctr.container()?,
+                shim: self.shim.container()?,
+                runc: self.runc.container()?,
+            },
+            &container_floors(),
+        )
+        .map_err(|_error| {
+            #[cfg(all(test, feature = "native-host-fixture"))]
+            eprintln!("fixture runtime open failed: {_error:?}");
+            local("host_executor_containerd_unavailable")
+        })
+    }
+}
+
+impl ClearNamespace {
+    pub(crate) fn run(self) -> Result<serde_json::Value, Failure> {
+        let settings: Settings =
+            load(&self.config)?.ok_or_else(|| local("host_executor_configuration_missing"))?;
+        let _owner = own_queue(&self.queue)?;
+        let mut runtime = settings.container_runtime()?;
+        let previous = self.previous_journal;
+        match runtime
+            .clear_foreign_namespace(previous)
+            .map_err(engine_unavailable)?
+        {
+            Ok(images) => {
+                tracing::info!(
+                    condition = "host_executor_namespace_cleared",
+                    %previous,
+                    images,
+                    "removed the container namespace a previous executor journal left behind"
+                );
+                Ok(serde_json::json!({"previousJournal": previous, "imagesRemoved": images}))
+            }
+            Err(refusal) => {
+                let condition = clear_refusal_condition(&refusal);
+                tracing::warn!(
+                    condition,
+                    %previous,
+                    ?refusal,
+                    "refused to clear the container namespace; nothing was deleted"
+                );
+                Err(local(condition))
+            }
+        }
+    }
 }
 
 impl Tool {
@@ -117,6 +243,8 @@ struct Host {
     /// Serves project DNS on a thread of its own; it never takes `network`.
     dns: network::DnsServer,
     publications: Arc<Mutex<BTreeMap<Uuid, Publication>>>,
+    project_reads: Arc<Mutex<project_endpoints::Projects>>,
+    mesh_prefixes: routed::Installed,
     settings: Arc<Settings>,
     io: Arc<tokio::runtime::Runtime>,
     #[cfg(all(test, feature = "native-host-fixture"))]
@@ -134,7 +262,58 @@ struct Publication {
     network: network::Network,
     work: PermanentWork,
     handle: network::AttachmentHandle,
-    evidence: endpoints::Evidence,
+    local_until: Option<Instant>,
+    consumer_refused: bool,
+    /// Whether the resolver has answered for this replica yet, and why it
+    /// stopped if it has, so each change is logged once.
+    local_name: Option<Result<(), project_endpoints::Lapse>>,
+    /// The attachment's kernel deadline the loop last installed.
+    deadline: Option<Instant>,
+}
+
+const LOCAL_NAME_WITHDRAWN: &str = "host_executor_local_name_withdrawn";
+const LOCAL_NAME_RESTORED: &str = "host_executor_local_name_restored";
+
+impl Publication {
+    /// Logs when the resolver stops or resumes answering for this replica
+    /// while its own task still runs. Nothing is logged before the first
+    /// answer.
+    fn record_local_name(&mut self, now: Result<(), project_endpoints::Lapse>) {
+        let permit = self.work.permit.id;
+        match (self.local_name, now) {
+            (Some(Err(_)), Ok(())) => {
+                tracing::info!(
+                    condition = LOCAL_NAME_RESTORED,
+                    permit,
+                    "local name answered again"
+                );
+            }
+            (Some(Ok(())), Err(lapse)) => tracing::warn!(
+                condition = LOCAL_NAME_WITHDRAWN,
+                cause = lapse.cause(),
+                permit,
+                "local name withdrawn while the task runs"
+            ),
+            (Some(Err(before)), Err(lapse)) if before != lapse => tracing::warn!(
+                condition = LOCAL_NAME_WITHDRAWN,
+                cause = lapse.cause(),
+                permit,
+                "local name still withdrawn for another cause"
+            ),
+            _ => {}
+        }
+        if self.local_name.is_some() || now.is_ok() {
+            self.local_name = Some(now);
+        }
+    }
+
+    /// Names the end of the hold once the attachment's kernel deadline has
+    /// passed. Nothing else in the loop runs after it.
+    fn record_deadline(&mut self, now: Instant) {
+        if let Some(lapse) = project_endpoints::past_deadline(self.deadline, now) {
+            self.record_local_name(Err(lapse));
+        }
+    }
 }
 
 /// The local fence floor, persisted beside the queue and held in the
@@ -175,7 +354,12 @@ impl Networks {
     ) -> Result<network::Outcome, Failure> {
         self.controller
             .execute(id, command, target, &self.floors)
-            .map_err(engine_unavailable)
+            .map_err(|error| match error {
+                network::Error::InvalidRange => {
+                    local("host_executor_project_network_range_conflict")
+                }
+                other => engine_unavailable(other),
+            })
     }
 
     /// Hand the controller a changed floor, so the view DNS answers from is
@@ -188,51 +372,94 @@ impl Networks {
     }
 }
 
-/// The local endpoints whose committed evidence is current for `name`.
+/// Local results also require a live observation of their own task.
 fn published_dns(
     publications: &BTreeMap<Uuid, Publication>,
+    projects: &project_endpoints::Projects,
+    installed: &BTreeSet<(NodeActor, canaveral_mesh::ProjectPrefix)>,
+    node: NodeActor,
     network: network::Network,
     name: &network::EndpointName,
     clock: network::Deadline,
-) -> Option<Vec<network::AttachmentHandle>> {
+) -> Option<(Vec<network::AttachmentHandle>, Vec<Ipv4Addr>)> {
     let now = Instant(clock.millis.get().saturating_mul(1_000_000));
-    let named = |entry: &&Publication| {
-        let object = entry.work.object.id;
-        entry.network == network
-            && (name.as_str() == format!("svc-{object}")
-                || name.as_str() == format!("svc-{object}-{}", entry.work.replica))
-    };
-    let handles: Vec<_> = publications
-        .values()
-        .filter(named)
-        .filter(|entry| entry.evidence.current(now) == Some(true))
-        .map(|entry| entry.handle)
-        .collect();
-    if handles.is_empty() {
-        for entry in publications.values().filter(named) {
-            tracing::debug!(
-                permit = entry.work.permit.id,
-                evidence = ?entry.evidence.current(now),
-                "project DNS answered SERVFAIL"
-            );
+    let name = name.as_str().strip_prefix("svc-")?;
+    let (service, suffix) = name.split_at_checked(36)?;
+    let service = Uuid::parse_str(service).ok()?;
+    let replica = if suffix.is_empty() {
+        None
+    } else {
+        let ordinal = suffix.strip_prefix('-')?;
+        let replica: u16 = ordinal.parse().ok()?;
+        if ordinal != replica.to_string() {
+            return None;
         }
-    }
-    endpoints::answer(handles)
+        Some(replica)
+    };
+    let project = publications
+        .values()
+        .find(|entry| entry.network == network)?
+        .work
+        .object
+        .collection
+        .project()?;
+    let evidence = projects.by_project.get(&project)?;
+    project_endpoints::resolve(
+        evidence,
+        now,
+        node,
+        service,
+        replica,
+        |row| {
+            publications
+                .values()
+                .find(|entry| {
+                    entry.network == network
+                        && entry.work.object.id == service
+                        && entry.work.replica == row.replica
+                        && entry.work.permit.id == row.permit
+                        && entry.local_until.is_some_and(|until| now < until)
+                })
+                .map(|entry| entry.handle)
+        },
+        |slice| {
+            slice.routed
+                && canaveral_mesh::ProjectPrefix::try_from(slice.base)
+                    .is_ok_and(|prefix| installed.contains(&(slice.node, prefix)))
+        },
+    )
 }
 
 /// Project DNS on a thread of its own. It reads the view the network
 /// controller publishes and the publications, never the controller, so an
-/// operation in flight there does not delay it.
+/// operation in flight there does not delay it. On a routed host it reads
+/// the mesh prefixes another thread keeps current, and none once that read
+/// is stale.
 fn start_dns(
     dns: network::DnsServer,
     publications: Arc<Mutex<BTreeMap<Uuid, Publication>>>,
-) -> Result<threads::DnsPolling, Failure> {
+    project_reads: Arc<Mutex<project_endpoints::Projects>>,
+    mesh_prefixes: routed::Installed,
+    node: NodeActor,
+) -> Result<threads::Polling, Failure> {
     let failing = std::sync::atomic::AtomicBool::new(false);
-    threads::DnsPolling::start(move || {
+    threads::Polling::start(&threads::DNS, move || {
         use std::sync::atomic::Ordering;
-        let served = dns.poll_committed(|network, name, clock| {
+        let served = dns.poll_project(|network, name, clock| {
             let publications = publications.lock().ok()?;
-            published_dns(&publications, network, name, clock)
+            let project_reads = project_reads.lock().ok()?;
+            let none = routed::Prefixes::new();
+            mesh_prefixes.read(std::time::Instant::now(), |installed| {
+                published_dns(
+                    &publications,
+                    &project_reads,
+                    installed.unwrap_or(&none),
+                    node,
+                    network,
+                    name,
+                    clock,
+                )
+            })
         });
         match served {
             // Warn once when polling starts failing, and once when it recovers.
@@ -322,21 +549,9 @@ impl Worker {
     fn build_host(self) -> Result<(Host, File), Failure> {
         let settings: Settings =
             load(&self.config)?.ok_or_else(|| local("host_executor_configuration_missing"))?;
-        private_file::private_state_dir(&self.queue).map_err(engine_unavailable)?;
-        let owner = private_file::open_private(&self.queue.join("supervisor.lock"), true)
-            .map_err(engine_unavailable)?;
-        owner
-            .try_lock()
-            .map_err(|_| local("host_executor_already_owned"))?;
-        let cgroups = containers::CgroupBudget {
-            parent: settings.cgroup_parent.clone(),
-            limits: containers::Limits {
-                cpu_millis: settings.cpu_millis,
-                memory_bytes: settings.memory_bytes,
-                processes: settings.process_limit,
-            },
-        };
-        let restart_cutoffs = cgroups
+        let owner = own_queue(&self.queue)?;
+        let restart_cutoffs = settings
+            .cgroups()
             .contain_on_restart()
             .map_err(|_| local("host_executor_restart_containment_unconfirmed"))?;
         let restart_contained_at =
@@ -360,29 +575,11 @@ impl Worker {
         ] {
             private_file::private_state_dir(dir).map_err(engine_unavailable)?;
         }
-        let organisation =
-            containers::Id::try_from(settings.organisation).map_err(engine_unavailable)?;
-        let runtime = containers::Runtime::open(
-            &settings.runtime_root,
-            containers::ContainerdConfig {
-                organisation,
-                supervisor_key: None,
-                cgroups,
-                image_disk: containers::ImageDiskBudget {
-                    root: settings.image_root.clone(),
-                    max_cache_bytes: settings.image_cache_bytes,
-                    max_image_bytes: settings.image_bytes,
-                },
-                socket: settings.containerd_socket.clone(),
-                version: settings.containerd_version.clone(),
-                ctr: settings.ctr.container()?,
-                shim: settings.shim.container()?,
-                runc: settings.runc.container()?,
-            },
-            &container_floors(),
-        )
-        .map_err(|_| local("host_executor_containerd_unavailable"))?;
-        let engine = network::Linux::new(network::LinuxConfig {
+        let runtime = settings.container_runtime()?;
+        if !disjoint_workload_range(settings.range.base, settings.range.prefix) {
+            return Err(local("host_executor_project_network_range_conflict"));
+        }
+        let network_config = network::LinuxConfig {
             ip: settings.ip.network()?,
             nsenter: settings.nsenter.network()?,
             nft: settings.nft.network()?,
@@ -391,7 +588,15 @@ impl Worker {
             denied: Vec::new(),
             upstream: None,
             dns_port: 53,
-        })
+        };
+        let engine = match &settings.routed_network {
+            Some(routed) => network::Linux::new_routed(
+                network_config,
+                routed.namespace()?,
+                routed.interface.clone(),
+            ),
+            None => network::Linux::new(network_config),
+        }
         .map_err(|_| local("host_executor_network_engine_unavailable"))?;
         let network = network::ProjectNetworks::open(
             &settings.network_root,
@@ -399,7 +604,22 @@ impl Worker {
             &network_floors,
             engine,
         )
-        .map_err(|_| local("host_executor_network_journal_unavailable"))?;
+        .map_err(|error| match error {
+            network::Error::ModeChanged(networks) => {
+                let projects: Vec<_> = networks
+                    .iter()
+                    .map(|network| format!("{}/{}", Uuid::from(network.project), network.generation))
+                    .collect();
+                tracing::error!(
+                    condition = "host_executor_network_mode_change_requires_drain",
+                    routed = settings.routed_network.is_some(),
+                    ?projects,
+                    "project networks of the other mode remain; drain the host before changing routedNetwork"
+                );
+                local("host_executor_network_mode_change_requires_drain")
+            }
+            _ => local("host_executor_network_journal_unavailable"),
+        })?;
         let host = Host {
             state_dir: self.state_dir,
             queue,
@@ -410,6 +630,8 @@ impl Worker {
             restart_contained_at,
             dns: network.dns_server(),
             publications: Arc::default(),
+            project_reads: Arc::default(),
+            mesh_prefixes: Arc::new(threads::Fresh::new(threads::MESH_PREFIX_FRESHNESS)),
             network: Arc::new(Mutex::new(Networks {
                 controller: network,
                 floors: network_floors,
@@ -430,12 +652,21 @@ struct Reaper {
     query: Option<FloorRead>,
     recovery_after: u64,
     recovery: Option<std::thread::JoinHandle<()>>,
+    network_sweep: routed::Sweep,
+    namespace: NamespaceRetirement,
 }
 
 impl Host {
     fn run_loop(&self, finished: impl Fn() -> bool) -> Result<(), Failure> {
         // Stopped when the loop returns, on every path.
-        let mut dns = start_dns(self.dns.clone(), self.publications.clone())?;
+        let mut dns = start_dns(
+            self.dns.clone(),
+            self.publications.clone(),
+            self.project_reads.clone(),
+            self.mesh_prefixes.clone(),
+            self.queue.subject.actor(),
+        )?;
+        let mut prefixes = routed::prefix_refresh(self)?;
         let mut jobs = BTreeMap::new();
         let mut next_scan = std::time::Instant::now();
         let mut reaper = Reaper::default();
@@ -447,12 +678,39 @@ impl Host {
                 }
                 next_scan = std::time::Instant::now() + Duration::from_millis(250);
             }
-            if stopping && jobs.is_empty() && reaper.query.is_none() && reaper.recovery.is_none() {
+            reaper.network_sweep.poll(self, stopping)?;
+            if stopping
+                && jobs.is_empty()
+                && reaper.query.is_none()
+                && reaper.recovery.is_none()
+                && reaper.network_sweep.idle()
+            {
+                // A host that stops idle, such as one drained before its
+                // removal, does not wait out the settle period.
+                if self
+                    .queue
+                    .queued_intents()
+                    .is_ok_and(|intents| intents.is_empty())
+                {
+                    self.retire_namespace(&mut reaper.namespace);
+                }
                 return Ok(());
             }
             dns.check();
+            if let Some(prefixes) = &mut prefixes {
+                prefixes.check();
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    fn retire_namespace(&self, retirement: &mut NamespaceRetirement) {
+        let outcome = self
+            .runtime
+            .lock()
+            .map_err(|_| ())
+            .and_then(|mut runtime| runtime.retire_empty_namespace().map_err(|_| ()));
+        retirement.record(std::time::Instant::now(), outcome);
     }
 
     fn pass(
@@ -506,7 +764,17 @@ impl Host {
         let mut held = BTreeSet::new();
         let mut done = Vec::new();
         let mut recovery = Vec::new();
-        for intent in self.queue.queued_intents()? {
+        let intents = self.queue.queued_intents()?;
+        // With no execution queued or running, nothing can be unpacking
+        // images into the namespace, so this journal's emptied one can go
+        // once the host has stayed idle long enough that no replacement is
+        // on its way.
+        if !intents.is_empty() || !jobs.is_empty() || reaper.recovery.is_some() {
+            reaper.namespace.busy();
+        } else if reaper.namespace.due(std::time::Instant::now()) {
+            self.retire_namespace(&mut reaper.namespace);
+        }
+        for intent in intents {
             let permit = intent.dispatch.work.permit.id;
             let work = intent.dispatch.work;
             if jobs.contains_key(&permit) {
@@ -640,78 +908,100 @@ impl Host {
         self.publications.lock().map_err(engine_unavailable)
     }
 
-    /// Reads this publication's own endpoint row every
-    /// [`endpoints::READ_PERIOD`] on a thread of its own, so no call the
-    /// supervision loop makes (a renewal, a fence-floor read, waiting for the
-    /// runtime) can delay the evidence the resolver relies on. The thread
-    /// ends once the publication is gone; the supervision loop fails the
-    /// execution if it ends sooner.
+    /// Each execution keeps its own polling thread so a blocked runtime
+    /// operation leaves discovery responsive. A shared schedule admits
+    /// only one read per project each period, including during handover.
     fn spawn_endpoint_reads(
         &self,
         generation: Uuid,
         work: PermanentWork,
-        ports: usize,
     ) -> Result<std::thread::JoinHandle<Option<()>>, Failure> {
         let (reader, host) = (self.clone(), self.clone());
+        let project = work.object.collection.project().ok_or_else(crypto_error)?;
         let mut condition = None;
         threads::spawn_reads(
             self.io.clone(),
-            endpoints::READ_BOUND,
-            endpoints::READ_PERIOD,
-            move || reader.endpoint_request(work),
+            project_endpoints::READ_BOUND,
+            project_endpoints::READ_PERIOD,
+            move || {
+                let reader = reader.clone();
+                let (boot, sent) = reader.queue.sample().ok_or_else(crypto_error)?;
+                let eligible = reader
+                    .publications()?
+                    .get(&generation)
+                    .is_some_and(|publication| !publication.consumer_refused);
+                let begin = eligible
+                    && reader
+                        .project_reads
+                        .lock()
+                        .map_err(engine_unavailable)?
+                        .begin(project, boot, sent);
+                // A read past its bound reaches `apply` with this context, so
+                // it counts as failed in transit rather than vanishing.
+                let context = begin.then_some((boot, sent));
+                Ok((context, async move {
+                    if !begin {
+                        return Ok(None);
+                    }
+                    reader.endpoint_request(work).await.map(Some)
+                }))
+            },
             move |result| {
-                let result = result.and_then(|(page, boot, sent)| {
-                    let (_, received) = host
-                        .queue
-                        .sample()
-                        .filter(|(current, _)| *current == boot)
-                        .ok_or_else(crypto_error)?;
-                    Ok((page, sent, received))
-                });
+                let Ok(mut publications) = host.publications.lock() else {
+                    return false;
+                };
+                if !publications.contains_key(&generation) {
+                    return false;
+                }
+                let Ok((Some((boot, sent)), result)) = result else {
+                    return true;
+                };
+                let Some(result) = result.transpose() else {
+                    return true;
+                };
+                let Some((_, received)) =
+                    host.queue.sample().filter(|(current, _)| *current == boot)
+                else {
+                    return true;
+                };
+                if result
+                    .as_ref()
+                    .is_err_and(project_endpoints::consumer_refused)
+                {
+                    if let Some(publication) = publications.get_mut(&generation) {
+                        publication.consumer_refused = true;
+                        publication.local_until = None;
+                    }
+                    if let Ok(assignment) = network::AssignmentId::try_from(generation) {
+                        host.dns
+                            .snapshot()
+                            .fence_more(&BTreeSet::from([assignment]));
+                    }
+                    return true;
+                }
                 let degraded = match &result {
                     Err(Failure::Api(ErrorCode::RateLimited)) => {
                         Some("host_executor_endpoint_reads_rate_limited")
                     }
-                    Ok((page, ..)) if !endpoints::own_rows_complete(page, work.replica, ports) => {
-                        Some("host_executor_endpoint_page_overflow")
-                    }
                     _ => None,
                 };
                 if degraded.is_some() && degraded != condition {
-                    tracing::warn!(
-                        condition = degraded,
-                        permit = work.permit.id,
-                        request = "service_endpoints",
-                        path = "placement_v1/service_endpoints",
-                        "endpoint evidence reads degraded"
-                    );
+                    tracing::warn!(condition = degraded, project_id = %project.project_id,
+                        "project endpoint reads rate limited");
                 }
                 condition = degraded;
-                let Ok(mut publications) = host.publications.lock() else {
+                let Ok(mut projects) = host.project_reads.lock() else {
                     return false;
                 };
-                let Some(publication) = publications
-                    .get_mut(&generation)
-                    .filter(|publication| publication.work == work)
-                else {
-                    return false;
-                };
+                projects.by_project.retain(|scope, _| {
+                    publications
+                        .values()
+                        .any(|entry| entry.work.object.collection.project() == Some(*scope))
+                });
+                let evidence = projects.by_project.entry(project).or_default();
                 match result {
-                    // Every row of one replica carries the same
-                    // `validUntil`, so even a partial page is evidence.
-                    Ok((page, sent, received)) => {
-                        publication.evidence.set(work, &page, sent, received)
-                    }
-                    Err(error) => {
-                        tracing::debug!(
-                            permit = work.permit.id,
-                            request = "service_endpoints",
-                            path = "placement_v1/service_endpoints",
-                            %error,
-                            "endpoint evidence read failed"
-                        );
-                        publication.evidence.failed(&error);
-                    }
+                    Ok(snapshot) => evidence.set(snapshot, sent, received),
+                    Err(error) => evidence.failed(sent, &error),
                 }
                 true
             },
@@ -719,36 +1009,28 @@ impl Host {
         .map_err(engine_unavailable)
     }
 
-    /// One request for this replica's own rows: the page starts right after
-    /// the previous replica, so one page always holds them. It returns the
-    /// boot and send time it sampled with the page.
-    fn endpoint_request(
+    async fn endpoint_request(
         &self,
         work: PermanentWork,
-    ) -> Result<
-        impl std::future::Future<Output = Result<(ServiceEndpointPage, Uuid, Instant), Failure>>,
-        Failure,
-    > {
+    ) -> Result<ProjectEndpointSnapshot, Failure> {
         let member = self.member()?;
         let (subject, key) = member.local_identity()?;
         if subject != self.queue.subject {
             return Err(local("host_executor_enrolment_changed"));
         }
-        let (boot, sent) = self.queue.sample().ok_or_else(crypto_error)?;
-        let request = placement::Request::ServiceEndpoints {
+        let request = placement::Request::ProjectEndpoints {
             nonce: Uuid::new_v4(),
             consumer: work,
-            object: work.object,
-            after: endpoints::own_rows_after(work.replica),
         };
-        Ok(async move {
-            let (probe, _unused) = mesh::probe_channel();
-            let reply = member::contact_placement(&member, &key, request, probe).await?;
-            let placement::Reply::Endpoints { page, .. } = reply else {
-                return Err(crypto_error());
-            };
-            Ok((page, boot, sent))
-        })
+        let (probe, _unused) = mesh::probe_channel();
+        let reply = member::contact_placement(&member, &key, request, probe).await?;
+        let placement::Reply::ProjectEndpoints { snapshot, .. } = reply else {
+            return Err(crypto_error());
+        };
+        if !project_endpoints::valid(&snapshot) {
+            return Err(crypto_error());
+        }
+        Ok(snapshot)
     }
 
     fn member(&self) -> Result<member::MemberState, Failure> {
@@ -885,10 +1167,25 @@ impl Host {
         }
         let recovering = old.is_some();
         let mut cut = old.unwrap_or_else(|| Cut::new(intent.generation));
-        let network_id = network::Network {
-            project: project.project_id.try_into().map_err(engine_unavailable)?,
-            generation: NonZeroU64::MIN,
+        let project_id = project.project_id.try_into().map_err(engine_unavailable)?;
+        // Local and routed networks are both named by the committed slice
+        // generation. Control allocates a new slice, with a new generation,
+        // after the host cleans an old one, so a retired network of either
+        // mode never blocks the next placement of the same project.
+        let network_binding = if recovering {
+            None
+        } else {
+            let binding = self.routed_binding(work, project_id)?;
+            cut.network_generation = Some(binding.network.generation);
+            self.settings.routed_network.is_some().then_some(binding)
         };
+        let network_id = network::Network {
+            project: project_id,
+            generation: cut.network_generation.unwrap_or(NonZeroU64::MIN),
+        };
+        if recovering && cut.attach_issued && cut.network_generation.is_none() {
+            return Err(local("host_executor_network_binding_unconfirmed"));
+        }
         let assignment = intent.generation.try_into().map_err(engine_unavailable)?;
         let private = self.queue.root.join(intent.generation.to_string());
         let exit_path = private.join("natural-exit.json");
@@ -907,11 +1204,12 @@ impl Host {
                 save(&cut_file, &cut, true)?;
             }
             return self.cleanup(
-                &intent, execution, network_id, assignment, &private, &cut_file, &mut cut,
+                &intent, execution, network_id, assignment, &private, &cut_file, &mut cut, true,
             );
         }
         // Once the cut exists, recovery only cleans up or publishes a refusal.
         save(&cut_file, &cut, false)?;
+        let launch = LaunchClock::take(&self.queue, work);
         let started = (|| {
             let member = self.member()?;
             let (subject, key) = member.local_identity()?;
@@ -1058,17 +1356,20 @@ impl Host {
             ) {
                 return Err(local("host_executor_first_placement_refused"));
             }
+            launch.reached("authorized");
 
             let started = self.prepare_and_run(
                 &intent,
                 scope,
                 network_id,
+                network_binding.as_ref(),
                 assignment,
                 &private,
                 &cut_file,
                 &mut cut,
                 &driver,
                 &mut binding,
+                &launch,
             );
             drop(binding);
             if driver.fence_natural_end().is_err() {
@@ -1090,7 +1391,7 @@ impl Host {
             }
         }
         let cleanup = self.cleanup(
-            &intent, execution, network_id, assignment, &private, &cut_file, &mut cut,
+            &intent, execution, network_id, assignment, &private, &cut_file, &mut cut, false,
         );
         started.and(cleanup)
     }
@@ -1101,14 +1402,17 @@ impl Host {
         intent: &Intent,
         scope: registry::RegistryProject,
         network_id: network::Network,
+        network_binding: Option<&routed::Binding>,
         assignment: network::AssignmentId,
         private: &Path,
         cut_file: &Path,
         cut: &mut Cut,
         driver: &Arc<ContainerDriver>,
         binding: &mut ss::DriverBinding<'_, ContainerDriver, ss::FileStore>,
+        launch: &LaunchClock,
     ) -> Result<(), Failure> {
         let (spec, images) = self.io.block_on(self.pull(intent, scope))?;
+        launch.reached("images_pulled");
         // Unpack before taking the runtime that every other execution needs
         // to observe its task: create then finds the images ready. The first
         // replica of an organisation on this host still unpacks inside create.
@@ -1125,6 +1429,7 @@ impl Host {
                 "images unpack inside create instead"
             );
         }
+        launch.reached("images_ready");
         let work = intent.dispatch.work;
         let op = |offset| driver.operation(offset).operation;
         let subnet = {
@@ -1138,8 +1443,11 @@ impl Host {
             {
                 subnet
             } else {
-                let network::Outcome::Ensured(subnet) =
-                    managed.execute(op(6), network::Command::Ensure(network_id), None)?
+                let command = network_binding
+                    .map_or(network::Command::Ensure(network_id), |binding| {
+                        network::Command::EnsureRouted(network_id, binding.subnet)
+                    });
+                let network::Outcome::Ensured(subnet) = managed.execute(op(6), command, None)?
                 else {
                     return Err(local("host_executor_network_unavailable"));
                 };
@@ -1175,14 +1483,24 @@ impl Host {
             )
             .map_err(engine_unavailable)?;
         if result != containers::Outcome::Applied(containers::Effect::Create) {
-            return Err(local("host_executor_prepare_unconfirmed"));
+            return Err(local(prepare_refusal(&result, || {
+                self.runtime
+                    .lock()
+                    .map_err(engine_unavailable)?
+                    .namespace_claim(driver.execution)
+                    .map_err(engine_unavailable)
+            })));
         }
+        launch.reached("created");
         let deadline = binding
             .report()
             .authority
             .ok_or_else(|| local("host_executor_lease_unavailable"))?;
         let mut installed = attachment_deadline(binding.report().origin.boot, deadline.due)?;
-        let attachment = network::Command::Attach(network::AttachmentSpec {
+        if network_binding.is_some_and(|binding| binding.subnet != subnet) {
+            return Err(local("host_executor_network_binding_unconfirmed"));
+        }
+        let attachment_spec = network::AttachmentSpec {
             network: network_id,
             assignment,
             attachment: intent.generation.try_into().map_err(engine_unavailable)?,
@@ -1194,7 +1512,12 @@ impl Host {
                 .map_err(engine_unavailable)?,
             egress: network::Egress::None,
             deadline: Some(installed),
-        });
+        };
+        let attachment = if let Some(binding) = network_binding {
+            network::Command::AttachRouted(attachment_spec, binding.address)
+        } else {
+            network::Command::Attach(attachment_spec)
+        };
         let network::Outcome::Attached(handle, address) = cut.issue(
             recovery::Effect::Attach,
             |cut| save(cut_file, cut, true),
@@ -1206,6 +1529,7 @@ impl Host {
         else {
             return Err(local("host_executor_attachment_unconfirmed"));
         };
+        launch.reached("network_attached");
         #[cfg(all(test, feature = "native-host-fixture"))]
         if let Some(control) = &self.fixture_control {
             use std::sync::atomic::Ordering;
@@ -1224,6 +1548,9 @@ impl Host {
         );
         cut.attachment = Some(handle);
         save(cut_file, cut, true)?;
+        if let Some(binding) = network_binding {
+            self.activate_routed(work, binding)?;
+        }
         self.refresh_floor(vec![intent.generation])?;
         if self
             .networks()?
@@ -1243,13 +1570,14 @@ impl Host {
                 Ok(binding.dispatch(ss::Event::Start))
             },
         )?;
-        if started.report.inventory.state != VmState::Running {
+        if started.report.inventory.state() != VmState::Running {
             return Err(local("host_executor_start_unconfirmed"));
         }
+        launch.reached("task_started");
         cut.start_confirmed = true;
-        cut.armed_deadline = started.report.armed.map(|armed| ArmedDeadline {
+        cut.armed_deadline = started.report.inventory.armed().map(|armed| ArmedDeadline {
             boot: started.report.origin.boot,
-            due: armed.due,
+            due: armed.deadline.due,
         });
         save(cut_file, cut, true)?;
         self.publications()?.insert(
@@ -1258,18 +1586,13 @@ impl Host {
                 network: network_id,
                 work,
                 handle,
-                evidence: endpoints::Evidence::default(),
+                local_until: None,
+                consumer_refused: false,
+                local_name: None,
+                deadline: None,
             },
         );
-        let PermanentConfig::Service(service) = &intent.dispatch.spec.workload else {
-            return Err(local("host_executor_workload_unsupported"));
-        };
-        let ports = service
-            .containers
-            .iter()
-            .map(|container| container.ports.len())
-            .sum();
-        let reads = self.spawn_endpoint_reads(intent.generation, work, ports)?;
+        let reads = self.spawn_endpoint_reads(intent.generation, work)?;
 
         // Fence-floor reads and renewals wait for control on threads of
         // their own: the loop keeps observing the task, so its receipt and
@@ -1305,17 +1628,20 @@ impl Host {
             }
             // A failed sample anchors no extension.
             let before = self.queue.sample().map_or(Instant(0), |(_, now)| now);
+            if let Some(publication) = self.publications()?.get_mut(&intent.generation) {
+                publication.record_deadline(before);
+            }
             let tick = binding.dispatch(ss::Event::Tick);
             let report = tick.report;
             let detail = (
                 tick.outcome,
-                report.inventory.state,
+                report.inventory.state(),
                 last_renewal,
                 installed.millis.get(),
             );
             let due = match liveness::after_observation(
-                report.armed.map(|armed| armed.due),
-                report.inventory.state == VmState::Running,
+                report.inventory.armed().map(|armed| armed.deadline.due),
+                report.inventory.state() == VmState::Running,
                 report
                     .protected_lease_expired
                     .is_some_and(|expiry| expiry.execution == intent.generation),
@@ -1329,7 +1655,7 @@ impl Host {
                     return Ok(());
                 }
             };
-            let observed = liveness::observation_anchor(report.observed_at, before);
+            let observed = liveness::observation_anchor(report.inventory.observed_at(), before);
             lease = Some((report.origin.boot, due, observed));
             let certified = attachment_deadline(report.origin.boot, due)?;
             if certified.millis > installed.millis {
@@ -1416,15 +1742,26 @@ impl Host {
             self.keep_started(intent, boot, observed, due, cutoff, Duration::ZERO)?;
             // The resolver answers for this replica only while this loop
             // keeps seeing the task, and its probes, pass.
+            // ... and never past the attachment's kernel deadline.
             let local_until = match probes.pass(&self.queue, intent) {
-                Ok(()) => probes.publication_expiry(now),
+                Ok(()) => project_endpoints::local_bound(probes.publication_expiry(now), cutoff),
                 Err(error) => {
                     tracing::warn!(condition = "host_executor_probe_unavailable", %error, "service probe unavailable");
                     None
                 }
             };
             if let Some(publication) = self.publications()?.get_mut(&intent.generation) {
-                publication.evidence.local(local_until);
+                publication.local_until = local_until;
+                publication.deadline = Some(cutoff);
+                let project = publication.work.object.collection.project();
+                let projects = self.project_reads.lock().map_err(engine_unavailable)?;
+                let evidence = project.and_then(|project| projects.by_project.get(&project));
+                publication.record_local_name(project_endpoints::local_name(
+                    evidence,
+                    now,
+                    publication.work,
+                    local_until,
+                ));
             }
             // The publication outlives this loop, so its reads cannot have ended:
             // without them the replica would serve SERVFAIL until withdrawn.
@@ -1526,10 +1863,11 @@ impl Host {
                 next = std::time::Instant::now() + Duration::from_secs(4);
                 if let Some(response) = response.as_ref() {
                     let renewed = binding.dispatch(ss::Event::Renewal(response));
-                    let armed_deadline = renewed.report.armed.map(|armed| ArmedDeadline {
-                        boot: renewed.report.origin.boot,
-                        due: armed.due,
-                    });
+                    let armed_deadline =
+                        renewed.report.inventory.armed().map(|armed| ArmedDeadline {
+                            boot: renewed.report.origin.boot,
+                            due: armed.deadline.due,
+                        });
                     if cut.armed_deadline != armed_deadline {
                         cut.armed_deadline = armed_deadline;
                         save(cut_file, cut, true)?;
@@ -1537,8 +1875,12 @@ impl Host {
                     // Dispatch checks inventory before applying a grant.
                     // A workload can exit while the reply is in flight.
                     if let liveness::TickVerdict::Ended(loss) = liveness::after_observation(
-                        renewed.report.armed.map(|armed| armed.due),
-                        renewed.report.inventory.state == VmState::Running,
+                        renewed
+                            .report
+                            .inventory
+                            .armed()
+                            .map(|armed| armed.deadline.due),
+                        renewed.report.inventory.state() == VmState::Running,
                         renewed
                             .report
                             .protected_lease_expired
@@ -1549,7 +1891,7 @@ impl Host {
                             self.queue.record_authority_loss(
                                 intent,
                                 loss,
-                                &(renewed.outcome, renewed.report.inventory.state),
+                                &(renewed.outcome, renewed.report.inventory.state()),
                             )?;
                         }
                         return Ok(());
@@ -1571,7 +1913,7 @@ impl Host {
                         permit = work.permit.id,
                         challenge = heartbeat.request.challenge,
                         lease_due_before_ns = due.0,
-                        lease_due_after_ns = renewed.report.armed.map(|lease| lease.due.0),
+                        lease_due_after_ns = renewed.report.inventory.armed().map(|lease| lease.deadline.due.0),
                         outcome = ?renewed.outcome,
                         "supervisor processed lease renewal"
                     );
@@ -1775,6 +2117,7 @@ impl Host {
         private: &Path,
         cut_file: &Path,
         cut: &mut Cut,
+        recovering: bool,
     ) -> Result<(), Failure> {
         cut.clean(&mut Cleanup {
             host: self,
@@ -1785,6 +2128,18 @@ impl Host {
             private,
             cut_file,
         })?;
+        if let Some((result, reported_as_exit)) = cut.end_class() {
+            tracing::info!(
+                condition = EXIT_CLASSIFIED,
+                permit = intent.dispatch.work.permit.id,
+                result,
+                reported_as_exit,
+                recovering,
+                natural_exit = ?cut.natural_exit,
+                refusal = cut.refusal.as_deref(),
+                "execution end classified"
+            );
+        }
         if let Some((container, exit_status)) = cut.natural_exit {
             self.write_receipt(
                 intent,
@@ -1861,7 +2216,11 @@ impl recovery::Cleanup<network::AttachmentHandle> for Cleanup<'_> {
     }
 
     fn withdraw_endpoints(&mut self) -> Result<(), Failure> {
-        self.host.publications()?.remove(&self.intent.generation);
+        let removed = self.host.publications()?.remove(&self.intent.generation);
+        if let (Some(mut publication), Some((_, now))) = (removed, self.host.queue.sample()) {
+            // An exit in the same tick as the deadline still names it.
+            publication.record_deadline(now);
+        }
         Ok(())
     }
 

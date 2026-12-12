@@ -14,17 +14,7 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 31;
-pub(crate) const RAFT_FORMAT: u32 = 28;
-
-// An incompatible apply format needs fresh snapshot and transport identities.
-const FORMAT_IDENTITIES: (&[u8; 8], &[u8; 4], &[u8]) = match RAFT_FORMAT {
-    28 => (b"CNVSNP23", b"CNVL", b"canaveral-store/21"),
-    _ => panic!("assign new snapshot and wire identities for this Raft format"),
-};
-pub(crate) const SNAPSHOT_MAGIC: &[u8; 8] = FORMAT_IDENTITIES.0;
-pub(crate) const WIRE_MAGIC: &[u8; 4] = FORMAT_IDENTITIES.1;
-pub(crate) const WIRE_ALPN: &[u8] = FORMAT_IDENTITIES.2;
+pub(crate) use crate::format::{RAFT_FORMAT, SCHEMA_VERSION};
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -45,6 +35,7 @@ struct Connections {
     reader: Mutex<Option<Connection>>,
     snapshot_reader: Mutex<Option<Connection>>,
     writer: Mutex<Option<Handle>>,
+    loss_retention_limits: Mutex<crate::replication::LossRetentionLimits>,
     snapshot_limits: Mutex<SnapshotLimits>,
     snapshot_build: snapshot::BuildQueue,
     gate: std::sync::OnceLock<(
@@ -58,12 +49,83 @@ struct Connections {
         std::sync::OnceLock<Arc<dyn crate::replication::MembershipDomainEffect>>,
     trust: tokio::sync::watch::Sender<crate::replication::AppliedTrust>,
     gate_fault: std::sync::atomic::AtomicBool,
+    writer_holds: WriterHolds,
     renewal_commit_pending: std::sync::atomic::AtomicBool,
     loss_commit_pending: std::sync::atomic::AtomicBool,
     loss_prefix_held: tokio::sync::watch::Sender<bool>,
     append_flushed: tokio::sync::watch::Sender<Option<crate::raft::LogId>>,
     #[cfg(test)]
     size_probe_failures: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    size_probe_held: std::sync::atomic::AtomicBool,
+    /// Milliseconds by which apply holds the replies of membership entries.
+    #[cfg(test)]
+    membership_reply_delay: std::sync::atomic::AtomicU64,
+}
+
+/// A writer hold at least this long counts as a busy writer.
+pub(crate) const WRITER_BUSY: std::time::Duration = std::time::Duration::from_secs(1);
+/// A busy hold is still named this long after it ends.
+pub(crate) const WRITER_BUSY_RECENT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Times writer holds for diagnostics only; nothing waits on them.
+pub(crate) struct WriterHolds {
+    base: std::time::Instant,
+    // Milliseconds since `base` plus one; zero when not held or never.
+    since: std::sync::atomic::AtomicU64,
+    slow_end: std::sync::atomic::AtomicU64,
+}
+
+impl WriterHolds {
+    pub(crate) fn new() -> Self {
+        Self {
+            base: std::time::Instant::now(),
+            since: Default::default(),
+            slow_end: Default::default(),
+        }
+    }
+
+    fn now(&self) -> u64 {
+        u64::try_from(self.base.elapsed().as_millis())
+            .unwrap_or(u64::MAX - 1)
+            .saturating_add(1)
+    }
+
+    pub(crate) fn hold(&self) -> WriterHold<'_> {
+        self.since
+            .store(self.now(), std::sync::atomic::Ordering::Release);
+        WriterHold(self)
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.busy_at(self.now())
+    }
+
+    fn busy_at(&self, now: u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        let busy = WRITER_BUSY.as_millis() as u64;
+        let recent = WRITER_BUSY_RECENT.as_millis() as u64;
+        let since = self.since.load(Acquire);
+        let slow_end = self.slow_end.load(Acquire);
+        (since != 0 && now.saturating_sub(since) >= busy)
+            || (slow_end != 0 && now.saturating_sub(slow_end) < recent)
+    }
+
+    fn release(&self, now: u64) {
+        use std::sync::atomic::Ordering::{AcqRel, Release};
+        let since = self.since.swap(0, AcqRel);
+        if since != 0 && now.saturating_sub(since) >= WRITER_BUSY.as_millis() as u64 {
+            self.slow_end.store(now, Release);
+        }
+    }
+}
+
+pub(crate) struct WriterHold<'a>(&'a WriterHolds);
+
+impl Drop for WriterHold<'_> {
+    fn drop(&mut self) {
+        self.0.release(self.0.now());
+    }
 }
 
 pub(crate) struct Handle {
@@ -121,7 +183,7 @@ pub(crate) fn decode<T: DeserializeOwned>(data: &[u8]) -> StorageResult<T> {
 }
 
 impl Database {
-    pub(crate) fn open(path: PathBuf, mode: OpenMode) -> Result<Self, OpenError> {
+    pub(crate) fn open(path: PathBuf, mode: OpenMode, replicated: bool) -> Result<Self, OpenError> {
         let path = match fs::canonicalize(&path) {
             Ok(path) => path,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -250,6 +312,7 @@ impl Database {
             match mode {
                 OpenMode::Existing(expected) => {
                     let found = inspect_existing(&connection, expected)?;
+                    require_store_mode(&connection, replicated)?;
                     if bootstrap_pending(&connection, found.0)? {
                         return Err(OpenError::BootstrapPending);
                     }
@@ -260,7 +323,9 @@ impl Database {
                     if !bootstrap_pending(&connection, version)? {
                         return Err(OpenError::DatabaseExists);
                     }
-                    inspect_existing(&connection, OpenIdentity::InitialEpoch(options))?
+                    let found = inspect_existing(&connection, OpenIdentity::InitialEpoch(options))?;
+                    require_store_mode(&connection, replicated)?;
+                    found
                 }
                 OpenMode::EmptyMember(_) => unreachable!("checked as fresh"),
             }
@@ -278,6 +343,7 @@ impl Database {
                 version,
                 identity,
                 matches!(mode, OpenMode::Bootstrap(_)),
+                replicated,
             )?;
         }
         let directory = path.parent().ok_or_else(unavailable)?;
@@ -312,6 +378,7 @@ impl Database {
                 reader: Mutex::new(Some(reader)),
                 snapshot_reader: Mutex::new(Some(snapshot_reader)),
                 writer: Mutex::new(Some(handle)),
+                loss_retention_limits: Mutex::default(),
                 snapshot_limits: Mutex::default(),
                 snapshot_build: snapshot::BuildQueue::default(),
                 gate: Default::default(),
@@ -320,18 +387,61 @@ impl Database {
                 membership_domain_effect: Default::default(),
                 trust: tokio::sync::watch::Sender::new(crate::replication::AppliedTrust::default()),
                 gate_fault: Default::default(),
+                writer_holds: WriterHolds::new(),
                 renewal_commit_pending: Default::default(),
                 loss_commit_pending: Default::default(),
                 loss_prefix_held: tokio::sync::watch::Sender::new(false),
                 append_flushed: tokio::sync::watch::Sender::new(None),
                 #[cfg(test)]
                 size_probe_failures: Default::default(),
+                #[cfg(test)]
+                size_probe_held: Default::default(),
+                #[cfg(test)]
+                membership_reply_delay: Default::default(),
             }),
         })
     }
 
     pub(crate) fn marker(&self) -> StoreMarker {
         self.identity
+    }
+
+    /// Holds the apply replies of membership entries for `delay`, after
+    /// they commit and apply, so a caller's deadline can pass first.
+    #[cfg(test)]
+    pub(crate) fn delay_membership_replies(&self, delay: std::time::Duration) {
+        self.connections.membership_reply_delay.store(
+            u64::try_from(delay.as_millis()).unwrap(),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn membership_reply_delay(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.connections
+                .membership_reply_delay
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+
+    pub(crate) fn loss_retention_limits(&self) -> crate::replication::LossRetentionLimits {
+        *self
+            .connections
+            .loss_retention_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_loss_retention_limits(
+        &self,
+        limits: crate::replication::LossRetentionLimits,
+    ) {
+        *self
+            .connections
+            .loss_retention_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = limits;
     }
 
     pub(crate) fn snapshot_limits(&self) -> SnapshotLimits {
@@ -360,14 +470,13 @@ impl Database {
     ) -> StorageResult<T> {
         let connections = self.connections.clone();
         tokio::task::spawn_blocking(move || {
-            work(
-                connections
-                    .writer
-                    .lock()
-                    .map_err(|_| StoreError::Unavailable)?
-                    .as_mut()
-                    .ok_or(StoreError::Unavailable)?,
-            )
+            let mut writer = connections
+                .writer
+                .lock()
+                .map_err(|_| StoreError::Unavailable)?;
+            let handle = writer.as_mut().ok_or(StoreError::Unavailable)?;
+            let _held = connections.writer_holds.hold();
+            work(handle)
         })
         .await
         .map_err(|_| StoreError::Unavailable)?
@@ -469,6 +578,7 @@ impl Database {
         self.connections.trust.subscribe()
     }
 
+    /// Publish the committed trust view to the transport after a state change.
     pub(crate) fn reconcile_trust(&self, connection: &Connection) -> StorageResult<()> {
         let Some(transport) = self
             .connections
@@ -494,6 +604,12 @@ impl Database {
         gate: Arc<dyn crate::replication::ConsensusGate>,
     ) {
         let _ = self.connections.gate.set((local, gate));
+    }
+
+    /// Whether the writer is held now, or was released within
+    /// `WRITER_BUSY_RECENT`, after a hold of at least `WRITER_BUSY`.
+    pub(crate) fn writer_busy(&self) -> bool {
+        self.connections.writer_holds.busy()
     }
 
     pub(crate) fn gate_faulted(&self) -> bool {
@@ -650,6 +766,11 @@ impl Database {
         &self.connections.size_probe_failures
     }
 
+    #[cfg(test)]
+    pub(crate) fn size_probe_held(&self) -> &std::sync::atomic::AtomicBool {
+        &self.connections.size_probe_held
+    }
+
     pub(crate) async fn health(
         &self,
     ) -> StorageResult<(Option<u64>, u32, u64, Option<u64>, Option<u64>)> {
@@ -749,8 +870,6 @@ pub(crate) fn quick_check(db: &Connection) -> Result<(), OpenError> {
     }
 }
 
-// New stores stamp all versions together. No older application format
-// can migrate to this binary's format through a pending WAL transaction.
 fn inspect_checkpointed_format(path: &Path) -> Result<(), OpenError> {
     use std::fmt::Write as _;
     let mut uri = String::from("file:");
@@ -784,8 +903,10 @@ fn inspect_format(db: &Connection, version: u32) -> Result<(), OpenError> {
     };
     if version < SCHEMA_VERSION || raft_format != RAFT_FORMAT {
         return Err(OpenError::UnsupportedRaftFormat {
-            found: raft_format,
-            supported: RAFT_FORMAT,
+            found_schema: version,
+            expected_schema: SCHEMA_VERSION,
+            found_format: raft_format,
+            expected_format: RAFT_FORMAT,
         });
     }
     Ok(())
@@ -810,8 +931,27 @@ fn inspect_existing(
         }
         return Err(OpenError::ForeignDatabase);
     }
-    inspect_format(db, version)?;
+    require_supported_schema(version, SCHEMA_VERSION)?;
     quick_check(db)?;
+    let raft_format: u32 = match version {
+        0 => return Err(OpenError::InvalidSchema),
+        1 => 0,
+        _ => db
+            .query_row(
+                "SELECT raft_format FROM identity WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(open_sql)?,
+    };
+    if version < SCHEMA_VERSION || raft_format != RAFT_FORMAT {
+        return Err(OpenError::UnsupportedRaftFormat {
+            found_schema: version,
+            expected_schema: SCHEMA_VERSION,
+            found_format: raft_format,
+            expected_format: RAFT_FORMAT,
+        });
+    }
     let identity = read_identity(db, version)?;
     let (options, epoch) = match expected {
         OpenIdentity::InitialEpoch(options) => (options, 1),
@@ -834,14 +974,9 @@ fn inspect_existing(
     Ok((version, identity))
 }
 
-const RESERVED_LOSS_RECORD_SCHEMA: u32 = 28;
-
 pub(crate) fn require_supported_schema(found: u32, supported: u32) -> Result<(), OpenError> {
     if found > supported {
         return Err(OpenError::NewerSchema { found, supported });
-    }
-    if found == RESERVED_LOSS_RECORD_SCHEMA {
-        return Err(OpenError::ReservedLossRecordSchema);
     }
     Ok(())
 }
@@ -924,19 +1059,33 @@ fn bootstrap_pending(db: &Connection, version: u32) -> Result<bool, OpenError> {
     .map_err(open_sql)
 }
 
+fn require_store_mode(db: &Connection, replicated: bool) -> Result<(), OpenError> {
+    let recorded: bool = db
+        .query_row(
+            "SELECT replicated FROM identity WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(open_sql)?;
+    if recorded != replicated {
+        return Err(OpenError::StoreModeMismatch);
+    }
+    Ok(())
+}
+
 fn migrate(
     db: &mut Connection,
     version: u32,
     identity: StoreMarker,
     bootstrap: bool,
+    replicated: bool,
 ) -> Result<(), OpenError> {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Exclusive)
         .map_err(open_sql)?;
-    for next in version + 1..=SCHEMA_VERSION {
-        if next == RESERVED_LOSS_RECORD_SCHEMA {
-            continue;
-        }
+    // Schema IDs 10 through 37 belong to other drafts.
+    // Existing stores must pass the format check before this initializer runs.
+    for next in (version + 1..=9).chain([38, 39, 40, 41, 42, 43, 44, 45, 46, 47, SCHEMA_VERSION]) {
         match next {
             1 => {
                 tx.execute_batch(include_str!("schema_v1.sql"))
@@ -960,19 +1109,89 @@ fn migrate(
                 tx.execute("UPDATE identity SET raft_format = 1", [])
                     .map_err(open_sql)?;
             }
-            5..=19 | 23..=27 | 29..=30 => {}
-            20 => {
-                tx.execute_batch(include_str!("schema_v20.sql"))
+            5 => {}
+            6 => {
+                tx.execute("UPDATE identity SET raft_format = 3", [])
                     .map_err(open_sql)?;
             }
-            21 => {
-                tx.execute_batch(include_str!("schema_v21.sql"))
+            // Placement holds, assignment commands, the scheduler receipt queue
+            // and assignment tenancy change the replicated values: Raft format 4.
+            7 => {
+                tx.execute("UPDATE identity SET raft_format = 4", [])
                     .map_err(open_sql)?;
             }
-            22 => {
-                tx.execute_batch(include_str!("schema_v22.sql"))
+            // The ordinary reservation limit and stored failover provenance
+            // change how a committed assignment applies: Raft format 5.
+            8 => {
+                tx.execute("UPDATE identity SET raft_format = 5", [])
                     .map_err(open_sql)?;
             }
+            // Ephemeral requests, leases, quotas and the replicated clock change
+            // the replicated values: Raft format 6.
+            9 => {
+                tx.execute("UPDATE identity SET raft_format = 6", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 38 / Raft 35 records the standalone or replicated store mode.
+            38 => {
+                tx.execute_batch("ALTER TABLE identity ADD COLUMN replicated INTEGER NOT NULL DEFAULT 0 CHECK (replicated IN (0,1));")
+                    .map_err(open_sql)?;
+                tx.execute("UPDATE identity SET replicated = ?1", [replicated])
+                    .map_err(open_sql)?;
+                tx.execute("UPDATE identity SET raft_format = 35", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 39 adds durable volume records in the existing records table.
+            39 => {
+                tx.execute("UPDATE identity SET raft_format = 36", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 40 adds control membership intents, effects, receipts and evidence.
+            40 => {
+                tx.execute("UPDATE identity SET raft_format = 37", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 41 adds service replica health, retiring spans and restart
+            // streaks, and the service probe, readiness and scale-down commands.
+            41 => {
+                tx.execute("UPDATE identity SET raft_format = 38", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 42 adds leaf pins, endpoint updates, departing-voter
+            // dispositions, domain-effect versions and trust checkpoint archives.
+            42 => {
+                tx.execute("UPDATE identity SET raft_format = 39", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 43 adds leader-proven internal commands: retained
+            // loss positions and pins, and durable renewal confirmations.
+            43 => {
+                tx.execute_batch(include_str!("schema_leader_command.sql"))
+                    .map_err(open_sql)?;
+                tx.execute("UPDATE identity SET raft_format = 40", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 44 adds protected execution admission and renewal records.
+            44 => {
+                tx.execute("UPDATE identity SET raft_format = 41", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 45 adds remote placement progress and committed-clock margins.
+            45 => {
+                tx.execute("UPDATE identity SET raft_format = 42", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 46 records contact for each enrolled host incarnation.
+            46 => {
+                tx.execute("UPDATE identity SET raft_format = 43", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 47 persists remote execution and retirement evidence.
+            47 => {
+                tx.execute("UPDATE identity SET raft_format = 44", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 48 persists project network allocations.
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;
@@ -1015,4 +1234,33 @@ fn migrate(
 
 pub(crate) fn sql_index(value: u64) -> StorageResult<i64> {
     i64::try_from(value).map_err(|_| StoreError::Corrupt)
+}
+
+#[cfg(test)]
+mod writer_hold_tests {
+    use super::*;
+
+    #[test]
+    fn a_long_writer_hold_is_named_busy_while_held_and_for_five_seconds_after() {
+        let holds = WriterHolds::new();
+        let ms = |duration: std::time::Duration| duration.as_millis() as u64;
+        assert!(!holds.busy_at(1));
+        holds.since.store(1, std::sync::atomic::Ordering::Release);
+        assert!(!holds.busy_at(ms(WRITER_BUSY)));
+        assert!(holds.busy_at(1 + ms(WRITER_BUSY)));
+        // A short hold leaves nothing behind.
+        holds.release(500);
+        assert!(!holds.busy_at(501));
+        holds
+            .since
+            .store(1_000, std::sync::atomic::Ordering::Release);
+        let end = 1_000 + ms(WRITER_BUSY) + 2_000;
+        holds.release(end);
+        assert!(holds.busy_at(end));
+        assert!(holds.busy_at(end + ms(WRITER_BUSY_RECENT) - 1));
+        assert!(!holds.busy_at(end + ms(WRITER_BUSY_RECENT)));
+        // A real hold through the guard starts and ends cleanly.
+        drop(holds.hold());
+        assert_eq!(holds.since.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
 }

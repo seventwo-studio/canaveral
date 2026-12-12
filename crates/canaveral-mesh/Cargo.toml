@@ -7,6 +7,7 @@ publish = false
 
 [features]
 linux-wire-tests = []
+macos-wire-tests = []
 
 [dependencies]
 crc32fast = "1"
@@ -14,6 +15,17 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 uuid.workspace = true
+zeroize = "1"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
 libc = "0.2"
+tokio = { version = "1", features = ["net", "rt"] }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+gotatun = { version = "=0.10.3", default-features = false, features = ["ring"] }
+
+# The recorded Linux handshake is decrypted independently of GotaTun from the
+# capture's published key log. Both crates are already GotaTun dependencies.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
+blake2 = "0.10"
+ring = "0.17"

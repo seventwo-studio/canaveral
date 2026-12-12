@@ -1,11 +1,16 @@
 //! Platform-neutral peer admission, path selection and opaque relay forwarding.
 #![deny(unsafe_code)]
 
+mod file_lock;
 mod journal;
 #[cfg(any(target_os = "linux", test))]
 pub mod linux;
 #[cfg(not(any(target_os = "linux", test)))]
 pub mod linux {}
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+pub mod macos;
+#[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), test)))]
+pub mod macos {}
 pub mod memory;
 mod path;
 mod relay;
@@ -14,7 +19,8 @@ pub use journal::{FileRevisionStore, RevisionState, RevisionStore, RotationRecor
 pub use path::{Path, PathEvidence, DIRECT_FRESHNESS, PATH_HOLD_DOWN};
 pub use relay::{
     Direction, Pair, Quota, Registration, Relay, RelayAuthority, RelayDatagram, RelayError,
-    RelayLimits, MAX_DATAGRAM_BYTES, MAX_REGISTRATIONS, MAX_REGISTRATION_TTL, MAX_SOURCES,
+    RelayLimits, RelayReceipt, MAX_DATAGRAM_BYTES, MAX_REGISTRATIONS, MAX_REGISTRATION_TTL,
+    MAX_SOURCES,
 };
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +37,8 @@ pub type Tick = Duration;
 
 pub const MAX_PEERS: usize = 1024;
 pub const MAX_ADDRESSES: usize = 32;
+/// Project slices one peer may route.
+pub const MAX_PROJECT_PREFIXES: usize = 8;
 pub const MAX_ENDPOINTS: usize = 16;
 pub const MAX_ROTATION_OVERLAP: Duration = Duration::from_secs(30);
 /// Inner packet MTU of the overlay interface on every platform, so a packet one
@@ -129,10 +137,32 @@ pub(crate) fn continuous_grant(
     admits(now, stamp, previous) && admits(now, stamp, next)
 }
 
+/// A WireGuard private key that is overwritten with zeroes when dropped. It
+/// has no `Copy`, `Clone` or revealing `Debug`, so the configuration
+/// holds the one copy the caller handed over.
+pub struct PrivateKey(zeroize::Zeroizing<[u8; 32]>);
+
+impl PrivateKey {
+    pub fn new(bytes: [u8; 32]) -> Self {
+        Self(zeroize::Zeroizing::new(bytes))
+    }
+
+    /// Borrow the key bytes. Adapters pass them to the native tunnel only.
+    pub fn expose(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for PrivateKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PrivateKey(redacted)")
+    }
+}
+
 pub struct InterfaceConfig {
     pub scope: Scope,
     pub node: NodeId,
-    pub private_key: [u8; 32],
+    pub private_key: PrivateKey,
     pub overlay_addresses: BTreeSet<IpAddr>,
     pub listen: SocketAddr,
 }
@@ -152,15 +182,16 @@ pub struct Rotation {
     pub max_overlap: Duration,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Grace {
     pub previous_key: PublicKey,
     pub deadline: Tick,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct EnforcedPeer {
     pub allowed_addresses: BTreeSet<IpAddr>,
+    pub project_prefixes: BTreeSet<ProjectPrefix>,
     pub grace: Option<Grace>,
 }
 
@@ -170,6 +201,38 @@ pub struct EnforcedPeer {
 pub struct Enforcement {
     pub stamp: AppliedRevision,
     pub peers: BTreeMap<PublicKey, EnforcedPeer>,
+}
+
+/// A /26 committed project slice. This type carries only routable bases
+/// in the installation's dedicated project pool.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(try_from = "std::net::Ipv4Addr", into = "std::net::Ipv4Addr")]
+pub struct ProjectPrefix(std::net::Ipv4Addr);
+
+impl ProjectPrefix {
+    pub const LENGTH: u8 = 26;
+
+    pub fn contains(self, address: IpAddr) -> bool {
+        matches!(address, IpAddr::V4(address) if u32::from(address) & !63 == u32::from(self.0))
+    }
+}
+
+impl TryFrom<std::net::Ipv4Addr> for ProjectPrefix {
+    type Error = &'static str;
+
+    fn try_from(address: std::net::Ipv4Addr) -> Result<Self, Self::Error> {
+        let base = u32::from(address);
+        if base & 63 != 0 || !(0x0a80_0000..0x0a90_0000).contains(&base) {
+            return Err("not an aligned project prefix");
+        }
+        Ok(Self(address))
+    }
+}
+
+impl From<ProjectPrefix> for std::net::Ipv4Addr {
+    fn from(prefix: ProjectPrefix) -> Self {
+        prefix.0
+    }
 }
 
 /// Validate before projecting a native prefix to an exact overlay address.
@@ -199,6 +262,7 @@ pub struct PeerPlan {
     pub epoch: u64,
     pub revision: u64,
     pub peers: BTreeMap<NodeId, Peer>,
+    pub project_prefixes: BTreeMap<NodeId, BTreeSet<ProjectPrefix>>,
 }
 
 impl PeerPlan {
@@ -220,7 +284,69 @@ pub struct PeerStats {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AdapterCapabilities {
     pub receive_only_key_overlap: bool,
+    /// True when the kernel enforces the grant deadline at the last release
+    /// point without the daemon, so a stalled or dead daemon cannot send
+    /// after it. When false, the userspace packet driver checks the deadline
+    /// before each send: a driver that is not scheduled sends nothing, but a
+    /// stall between that check and the send syscall can let one datagram per
+    /// in-flight send leave after the deadline. Receivers that have applied
+    /// the revocation reject it. For such a node, the lease model's network
+    /// exclusion therefore rests on every other node having applied the
+    /// revocation or run out of lease, never on this node's own deadline.
     pub deadline_in_kernel: bool,
+}
+
+/// A running userspace packet thread started by [`Adapter::packet_driver`].
+/// Dropping the handle stops the thread and waits for it.
+pub struct PacketDriver {
+    stop: Option<Box<dyn FnOnce() + Send>>,
+    thread: Option<std::thread::JoinHandle<io::Result<()>>>,
+}
+
+impl PacketDriver {
+    /// Run `run` on a new named thread. `stop` must make `run` return promptly.
+    pub fn spawn(
+        name: &str,
+        stop: impl FnOnce() + Send + 'static,
+        run: impl FnOnce() -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
+        let thread = std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(run)?;
+        Ok(Self {
+            stop: Some(Box::new(stop)),
+            thread: Some(thread),
+        })
+    }
+
+    /// True once the thread has returned, after an error or a panic included.
+    pub fn is_finished(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+
+    /// Stop the thread and report how it ended. A panic is reported as an error.
+    pub fn stop(mut self) -> io::Result<()> {
+        self.finish()
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if let Some(stop) = self.stop.take() {
+            stop();
+        }
+        match self.thread.take().map(std::thread::JoinHandle::join) {
+            None => Ok(()),
+            Some(Ok(result)) => result,
+            Some(Err(_)) => Err(io::Error::other("mesh packet driver panicked")),
+        }
+    }
+}
+
+impl Drop for PacketDriver {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
 }
 
 /// The native adapter owns the interface, packet gate and final relay egress.
@@ -232,8 +358,14 @@ pub trait Adapter {
     /// or expired grant must invalidate queued admissions before opening again.
     fn set_gate(&mut self, gate: Option<Gate>) -> io::Result<()>;
     fn install(&mut self, enforcement: &Enforcement) -> io::Result<()>;
-    /// Reject any native allowed prefix other than an IPv4 /32 or IPv6 /128.
+    /// Read the native projection, including the exact overlay and project routes.
     fn read_back(&self) -> io::Result<Option<Enforcement>>;
+    /// Check, read-only, the host configuration the adapter depends on but
+    /// does not install. An error [`NeedsOperator::is`] marks cannot be
+    /// repaired by reinstalling the projection.
+    fn check_host(&self) -> io::Result<()> {
+        Ok(())
+    }
     fn peer_stats(&self, peer: PeerIdentity) -> io::Result<Option<PeerStats>>;
     fn kernel_endpoints(&self) -> io::Result<BTreeMap<PublicKey, Option<SocketAddr>>>;
     fn set_path(&mut self, peer: PeerIdentity, path: Option<Path>) -> io::Result<()>;
@@ -245,9 +377,20 @@ pub trait Adapter {
     ) -> io::Result<Option<(usize, SocketAddr)>>;
     fn revoke_relay(&mut self, pair: Pair) -> io::Result<()>;
     fn send_relay(&mut self, packet: RelayDatagram<'_>) -> io::Result<bool>;
+    /// The admission generation: it changes whenever admission closes or a
+    /// fresh admission opens, and never on an in-place renewal. A relay
+    /// receipt carries the value from its read.
+    fn admission(&self) -> u64;
     /// Close admission and remove owned native resources, including after a
     /// prior teardown was interrupted.
     fn uninstall(&mut self) -> io::Result<()>;
+    /// Start the thread that moves packets when the adapter does so in
+    /// userspace. Encryption and release happen only on that thread. Returns
+    /// `None` when the kernel moves packets. A driver that fails or panics
+    /// closes admission before it returns.
+    fn packet_driver(&mut self) -> io::Result<Option<PacketDriver>> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug)]
@@ -260,7 +403,34 @@ pub enum MeshError {
     ReadBackMismatch,
     Adapter(io::Error),
     Journal(io::Error),
+    /// Host configuration changed in a way only an operator can restore.
+    NeedsOperator(io::Error),
 }
+
+/// Host configuration the adapter depends on but does not own changed, such
+/// as the WireGuard listen port or mark or an unrecognised route through the
+/// tunnel. Reinstalling the projection cannot restore it and would rewrite
+/// peers and routes on every attempt; an operator has to.
+#[derive(Debug)]
+pub struct NeedsOperator(pub String);
+
+impl NeedsOperator {
+    pub fn error(kind: io::ErrorKind, message: impl Into<String>) -> io::Error {
+        io::Error::new(kind, Self(message.into()))
+    }
+
+    pub fn is(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+}
+
+impl std::fmt::Display for NeedsOperator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NeedsOperator {}
 
 impl std::fmt::Display for MeshError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -273,6 +443,7 @@ impl std::fmt::Display for MeshError {
             Self::ReadBackMismatch => "mesh adapter read-back differs",
             Self::Adapter(_) => "mesh adapter failed",
             Self::Journal(_) => "mesh revision store failed",
+            Self::NeedsOperator(_) => "mesh host configuration needs an operator",
         })
     }
 }
@@ -289,9 +460,15 @@ pub struct Mesh<A, C, S> {
     local_addresses: BTreeSet<IpAddr>,
     state: RevisionState,
     verified: Option<PeerPlan>,
+    repair: Option<Repair>,
     relay_generations: BTreeMap<NodeId, u64>,
     gate: Option<Gate>,
     paths: BTreeMap<NodeId, path::Selection>,
+}
+
+struct Repair {
+    plan: PeerPlan,
+    cause: Option<MeshError>,
 }
 
 impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
@@ -332,6 +509,7 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
             local_addresses: config.overlay_addresses,
             state,
             verified: None,
+            repair: None,
             relay_generations: BTreeMap::new(),
             gate: None,
             paths: BTreeMap::new(),
@@ -346,29 +524,28 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
             return Err(MeshError::StaleRevision);
         }
         let (enforcement, rotations) = self.project(&plan)?;
+        self.check_host()?;
         let gate = self.gate.take();
         // Take live authority away before any mutation whose outcome could be uncertain.
         let previous = self.verified.take();
+        self.repair = None;
         let paths = std::mem::take(&mut self.paths);
         self.adapter.set_gate(None).map_err(MeshError::Adapter)?;
         self.state.floor = Some(plan.revision);
         self.state.rotations = rotations;
+        self.state.projection = Some(journal::Projection {
+            peers: enforcement
+                .peers
+                .iter()
+                .map(|(&key, peer)| (key, peer.clone()))
+                .collect(),
+            repairing: false,
+        });
         // Keep the reservation in memory on an uncertain save as well.
         self.store
             .save(self.state.clone())
             .map_err(MeshError::Journal)?;
-        self.adapter
-            .install(&enforcement)
-            .map_err(MeshError::Adapter)?;
-        if self
-            .adapter
-            .read_back()
-            .map_err(MeshError::Adapter)?
-            .as_ref()
-            != Some(&enforcement)
-        {
-            return Err(MeshError::ReadBackMismatch);
-        }
+        self.install_projection(&enforcement)?;
         self.state.applied = Some(plan.revision);
         self.store
             .save(self.state.clone())
@@ -416,6 +593,106 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         Ok(stamp)
     }
 
+    fn check_projection(&self, expected: &Enforcement) -> Result<(), MeshError> {
+        if self
+            .adapter
+            .read_back()
+            .map_err(MeshError::Adapter)?
+            .as_ref()
+            == Some(expected)
+        {
+            Ok(())
+        } else {
+            Err(MeshError::ReadBackMismatch)
+        }
+    }
+
+    fn install_projection(&mut self, enforcement: &Enforcement) -> Result<(), MeshError> {
+        self.adapter
+            .install(enforcement)
+            .map_err(MeshError::Adapter)?;
+        self.check_projection(enforcement)
+    }
+
+    fn recorded_projection(&self, stamp: AppliedRevision) -> Result<Enforcement, MeshError> {
+        let projection = self
+            .state
+            .projection
+            .as_ref()
+            .filter(|_| {
+                self.state.floor == Some(stamp.revision) && self.state.applied == self.state.floor
+            })
+            .ok_or(MeshError::ReadBackMismatch)?;
+        Ok(Enforcement {
+            stamp,
+            peers: projection.peers.iter().cloned().collect(),
+        })
+    }
+
+    fn check_live_projection(&self) -> Result<(), MeshError> {
+        self.verified.as_ref().map_or(Ok(()), |plan| {
+            self.check_projection(&self.recorded_projection(plan.stamp())?)
+        })
+    }
+
+    fn check_host(&self) -> Result<(), MeshError> {
+        match self.adapter.check_host() {
+            Err(error) if NeedsOperator::is(&error) => Err(MeshError::NeedsOperator(error)),
+            // Anything else surfaces in the install that follows.
+            _ => Ok(()),
+        }
+    }
+
+    fn begin_repair(&mut self, cause: MeshError) {
+        if let Some(plan) = self.verified.take() {
+            self.repair = Some(Repair {
+                plan,
+                cause: Some(cause),
+            });
+        }
+        self.gate = None;
+        self.paths.clear();
+    }
+
+    /// Repair the last confirmed projection of this running instance.
+    /// The caller must obtain a fresh grant before restoring admission.
+    pub fn reconcile(&mut self, diverged: impl FnOnce(&MeshError)) -> Result<bool, MeshError> {
+        if let Err(cause) = self.check_live_projection() {
+            self.begin_repair(cause);
+        }
+        let Some(repair) = &mut self.repair else {
+            return Ok(false);
+        };
+        let stamp = repair.plan.stamp();
+        let fenced = self.adapter.set_gate(None).map_err(MeshError::Adapter);
+        if let Some(cause) = repair.cause.take() {
+            diverged(&cause);
+        }
+        fenced?;
+        let enforcement = self.recorded_projection(stamp)?;
+        // Drift only an operator can restore would be rewritten on every
+        // attempt. The repair stays pending and the gate fenced.
+        self.check_host()?;
+        self.save_repair(true)?;
+        self.install_projection(&enforcement)?;
+        self.save_repair(false)?;
+        self.verified = self.repair.take().map(|repair| repair.plan);
+        Ok(true)
+    }
+
+    fn save_repair(&mut self, repairing: bool) -> Result<(), MeshError> {
+        let projection = self.state.projection.as_mut().expect("recorded projection");
+        if projection.repairing != repairing {
+            projection.repairing = repairing;
+            if let Err(error) = self.store.save(self.state.clone()) {
+                // A failed journal write requires authority above the floor.
+                self.repair = None;
+                return Err(MeshError::Journal(error));
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_gate(&mut self, gate: Option<Gate>) -> Result<(), MeshError> {
         if gate.is_some_and(|gate| gate.epoch != self.scope.epoch) {
             return Err(MeshError::WrongScope);
@@ -425,11 +702,10 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
             .adapter
             .set_gate(gate.filter(|_| self.verified.is_some()))
         {
-            self.verified = None;
-            self.paths.clear();
+            self.invalidate_native();
             return Err(MeshError::Adapter(error));
         }
-        self.gate = gate;
+        self.gate = gate.filter(|_| self.repair.is_none());
         Ok(())
     }
 
@@ -451,18 +727,36 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
             .map_err(MeshError::Adapter)
     }
 
+    /// Read one relay datagram into `buffer`, admitted under the current
+    /// grant. The receipt names the admission it was read under;
+    /// `Relay::forward` drops it once that admission has ended.
     pub fn receive_relay(
         &self,
         listener: SocketAddr,
         buffer: &mut [u8],
-    ) -> Result<Option<(usize, SocketAddr)>, MeshError> {
-        self.adapter
+    ) -> Result<Option<RelayReceipt>, MeshError> {
+        let admission = self.adapter.admission();
+        let read = self
+            .adapter
             .receive_relay(listener, buffer)
-            .map_err(MeshError::Adapter)
+            .map_err(MeshError::Adapter)?;
+        Ok(read.map(|(size, source)| RelayReceipt {
+            listener,
+            source,
+            size,
+            admission,
+        }))
+    }
+
+    /// Start the adapter's userspace packet thread, if it has one. The daemon
+    /// holds the handle for as long as the mesh runs.
+    pub fn packet_driver(&mut self) -> Result<Option<PacketDriver>, MeshError> {
+        self.adapter.packet_driver().map_err(MeshError::Adapter)
     }
 
     pub fn uninstall(&mut self) -> Result<(), MeshError> {
         self.verified = None;
+        self.repair = None;
         self.gate = None;
         self.paths.clear();
         self.adapter.uninstall().map_err(MeshError::Adapter)
@@ -537,7 +831,7 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
             Some(_) => Err(MeshError::InvalidEvidence),
             None => {
                 if let Err(error) = self.adapter.set_path(peer.identity, Some(path)) {
-                    self.invalidate()?;
+                    self.fence_failed_path()?;
                     return Err(MeshError::Adapter(error));
                 }
                 Ok(())
@@ -556,7 +850,7 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         let path = selection.choose(now);
         if path != selection.current() {
             if let Err(error) = self.adapter.set_path(identity, path) {
-                self.invalidate()?;
+                self.fence_failed_path()?;
                 return Err(MeshError::Adapter(error));
             }
             selection.commit(now, path);
@@ -574,6 +868,15 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         let now = self.clock.now();
         let mut addresses = self.local_addresses.clone();
         let mut keys = BTreeSet::new();
+        let mut prefixes = BTreeSet::new();
+        for (node, slices) in &plan.project_prefixes {
+            if !plan.peers.contains_key(node)
+                || slices.len() > MAX_PROJECT_PREFIXES
+                || slices.iter().any(|slice| !prefixes.insert(*slice))
+            {
+                return Err(MeshError::InvalidPlan);
+            }
+        }
         let mut enforcement = Enforcement {
             stamp: plan.stamp(),
             peers: BTreeMap::new(),
@@ -682,15 +985,42 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
                 identity.public_key,
                 EnforcedPeer {
                     allowed_addresses: peer.overlay_addresses.clone(),
+                    project_prefixes: plan
+                        .project_prefixes
+                        .get(&node)
+                        .cloned()
+                        .unwrap_or_default(),
                     grace,
                 },
             );
         }
+        if addresses
+            .iter()
+            .any(|&address| prefixes.iter().any(|prefix| prefix.contains(address)))
+        {
+            return Err(MeshError::InvalidPlan);
+        }
         Ok((enforcement, rotations))
+    }
+
+    fn fence_failed_path(&mut self) -> Result<(), MeshError> {
+        self.set_gate(None)?;
+        self.invalidate_native();
+        Ok(())
+    }
+
+    fn invalidate_native(&mut self) {
+        if let Err(cause) = self.check_live_projection() {
+            self.begin_repair(cause);
+        } else {
+            self.verified = None;
+            self.paths.clear();
+        }
     }
 
     fn invalidate(&mut self) -> Result<(), MeshError> {
         self.verified = None;
+        self.repair = None;
         self.paths.clear();
         self.set_gate(None)
     }

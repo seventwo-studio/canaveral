@@ -14,14 +14,14 @@ impl NodeIdentity {
     /// The in-memory bootstrap uses an installation-local node ID.
     pub const TRANSIENT_NODE_ID: Uuid = Uuid::nil();
 
-    pub fn actor(self) -> NodeActor {
-        self.0
-    }
-
     /// The caller loads this identity from a validated, durable local
     /// replica marker and its enrolled signing identity.
     pub fn from_local_replica(actor: NodeActor) -> Self {
         Self(actor)
+    }
+
+    pub fn actor(self) -> NodeActor {
+        self.0
     }
 }
 

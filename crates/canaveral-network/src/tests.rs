@@ -48,6 +48,10 @@ struct Fixture {
     /// Hold the next renewal inside the engine for this long, after
     /// saying so on the channel.
     stall: Option<(std::time::Duration, std::sync::mpsc::Sender<()>)>,
+    /// A routed engine: slices are routed over the mesh namespace.
+    routed: bool,
+    /// Addresses whose tracked flows were drained.
+    drained: Vec<Ipv4Addr>,
 }
 
 #[derive(Default, Clone)]
@@ -190,12 +194,29 @@ impl Engine for Fake {
         let engine = self.0.lock().unwrap();
         Ok(!engine.unavailable
             && engine.partial_port.is_none()
-            && inventories
-                .iter()
-                .all(|inventory| !engine.projects.contains_key(&inventory.network)))
+            // Local bridges and routed slices live in different namespaces;
+            // an engine cannot certify the absence of the other mode's state.
+            && inventories.iter().all(|inventory| {
+                inventory.subnet.routed() == engine.routed
+                    && !engine.projects.contains_key(&inventory.network)
+            }))
     }
     fn check_range(&self, _: Uuid, _: Range, _: &[Inventory]) -> Result<(), Error> {
         Ok(())
+    }
+    fn routed(&self) -> bool {
+        self.0.lock().unwrap().routed
+    }
+    fn drain_address(&self, address: Ipv4Addr) -> Result<(), Error> {
+        self.0.lock().unwrap().drained.push(address);
+        Ok(())
+    }
+    fn check_routed_range(&self, _: Uuid, _: Subnet, _: &[Inventory]) -> Result<(), Error> {
+        if self.routed() {
+            Ok(())
+        } else {
+            Err(Error::InvalidRange)
+        }
     }
     fn audit(&mut self, root: Uuid, inventory: &Inventory) -> Result<Confirmation, Error> {
         if inventory.endpoints.iter().any(|endpoint| {
@@ -2058,4 +2079,212 @@ fn the_filtered_view_is_cached_until_a_publish_or_fence_change() {
     ]));
     assert_eq!(snapshot.view().ready(b, &name, now(1)), [address]);
     assert!(snapshot.fenced().is_empty());
+}
+
+/// Switching a host between local and routed project networks is safe only
+/// once it is drained: a journal holding networks of the other mode is
+/// refused before recovery, naming them, in both directions.
+#[test]
+fn a_mode_change_is_refused_until_the_host_is_drained() {
+    let reopen = |dir: &tempfile::TempDir, engine: &Fake| {
+        ProjectNetworks::open(
+            &dir.path().canonicalize().unwrap(),
+            RANGE,
+            &AuthorityFloors::empty(),
+            engine.clone(),
+        )
+        .map(drop)
+    };
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let local = network(1);
+    run(&mut driver, 1, Command::Ensure(local));
+    drop(driver);
+    engine.0.lock().unwrap().routed = true;
+    assert!(matches!(
+        reopen(&dir, &engine),
+        Err(Error::ModeChanged(networks)) if networks == [local]
+    ));
+    engine.0.lock().unwrap().routed = false;
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    assert_eq!(
+        run(&mut driver, 2, Command::Remove(local)),
+        Outcome::Removed
+    );
+    drop(driver);
+
+    engine.0.lock().unwrap().routed = true;
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let routed = network(2);
+    let slice = Subnet {
+        base: Ipv4Addr::new(10, 128, 0, 64),
+        prefix: 26,
+    };
+    assert_eq!(
+        run(&mut driver, 3, Command::EnsureRouted(routed, slice)),
+        Outcome::Ensured(slice)
+    );
+    drop(driver);
+    engine.0.lock().unwrap().routed = false;
+    assert!(matches!(
+        reopen(&dir, &engine),
+        Err(Error::ModeChanged(networks)) if networks == [routed]
+    ));
+
+    // An interrupted Ensure is only a pending operation, and its bridge may
+    // already exist.
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &AuthorityFloors::empty());
+    let interrupted = network(3);
+    engine.0.lock().unwrap().fail_project = Some(interrupted);
+    assert_eq!(
+        run(&mut driver, 1, Command::Ensure(interrupted)),
+        Outcome::Refused(Refusal::Held)
+    );
+    assert!(!driver.state.projects.contains_key(&interrupted.project));
+    drop(driver);
+    engine.0.lock().unwrap().routed = true;
+    assert!(matches!(
+        reopen(&dir, &engine),
+        Err(Error::ModeChanged(networks)) if networks == [interrupted]
+    ));
+}
+
+fn generation(value: u128, generation: u64) -> Network {
+    Network {
+        generation: n(generation),
+        ..network(value)
+    }
+}
+
+fn slice(base: [u8; 4]) -> Subnet {
+    Subnet {
+        base: base.into(),
+        prefix: 26,
+    }
+}
+
+/// Both modes name a host network by its committed slice generation, and
+/// control allocates a new slice, with a new generation, only after the host
+/// cleans the old one. So a drained host can switch modes and take the same
+/// project again in either direction, and the journal decides the cleanup.
+#[test]
+fn a_drained_host_switches_mode_and_takes_the_same_project_again() {
+    let floors = AuthorityFloors::empty();
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &floors);
+    let first = generation(1, 5);
+    let Outcome::Ensured(local) = run(&mut driver, 1, Command::Ensure(first)) else {
+        panic!("local ensure");
+    };
+    assert!(!local.routed());
+    // Control retires slice 5; the journal maps it to the local network.
+    let five = slice([10, 128, 0, 64]);
+    assert!(driver
+        .cleanup_slice(first, five, Some(Ipv4Addr::new(10, 128, 0, 70)), &floors)
+        .unwrap());
+    assert!(
+        engine.0.lock().unwrap().drained.is_empty(),
+        "a routed address never backed a local network"
+    );
+    assert!(driver.cleanup_slice(first, five, None, &floors).unwrap());
+    assert!(driver.state.projects[&first.project].removed);
+    // The same generation can never come back.
+    assert_eq!(
+        run(&mut driver, 2, Command::Ensure(first)),
+        Outcome::Refused(Refusal::Stale)
+    );
+    drop(driver);
+
+    engine.0.lock().unwrap().routed = true;
+    let mut driver = opened(&dir, &engine, &floors);
+    let second = generation(1, 6);
+    let six = slice([10, 128, 0, 128]);
+    assert_eq!(
+        run(&mut driver, 3, Command::EnsureRouted(second, six)),
+        Outcome::Ensured(six)
+    );
+    // A slice that disagrees with the journal for the same generation is a
+    // conflict, never cleaned.
+    assert!(!driver.cleanup_slice(second, five, None, &floors).unwrap());
+    assert!(driver.cleanup_slice(second, six, None, &floors).unwrap());
+    drop(driver);
+
+    engine.0.lock().unwrap().routed = false;
+    let mut driver = opened(&dir, &engine, &floors);
+    let third = generation(1, 7);
+    assert!(
+        matches!(run(&mut driver, 4, Command::Ensure(third)), Outcome::Ensured(subnet) if !subnet.routed())
+    );
+}
+
+/// Local cleanup commits, the host crashes before control acknowledges the
+/// release, and the operator switches to routed. The routed sweep finds the
+/// removed local record of that generation and acknowledges it, though it
+/// cannot observe the host namespace. A crash during the removal itself
+/// leaves a pending local operation, which refuses the switch.
+#[test]
+fn a_local_removal_is_acknowledged_after_a_switch_to_routed() {
+    let floors = AuthorityFloors::empty();
+    let dir = directory();
+    let engine = Fake::default();
+    let mut driver = opened(&dir, &engine, &floors);
+    let network = generation(1, 5);
+    let retired = slice([10, 128, 0, 64]);
+    assert!(matches!(
+        run(&mut driver, 1, Command::Ensure(network)),
+        Outcome::Ensured(_)
+    ));
+
+    engine.0.lock().unwrap().fail_project = Some(network);
+    assert!(!driver
+        .cleanup_slice(network, retired, None, &floors)
+        .unwrap());
+    drop(driver);
+    engine.0.lock().unwrap().routed = true;
+    let reopen = || {
+        ProjectNetworks::open(
+            &dir.path().canonicalize().unwrap(),
+            RANGE,
+            &floors,
+            engine.clone(),
+        )
+    };
+    assert!(matches!(reopen(), Err(Error::ModeChanged(networks)) if networks == [network]));
+
+    engine.0.lock().unwrap().routed = false;
+    engine.0.lock().unwrap().fail_project = None;
+    let mut driver = opened(&dir, &engine, &floors);
+    run(&mut driver, 2, Command::Recover);
+    assert!(driver
+        .cleanup_slice(network, retired, None, &floors)
+        .unwrap());
+    drop(driver);
+
+    engine.0.lock().unwrap().routed = true;
+    let mut driver = reopen().unwrap();
+    assert!(driver
+        .cleanup_slice(network, retired, None, &floors)
+        .unwrap());
+    assert!(driver
+        .cleanup_slice(
+            network,
+            retired,
+            Some(Ipv4Addr::new(10, 128, 0, 70)),
+            &floors
+        )
+        .unwrap());
+    // An older generation the journal has replaced is gone as well.
+    let next = generation(1, 6);
+    let six = slice([10, 128, 0, 128]);
+    assert_eq!(
+        run(&mut driver, 3, Command::EnsureRouted(next, six)),
+        Outcome::Ensured(six)
+    );
+    assert!(driver
+        .cleanup_slice(generation(1, 4), retired, None, &floors)
+        .unwrap());
 }

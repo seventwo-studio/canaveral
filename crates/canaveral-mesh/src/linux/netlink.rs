@@ -7,10 +7,85 @@ use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
+use tokio::io::{unix::AsyncFd, Interest};
+use zeroize::{Zeroize, Zeroizing};
 
 const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(5);
 const BATCH_BYTES: usize = 24 * 1024;
 const BATCH_ACKS: usize = 64;
+
+/// Multicast notifications are hints only. The worker verifies by unicast dump.
+pub struct RouteChanges {
+    fd: AsyncFd<OwnedFd>,
+    index: u32,
+}
+
+impl RouteChanges {
+    pub fn bind(interface: &str) -> io::Result<Self> {
+        let index = link(interface)?.ok_or(io::ErrorKind::NotFound)?.index;
+        // SAFETY: socket returns a new descriptor on success.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                libc::NETLINK_ROUTE,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd was created above and is uniquely owned.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: sockaddr_nl accepts zero initialization and bind copies it.
+        let mut subscription: libc::sockaddr_nl = unsafe { zeroed() };
+        subscription.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        subscription.nl_groups = libc::RTMGRP_IPV4_ROUTE as u32 | libc::RTMGRP_IPV6_ROUTE as u32;
+        result(unsafe {
+            libc::bind(
+                fd.as_raw_fd(),
+                (&raw const subscription).cast(),
+                size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        })?;
+        // SAFETY: AsyncFd owns this nonblocking descriptor and its identity
+        // stays fixed until AsyncFd deregisters and closes it.
+        let fd = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }?;
+        Ok(Self { fd, index })
+    }
+
+    pub async fn wait(&self) -> io::Result<bool> {
+        self.fd
+            .async_io(Interest::READABLE, |fd| self.read(fd))
+            .await
+    }
+
+    fn read(&self, fd: &OwnedFd) -> io::Result<bool> {
+        let mut buffer = [0u8; 8192];
+        // SAFETY: the receive buffer is writable for its entire length.
+        let bytes = unsafe {
+            libc::recv(
+                fd.as_raw_fd(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                libc::MSG_TRUNC,
+            )
+        };
+        if bytes < 0 {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(libc::ENOBUFS) {
+                Ok(true)
+            } else {
+                Err(error)
+            };
+        }
+        let truncated = bytes as usize > buffer.len();
+        wire::route_change(
+            &buffer[..(bytes as usize).min(buffer.len())],
+            truncated,
+            self.index,
+        )
+    }
+}
 
 pub struct Socket {
     fd: OwnedFd,
@@ -70,10 +145,13 @@ impl Socket {
         commands: impl IntoIterator<Item = (u16, u16, &'a [u8])>,
     ) -> io::Result<()> {
         let until = Instant::now() + TRANSACTION_TIMEOUT;
-        let mut requests = Vec::new();
+        // Request frames can carry the WireGuard private key. Reserve the
+        // batch size up front and scrub on reuse and drop, so no copy is
+        // left behind in a freed or reallocated buffer.
+        let mut requests = Zeroizing::new(Vec::with_capacity(BATCH_BYTES));
         let mut expected = BTreeMap::new();
         for (kind, flags, body) in commands {
-            let frame = self.frame(kind, flags | wire::ACK, body)?;
+            let frame = Zeroizing::new(self.frame(kind, flags | wire::ACK, body)?);
             // Route requests are small, but each ACK uses its own receive
             // skb. Bound the outstanding ACKs independently of request bytes.
             if expected.len() == BATCH_ACKS
@@ -81,10 +159,10 @@ impl Socket {
             {
                 self.write(&requests, until)?;
                 self.acknowledge(&mut expected, until)?;
-                requests.clear();
+                requests.zeroize();
             }
             expected.insert(wire::u32_at(&frame, 8)?, frame[..16].try_into().unwrap());
-            requests.extend(frame);
+            requests.extend_from_slice(&frame);
         }
         if !requests.is_empty() {
             self.write(&requests, until)?;
@@ -114,11 +192,18 @@ impl Socket {
         Ok(())
     }
 
-    pub fn request(&self, kind: u16, flags: u16, body: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+    /// Replies are scrubbed on drop: a WireGuard device dump includes the
+    /// private key for a privileged caller.
+    pub fn request(
+        &self,
+        kind: u16,
+        flags: u16,
+        body: &[u8],
+    ) -> io::Result<Zeroizing<Vec<Vec<u8>>>> {
         let dump = flags & wire::DUMP == wire::DUMP && flags & wire::ECHO == 0;
         let flags = if dump { flags } else { flags | wire::ACK };
         let until = Instant::now() + TRANSACTION_TIMEOUT;
-        let frame = self.frame(kind, flags, body)?;
+        let frame = Zeroizing::new(self.frame(kind, flags, body)?);
         let header = frame[..16].try_into().unwrap();
         let sequence = wire::u32_at(&frame, 8)?;
         let response_kind = match (self.protocol, kind) {
@@ -128,8 +213,8 @@ impl Socket {
             _ => kind,
         };
         self.write(&frame, until)?;
-        let mut buffer = vec![0; 65536];
-        let mut replies = Vec::new();
+        let mut buffer = Zeroizing::new(vec![0; 65536]);
+        let mut replies = Zeroizing::new(Vec::new());
         let mut total = 0;
         loop {
             let size = self.read(&mut buffer, until)?;

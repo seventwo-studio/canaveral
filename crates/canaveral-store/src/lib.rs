@@ -2,6 +2,7 @@
 #![doc = include_str!("../README.md")]
 
 mod database;
+mod format;
 mod raft;
 mod records;
 pub mod replication;
@@ -20,6 +21,56 @@ use uuid::Uuid;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The store did not become ready within `STARTUP_TIMEOUT`.
+pub const STARTUP_TIMED_OUT: &str = "raft_store_startup_timed_out";
+/// The store's startup checks refused before `STARTUP_TIMEOUT`.
+pub const STARTUP_REFUSED: &str = "raft_store_startup_refused";
+/// Something still held the replication lane, and through it the Raft
+/// handle, when `shutdown` returned.
+pub const TASK_OUTLIVED_SHUTDOWN: &str = "raft_store_task_outlived_shutdown";
+
+/// What still holds the replication lane once the store has let go of it.
+fn lane_holders(lane: Option<std::sync::Weak<replication::Replication>>) -> Option<usize> {
+    lane.map(|lane| lane.strong_count())
+        .filter(|holders| *holders > 0)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Startup {
+    Ready,
+    Refused,
+    TimedOut,
+}
+
+/// Why the store most likely answered `Unavailable` just now, read from its
+/// state at the time of asking. Diagnostic only: nothing decides on it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnavailableCause {
+    /// A consensus gate refused at persistence; Raft is stopping.
+    GateFault,
+    /// Raft is not running.
+    RaftStopped,
+    /// The SQLite writer has been held for at least a second, now or within
+    /// the last five seconds.
+    WriterBusy,
+    /// Raft knows no leader.
+    NoLeader,
+    /// None of the above holds.
+    Unclassified,
+}
+
+impl UnavailableCause {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::GateFault => "gate_fault",
+            Self::RaftStopped => "raft_stopped",
+            Self::WriterBusy => "writer_busy",
+            Self::NoLeader => "no_leader",
+            Self::Unclassified => "unclassified",
+        }
+    }
+}
+
 /// IDs to assign to a fresh database and require on reopen. Absent IDs are
 /// generated on creation and read from SQLite on subsequent opens.
 #[derive(Clone, Copy, Debug, Default)]
@@ -32,6 +83,13 @@ pub struct OpenOptions {
 /// older build could no longer open the state, independently of the release
 /// version, so an installer can refuse an upgrade that would strand state.
 pub const STATE_FORMAT_VERSION: u32 = database::SCHEMA_VERSION;
+
+/// The Raft log entry encoding this build reads and writes. An installer
+/// gates upgrades on it together with the schema and snapshot formats.
+pub const RAFT_FORMAT_VERSION: u32 = database::RAFT_FORMAT;
+
+/// The snapshot stream format this build reads and writes.
+pub const SNAPSHOT_FORMAT: &str = snapshot::FORMAT;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Identity {
@@ -134,7 +192,11 @@ pub struct StoreHealth {
     pub snapshot_build_failures: u32,
     /// Last log index covered by the latest durable snapshot.
     pub snapshot_last_index: Option<u64>,
+    /// A replicated store's membership transition whose final configuration
+    /// has not committed, from this replica's Raft state.
+    pub pending_transition: Option<replication::PendingTransition>,
     pub peer_progress: std::collections::BTreeMap<Uuid, replication::PeerProgress>,
+    pub loss_retention: Option<replication::LossRetentionHealth>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -157,18 +219,36 @@ pub enum OpenError {
     InUse,
     DatabaseExists,
     NonEmptyDirectory,
-    MissingDatabase,
     OrphanedRecoveryFiles,
+    MissingDatabase,
     EmptyDatabase,
     BootstrapPending,
+    /// A database can only start in the mode in which it was provisioned.
+    StoreModeMismatch,
     ForeignDatabase,
     CorruptDatabase,
-    ForeignNode { expected: Uuid, found: Uuid },
-    ForeignInstallation { expected: Uuid, found: Uuid },
-    ForeignEpoch { expected: u64, found: u64 },
-    NewerSchema { found: u32, supported: u32 },
-    UnsupportedRaftFormat { found: u32, supported: u32 },
-    ReservedLossRecordSchema,
+    ForeignNode {
+        expected: Uuid,
+        found: Uuid,
+    },
+    ForeignInstallation {
+        expected: Uuid,
+        found: Uuid,
+    },
+    ForeignEpoch {
+        expected: u64,
+        found: u64,
+    },
+    NewerSchema {
+        found: u32,
+        supported: u32,
+    },
+    UnsupportedRaftFormat {
+        found_schema: u32,
+        expected_schema: u32,
+        found_format: u32,
+        expected_format: u32,
+    },
     InvalidSchema,
     Storage(StoreError),
     RaftStartup,
@@ -180,11 +260,14 @@ impl fmt::Display for OpenError {
             Self::InUse => f.write_str("store is already open"),
             Self::DatabaseExists => f.write_str("store database already exists"),
             Self::NonEmptyDirectory => f.write_str("new store requires an empty directory"),
-            Self::MissingDatabase => f.write_str("existing store database is missing"),
             Self::OrphanedRecoveryFiles => {
                 f.write_str("database recovery files exist without the store ownership lock")
             }
+            Self::MissingDatabase => f.write_str("existing store database is missing"),
             Self::EmptyDatabase => f.write_str("existing store database is empty"),
+            Self::StoreModeMismatch => {
+                f.write_str("store replication mode does not match local provisioning")
+            }
             Self::BootstrapPending => f.write_str("store bootstrap is pending; resume with create"),
             Self::ForeignDatabase => f.write_str("database is not a Canaveral store"),
             Self::CorruptDatabase => f.write_str("Canaveral store database is corrupt"),
@@ -206,14 +289,16 @@ impl fmt::Display for OpenError {
                     "store schema {found} is newer than supported schema {supported}"
                 )
             }
-            Self::ReservedLossRecordSchema => {
-                f.write_str("store schema 28 is reserved for the loss-record format")
-            }
             Self::InvalidSchema => f.write_str("invalid Canaveral store schema"),
-            Self::UnsupportedRaftFormat { found, supported } => {
+            Self::UnsupportedRaftFormat {
+                found_schema,
+                expected_schema,
+                found_format,
+                expected_format,
+            } => {
                 write!(
                     f,
-                    "store Raft format {found} is incompatible with supported format {supported}"
+                    "store has schema {found_schema} and Raft format {found_format}, expected schema {expected_schema} and Raft format {expected_format}. Recreate the store in a fresh state directory."
                 )
             }
             Self::Storage(error) => write!(f, "could not open store: {error:?}"),
@@ -369,9 +454,11 @@ impl SqliteStore {
             }
             let config = config.validate().map_err(|_| OpenError::RaftStartup)?;
             let path = path.to_owned();
-            let database = tokio::task::spawn_blocking(move || Database::open(path, mode))
-                .await
-                .map_err(|_| OpenError::Storage(StoreError::Unavailable))??;
+            let replicated = replication.is_some();
+            let database =
+                tokio::task::spawn_blocking(move || Database::open(path, mode, replicated))
+                    .await
+                    .map_err(|_| OpenError::Storage(StoreError::Unavailable))??;
             #[cfg(feature = "test-bootstrap-crash")]
             if matches!(mode, OpenMode::Bootstrap(_))
                 && std::env::var_os("CANAVERAL_TEST_PARK_BOOTSTRAP").is_some()
@@ -415,14 +502,26 @@ impl SqliteStore {
                 replication,
                 replication_workers,
             };
-            let ready = if let Some(lane) = &store.replication {
+            let startup = if let Some(lane) = &store.replication {
                 replication::startup(lane, store.ready(mode)).await
             } else {
-                tokio::time::timeout(STARTUP_TIMEOUT, store.ready(mode))
-                    .await
-                    .is_ok_and(|ready| ready.is_ok())
+                match tokio::time::timeout(STARTUP_TIMEOUT, store.ready(mode)).await {
+                    Ok(Ok(())) => Startup::Ready,
+                    Ok(Err(_)) => Startup::Refused,
+                    Err(_) => Startup::TimedOut,
+                }
             };
-            if !ready {
+            if startup != Startup::Ready {
+                let condition = if startup == Startup::TimedOut {
+                    STARTUP_TIMED_OUT
+                } else {
+                    STARTUP_REFUSED
+                };
+                tracing::warn!(
+                    condition,
+                    limit_ms = STARTUP_TIMEOUT.as_millis() as u64,
+                    "Raft store did not start"
+                );
                 let _ = store.shutdown().await;
                 return Err(OpenError::RaftStartup);
             }
@@ -489,6 +588,11 @@ impl SqliteStore {
         self.barrier().await.map_err(OpenError::Storage)
     }
 
+    /// Confirm bootstrap is still the sole committed voter with no learner or joint change.
+    pub async fn is_sole_voter(&self) -> StorageResult<bool> {
+        raft::sole_voter(&self.raft, self.marker.node_id).await
+    }
+
     pub fn identity(&self) -> Identity {
         Identity {
             installation_id: self.marker.installation_id,
@@ -500,11 +604,13 @@ impl SqliteStore {
         self.marker
     }
 
-    /// Return the receive limits configured for this process.
+    /// The committed control trust view: issuers, leaf pins and endpoints.
+    /// It changes only when a membership or control entry applies.
     pub fn applied_trust(&self) -> tokio::sync::watch::Receiver<replication::AppliedTrust> {
         self.database.applied_trust()
     }
 
+    /// Return the receive limits configured for this process.
     pub fn snapshot_limits(&self) -> SnapshotLimits {
         self.database.snapshot_limits()
     }
@@ -519,13 +625,36 @@ impl SqliteStore {
         self.database.gate_faulted()
     }
 
+    /// Names the most likely reason for an `Unavailable` answer given just
+    /// now. Diagnostic only; it takes no lock a write waits on.
+    pub fn unavailable_cause(&self) -> UnavailableCause {
+        if self.database.gate_faulted() {
+            UnavailableCause::GateFault
+        } else if !raft::running(&self.raft) {
+            UnavailableCause::RaftStopped
+        } else if self.database.writer_busy() {
+            UnavailableCause::WriterBusy
+        } else if !raft::has_leader(&self.raft) {
+            UnavailableCause::NoLeader
+        } else {
+            UnavailableCause::Unclassified
+        }
+    }
+
     /// Reports local persistence state. This is diagnostic and takes no Raft barrier.
     pub async fn health(&self) -> StorageResult<StoreHealth> {
         let (last_applied, schema_version, size_bytes, snapshot_size_bytes, snapshot_last_index) =
             self.database.health().await?;
         let snapshot_install_limit_bytes = self.database.snapshot_limits().total_bytes;
+        let pending_transition = match &self.replication {
+            Some(lane) => replication::timeout(lane, lane.pending_transition())
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
         let peer_progress = if let Some(lane) = &self.replication {
-            match lane.memberships().await {
+            match lane.memberships(false).await {
                 Ok((committed, effective)) => lane.peer_progress(
                     &lane.config_view(&effective),
                     committed.log_id() != effective.log_id(),
@@ -536,7 +665,9 @@ impl SqliteStore {
             Default::default()
         };
         Ok(StoreHealth {
+            loss_retention: self.loss_retention_health().await?,
             peer_progress,
+            pending_transition,
             last_applied,
             schema_version,
             raft_running: raft::running(&self.raft),
@@ -554,6 +685,7 @@ impl SqliteStore {
     /// Stop Raft, then close SQLite and release ownership of the file.
     pub async fn shutdown(mut self) -> StorageResult<()> {
         drop(self.compaction.take());
+        let lane = self.replication.as_ref().map(Arc::downgrade);
         if let Some(lane) = &self.replication {
             lane.stop();
         }
@@ -562,13 +694,24 @@ impl SqliteStore {
         }
         self.database.snapshot_build().stop();
         let result = self.raft.try_shutdown().await;
-        self.database.close().await?;
+        let closed = self.database.close().await;
+        // Only diagnostics follow; the outcome is already decided.
+        drop(self.replication.take());
+        if let Some(holders) = lane_holders(lane) {
+            tracing::warn!(
+                condition = TASK_OUTLIVED_SHUTDOWN,
+                holders,
+                "a task still holds the Raft store's replication lane after shutdown"
+            );
+        }
+        closed?;
         result.map_err(|_| StoreError::Unavailable)
     }
 
     async fn barrier(&self) -> StorageResult<()> {
         if let Some(lane) = &self.replication {
             return Box::pin(async {
+                replication::timeout(lane, lane.require_voter()).await?;
                 if !replication::timeout(lane, lane.local_leader()).await? {
                     return lane.forward_read().await;
                 }
@@ -577,8 +720,8 @@ impl SqliteStore {
                     self.raft
                         .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
                         .await
-                        .map(|_| ())
-                        .map_err(std::io::Error::other)
+                        .map_err(std::io::Error::other)?;
+                    lane.require_voter().await
                 })
                 .await
             })
@@ -593,6 +736,8 @@ impl SqliteStore {
 }
 
 impl Store for SqliteStore {
+    /// Replicated time advances only with same-term evidence on a stable
+    /// single voter. Ordinary proposals may tick only on a standalone store.
     async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
         if let Some(lane) = &self.replication {
             if self.database.gate().is_none() {
@@ -602,7 +747,7 @@ impl Store for SqliteStore {
                 return Ok(false);
             };
             let (committed, effective) = lane
-                .memberships()
+                .memberships(true)
                 .await
                 .map_err(|_| StoreError::Unavailable)?;
             let revision = (*effective.log_id()).map(replication::Revision::from_log_id);
@@ -616,9 +761,7 @@ impl Store for SqliteStore {
     }
 
     async fn propose(&self, command: Command) -> StorageResult<Outcome> {
-        let Command::V2(body) = &command;
-        let local_clock = clock_tick(&command)
-            && body.actor == Actor::Internal
+        let local_clock = raft::is_tick(&command)
             && self.replication.is_none()
             && self.ephemeral_clock_available().await?;
         if !local_clock && !matches_identity(&command, self.identity()) {
@@ -629,15 +772,22 @@ impl Store for SqliteStore {
                 return Ok(Applied::Rejected(ErrorCode::InvalidRequest).into());
             }
             return Box::pin(async move {
-                if !replication::timeout(lane, lane.local_leader()).await? {
-                    return lane.forward_write(command).await;
+                use replication::ProposalRoute;
+                match replication::timeout(lane, lane.proposal_route(&command)).await? {
+                    ProposalRoute::Local => {
+                        replication::timeout(lane, lane.write_local(command)).await
+                    }
+                    ProposalRoute::Forward => lane.forward_write(command).await,
+                    ProposalRoute::VoterRequired => {
+                        Ok(Applied::Rejected(ErrorCode::VoterRequired).into())
+                    }
+                    ProposalRoute::Refused => Err(StoreError::Unavailable),
                 }
-                replication::timeout(lane, lane.write_local(command)).await
             })
             .await;
         }
         self.raft
-            .client_write(raft::Prepared::Command(Box::new(command)))
+            .client_write(raft::Prepared::local(command))
             .await
             .map_err(|_| StoreError::Unavailable)?
             .data
@@ -662,10 +812,6 @@ impl Store for SqliteStore {
             .snapshot(move |rows| scan_changes(rows, scope, cursor))
             .await
     }
-}
-
-fn clock_tick(Command::V2(command): &Command) -> bool {
-    matches!(command.mutation, Mutation::AdvanceClock { .. })
 }
 
 fn matches_identity(Command::V2(command): &Command, identity: Identity) -> bool {

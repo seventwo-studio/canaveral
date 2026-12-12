@@ -1,6 +1,8 @@
 //! A narrow control adapter running inside the existing watchdog's workload
 //! cgroup. The lifecycle protocol stays internal to the driver.
-use super::{args, process, quiet_command, read_owner, read_run, wire, BootInstant, QMP_SOCKET};
+use super::{
+    args, owned_dir, process, quiet_command, read_owner, read_run, wire, BootInstant, QMP_SOCKET,
+};
 use crate::{
     firecracker::{engine_pin, render_config, Runtime, TAP},
     Boot, Network, VmSpec,
@@ -110,14 +112,12 @@ pub(super) fn stage(
     Ok(())
 }
 
-fn stage_jail(spec: &VmSpec, runtime: &Runtime) -> io::Result<()> {
+fn stage_jail(instance: &File, spec: &VmSpec, runtime: &Runtime) -> io::Result<()> {
     // The watchdog starts the next adapter only after proving the previous
-    // generation absent. This scratch tree belongs to the instance record.
-    if let Err(error) = fs::remove_dir_all("j") {
-        if error.kind() != io::ErrorKind::NotFound {
-            return Err(error);
-        }
-    }
+    // generation absent. The previous jail is removed relative to the
+    // verified instance directory, without following links or entering
+    // another mount, so a swapped entry never reaches outside it.
+    owned_dir::remove_entry(instance, c"j")?;
     let jail = Path::new(JAIL);
     fs::create_dir_all(jail)?;
     fs::hard_link("sandbox-disk", jail.join("disk"))?;
@@ -245,6 +245,17 @@ pub(super) fn run(args: &[OsString]) -> io::Result<()> {
     let dir = Path::new(".");
     super::disk::private_directory(dir)?;
     let owner = read_owner(&dir.join(super::RECORD))?;
+    // The working directory must be the instance directory this driver
+    // created, not a copy of its records at the same path.
+    let instance = File::from(rustix::fs::open(
+        dir,
+        owned_dir::DIRECTORY_FLAGS,
+        rustix::fs::Mode::empty(),
+    )?);
+    let recorded = owner.directory.as_ref().ok_or_else(invalid)?;
+    if !matches!(owned_dir::verify_directory(&instance, recorded), Ok(true)) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     let runtime = owner.firecracker.ok_or_else(invalid)?;
     let run = read_run(dir)
         .map_err(io::Error::other)?
@@ -255,7 +266,7 @@ pub(super) fn run(args: &[OsString]) -> io::Result<()> {
     }
     identity.verify_namespace_init()?;
     let cgroup = run.cgroup(owner.handle.id).ok_or_else(invalid)?;
-    let result = run_generation(&owner.spec, &runtime, &cgroup);
+    let result = run_generation(&instance, &owner.spec, &runtime, &cgroup);
     if let Err(error) = &result {
         if let Ok(mut log) = OpenOptions::new()
             .create(true)
@@ -269,9 +280,14 @@ pub(super) fn run(args: &[OsString]) -> io::Result<()> {
     result
 }
 
-fn run_generation(spec: &VmSpec, runtime: &Runtime, cgroup: &Path) -> io::Result<()> {
+fn run_generation(
+    instance: &File,
+    spec: &VmSpec,
+    runtime: &Runtime,
+    cgroup: &Path,
+) -> io::Result<()> {
     validate_runtime(runtime)?;
-    stage_jail(spec, runtime)?;
+    stage_jail(instance, spec, runtime)?;
     crash_fixture("jail");
     isolated_network(spec, runtime)?;
     crash_fixture("tap");

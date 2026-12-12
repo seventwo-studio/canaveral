@@ -6,7 +6,7 @@ use std::path::Path;
 
 const WATERMARK: &str = ".network-watermark.sqlite";
 pub(crate) const CHECKPOINT: &str = ".network.sqlite";
-const FORMAT: &[u8] = b"CNVNET03";
+const FORMAT: &[u8] = b"CNVNET04";
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -291,12 +291,25 @@ fn rejects_previous_checkpoint_format() {
         pending: Default::default(),
         fences: Default::default(),
     };
-    let (mut journal, _) = Journal::open(&root, initial.clone()).unwrap();
-    let mut bytes = journal.read(0).unwrap().unwrap();
-    bytes[..FORMAT.len()].copy_from_slice(b"CNVNET02");
-    journal.stage(&bytes).unwrap();
-    journal.pin(&digest(&bytes)).unwrap();
-    journal.promote().unwrap();
-    drop(journal);
-    assert!(matches!(Journal::open(&root, initial), Err(Error::Journal)));
+    for predecessor in [b"CNVNET02", b"CNVNET03"] {
+        let root = root.join(std::str::from_utf8(predecessor).unwrap());
+        std::fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let (mut journal, _) = Journal::open(&root, initial.clone()).unwrap();
+        let mut bytes = journal.read(0).unwrap().unwrap();
+        assert_eq!(&bytes[..FORMAT.len()], b"CNVNET04");
+        bytes[..FORMAT.len()].copy_from_slice(predecessor);
+        journal.stage(&bytes).unwrap();
+        journal.pin(&digest(&bytes)).unwrap();
+        journal.promote().unwrap();
+        drop(journal);
+        assert!(matches!(
+            Journal::open(&root, initial.clone()),
+            Err(Error::Journal)
+        ));
+    }
 }

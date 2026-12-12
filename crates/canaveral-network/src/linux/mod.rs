@@ -1,5 +1,8 @@
+mod routed;
+
 use crate::link::Link;
 use crate::policy::{self, Filter, Port};
+use crate::resolver::{AddressGroups, Rotation};
 use crate::*;
 use std::ffi::{c_int, c_ulong};
 use std::fs::File;
@@ -180,6 +183,7 @@ pub struct Linux {
     config: LinuxConfig,
     boot: Uuid,
     sockets: Arc<Mutex<Sockets>>,
+    routed: Option<routed::RoutedNamespace>,
 }
 
 /// Resolver listeners and forwarded queries. The engine binds and drops
@@ -197,8 +201,9 @@ struct DnsClient {
 
 struct Listener {
     socket: UdpSocket,
-    window: Instant,
-    queries: u8,
+    tcp: crate::dns_tcp::Listener,
+    rotation: Rotation,
+    queries: BTreeMap<AttachmentId, (Instant, u8)>,
 }
 
 #[derive(Clone)]
@@ -316,6 +321,7 @@ impl Linux {
             config,
             boot,
             sockets: Arc::default(),
+            routed: None,
         })
     }
 
@@ -323,8 +329,72 @@ impl Linux {
         self.now()
     }
 
+    pub fn new_routed(
+        config: LinuxConfig,
+        namespace: NetNamespace,
+        interface: String,
+    ) -> Result<Self, Error> {
+        Self::open_routed(config, namespace, interface, false)
+    }
+
+    #[cfg(feature = "native-fixture")]
+    pub fn new_routed_fixture(
+        config: LinuxConfig,
+        namespace: NetNamespace,
+        interface: String,
+    ) -> Result<Self, Error> {
+        Self::open_routed(config, namespace, interface, true)
+    }
+
+    fn open_routed(
+        config: LinuxConfig,
+        namespace: NetNamespace,
+        interface: String,
+        fixture: bool,
+    ) -> Result<Self, Error> {
+        if config.uplink.is_some() || config.upstream.is_some() {
+            return Err(Error::Engine);
+        }
+        let mut engine = Self::new(config)?;
+        let routed = routed::RoutedNamespace::new(namespace, interface, fixture)?;
+        routed.enter(|| {
+            if std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")?.trim() != "1" {
+                return Err(Error::Engine);
+            }
+            Ok(())
+        })?;
+        engine.routed = Some(routed);
+        Ok(engine)
+    }
+
+    fn run_tool(&self, tool: &Tool, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, Error> {
+        match &self.routed {
+            Some(routed) => routed.run_tool(&self.config.nsenter, tool, args, input),
+            None => tool.run(args, input),
+        }
+    }
+
     fn ip(&self, args: &[&str]) -> Result<Vec<u8>, Error> {
-        self.config.ip.run(args, None)
+        self.run_tool(&self.config.ip, args, None)
+    }
+
+    fn nft(&self, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, Error> {
+        self.run_tool(&self.config.nft, args, input)
+    }
+
+    /// Turn off kernel IPv6 address generation on a project link, in
+    /// `target` or in the engine's namespace (see [`policy::ipv4_only`]).
+    /// A kernel without IPv6 has nothing to turn off.
+    fn ipv4_only(&self, target: Option<&NetNamespace>, link: &str) -> Result<(), Error> {
+        if !std::path::Path::new("/proc/net/if_inet6").exists() {
+            return Ok(());
+        }
+        let args = policy::ipv4_only(link);
+        match target {
+            Some(target) => self.guest(target, &args),
+            None => self.ip(&args),
+        }
+        .map(drop)
     }
 
     fn guest(&self, target: &NetNamespace, args: &[&str]) -> Result<Vec<u8>, Error> {
@@ -386,7 +456,7 @@ impl Linux {
     }
 
     fn tables(&self, names: &Names) -> Result<BTreeMap<String, String>, Error> {
-        let data = self.config.nft.run(&["-j", "list", "ruleset"], None)?;
+        let data = self.nft(&["-j", "list", "ruleset"], None)?;
         let json: serde_json::Value = serde_json::from_slice(&data).map_err(|error| {
             fixture_note(format_args!(
                 "nft ruleset read-back invalid JSON ({} bytes): {error}",
@@ -452,6 +522,7 @@ impl Linux {
             &self.config.uplink,
             &self.config.denied,
             self.config.dns_port,
+            self.mesh_interface(inventory.subnet)?,
         ))
         .map_err(|_| Error::Engine)?;
         Ok(format!(
@@ -459,6 +530,16 @@ impl Linux {
             names.table_owner,
             Sha256::digest(contents)
         ))
+    }
+
+    fn mesh_interface(&self, subnet: Subnet) -> Result<Option<&str>, Error> {
+        if subnet.routed() {
+            Ok(Some(
+                &self.routed.as_ref().ok_or(Error::InvalidRange)?.interface,
+            ))
+        } else {
+            Ok(None)
+        }
     }
 
     fn rules(&self, names: &Names, inventory: &Inventory) -> Result<(), Error> {
@@ -482,6 +563,7 @@ impl Linux {
                 uplink: self.config.uplink.as_deref().unwrap_or("cnv-no-uplink"),
                 denied: &self.config.denied,
                 dns_port: self.config.dns_port,
+                mesh: self.mesh_interface(inventory.subnet)?,
                 ports: &ports,
                 now: self.now()?,
                 wall: std::time::SystemTime::now()
@@ -491,7 +573,7 @@ impl Linux {
             }
             .render(false),
         );
-        let install = self.config.nft.run(&["-f", "-"], Some(content.as_bytes()));
+        let install = self.nft(&["-f", "-"], Some(content.as_bytes()));
         let verified = install.and_then(|_| self.rules_match(names, inventory));
         if !matches!(verified, Ok(true)) && fixture_diagnostics() {
             // Generated syntax only. Never dump a foreign ruleset or the tool environment.
@@ -540,19 +622,24 @@ impl Linux {
         if let std::collections::btree_map::Entry::Vacant(slot) =
             sockets.resolvers.entry(inventory.network)
         {
-            let socket = UdpSocket::bind(SocketAddrV4::new(
-                inventory.subnet.gateway(),
-                self.config.dns_port,
-            ))
-            .inspect_err(|error| {
-                fixture_note(format_args!("resolver bind failed: {:?}", error.kind()))
-            })?;
-            socket.set_nonblocking(true)?;
-            slot.insert(Listener {
-                socket,
-                window: Instant::now(),
-                queries: 0,
-            });
+            let address = SocketAddrV4::new(inventory.subnet.gateway(), self.config.dns_port);
+            let bind = move || {
+                let socket = UdpSocket::bind(address).inspect_err(|error| {
+                    fixture_note(format_args!("resolver bind failed: {:?}", error.kind()))
+                })?;
+                socket.set_nonblocking(true)?;
+                Ok(Listener {
+                    socket,
+                    tcp: crate::dns_tcp::Listener::bind(address)?,
+                    rotation: Rotation::default(),
+                    queries: BTreeMap::new(),
+                })
+            };
+            let listener = match &self.routed {
+                Some(routed) => routed.enter(bind)?,
+                None => bind()?,
+            };
+            slot.insert(listener);
         }
         Ok(())
     }
@@ -581,6 +668,7 @@ impl Linux {
         ])?;
         // RTM_NEWLINK creation accepts the address but does not apply IFLA_IFALIAS.
         self.ip(&["link", "set", "dev", bridge, "alias", &names.label])?;
+        self.ipv4_only(None, bridge)?;
         if !self.bridge(names, &self.links()?)? {
             fixture_note(format_args!(
                 "Ensure created {} but bridge read-back is absent",
@@ -653,6 +741,7 @@ impl Linux {
             "address",
             &port.mac,
         ])?;
+        self.ipv4_only(None, &port.name)?;
         self.ip(&["link", "set", "dev", &port.name, "master", &names.bridge])?;
         if !self.port(names, &port, &self.links()?)? {
             fixture_note(format_args!(
@@ -667,19 +756,23 @@ impl Linux {
         // Local delivery to the attachment address, including TCP health
         // checks from within this namespace, uses its loopback device.
         self.guest(target, &["link", "set", "dev", "lo", "up"])?;
+        // A move to another namespace resets IPv6 settings, so the workload's
+        // side is made IPv4-only there, before it comes up.
+        self.ipv4_only(Some(target), &peer)?;
         // The guest needs an up interface for its connected route. The
         // host port stays down until the filtering transaction is installed.
         self.guest(target, &["link", "set", "dev", &peer, "up"])?;
-        if endpoint.spec.egress == Egress::Outbound {
+        let gateway = after.subnet.gateway().to_string();
+        for destination in policy::guest_routes(after.subnet, endpoint.spec.egress) {
             self.guest(
                 target,
                 &[
                     "-4",
                     "route",
                     "add",
-                    "default",
+                    &destination,
                     "via",
-                    &after.subnet.gateway().to_string(),
+                    &gateway,
                     "dev",
                     &peer,
                 ],
@@ -696,10 +789,14 @@ impl Linux {
         let tool = &self.config.conntrack;
         crate::flows::drain(
             subnet,
-            || tool.run(&["-L", "-f", "ipv4"], None),
+            || self.run_tool(tool, &["-L", "-f", "ipv4"], None),
             |field, address| {
-                if tool
-                    .run(&["-D", "-f", "ipv4", field, &address.to_string()], None)
+                if self
+                    .run_tool(
+                        tool,
+                        &["-D", "-f", "ipv4", field, &address.to_string()],
+                        None,
+                    )
                     .is_err()
                 {
                     fixture_note(format_args!(
@@ -747,9 +844,7 @@ impl Linux {
             commands.push_str(&format!("delete table {family} {}\n", names.bridge));
         }
         if !commands.is_empty() {
-            self.config
-                .nft
-                .run(&["-f", "-"], Some(commands.as_bytes()))?;
+            self.nft(&["-f", "-"], Some(commands.as_bytes()))?;
         }
         Ok(())
     }
@@ -840,6 +935,13 @@ impl Linux {
 }
 
 impl Engine for Linux {
+    fn drain_address(&self, address: Ipv4Addr) -> Result<(), Error> {
+        self.drain_flows(Subnet {
+            base: address,
+            prefix: 32,
+        })
+    }
+
     type Target = NetNamespace;
 
     fn target_identity(&self, target: &NetNamespace) -> Result<TargetIdentity, Error> {
@@ -1130,7 +1232,7 @@ impl Engine for Linux {
                 }
             }
         }
-        let routes = self.ip(&["-j", "-4", "route", "show", "table", "all"])?;
+        let routes = self.ip(&crate::range::ROUTE_LIST)?;
         crate::range::check(
             Range {
                 base: first.subnet.base,
@@ -1165,9 +1267,52 @@ impl Engine for Linux {
                 known.insert(names.bridge, inventory.subnet);
             }
         }
-        let routes = self.ip(&["-j", "-4", "route", "show", "table", "all"])?;
+        let routes = self.ip(&crate::range::ROUTE_LIST)?;
         let addresses = self.ip(&["-j", "-4", "addr", "show"])?;
         crate::range::check(range, &self.config.denied, &known, &routes, &addresses)
+    }
+
+    fn routed(&self) -> bool {
+        self.routed.is_some()
+    }
+
+    fn check_routed_range(
+        &self,
+        root: Uuid,
+        subnet: Subnet,
+        inventories: &[Inventory],
+    ) -> Result<(), Error> {
+        let routed = self.routed.as_ref().ok_or(Error::InvalidRange)?;
+        if !subnet.routed() {
+            return Err(Error::InvalidRange);
+        }
+        let links = self.links()?;
+        let mut known = BTreeMap::new();
+        for inventory in inventories {
+            let names = Names::new(root, inventory.network);
+            if self.bridge(&names, &links)? {
+                known.insert(names.bridge, inventory.subnet);
+            }
+        }
+        // The data-plane namespace must not shadow the host's own routes
+        // or addresses, even though no project packets are routed there.
+        crate::range::check_project_pool(
+            subnet,
+            "",
+            &[],
+            &BTreeMap::new(),
+            &self.config.ip.run(&crate::range::ROUTE_LIST, None)?,
+            &self.config.ip.run(&["-j", "-4", "addr", "show"], None)?,
+        )?;
+        crate::range::check_project_pool(
+            subnet,
+            &routed.interface,
+            &self.config.denied,
+            &known,
+            &self.ip(&crate::range::ROUTE_LIST)?,
+            &self.ip(&["-j", "-4", "addr", "show"])?,
+        )?;
+        routed.install_guard(self)
     }
 
     fn audit(&mut self, root: Uuid, inventory: &Inventory) -> Result<Confirmation, Error> {
@@ -1199,6 +1344,22 @@ impl ProjectNetworks<Linux> {
         self.engine.now()
     }
 
+    /// Verify and refresh the containment guard even when reusing an existing
+    /// bridge. Return authority bound to the exact kernel network namespace.
+    pub fn routed_boundary(&self, subnet: Subnet) -> Result<(Uuid, TargetIdentity), Error> {
+        let inventories = self
+            .state
+            .projects
+            .values()
+            .filter(|project| !project.removed)
+            .map(Project::installed)
+            .collect::<Vec<_>>();
+        self.engine
+            .check_routed_range(self.state.root, subnet, &inventories)?;
+        let routed = self.engine.routed.as_ref().ok_or(Error::Engine)?;
+        Ok((self.engine.boot, routed.namespace.identity()?))
+    }
+
     /// A resolver for this controller's projects. It answers from the view
     /// the controller last published, so it never waits for a network
     /// operation, and it shares the controller's listeners.
@@ -1215,8 +1376,12 @@ impl ProjectNetworks<Linux> {
     /// project. Kernel fencing does not depend on it.
     pub fn poll_dns(&mut self, floors: &AuthorityFloors) -> Result<usize, Error> {
         self.refresh(floors)?;
-        self.dns_server()
-            .poll_using(|view, network, name, now| Some(view.ready(network, name, now)))
+        self.dns_server().poll_using(|view, network, name, now| {
+            Some(AddressGroups {
+                local: view.ready(network, name, now),
+                remote: Vec::new(),
+            })
+        })
     }
 }
 
@@ -1242,14 +1407,34 @@ impl DnsServer {
         &self,
         mut published: impl FnMut(Network, &EndpointName, Deadline) -> Option<Vec<AttachmentHandle>>,
     ) -> Result<usize, Error> {
+        self.poll_project(|network, name, now| Some((published(network, name, now)?, Vec::new())))
+    }
+
+    /// The caller supplies committed addresses in replica order. A local
+    /// address requires its exact live attachment in the network view.
+    pub fn poll_project(
+        &self,
+        mut published: impl FnMut(
+            Network,
+            &EndpointName,
+            Deadline,
+        ) -> Option<(Vec<AttachmentHandle>, Vec<Ipv4Addr>)>,
+    ) -> Result<usize, Error> {
         self.poll_using(|view, network, name, now| {
-            view.committed(network, name, now, &published(network, name, now)?)
+            let (handles, remote) = published(network, name, now)?;
+            let local = view
+                .committed(network, name, now, &handles)
+                .unwrap_or_default();
+            if local.is_empty() && remote.is_empty() {
+                return None;
+            }
+            Some(AddressGroups { local, remote })
         })
     }
 
     fn poll_using(
         &self,
-        mut lookup: impl FnMut(&DnsView, Network, &EndpointName, Deadline) -> Option<Vec<Ipv4Addr>>,
+        mut lookup: impl FnMut(&DnsView, Network, &EndpointName, Deadline) -> Option<AddressGroups>,
     ) -> Result<usize, Error> {
         let mut sockets = self.sockets.lock().map_err(|_| Error::Engine)?;
         let Sockets {
@@ -1272,50 +1457,95 @@ impl DnsServer {
             }
         }
         for (network, listener) in resolvers.iter_mut() {
-            let mut query = [0; 513];
-            let (length, source) = match listener.socket.recv_from(&mut query) {
-                Ok(value) => value,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(error) => return Err(error.into()),
-            };
-            let SocketAddr::V4(source) = source else {
-                continue;
-            };
-            if listener.window.elapsed() >= Duration::from_secs(1) {
-                listener.window = Instant::now();
-                listener.queries = 0;
-            }
-            if listener.queries >= 32 {
-                continue;
-            }
-            listener.queries += 1;
-            let query = &query[..length];
-            match view.serve(
-                *network,
-                *source.ip(),
-                query,
-                now,
-                self.upstream.is_some(),
-                &mut lookup,
-            ) {
-                DnsServe::Reply(reply, deadline) => {
-                    if deadline.is_none_or(|deadline| {
-                        boottime(self.boot).is_ok_and(|clock| deadline.valid_at(clock))
+            let project = view.project(*network, now);
+            let live = |id| project.is_some_and(|project| project.endpoints.contains_key(&id));
+            listener.rotation.retain(live);
+            listener.queries.retain(|id, _| live(*id));
+            let rotation = &mut listener.rotation;
+            served += listener.tcp.poll(
+                |source| {
+                    view.endpoint(*network, source, now)
+                        .map(|endpoint| endpoint.handle)
+                },
+                |handle, source, query| {
+                    let clock = boottime(self.boot).ok()?;
+                    let endpoint = view.endpoint(*network, source, clock)?;
+                    if endpoint.handle != handle {
+                        return None;
+                    }
+                    match crate::resolver::resolve_tcp(query, |name| {
+                        Some(rotation.order(
+                            handle.attachment(),
+                            name,
+                            lookup(&view, *network, name, clock)?,
+                        ))
                     }) {
-                        listener.socket.send_to(&reply, source)?;
-                        served += 1;
+                        DnsAction::Reply(reply) => Some(reply),
+                        _ => None,
                     }
+                },
+            );
+            // Each poll drains up to one datagram per admitted endpoint.
+            // A datagram over its sender's budget is dropped without
+            // costing another querier its turn.
+            for _ in 0..crate::MAX_ENDPOINTS {
+                let mut query = [0; 513];
+                let (length, source) = match listener.socket.recv_from(&mut query) {
+                    Ok(value) => value,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) => return Err(error.into()),
+                };
+                let SocketAddr::V4(source) = source else {
+                    continue;
+                };
+                let Some(client) = view.endpoint(*network, *source.ip(), now) else {
+                    continue;
+                };
+                let client = client.handle.attachment();
+                let counter = listener
+                    .queries
+                    .entry(client)
+                    .or_insert((Instant::now(), 0));
+                if counter.0.elapsed() >= Duration::from_secs(1) {
+                    *counter = (Instant::now(), 0);
                 }
-                DnsServe::Forward(handle) => {
-                    if let Some(upstream) = self.upstream {
-                        let client = DnsClient {
-                            handle,
-                            address: source,
-                        };
-                        let _ = forwarder.start(upstream, query, client, Instant::now());
+                if counter.1 >= policy::DNS_QUERY_RATE {
+                    continue;
+                }
+                counter.1 += 1;
+                let query = &query[..length];
+                match view.serve(
+                    *network,
+                    *source.ip(),
+                    query,
+                    now,
+                    self.upstream.is_some(),
+                    |view, network, name, clock| {
+                        Some(rotation.order(client, name, lookup(view, network, name, clock)?))
+                    },
+                ) {
+                    DnsServe::Reply(reply, deadline) => {
+                        if deadline.is_none_or(|deadline| {
+                            boottime(self.boot).is_ok_and(|clock| deadline.valid_at(clock))
+                        }) {
+                            // UDP is lossy: a reply the socket refuses is
+                            // dropped and the other queriers are still served.
+                            if listener.socket.send_to(&reply, source).is_ok() {
+                                served += 1;
+                            }
+                        }
                     }
+                    DnsServe::Forward(handle) => {
+                        if let Some(upstream) = self.upstream {
+                            let client = DnsClient {
+                                handle,
+                                address: source,
+                            };
+                            let _ = forwarder.start(upstream, query, client, Instant::now());
+                        }
+                    }
+                    DnsServe::Drop => {}
                 }
-                DnsServe::Drop => {}
             }
         }
         Ok(served)

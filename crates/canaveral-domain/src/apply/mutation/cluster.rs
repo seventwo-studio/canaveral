@@ -84,18 +84,23 @@ fn authenticate_join(
     let target = object_resource(reader, node_object(node_id))?;
 
     let decision = match (token_id, token, bound) {
-        (Some(_), Some(Record::Resource(Resource::JoinToken(token))), bound)
-            if at < token.expires_at =>
-        {
+        (Some(_), Some(Record::Resource(Resource::JoinToken(token))), bound) => {
+            let unexpired = at < token.expires_at;
             match (token.state, bound) {
                 (JoinTokenState::Available, None)
-                    if (target.is_none()
-                        || matches!(&target, Some(Resource::Node(value)) if value.cluster.state == NodeState::Removed)) =>
+                    if unexpired
+                        && (target.is_none()
+                            || matches!(&target, Some(Resource::Node(value)) if value.cluster.state == NodeState::Removed)) =>
                 {
                     Some((token, None))
                 }
+                // Expiry limits new claims only. A replay of a claim that was
+                // bound before expiry must recover a lost reply, so after
+                // expiry it needs the bound enrolment key, whose possession
+                // the transport proves over the TLS session.
                 (JoinTokenState::Used, Some(Record::JoinBinding(node)))
                     if node.id == node_id
+                        && (unexpired || enrolment_public_key.is_some())
                         && node.cluster.identity.mesh_public_key == mesh_public_key
                         && node.cluster.identity.enrolment_public_key.as_deref()
                             == enrolment_public_key =>
@@ -155,6 +160,9 @@ pub(in crate::apply) fn cluster_guard(
     command: &CommandV2,
 ) -> Decision<Option<Outcome>> {
     match &command.mutation {
+        Mutation::ObserveHost { node, .. } => {
+            guard_node(reader, identity, *node, false)?;
+        }
         Mutation::ReportInventory {
             node_id,
             incarnation,
@@ -394,6 +402,32 @@ fn wire_budget_limit() -> Resources {
     }
 }
 
+fn report_inventory(
+    reader: &impl Reader,
+    node_id: Uuid,
+    inventory: &NodeInventory,
+    at: Timestamp,
+) -> Decision<Plan> {
+    let mut node = read_node(reader, node_id)?;
+    if inventory.reported_at <= node.inventory.reported_at {
+        return Ok(Plan::new(Applied::Empty));
+    }
+    if node.inventory.architecture != inventory.architecture
+        || node.inventory.platform != inventory.platform
+    {
+        return Err(ErrorCode::ArchitectureMismatch.into());
+    }
+    let capacity_changed = node.inventory.capacity() != inventory.capacity();
+    node.inventory = inventory.clone();
+    if capacity_changed {
+        let mut ledger = node_ledger(reader, node_id)?;
+        ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
+        write_ledger(node, ledger, at)
+    } else {
+        write_node(node, at)
+    }
+}
+
 pub(super) fn prepare(
     reader: &impl Reader,
     identity: Identity,
@@ -403,28 +437,27 @@ pub(super) fn prepare(
     let at = command.at;
     let version = command.if_match;
     match mutation {
+        Mutation::ObserveHost {
+            node,
+            received_at,
+            previous_revision,
+            inventory,
+        } => {
+            let contact = crate::host_contact::observe(
+                reader,
+                *node,
+                Some((*previous_revision, *received_at)),
+            )??;
+            let mut plan = report_inventory(reader, node.node_id, inventory, at)?;
+            plan.put(
+                RecordKey::HostContact(node.node_id),
+                Record::HostContact(contact),
+            );
+            Ok(plan)
+        }
         Mutation::ReportInventory {
             node_id, inventory, ..
-        } => {
-            let mut node = read_node(reader, *node_id)?;
-            if inventory.reported_at <= node.inventory.reported_at {
-                return Ok(Plan::new(Applied::Empty));
-            }
-            if node.inventory.architecture != inventory.architecture
-                || node.inventory.platform != inventory.platform
-            {
-                return Err(ErrorCode::ArchitectureMismatch.into());
-            }
-            let capacity_changed = node.inventory.capacity() != inventory.capacity();
-            node.inventory = inventory.clone();
-            if capacity_changed {
-                let mut ledger = node_ledger(reader, *node_id)?;
-                ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
-                write_ledger(node, ledger, at)
-            } else {
-                write_node(node, at)
-            }
-        }
+        } => report_inventory(reader, *node_id, inventory, at),
         Mutation::ConfigureNode {
             node,
             name: new_name,
@@ -464,17 +497,30 @@ pub(super) fn prepare(
                 if let NodeTenancy::Dedicated { organisation_id } = *tenancy {
                     organisation(reader, organisation_id)?.ok_or(ErrorCode::NotFound)?;
                 }
-                if (!ledger.volume_copies.is_empty() && *tenancy != value.cluster.tenancy)
+                if (*tenancy != value.cluster.tenancy
+                    && (!ledger.volume_copies.is_empty()
+                        || !committed_host_networks(reader, node.node_id)?.is_empty()))
                     || ledger.reservations.values().any(|request| {
                         !tenancy.permits(request.organisation_id, request.workload_kind)
                     })
                 {
                     return Err(ErrorCode::NodeHasReservations.into());
                 }
+                // A4: containers run directly only on a node dedicated to
+                // their organisation. Sharing the node would let another
+                // organisation land beside them, so the operator drains first.
+                if *tenancy == NodeTenancy::Shared
+                    && ledger.reservations.values().any(|request| {
+                        crate::scheduler::runs_direct(request.role, request.workload_kind)
+                    })
+                {
+                    return Err(ErrorCode::NodeHasDirectReservations.into());
+                }
                 value.cluster.tenancy = *tenancy;
             }
             if let Some(budgets) = budgets {
                 budgets.validate(value.inventory.capacity())?;
+                ledger.check_reserve_cap(*budgets)?;
                 value.cluster.budgets = *budgets;
             }
             ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
@@ -590,7 +636,7 @@ pub(super) fn prepare(
             }
             defaults.budgets.validate(inventory.capacity())?;
             let mut ledger = node_ledger(reader, *node_id)?;
-            let (incarnation, revision, created_at, version) = if let Some(old) = prior {
+            let (incarnation, revision, created_at, version) = if let Some(old) = &prior {
                 if previous_incarnation
                     .is_some_and(|incarnation| incarnation != old.cluster.incarnation)
                 {
@@ -601,7 +647,10 @@ pub(super) fn prepare(
                 {
                     return Err(ErrorCode::InvalidCredentials.into());
                 }
-                if !ledger.reservations.is_empty() || !ledger.volume_copies.is_empty() {
+                if !ledger.reservations.is_empty()
+                    || !ledger.volume_copies.is_empty()
+                    || !committed_host_networks(reader, *node_id)?.is_empty()
+                {
                     return Err(ErrorCode::NodeHasReservations.into());
                 }
                 ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
@@ -657,6 +706,16 @@ pub(super) fn prepare(
                 Subject::Object(node_object(*node_id)),
                 Resource::Node(value.clone()),
             );
+            if let Some(old) = prior {
+                permanent::prune_node_cleanup(
+                    &mut plan,
+                    reader,
+                    NodeActor {
+                        node_id: *node_id,
+                        incarnation: old.cluster.incarnation,
+                    },
+                )?;
+            }
             token.state = JoinTokenState::Used;
             token.used_by = Some(*node_id);
             plan.put(RecordKey::JoinBinding(token.id), Record::JoinBinding(value));
@@ -755,6 +814,7 @@ pub(super) fn prepare(
             let copies: Vec<_> = ledger.volume_copies.keys().copied().collect();
             let mut plan = write_ledger(value, ledger, at)?;
             storage::mark_node_copies_stale(&mut plan, reader, *node, &copies)?;
+            permanent::prune_node_cleanup(&mut plan, reader, *node)?;
             plan.outcome = Applied::Empty;
             Ok(plan)
         }
@@ -823,6 +883,64 @@ pub(super) fn prepare(
                 .ok_or(StoreError::Corrupt)?;
             write_node(value, at)
         }
+        Mutation::AssignPermanent {
+            object,
+            replica,
+            generation,
+            node,
+            expected_revision,
+        } => {
+            let resource = permanent::row(reader, *object)?;
+            if permanent::protection(reader, *object)? != PermanentProtection::Local
+                || resource.state != PermanentState::Desired
+                || resource.generation != *generation
+                || *replica >= resource.spec.replica_count()
+            {
+                return Err(ErrorCode::PermanentReportStale.into());
+            }
+            if permanent::restart_blocked(reader, *object, *replica, *generation)? {
+                return Err(ErrorCode::PermanentBusy.into());
+            }
+            let needs = storage::requirements(reader, &resource, *replica, None)?;
+            if let VolumeAccess::Blocked(reason) = needs.access {
+                return Err(reason.into());
+            }
+            if needs.node.is_some_and(|required| required != *node) {
+                return Err(ErrorCode::VolumeNotReady.into());
+            }
+            let target = current_node(reader, *node)?;
+            let request = resource
+                .spec
+                .placement_for(resource.project, &target)
+                .ok_or(ErrorCode::InvalidRequest)?;
+            let workload_id = permanent_assignment(*object, *replica);
+            let mut plan = prepare(
+                reader,
+                identity,
+                command,
+                &Mutation::Assign {
+                    node: *node,
+                    expected_revision: *expected_revision,
+                    workload_id,
+                    request,
+                    slot: Some(PermanentSlot {
+                        object: *object,
+                        replica: *replica,
+                        generation: *generation,
+                    }),
+                },
+            )?;
+            plan.put(
+                RecordKey::PermanentReservation(workload_id),
+                Record::PermanentReservation(PermanentReservation {
+                    object: *object,
+                    replica: *replica,
+                    generation: *generation,
+                    node: *node,
+                }),
+            );
+            Ok(plan)
+        }
         Mutation::ConfirmControlSet { node, confirmation } => {
             let mut value = current_node(reader, *node)?;
             if value.cluster.state != NodeState::Active {
@@ -851,70 +969,18 @@ pub(super) fn prepare(
             value.cluster.control_set_confirmation = Some(confirmation.clone());
             write_node(value, at)
         }
-        Mutation::AssignPermanent {
-            object,
-            replica,
-            generation,
-            node,
-            expected_revision,
-        } => {
-            let resource = permanent::row(reader, *object)?;
-            if permanent::protection(reader, *object)? != PermanentProtection::Local
-                || resource.state != PermanentState::Desired
-                || resource.generation != *generation
-                || *replica >= resource.spec.replica_count()
-            {
-                return Err(ErrorCode::PermanentReportStale.into());
-            }
-            if permanent::restart_blocked(reader, *object, *replica, *generation)? {
-                return Err(ErrorCode::PermanentBusy.into());
-            }
-            let needs = storage::requirements(reader, &resource, *replica, None)?;
-            if let VolumeAccess::Blocked(reason) = needs.access {
-                return Err(reason.into());
-            }
-            if needs.node.is_some_and(|required| required != *node) {
-                return Err(ErrorCode::VolumeNotReady.into());
-            }
-            let target = current_node(reader, *node)?;
-            let mut request = resource
-                .spec
-                .placement_for(resource.project, &target)
-                .ok_or(ErrorCode::InvalidRequest)?;
-            request.required_node = Some(node.node_id);
-            let workload_id = permanent_assignment(*object, *replica);
-            let mut plan = prepare(
-                reader,
-                identity,
-                command,
-                &Mutation::Assign {
-                    node: *node,
-                    expected_revision: *expected_revision,
-                    workload_id,
-                    request,
-                },
-            )?;
-            plan.put(
-                RecordKey::PermanentReservation(workload_id),
-                Record::PermanentReservation(PermanentReservation {
-                    object: *object,
-                    replica: *replica,
-                    generation: *generation,
-                    node: *node,
-                }),
-            );
-            Ok(plan)
-        }
         Mutation::Assign {
             node,
             expected_revision,
             workload_id,
             request,
+            slot,
         } => {
             let value = current_node(reader, *node)?;
             let mut ledger = node_ledger(reader, node.node_id)?;
             expect_version(ledger.revision, Some(*expected_revision))?;
             request.validate()?;
+            permanent::bind_slot(reader, &value, *workload_id, request, slot.as_ref())?;
             let hold = ephemeral::assignment_hold(reader, node.node_id, at, &command.mutation)?;
             let key = RecordKey::AssignmentNode(*workload_id);
             match reader.get(&key)? {
@@ -945,6 +1011,7 @@ pub(super) fn prepare(
                     role: request.role,
                     resources: request.resources,
                     borrowed,
+                    failover: request.failover,
                 },
             )?;
             let revision = ledger.revision;
@@ -980,10 +1047,13 @@ pub(super) fn prepare(
             // A committed fenced hold is the control plane's confirmation that
             // the old node is excluded. Removal alone carries no such proof.
             let mut released = Vec::new();
+            // Admission and snapshot validation keep ordinary reservations
+            // within MAX_NODE_RESERVATIONS. Failover claims are exempt, so the
+            // ledger has no fixed size: this loop clears it in full whatever
+            // its length, because refusing a committed fence would stop Raft
+            // apply on every member while the rows themselves are consistent.
+            // Only a mismatched assignment index is corrupt.
             if hold.fenced {
-                if ledger.reservations.len() > MAX_NODE_RESERVATIONS {
-                    return Err(StoreError::Corrupt.into());
-                }
                 for &workload in ledger.reservations.keys() {
                     let key = RecordKey::AssignmentNode(workload);
                     if reader.get(&key)? != Some(Record::AssignmentNode(node.node_id)) {
@@ -999,16 +1069,19 @@ pub(super) fn prepare(
             }
             if hold.fenced {
                 permanent::fence(&mut plan, reader, *node)?;
+                project_network::fence(&mut plan, reader, *node)?;
             }
+            let mut returned = ephemeral::HeldReturn::default();
             for key in released {
                 let RecordKey::AssignmentNode(workload) = key else {
                     return Err(StoreError::Corrupt.into());
                 };
-                ephemeral::fence_lease(&mut plan, reader, workload, *node)?;
+                ephemeral::fence_lease(&mut plan, &mut returned, reader, workload, *node)?;
                 plan.put(RecordKey::AssignmentRevision(workload), Record::Pruned);
                 plan.put(RecordKey::PermanentReservation(workload), Record::Pruned);
                 plan.put(key, Record::Pruned);
             }
+            returned.write(&mut plan);
             Ok(plan)
         }
         Mutation::Unassign {
@@ -1063,6 +1136,7 @@ pub(in crate::apply) fn ephemeral_assign(
             expected_revision: expected.expected_revision,
             workload_id: lease_id,
             request,
+            slot: None,
         },
     )
 }
@@ -1101,5 +1175,6 @@ fn unassign(
     plan.put(key, Record::Pruned);
     plan.put(RecordKey::AssignmentRevision(workload_id), Record::Pruned);
     plan.put(RecordKey::PermanentReservation(workload_id), Record::Pruned);
+    project_network::retire_member(&mut plan, reader, node, workload_id)?;
     Ok(plan)
 }

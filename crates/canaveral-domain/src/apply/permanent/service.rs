@@ -98,23 +98,25 @@ pub(super) fn require_ready(
 pub(super) fn observe(
     plan: &mut Plan,
     reader: &impl Reader,
-    value: &PermanentResource,
+    value: Option<&PermanentResource>,
     work: PermanentWork,
     sample: PermanentObservation,
     repeated: bool,
 ) -> StorageResult<Option<(bool, bool)>> {
     let running = sample.state == (PermanentObservationState::Running { ready: true });
     let now = maintenance::clock(reader)?.at;
-    // The existing per-permit health record also holds the committed time
-    // of the latest accepted lifecycle sample, including for VMs.
+    // The per-permit health record also holds the committed time of the
+    // latest accepted lifecycle sample, for VMs and cleanup runs too, so a
+    // repeated sample is accepted at most once per committed second.
     let mut state = health(reader, work.permit)?;
     if repeated && state.observed_at == now {
         return Ok(None);
     }
-    let PermanentConfig::Service(service) = &value.spec.workload else {
+    let Some(PermanentConfig::Service(service)) = value.map(|value| &value.spec.workload) else {
         state.observed_at = now;
         save(plan, work.permit, state);
-        return Ok(Some((running, false)));
+        // A cleanup run outlives its resource and has no readiness to keep.
+        return Ok(Some((running && value.is_some(), false)));
     };
     let before = ready(service, &state, now);
     if !running || observation_deadline(state.observed_at).is_none_or(|deadline| now >= deadline) {
@@ -140,7 +142,7 @@ pub(super) fn needs_refresh(
     reader: &impl Reader,
     value: &PermanentResource,
     permit: Option<ReportPermit>,
-    runs: &BTreeMap<Version, PermanentRun>,
+    runs: &[PermanentRun],
 ) -> StorageResult<bool> {
     let (PermanentConfig::Service(service), Some(permit)) = (&value.spec.workload, permit) else {
         return Ok(false);
@@ -152,7 +154,10 @@ pub(super) fn needs_refresh(
     {
         return Ok(false);
     }
-    Ok(!runs.get(&permit.id).is_some_and(running)
+    Ok(!runs
+        .iter()
+        .find(|run| run.work.permit.id == permit.id)
+        .is_some_and(running)
         || !ready(
             service,
             &health(reader, permit)?,
@@ -335,32 +340,9 @@ pub(in crate::apply) fn endpoints(
     let mut next_after = None;
     let mut more = false;
     'replicas: for replica in 0..service.replicas {
-        let Some(permit) = report_permit(reader, object, replica)? else {
-            continue;
-        };
-        // A stale incarnation is ineligible, even if its final probe is still fresh.
-        match mutation::current_node(reader, permit.node) {
-            Ok(_) => {}
-            Err(Failure::Rejected(_)) => continue,
-            Err(error) => return Err(error),
-        }
-        let view = execution(reader, Identity::Node(permit.node), object, replica)?;
-        let work = PermanentWork {
-            object,
-            replica,
-            permit,
-        };
-        if !view.runnable
-            || view.volumes.access != VolumeAccess::Ready
-            || !view.runs.iter().any(|run| run.work == work && running(run))
-            || !value
-                .observed
-                .iter()
-                .any(|report| report.permit_id == permit.id && report.state == ReplicaState::Ready)
-        {
-            continue;
-        }
-        let Some(valid_until) = valid_until(service, &health(reader, permit)?, now) else {
+        let Some((work, valid_until)) =
+            ready_replica(reader, object, replica, &value, service, now)?
+        else {
             continue;
         };
         for port in &ports {
@@ -394,4 +376,42 @@ pub(in crate::apply) fn endpoints(
         next_after: if more { next_after } else { None },
         items,
     }))
+}
+
+pub(in crate::apply) fn ready_replica(
+    reader: &impl Reader,
+    object: Object,
+    replica: u16,
+    value: &PermanentResource,
+    service: &ServiceSpec,
+    now: Timestamp,
+) -> Decision<Option<(PermanentWork, Timestamp)>> {
+    if replica >= service.replicas {
+        return Ok(None);
+    }
+    let Some(permit) = report_permit(reader, object, replica)? else {
+        return Ok(None);
+    };
+    match mutation::current_node(reader, permit.node) {
+        Ok(_) => {}
+        Err(Failure::Rejected(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let view = execution(reader, Identity::Node(permit.node), object, replica)?;
+    let work = PermanentWork {
+        object,
+        replica,
+        permit,
+    };
+    if !view.runnable
+        || view.volumes.access != VolumeAccess::Ready
+        || !view.runs.iter().any(|run| run.work == work && running(run))
+        || !value
+            .observed
+            .iter()
+            .any(|report| report.permit_id == permit.id && report.state == ReplicaState::Ready)
+    {
+        return Ok(None);
+    }
+    Ok(valid_until(service, &health(reader, permit)?, now).map(|until| (work, until)))
 }

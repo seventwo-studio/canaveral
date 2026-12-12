@@ -1,0 +1,118 @@
+{
+  "Empty": {},
+  "FileInfo": {
+    "name": "notes.txt",
+    "kind": "file",
+    "bytes": 1
+  },
+  "FilePage": {
+    "entries": [
+      {
+        "name": "notes.txt",
+        "kind": "file",
+        "bytes": 1
+      }
+    ],
+    "cursor": null,
+    "skipped": 0
+  },
+  "ByteRange": {
+    "offset": 0,
+    "data": "YQ==",
+    "eof": true
+  },
+  "Written": {
+    "bytes": 1
+  },
+  "TransferPosition": {
+    "transfer": 1,
+    "offset": 1
+  },
+  "DownloadReady": {
+    "transfer": 1,
+    "manifest": {
+      "bytes": 40000,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "Manifest": {
+    "bytes": 40000,
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "CommandId": {
+    "command": 1
+  },
+  "CommandStatus": {
+    "state": "failed",
+    "code": null,
+    "signal": null,
+    "failure": "permission_denied",
+    "stdout": {
+      "offset": 0,
+      "data": "YQ==",
+      "eof": true
+    },
+    "stderr": {
+      "offset": 0,
+      "data": "YQ==",
+      "eof": true
+    }
+  },
+  "TerminalId": {
+    "session": 1
+  },
+  "TerminalOutput": {
+    "earliest": 0,
+    "output": {
+      "offset": 0,
+      "data": "YQ==",
+      "eof": true
+    }
+  },
+  "ViewId": {
+    "view": 1
+  },
+  "DisplayFrame": {
+    "sequence": 1,
+    "width": 800,
+    "height": 600,
+    "mime": "image/png",
+    "manifest": {
+      "bytes": 40000,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "AccessibilityNode": {
+    "id": "n",
+    "parent": null,
+    "role": "button",
+    "name": "Open"
+  },
+  "AccessibilityPage": {
+    "entries": [
+      {
+        "id": "n",
+        "parent": null,
+        "role": "button",
+        "name": "Open"
+      }
+    ],
+    "cursor": null,
+    "skipped": 0
+  },
+  "AppId": {
+    "app": "example.app"
+  },
+  "AppPage": {
+    "entries": [
+      {
+        "app": "example.app"
+      }
+    ],
+    "cursor": null,
+    "skipped": 0
+  },
+  "SnapshotId": {
+    "snapshot": "s"
+  }
+}

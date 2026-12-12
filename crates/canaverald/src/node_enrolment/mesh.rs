@@ -19,10 +19,12 @@ pub(crate) use worker::Worker;
 
 pub(super) const REPLY_BYTES: usize = 512 * 1024;
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn worker_error(stage: &'static str, error: &canaveral_mesh::MeshError) {
     match error {
-        canaveral_mesh::MeshError::Adapter(cause) | canaveral_mesh::MeshError::Journal(cause) => {
+        canaveral_mesh::MeshError::Adapter(cause)
+        | canaveral_mesh::MeshError::Journal(cause)
+        | canaveral_mesh::MeshError::NeedsOperator(cause) => {
             tracing::warn!(stage, %error, %cause, "mesh worker error");
         }
         _ => tracing::warn!(stage, %error, "mesh worker error"),
@@ -30,9 +32,23 @@ fn worker_error(stage: &'static str, error: &canaveral_mesh::MeshError) {
 }
 #[cfg(any(test, target_os = "linux"))]
 const GRANT_DURATION: Duration = Duration::from_secs(20);
+/// First wait after a failed repair; it doubles per consecutive failure.
+#[cfg(any(test, target_os = "linux"))]
+const REPAIR_RETRY_FIRST: Duration = Duration::from_secs(2);
+#[cfg(any(test, target_os = "linux"))]
+const REPAIR_RETRY_MAX: Duration = Duration::from_secs(30);
+/// How often a repair that keeps failing is reported again at warning level.
+#[cfg(any(test, target_os = "linux"))]
+const REPAIR_REMINDER: Duration = Duration::from_secs(60);
 const KEY_FILE: &str = "mesh-key.json";
 const STATUS_FILE: &str = "mesh-status.json";
 const CONTACT_INTERVAL: Duration = Duration::from_secs(5);
+/// How often the daemon refreshes the status report from the worker.
+const STATUS_REFRESH: Duration = Duration::from_millis(500);
+/// How long a status report may serve admission-dependent answers: three
+/// refreshes, so one slow worker reply does not interrupt them.
+#[cfg(any(test, target_os = "linux"))]
+const REPORT_FRESHNESS: Duration = Duration::from_millis(1500);
 const PROBE_PORT: u16 = 51821;
 
 #[derive(Clone)]
@@ -201,6 +217,39 @@ pub(super) struct Plan {
     revision: u64,
     nonce: Uuid,
     peers: Vec<PlannedPeer>,
+    project_networks: ProjectNetworkProjection,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProjectNetworkProjection {
+    version: u8,
+    routes: Vec<ProjectNetworkRoute>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectNetworkRoute {
+    node: NodeActor,
+    prefix: canaveral_mesh::ProjectPrefix,
+}
+
+impl Default for ProjectNetworkProjection {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            routes: Vec::new(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProjectGuard {
+    pub(super) boot: Uuid,
+    pub(super) device: u64,
+    pub(super) inode: u64,
 }
 
 fn unavailable() -> Failure {
@@ -313,7 +362,27 @@ impl Plan {
             revision,
             nonce: request.nonce,
             peers,
+            project_networks: ProjectNetworkProjection::default(),
         })
+    }
+
+    pub(super) fn add_project_networks(
+        &mut self,
+        slices: Vec<ProjectNetworkSlice>,
+    ) -> Result<(), Failure> {
+        for slice in slices {
+            if self.peers.iter().any(|peer| {
+                peer.node == slice.node.node_id && peer.incarnation == slice.node.incarnation
+            }) {
+                let prefix =
+                    canaveral_mesh::ProjectPrefix::try_from(slice.base).map_err(|_| invalid())?;
+                self.project_networks.routes.push(ProjectNetworkRoute {
+                    node: slice.node,
+                    prefix,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn check_binding(&self, subject: SubjectId, nonce: Uuid) -> Result<(), Failure> {
@@ -323,6 +392,8 @@ impl Plan {
             || self.revision == 0
             || self.nonce != nonce
             || self.peers.len() > MAX_PEERS
+            || self.project_networks.version != 1
+            || self.project_networks.routes.len() > MAX_PEERS * MAX_HOST_PROJECT_NETWORKS
         {
             return Err(invalid());
         }
@@ -355,7 +426,24 @@ impl Plan {
                 return Err(invalid());
             }
         }
+        let mut project_prefixes = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut assigned = BTreeSet::new();
+        for route in self.project_networks.routes {
+            if peers
+                .get(&route.node.node_id)
+                .is_none_or(|peer| peer.identity.incarnation != route.node.incarnation)
+                || !assigned.insert(route.prefix)
+            {
+                return Err(invalid());
+            }
+            let slices = project_prefixes.entry(route.node.node_id).or_default();
+            if slices.len() == MAX_HOST_PROJECT_NETWORKS {
+                return Err(invalid());
+            }
+            slices.insert(route.prefix);
+        }
         Ok(PeerPlan {
+            project_prefixes,
             installation: self.scope.installation,
             epoch: self.scope.epoch,
             revision: self.revision,
@@ -375,6 +463,61 @@ pub(super) fn overlay_address(installation: Uuid, node: Uuid) -> IpAddr {
     Ipv6Addr::from(address).into()
 }
 
+/// Why a plan did not open the gate. The worker logs it; the authority
+/// sees only the resulting status.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug)]
+pub(super) enum Refusal {
+    NoChallenge,
+    Binding,
+    Expired,
+    Older { revision: u64, observed: u64 },
+    Stale { revision: u64, floor: u64 },
+    Close(canaveral_mesh::MeshError),
+    Apply(canaveral_mesh::MeshError),
+    NotEnforced,
+    Gate(canaveral_mesh::MeshError),
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mesh =
+            |f: &mut std::fmt::Formatter<'_>, stage: &str, error: &canaveral_mesh::MeshError| {
+                use canaveral_mesh::MeshError::{Adapter, Journal, NeedsOperator};
+                match error {
+                    Adapter(cause) | Journal(cause) | NeedsOperator(cause) => {
+                        write!(f, "{stage}: {error}: {cause}")
+                    }
+                    _ => write!(f, "{stage}: {error}"),
+                }
+            };
+        match self {
+            Self::NoChallenge => f.write_str("no challenge is outstanding for this answer"),
+            Self::Binding => {
+                f.write_str("plan does not match this host's challenge, identity or scope")
+            }
+            Self::Expired => f.write_str("answer arrived outside its grant window"),
+            Self::Older { revision, observed } => {
+                write!(
+                    f,
+                    "revision {revision} is older than observed revision {observed}"
+                )
+            }
+            Self::Stale { revision, floor } => {
+                write!(
+                    f,
+                    "revision {revision} is not above the durable floor {floor}"
+                )
+            }
+            Self::Close(error) => mesh(f, "close the gate before applying", error),
+            Self::Apply(error) => mesh(f, "install and read back peer plan", error),
+            Self::NotEnforced => f.write_str("no revision is enforced after the plan"),
+            Self::Gate(error) => mesh(f, "open mesh gate", error),
+        }
+    }
+}
+
 #[cfg(any(test, target_os = "linux"))]
 struct Running<A, C, S> {
     mesh: Mesh<A, C, S>,
@@ -386,6 +529,19 @@ struct Running<A, C, S> {
     observed_revision: Option<u64>,
     deadline: Option<Duration>,
     challenge: Option<(Uuid, Duration)>,
+    retry: RepairRetry,
+}
+
+/// Spacing of repair attempts after consecutive failures.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Default)]
+struct RepairRetry {
+    failures: u32,
+    not_before: Option<Duration>,
+    /// The drift needing an operator was reported in this episode.
+    needs_operator: bool,
+    /// When this episode's repair failure was last reported.
+    reported: Option<Duration>,
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -396,52 +552,144 @@ impl<A: Adapter, C: ContinuousClock + Copy, S: RevisionStore> Running<A, C, S> {
         nonce
     }
 
-    fn receive(&mut self, plan: Plan) -> Result<AppliedRevision, Failure> {
-        let (nonce, sent) = self.challenge.take().ok_or_else(invalid)?;
-        let plan = plan.for_request(self.subject, nonce)?;
-        let deadline = sent.checked_add(GRANT_DURATION).ok_or_else(unavailable)?;
+    fn receive(&mut self, plan: Plan) -> Result<AppliedRevision, Refusal> {
+        let (nonce, sent) = self.challenge.take().ok_or(Refusal::NoChallenge)?;
+        let plan = plan
+            .for_request(self.subject, nonce)
+            .map_err(|_| Refusal::Binding)?;
+        let deadline = sent.checked_add(GRANT_DURATION).ok_or(Refusal::Expired)?;
         if self.clock.now() >= deadline || self.clock.now() < sent {
-            return Err(unavailable());
+            return Err(Refusal::Expired);
         }
-        if self
+        if let Some(observed) = self
             .observed_revision
-            .is_some_and(|observed| plan.revision < observed)
+            .filter(|&observed| plan.revision < observed)
         {
-            return Err(unavailable());
+            return Err(Refusal::Older {
+                revision: plan.revision,
+                observed,
+            });
         }
         let can_renew = self.verified.as_ref().is_some_and(|previous| {
-            self.mesh.enforced() == Some(previous.stamp()) && plan.peers == previous.peers
+            self.mesh.enforced() == Some(previous.stamp())
+                && plan.peers == previous.peers
+                && plan.project_prefixes == previous.project_prefixes
         });
         if !can_renew {
-            if self.observed_revision == Some(plan.revision) {
-                return Err(unavailable());
+            // A renewal observes a revision without reserving it, so only the
+            // durable floor (never the observed revision) makes a plan stale.
+            if let Some(floor) = self.floor.filter(|&floor| plan.revision <= floor) {
+                return Err(Refusal::Stale {
+                    revision: plan.revision,
+                    floor,
+                });
             }
-            self.close()?;
+            self.deadline = None;
+            self.mesh.set_gate(None).map_err(Refusal::Close)?;
             // Mesh::apply enforces the durable floor. Keep the advertised
             // watermark monotonic even if that apply fails.
             self.floor = Some(self.floor.unwrap_or_default().max(plan.revision));
-            let applied = self
-                .mesh
-                .apply(plan.clone())
-                .inspect_err(|error| worker_error("install and read back peer plan", error))
-                .map_err(|_| unavailable())?;
+            let applied = self.mesh.apply(plan.clone()).map_err(Refusal::Apply)?;
             self.applied = Some(applied.revision);
             self.verified = Some(plan.clone());
+            // A newer plan replaces any repair in progress.
+            self.retry = RepairRetry::default();
         }
         self.observed_revision = Some(plan.revision);
-        let stamp = self.mesh.enforced().ok_or_else(unavailable)?;
+        let stamp = self.mesh.enforced().ok_or(Refusal::NotEnforced)?;
+        self.deadline = None;
         self.mesh
             .set_gate(Some(Gate {
                 epoch: plan.epoch,
                 required_revision: stamp.revision,
                 deadline,
             }))
-            .inspect_err(|error| worker_error("open mesh gate", error))
-            .map_err(|_| unavailable())?;
+            .map_err(Refusal::Gate)?;
         self.deadline = Some(deadline);
         Ok(stamp)
     }
 
+    fn reconcile(&mut self) -> bool {
+        let now = self.clock.now();
+        // After a failed repair the mesh holds no live projection to check,
+        // so waiting out the backoff skips only the retry itself.
+        if self.retry.not_before.is_some_and(|at| now < at) {
+            return false;
+        }
+        let result = self.mesh.reconcile(|error| {
+            tracing::warn!(
+                condition = "mesh_enforcement_diverged",
+                ?error,
+                "mesh read-back differs from journal"
+            );
+        });
+        match result {
+            Ok(false) => {
+                self.retry = RepairRetry::default();
+                return false;
+            }
+            Ok(true) => {
+                self.retry = RepairRetry::default();
+                self.deadline = None;
+                // The restored revision needs a grant requested after repair.
+                self.challenge = None;
+                tracing::warn!(
+                    condition = "mesh_enforcement_repaired",
+                    "mesh projection restored and verified, awaiting fresh admission"
+                );
+            }
+            // Reinstalling cannot restore this drift, so nothing is rewritten
+            // and no backoff grows: the next check finds the drift cleared or
+            // still there. Report it once per episode.
+            Err(canaveral_mesh::MeshError::NeedsOperator(cause)) => {
+                self.deadline = None;
+                if !self.retry.needs_operator {
+                    self.retry.needs_operator = true;
+                    tracing::warn!(
+                        condition = "mesh_enforcement_needs_operator",
+                        %cause,
+                        "mesh host configuration changed outside the worker; admission stays closed until an operator restores it"
+                    );
+                }
+            }
+            // The gate stays closed. An outstanding challenge stays valid: only
+            // a plan above the durable floor can answer it while the repair is
+            // pending, and that plan replaces the repair.
+            Err(error) => {
+                self.deadline = None;
+                self.retry.failures = self.retry.failures.saturating_add(1);
+                let wait = REPAIR_RETRY_FIRST
+                    .saturating_mul(1 << (self.retry.failures - 1).min(4))
+                    .min(REPAIR_RETRY_MAX);
+                self.retry.not_before = now.checked_add(wait);
+                // Once per episode, then a reminder while it keeps failing.
+                let remind = self.retry.reported.is_none_or(|at| {
+                    at.checked_add(REPAIR_REMINDER)
+                        .is_some_and(|due| now >= due)
+                });
+                if remind {
+                    self.retry.reported = Some(now);
+                    tracing::warn!(
+                        condition = "mesh_enforcement_repair_failed",
+                        ?error,
+                        failures = self.retry.failures,
+                        retry_in_s = wait.as_secs(),
+                        "mesh projection repair failed, admission stays closed"
+                    );
+                } else {
+                    tracing::debug!(
+                        ?error,
+                        failures = self.retry.failures,
+                        retry_in_s = wait.as_secs(),
+                        "mesh projection repair failed again"
+                    );
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(target_os = "linux")]
     fn close(&mut self) -> Result<(), Failure> {
         self.deadline = None;
         self.mesh.set_gate(None).map_err(|_| unavailable())
@@ -459,10 +707,21 @@ impl<A: Adapter, C: ContinuousClock + Copy, S: RevisionStore> Running<A, C, S> {
 #[serde(rename_all = "camelCase")]
 pub(super) struct PeerStatus {
     node_id: Uuid,
+    #[serde(default)]
+    node_incarnation: u64,
     overlay_address: IpAddr,
     revision_applied: u64,
     last_handshake_age_ms: Option<u64>,
     direct_path_verified: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    project_prefixes: Vec<canaveral_mesh::ProjectPrefix>,
+    /// The peer's planned mesh endpoint, for the host route check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoint: Option<SocketAddr>,
+    /// This host has lost the provisioned route to the peer's endpoint.
+    /// The path counts as unverified until an operator restores it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    underlay_route_missing: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -473,6 +732,9 @@ pub(super) struct Status {
     peers: Vec<PeerStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kernel_deadline: Option<(Uuid, Duration)>,
+    /// A condition only an operator can clear, by its log name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    needs_operator: Option<String>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -498,6 +760,7 @@ impl Status {
             gate: GateState::Closed,
             peers: Vec::new(),
             kernel_deadline: None,
+            needs_operator: None,
         }
     }
 }
@@ -507,6 +770,10 @@ impl Status {
 struct StatusReport {
     state_directory: PathBuf,
     observed_at: u64,
+    /// Boot ID and continuous-clock time after which the report must not
+    /// be used for admission-dependent answers. Older reports lack it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fresh_until: Option<(Uuid, Duration)>,
     #[serde(flatten)]
     status: Status,
 }
@@ -542,6 +809,63 @@ pub(crate) fn status(runtime: &Path, state: &Path, live: bool) -> serde_json::Va
     serde_json::to_value(status).expect("mesh status serializes")
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn installed_project_prefixes(
+    runtime: &Path,
+    state: &Path,
+) -> BTreeSet<(NodeActor, canaveral_mesh::ProjectPrefix)> {
+    installed_project_prefixes_at(
+        runtime,
+        state,
+        canaveral_mesh::linux::LinuxClock::open().ok(),
+    )
+}
+
+/// The project prefixes behind verified direct paths, from a report that is
+/// still fresh, for this state directory, with an open gate and a kernel
+/// deadline ahead on `clock`. Anything else, including a report without a
+/// freshness bound, yields none.
+#[cfg(any(test, target_os = "linux"))]
+fn installed_project_prefixes_at(
+    runtime: &Path,
+    state: &Path,
+    clock: Option<impl ContinuousClock>,
+) -> BTreeSet<(NodeActor, canaveral_mesh::ProjectPrefix)> {
+    let report = load::<StatusReport>(&runtime.join(STATUS_FILE))
+        .ok()
+        .flatten();
+    let Some((report, clock)) = report.zip(clock) else {
+        return BTreeSet::new();
+    };
+    let ahead = |bound: Option<(Uuid, Duration)>| {
+        bound.is_some_and(|(boot, until)| clock.boot_id() == boot && clock.now() < until)
+    };
+    if !(ahead(report.fresh_until)
+        && ahead(report.status.kernel_deadline)
+        && matches!(report.status.gate, GateState::Open)
+        && state
+            .canonicalize()
+            .is_ok_and(|state| report.state_directory == state))
+    {
+        return BTreeSet::new();
+    }
+    report
+        .status
+        .peers
+        .into_iter()
+        .filter(|peer| peer.direct_path_verified)
+        .flat_map(|peer| {
+            let node = NodeActor {
+                node_id: peer.node_id,
+                incarnation: peer.node_incarnation,
+            };
+            peer.project_prefixes
+                .into_iter()
+                .map(move |prefix| (node, prefix))
+        })
+        .collect()
+}
+
 pub(crate) fn clear_status(runtime: &Path) -> Result<(), Failure> {
     private_file::remove(&runtime.join(STATUS_FILE))
         .map_err(|_| local("could not clear the previous mesh status report"))
@@ -573,14 +897,16 @@ async fn next_probe(
 async fn fetch_while_probing<T>(
     probes: &mut Option<tokio::sync::mpsc::Receiver<ProbeRequest>>,
     fetch: impl std::future::Future<Output = T>,
-    mut answer: impl AsyncFnMut(ProbeRequest) -> Result<(), Failure>,
+    refresh: &mut tokio::time::Interval,
+    mut answer: impl AsyncFnMut(Option<ProbeRequest>) -> Result<(), Failure>,
 ) -> Result<T, Failure> {
     tokio::pin!(fetch);
     loop {
         tokio::select! {
             result = &mut fetch => return Ok(result),
+            _ = refresh.tick() => answer(None).await?,
             request = next_probe(probes) => match request {
-                Some(request) => answer(request).await?,
+                Some(request) => answer(Some(request)).await?,
                 None => *probes = None,
             },
         }
@@ -694,7 +1020,11 @@ async fn mesh_fetch_answers_both_probes_before_the_plan_arrives() {
     let (probe, receiver) = probe_channel();
     let mut probes = Some(receiver);
     let (release, plan) = tokio::sync::oneshot::channel();
-    let fetch = fetch_while_probing(&mut probes, plan, async |(node, reply)| {
+    let mut refresh = tokio::time::interval(STATUS_REFRESH);
+    let fetch = fetch_while_probing(&mut probes, plan, &mut refresh, async |request| {
+        let Some((node, reply)) = request else {
+            return Ok(());
+        };
         assert_eq!(node, controller);
         reply.send(Some(15_000)).unwrap();
         Ok(())
@@ -736,12 +1066,27 @@ pub(super) async fn drive<F, Fut>(
     };
     let mut interval = tokio::time::interval(CONTACT_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Keeps the report the resolver reads current between and during
+    // authority rounds, so a gate the worker closes reaches it promptly.
+    let mut refresh = tokio::time::interval(STATUS_REFRESH);
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut client: Option<worker::Client> = None;
+    let mut underlay = Underlay::default();
     let mut unavailable_logged = false;
     let mut previous_fetch_error = None;
     loop {
         tokio::select! {
             _ = interval.tick() => {}
+            _ = refresh.tick() => {
+                if let Some(lane) = &mut client {
+                    let status = lane.status().await;
+                    if status.is_err() {
+                        client = None;
+                    }
+                    write_report(runtime, &canonical_state, status.unwrap_or_else(|_| Status::unavailable()), &mut underlay, endpoint);
+                }
+                continue;
+            }
             request = next_probe(&mut probes) => {
                 if let Some(request) = request {
                     if let Some(lane) = &mut client {
@@ -775,7 +1120,21 @@ pub(super) async fn drive<F, Fut>(
             let result = fetch_while_probing(
                 &mut probes,
                 tokio::time::timeout(CONTACT_INTERVAL, fetch(request)),
-                async |request| answer_probe(lane, subject, request).await,
+                &mut refresh,
+                async |request| {
+                    if let Some(request) = request {
+                        answer_probe(lane, subject, request).await?;
+                    } else {
+                        write_report(
+                            runtime,
+                            &canonical_state,
+                            lane.status().await?,
+                            &mut underlay,
+                            endpoint,
+                        );
+                    }
+                    Ok(())
+                },
             )
             .await?;
             let fetch_error = match &result {
@@ -818,13 +1177,155 @@ pub(super) async fn drive<F, Fut>(
             tracing::warn!("mesh_unavailable: local mesh worker or qualification unavailable");
         }
         unavailable_logged = status.condition == Condition::MeshUnavailable;
-        let report = StatusReport {
-            state_directory: canonical_state.clone(),
-            observed_at: now(),
-            status,
-        };
-        if let Ok(bytes) = serde_json::to_vec(&report) {
-            let _ = private_file::write(&runtime.join(STATUS_FILE), &bytes, true);
-        }
+        write_report(runtime, &canonical_state, status, &mut underlay, endpoint);
     }
+}
+
+fn write_report(
+    runtime: &Path,
+    state: &Path,
+    mut status: Status,
+    underlay: &mut Underlay,
+    local: SocketAddr,
+) {
+    #[cfg(target_os = "linux")]
+    underlay.check(local, &mut status, host_route, std::time::Instant::now());
+    #[cfg(not(target_os = "linux"))]
+    let _ = (underlay, local, &mut status);
+    let report = StatusReport {
+        state_directory: state.to_path_buf(),
+        observed_at: now(),
+        fresh_until: fresh_until(),
+        status,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&report) {
+        let _ = private_file::write(&runtime.join(STATUS_FILE), &bytes, true);
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+/// Canaveral's own route protocol, which the mesh provisioner gives its
+/// host routes to mesh endpoints.
+const OWNED_ROUTE_PROTOCOL: u8 = 99;
+#[cfg(target_os = "linux")]
+const _: () = assert!(OWNED_ROUTE_PROTOCOL == canaveral_mesh::linux::OWNED_ROUTE_PROTOCOL);
+#[cfg(any(test, target_os = "linux"))]
+const UNDERLAY_ROUTE_MISSING: &str = "mesh_underlay_route_missing";
+
+/// The route a host-namespace lookup matched for one destination.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy)]
+struct HostRoute {
+    prefix: u8,
+    protocol: u8,
+    unicast: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn host_route(destination: std::net::Ipv4Addr) -> std::io::Result<Option<HostRoute>> {
+    Ok(
+        canaveral_mesh::linux::host_route(destination)?.map(|route| HostRoute {
+            prefix: route.prefix,
+            protocol: route.protocol,
+            unicast: route.unicast,
+        }),
+    )
+}
+
+/// The host routes the provisioner installs to the mesh endpoints live in
+/// the daemon's network namespace, outside the worker's view. The kernel
+/// removes them without a route notification when their uplink loses its
+/// last IPv4 address, as when a network manager restarts and renews DHCP,
+/// so the daemon looks them up on every status refresh. A missing route is
+/// a condition only an operator can clear: the daemon may lack the
+/// privilege to add host routes, and the provisioner's state is the
+/// record of what they were.
+#[derive(Default)]
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+struct Underlay {
+    /// Set once this namespace has shown the provisioned route to the
+    /// local endpoint. Until then the routes are not this namespace's to
+    /// check, as for a daemon outside the provisioned host namespace.
+    armed: bool,
+    missing: std::collections::BTreeSet<IpAddr>,
+    reminded: Option<std::time::Instant>,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl Underlay {
+    fn check(
+        &mut self,
+        local: SocketAddr,
+        status: &mut Status,
+        lookup: impl Fn(std::net::Ipv4Addr) -> std::io::Result<Option<HostRoute>>,
+        now: std::time::Instant,
+    ) {
+        let provisioned = |address: IpAddr| match address {
+            // A failed lookup counts as missing.
+            IpAddr::V4(address) => lookup(address).is_ok_and(|route| {
+                route.is_some_and(|route| {
+                    route.prefix == 32 && route.unicast && route.protocol == OWNED_ROUTE_PROTOCOL
+                })
+            }),
+            // The provisioner routes IPv4 endpoints only.
+            IpAddr::V6(_) => true,
+        };
+        let local_route = provisioned(local.ip());
+        self.armed |= local_route;
+        if !self.armed {
+            return;
+        }
+        let mut missing = std::collections::BTreeSet::new();
+        if !local_route {
+            missing.insert(local.ip());
+        }
+        let mut peers = Vec::new();
+        for peer in &mut status.peers {
+            let Some(endpoint) = peer.endpoint else {
+                continue;
+            };
+            let route = provisioned(endpoint.ip());
+            if !route {
+                missing.insert(endpoint.ip());
+            }
+            if !(route && local_route) {
+                peer.underlay_route_missing = true;
+                peer.direct_path_verified = false;
+                peers.push(peer.node_id);
+            }
+        }
+        if !missing.is_empty() {
+            status.needs_operator = Some(UNDERLAY_ROUTE_MISSING.into());
+            if missing != self.missing
+                || self
+                    .reminded
+                    .is_none_or(|at| now.duration_since(at) >= REPAIR_REMINDER)
+            {
+                tracing::warn!(
+                    condition = UNDERLAY_ROUTE_MISSING,
+                    endpoints = ?missing,
+                    ?peers,
+                    "the host route to a mesh endpoint is missing; rerun the mesh provisioner's prepare command to restore it"
+                );
+                self.reminded = Some(now);
+            }
+        } else if !self.missing.is_empty() {
+            tracing::info!(
+                condition = "mesh_underlay_route_restored",
+                "the host routes to the mesh endpoints are back"
+            );
+            self.reminded = None;
+        }
+        self.missing = missing;
+    }
+}
+
+fn fresh_until() -> Option<(Uuid, Duration)> {
+    #[cfg(target_os = "linux")]
+    {
+        let clock = canaveral_mesh::linux::LinuxClock::open().ok()?;
+        Some((clock.boot_id(), clock.now().checked_add(REPORT_FRESHNESS)?))
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }

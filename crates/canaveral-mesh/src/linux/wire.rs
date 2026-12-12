@@ -1,9 +1,11 @@
 //! Native-endian Linux Netlink UAPI. Socket addresses preserve network order.
-use crate::{AppliedRevision, EnforcedPeer, Gate, PeerStats, PublicKey, Tick};
+use crate::{AppliedRevision, EnforcedPeer, Gate, PeerStats, ProjectPrefix, PublicKey, Tick};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::time::Duration;
+use uuid::Uuid;
+use zeroize::Zeroizing;
 
 pub const REQUEST: u16 = 1;
 pub const ACK: u16 = 4;
@@ -192,6 +194,8 @@ pub struct Link {
     pub up: bool,
     pub qdisc: String,
     pub mtu: Option<u32>,
+    /// IFLA_GROUP. The adapter sets its creation nonce here at registration.
+    pub group: Option<u32>,
 }
 
 pub fn link(data: &[u8]) -> io::Result<Link> {
@@ -215,6 +219,7 @@ pub fn link(data: &[u8]) -> io::Result<Link> {
                 }
             }
             20 => result.owner = text(value)?.to_owned(),
+            27 => result.group = Some(u32_at(value, 0)?),
             37 => result.namespace = Some(u32_at(value, 0)?),
             _ => {}
         }
@@ -254,8 +259,11 @@ pub fn disable_ipv6_autoconfiguration(index: u32) -> Vec<u8> {
     bytes
 }
 
-pub fn create_link(name: &str) -> Vec<u8> {
+/// The kernel applies IFLA_GROUP before it registers the new device, so the
+/// creation nonce is visible from the first moment the link exists.
+pub fn create_link(name: &str, nonce: u32) -> Vec<u8> {
     let mut bytes = named_link(name);
+    attr(&mut bytes, 27, &nonce.to_ne_bytes());
     let mut info = Vec::new();
     string(&mut info, 1, "wireguard");
     nested(&mut bytes, 18, &info);
@@ -281,8 +289,37 @@ pub fn owned_wireguard(link: Option<Link>, name: &str, owner: &str) -> io::Resul
     Ok(Some(link.index))
 }
 
-pub fn inert_unmarked(link: &Link, name: &str, intent: bool, device: &Device) -> bool {
-    intent
+pub const MAX_CREATION_NONCE: u32 = i32::MAX as u32;
+
+/// Contents of the create intent persisted before the exclusive creation.
+pub fn creation_intent(boot: Uuid, name: &str, nonce: u32) -> String {
+    format!("{boot}\n{name}\n{nonce:08x}\n")
+}
+
+/// The nonce of a create intent written in this boot for this interface.
+/// Any other or older intent gives no ownership evidence.
+pub fn intent_nonce(intent: &str, boot: Uuid, name: &str) -> Option<u32> {
+    let mut lines = intent.strip_suffix('\n')?.split('\n');
+    let (intent_boot, intent_name, nonce) = (lines.next()?, lines.next()?, lines.next()?);
+    if lines.next().is_some()
+        || intent_boot != boot.to_string()
+        || intent_name != name
+        || nonce.len() != 8
+        || !nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    u32::from_str_radix(nonce, 16)
+        .ok()
+        .filter(|nonce| (1..=MAX_CREATION_NONCE).contains(nonce))
+}
+
+/// An unmarked link is the adapter's own interrupted creation only when it
+/// carries the nonce from the matching intent. A link created by anyone else
+/// with the same name is left untouched.
+pub fn inert_unmarked(link: &Link, name: &str, nonce: Option<u32>, device: &Device) -> bool {
+    nonce.is_some_and(|nonce| (1..=MAX_CREATION_NONCE).contains(&nonce))
+        && link.group == nonce
         && link.name == name
         && link.index != 0
         && link.kind == "wireguard"
@@ -370,8 +407,50 @@ pub fn address(data: &[u8], index: u32) -> io::Result<Option<(IpAddr, u8)>> {
         .transpose()
 }
 
-pub fn route_request(index: u32, address: IpAddr) -> Vec<u8> {
-    let (family, length, value) = prefix(address);
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum TunnelRoute {
+    Host(IpAddr),
+    Project(ProjectPrefix),
+}
+
+impl TunnelRoute {
+    fn fields(self) -> (u16, u8, Vec<u8>) {
+        match self {
+            Self::Host(address) => prefix(address),
+            Self::Project(project) => (
+                INET,
+                ProjectPrefix::LENGTH,
+                Ipv4Addr::from(project).octets().to_vec(),
+            ),
+        }
+    }
+
+    fn from_wire(address: IpAddr, length: u8) -> io::Result<Self> {
+        if let IpAddr::V4(address) = address {
+            if length == ProjectPrefix::LENGTH {
+                return ProjectPrefix::try_from(address)
+                    .map(Self::Project)
+                    .map_err(|_| malformed());
+            }
+        }
+        crate::require_host_prefix(address, length)?;
+        Ok(Self::Host(address))
+    }
+
+    pub fn all<'a>(
+        addresses: &'a BTreeSet<IpAddr>,
+        projects: &'a BTreeSet<ProjectPrefix>,
+    ) -> impl Iterator<Item = Self> + 'a {
+        addresses
+            .iter()
+            .copied()
+            .map(Self::Host)
+            .chain(projects.iter().copied().map(Self::Project))
+    }
+}
+
+pub fn route_request(index: u32, route: TunnelRoute) -> Vec<u8> {
+    let (family, length, value) = route.fields();
     // IPv4 uses link scope. Linux reports IPv6 routes with universe scope.
     let scope = if family == INET6 { 0 } else { 253 };
     let mut bytes = vec![family as u8, length, 0, 0, 254, 99, scope, 1, 0, 0, 0, 0];
@@ -380,7 +459,29 @@ pub fn route_request(index: u32, address: IpAddr) -> Vec<u8> {
     bytes
 }
 
-pub fn route(data: &[u8], index: u32) -> io::Result<Option<IpAddr>> {
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct KernelRoute {
+    pub target: TunnelRoute,
+    pub metric: u32,
+}
+
+impl KernelRoute {
+    pub fn expected(target: TunnelRoute) -> Self {
+        let metric = match target {
+            TunnelRoute::Host(IpAddr::V6(_)) => 1024, // IP6_RT_PRIO_USER
+            _ => 0,
+        };
+        Self { target, metric }
+    }
+
+    pub fn delete_request(self, index: u32) -> Vec<u8> {
+        let mut body = route_request(index, self.target);
+        attr(&mut body, 6, &self.metric.to_ne_bytes());
+        body
+    }
+}
+
+pub fn route(data: &[u8], index: u32) -> io::Result<Option<KernelRoute>> {
     let header = data.get(..12).ok_or_else(malformed)?;
     let scope = match u16::from(header[0]) {
         INET => 253,
@@ -410,17 +511,101 @@ pub fn route(data: &[u8], index: u32) -> io::Result<Option<IpAddr>> {
         .find(|field| field.0 == 1)
         .map(|field| {
             let address = ip(header[0].into(), field.1)?;
-            crate::require_host_prefix(address, header[1])?;
-            Ok(address)
+            let target = TunnelRoute::from_wire(address, header[1])?;
+            let metric = attrs.iter().find(|field| field.0 == 6).map_or_else(
+                || Ok(KernelRoute::expected(target).metric),
+                |field| u32_at(field.1, 0),
+            )?;
+            Ok(KernelRoute { target, metric })
         })
         .transpose()
+}
+
+/// Admit only the bridge address route that the project network engine
+/// creates. An operator route, next hop or foreign interface still fails
+/// the mesh transport check.
+pub fn project_bridge(link: &Link) -> bool {
+    let Some((root, hash)) = link
+        .owner
+        .strip_prefix("canaveral-network:")
+        .and_then(|owner| owner.split_once(':'))
+    else {
+        return false;
+    };
+    link.kind == "bridge"
+        && root.parse::<uuid::Uuid>().is_ok()
+        && hash.len() == 64
+        && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && link.name.strip_prefix("cb") == hash.get(..12)
+}
+
+pub fn project_bridge_route(data: &[u8]) -> io::Result<bool> {
+    let header = data.get(..12).ok_or_else(malformed)?;
+    if header[..8] != [INET as u8, ProjectPrefix::LENGTH, 0, 0, 254, 2, 253, 1] {
+        return Ok(false);
+    }
+    let fields = attrs(&data[12..])?;
+    if fields.iter().any(|field| {
+        matches!(field.0, 5 | 9 | 18 | 30)
+            || (field.0 == 15 && u32_at(field.1, 0).ok() != Some(254))
+    }) {
+        return Ok(false);
+    }
+    let field = |key| {
+        fields
+            .iter()
+            .find(|field| field.0 == key)
+            .map(|field| field.1)
+    };
+    let Some(destination) = field(1) else {
+        return Ok(false);
+    };
+    let destination = Ipv4Addr::from(<[u8; 4]>::try_from(destination).map_err(|_| malformed())?);
+    Ok(ProjectPrefix::try_from(destination).is_ok()
+        && field(7)
+            .is_some_and(|source| source == Ipv4Addr::from(u32::from(destination) + 1).octets()))
+}
+
+/// The route protocol Canaveral marks its own routes with: the worker's
+/// tunnel routes and the provisioner's host routes to mesh endpoints.
+pub const OWNED_ROUTE_PROTOCOL: u8 = 99;
+const FIB_MATCH: u32 = 0x2000;
+
+/// A lookup of the route the kernel would use for one IPv4 destination.
+/// With `RTM_F_FIB_MATCH` the reply describes the matched route itself,
+/// so its prefix length and protocol are those of the installed entry.
+pub fn fib_match_request(destination: Ipv4Addr) -> Vec<u8> {
+    let mut body = vec![INET as u8, 32, 0, 0, 0, 0, 0, 0];
+    body.extend_from_slice(&FIB_MATCH.to_ne_bytes());
+    attr(&mut body, 1, &destination.octets());
+    body
+}
+
+/// The matched route of a [`fib_match_request`] reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MatchedRoute {
+    pub prefix: u8,
+    pub protocol: u8,
+    pub unicast: bool,
+}
+
+pub fn matched_route(data: &[u8]) -> io::Result<MatchedRoute> {
+    let header = data.get(..12).ok_or_else(malformed)?;
+    if u16::from(header[0]) != INET || header[1] > 32 {
+        return Err(malformed());
+    }
+    Ok(MatchedRoute {
+        prefix: header[1],
+        protocol: header[5],
+        unicast: header[7] == 1,
+    })
 }
 
 pub fn overlay_route(
     data: &[u8],
     index: u32,
     local_addresses: &std::collections::BTreeSet<IpAddr>,
-) -> io::Result<Option<IpAddr>> {
+) -> io::Result<Option<KernelRoute>> {
     let header = data.get(..12).ok_or_else(malformed)?;
     let fields = attrs(&data[12..])?;
     if !fields
@@ -472,14 +657,44 @@ pub fn overlay_route(
             destination.map_or_else(|| "default".into(), |address| address.to_string());
         format!("unmanaged route through Linux WireGuard interface: destination={destination}/{} table={table} protocol={protocol} scope={scope} type={kind}", header[1])
     };
+    // The worker cannot remove a route it does not own, so this drift needs
+    // an operator rather than another rewrite.
     match route(data, index) {
         Ok(Some(address)) => Ok(Some(address)),
-        Ok(None) => Err(io::Error::new(io::ErrorKind::InvalidData, unexpected())),
-        Err(error) => Err(io::Error::new(
+        Ok(None) => Err(crate::NeedsOperator::error(
+            io::ErrorKind::InvalidData,
+            unexpected(),
+        )),
+        Err(error) => Err(crate::NeedsOperator::error(
             error.kind(),
             format!("{}: {error}", unexpected()),
         )),
     }
+}
+
+/// Whether one receive on the route notification socket may concern the
+/// interface. Unreadable or truncated input counts as a change, since the
+/// worker verifies by dump. A zero-byte receive means the socket closed.
+pub fn route_change(received: &[u8], truncated: bool, index: u32) -> io::Result<bool> {
+    if truncated {
+        return Ok(true);
+    }
+    if received.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "route notification socket closed",
+        ));
+    }
+    Ok(messages(received).map_or(true, |messages| {
+        messages.into_iter().any(|message| {
+            matches!(message.kind, NEW_ROUTE | DEL_ROUTE)
+                && attrs(message.data.get(12..).unwrap_or_default()).map_or(true, |fields| {
+                    fields
+                        .iter()
+                        .any(|field| field.0 == 4 && u32_at(field.1, 0).ok() == Some(index))
+                })
+        })
+    }))
 }
 
 pub fn family_request() -> Vec<u8> {
@@ -507,11 +722,16 @@ pub fn get_peers(index: u32) -> Vec<u8> {
     wg_request(0, index)
 }
 
-pub fn set_device(index: u32, private: &PublicKey, port: u16) -> Vec<u8> {
-    let mut bytes = wg_request(1, index);
+/// Exact size, so the buffer holding the private key never reallocates.
+const SET_DEVICE_BYTES: usize = 64;
+
+pub fn set_device(index: u32, private: &PublicKey, port: u16) -> Zeroizing<Vec<u8>> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(SET_DEVICE_BYTES));
+    bytes.extend(wg_request(1, index));
     attr(&mut bytes, 3, private);
     attr(&mut bytes, 6, &port.to_ne_bytes());
     attr(&mut bytes, 7, &0u32.to_ne_bytes());
+    debug_assert_eq!(bytes.len(), SET_DEVICE_BYTES);
     bytes
 }
 
@@ -523,13 +743,25 @@ pub fn clear_peers(index: u32) -> Vec<u8> {
 
 pub fn replace_peers<'a>(
     index: u32,
-    peers: impl IntoIterator<Item = (&'a PublicKey, &'a BTreeSet<IpAddr>, Option<SocketAddr>)>,
+    peers: impl IntoIterator<
+        Item = (
+            &'a PublicKey,
+            &'a BTreeSet<IpAddr>,
+            &'a BTreeSet<ProjectPrefix>,
+            Option<SocketAddr>,
+        ),
+    >,
 ) -> Vec<Vec<u8>> {
     let mut frames = Vec::new();
     let mut header = clear_peers(index);
     let mut group = Vec::new();
-    for (key, addresses, endpoint) in peers {
-        let fields = peer_fields(key, WG_REPLACE_ALLOWED, Some(addresses), endpoint);
+    for (key, addresses, projects, endpoint) in peers {
+        let fields = peer_fields(
+            key,
+            WG_REPLACE_ALLOWED,
+            Some((addresses, projects)),
+            endpoint,
+        );
         if group.len() + fields.len() + 4 > 16 * 1024 {
             nested(&mut header, 8, &group);
             frames.push(header);
@@ -549,9 +781,16 @@ pub fn set_peer(
     index: u32,
     key: &PublicKey,
     addresses: &BTreeSet<IpAddr>,
+    projects: &BTreeSet<ProjectPrefix>,
     endpoint: Option<SocketAddr>,
 ) -> Vec<u8> {
-    peer_request(index, key, WG_REPLACE_ALLOWED, Some(addresses), endpoint)
+    peer_request(
+        index,
+        key,
+        WG_REPLACE_ALLOWED,
+        Some((addresses, projects)),
+        endpoint,
+    )
 }
 
 pub fn remove_peer(index: u32, key: &PublicKey) -> Vec<u8> {
@@ -566,7 +805,7 @@ fn peer_request(
     index: u32,
     key: &PublicKey,
     flags: u32,
-    addresses: Option<&BTreeSet<IpAddr>>,
+    addresses: Option<(&BTreeSet<IpAddr>, &BTreeSet<ProjectPrefix>)>,
     endpoint: Option<SocketAddr>,
 ) -> Vec<u8> {
     let mut bytes = wg_request(1, index);
@@ -580,7 +819,7 @@ fn peer_request(
 fn peer_fields(
     key: &PublicKey,
     flags: u32,
-    addresses: Option<&BTreeSet<IpAddr>>,
+    addresses: Option<(&BTreeSet<IpAddr>, &BTreeSet<ProjectPrefix>)>,
     endpoint: Option<SocketAddr>,
 ) -> Vec<u8> {
     let mut fields = Vec::new();
@@ -589,10 +828,10 @@ fn peer_fields(
     if let Some(endpoint) = endpoint {
         attr(&mut fields, 4, &socket_address(endpoint));
     }
-    if let Some(addresses) = addresses {
+    if let Some((addresses, projects)) = addresses {
         let mut allowed = Vec::new();
-        for address in addresses {
-            let (family, length, bytes) = prefix(*address);
+        for route in TunnelRoute::all(addresses, projects) {
+            let (family, length, bytes) = route.fields();
             let mut field = Vec::new();
             attr(&mut field, 1, &family.to_ne_bytes());
             attr(&mut field, 2, &bytes);
@@ -642,6 +881,7 @@ fn endpoint(bytes: &[u8]) -> io::Result<SocketAddr> {
 #[derive(Default)]
 pub struct KernelPeer {
     pub addresses: BTreeSet<IpAddr>,
+    pub projects: BTreeSet<ProjectPrefix>,
     pub endpoint: Option<SocketAddr>,
     pub stats: PeerStats,
     pub handshake_wall: Option<Duration>,
@@ -668,12 +908,13 @@ pub fn device(index: u32, fragments: &[Vec<u8>]) -> io::Result<Device> {
                 1 if u32_at(value, 0)? == index => saw_index = true,
                 1 => return Err(malformed()),
                 2 => result.name = Some(text(value)?.to_owned()),
-                3 | 4 => {
+                // Inspect the private key in place without copying it.
+                3 if value.len() == 32 => result.has_key |= value.iter().any(|byte| *byte != 0),
+                3 => return Err(malformed()),
+                4 => {
                     let key = PublicKey::try_from(value).map_err(|_| malformed())?;
                     result.has_key |= key != [0; 32];
-                    if kind == 4 {
-                        result.public_key = Some(key);
-                    }
+                    result.public_key = Some(key);
                 }
                 6 => result.port = Some(u16_at(value, 0)?),
                 7 => result.mark = Some(u32_at(value, 0)?),
@@ -691,6 +932,7 @@ impl KernelPeer {
     pub fn projection(self) -> EnforcedPeer {
         EnforcedPeer {
             allowed_addresses: self.addresses,
+            project_prefixes: self.projects,
             grace: None,
         }
     }
@@ -758,8 +1000,18 @@ pub fn peers(
                                         let address = ip(u16_at(field(1)?, 0)?, field(2)?)?;
                                         let length = <[u8; 1]>::try_from(field(3)?)
                                             .map_err(|_| malformed())?[0];
-                                        crate::require_host_prefix(address, length)?;
-                                        peer.addresses.insert(address);
+                                        let inserted =
+                                            match TunnelRoute::from_wire(address, length)? {
+                                                TunnelRoute::Host(address) => {
+                                                    peer.addresses.insert(address)
+                                                }
+                                                TunnelRoute::Project(prefix) => {
+                                                    peer.projects.insert(prefix)
+                                                }
+                                            };
+                                        if !inserted {
+                                            return Err(malformed());
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -780,6 +1032,32 @@ pub fn peers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fib_match_reads_the_matched_route() {
+        let request = fib_match_request(Ipv4Addr::new(198, 18, 124, 1));
+        assert_eq!(request[..8], [2, 32, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(u32_at(&request, 8).unwrap(), FIB_MATCH);
+        let fields = attrs(&request[12..]).unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!((fields[0].0, fields[0].1), (1, &[198, 18, 124, 1][..]));
+        let mut reply = vec![2, 32, 0, 0, 254, OWNED_ROUTE_PROTOCOL, 0, 1, 0, 0, 0, 0];
+        assert_eq!(
+            matched_route(&reply).unwrap(),
+            MatchedRoute {
+                prefix: 32,
+                protocol: OWNED_ROUTE_PROTOCOL,
+                unicast: true
+            }
+        );
+        // A default route reached after the host route is gone.
+        reply[1] = 0;
+        reply[5] = 16;
+        assert_eq!(matched_route(&reply).unwrap().prefix, 0);
+        reply[0] = 10;
+        assert!(matched_route(&reply).is_err());
+        assert!(matched_route(&reply[..8]).is_err());
+    }
 
     #[test]
     fn renews_only_across_continuous_admission() {
@@ -852,10 +1130,12 @@ mod tests {
 
     #[test]
     fn abandoned_link_requires_matching_intent_and_inert_native_state() {
+        let nonce = Some(0x5eed_0001);
         let mut link = Link {
             index: 7,
             name: "mesh-wg".into(),
             kind: "wireguard".into(),
+            group: nonce,
             ..Link::default()
         };
         let mut device = Device {
@@ -863,17 +1143,77 @@ mod tests {
             mark: Some(0),
             ..Device::default()
         };
-        assert!(inert_unmarked(&link, "mesh-wg", true, &device));
-        assert!(!inert_unmarked(&link, "mesh-wg", false, &device));
-        assert!(!inert_unmarked(&link, "another", true, &device));
+        assert!(inert_unmarked(&link, "mesh-wg", nonce, &device));
+        assert!(!inert_unmarked(&link, "mesh-wg", None, &device));
+        assert!(!inert_unmarked(&link, "another", nonce, &device));
+        // An inert link created by anyone else has the default group or a
+        // different one, so a matching intent alone is not ownership evidence.
+        for group in [None, Some(0), Some(0x5eed_0002)] {
+            link.group = group;
+            assert!(!inert_unmarked(&link, "mesh-wg", nonce, &device));
+        }
+        link.group = Some(0);
+        assert!(!inert_unmarked(&link, "mesh-wg", Some(0), &device));
+        link.group = nonce;
         link.up = true;
-        assert!(!inert_unmarked(&link, "mesh-wg", true, &device));
+        assert!(!inert_unmarked(&link, "mesh-wg", nonce, &device));
         link.up = false;
         device.has_key = true;
-        assert!(!inert_unmarked(&link, "mesh-wg", true, &device));
+        assert!(!inert_unmarked(&link, "mesh-wg", nonce, &device));
         device.has_key = false;
         device.port = Some(51820);
-        assert!(!inert_unmarked(&link, "mesh-wg", true, &device));
+        assert!(!inert_unmarked(&link, "mesh-wg", nonce, &device));
+    }
+
+    #[test]
+    fn creation_intent_binds_boot_interface_and_nonce() {
+        let boot = Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        let intent = creation_intent(boot, "mesh-wg", 0x5eed_0001);
+        assert_eq!(
+            intent,
+            "01234567-89ab-cdef-0123-456789abcdef\nmesh-wg\n5eed0001\n"
+        );
+        assert_eq!(intent_nonce(&intent, boot, "mesh-wg"), Some(0x5eed_0001));
+        assert_eq!(intent_nonce(&intent, Uuid::nil(), "mesh-wg"), None);
+        assert_eq!(intent_nonce(&intent, boot, "other-wg"), None);
+        // The earlier two-line intent carried no creation identity.
+        let legacy = format!("{boot}\nmesh-wg\n");
+        assert_eq!(intent_nonce(&legacy, boot, "mesh-wg"), None);
+        for broken in [
+            creation_intent(boot, "mesh-wg", 0),
+            format!("{boot}\nmesh-wg\n5eed0001"),
+            format!("{boot}\nmesh-wg\n5eed0001\nextra\n"),
+            format!("{boot}\nmesh-wg\n5eed01\n"),
+            format!("{boot}\nmesh-wg\n+eed0001\n"),
+            format!("{boot}\nmesh-wg\n80000000\n"),
+        ] {
+            assert_eq!(intent_nonce(&broken, boot, "mesh-wg"), None, "{broken:?}");
+        }
+    }
+
+    #[test]
+    fn device_key_buffer_is_exact_and_private_key_is_not_copied_out() {
+        let key = [0x42; 32];
+        let body = set_device(7, &key, 51820);
+        assert_eq!(
+            (body.len(), body.capacity()),
+            (SET_DEVICE_BYTES, SET_DEVICE_BYTES)
+        );
+        assert_eq!(&body[16..48], &key);
+        // A privileged device dump carries the private key: it is decoded in
+        // place into presence only, and only the public key is kept.
+        let mut fragment = wg_request(0, 7);
+        attr(&mut fragment, 3, &key);
+        attr(&mut fragment, 4, &[0x24; 32]);
+        let decoded = device(7, &[fragment]).unwrap();
+        assert!(decoded.has_key);
+        assert_eq!(decoded.public_key, Some([0x24; 32]));
+        let mut unset = wg_request(0, 7);
+        attr(&mut unset, 3, &[0; 32]);
+        assert!(!device(7, &[unset]).unwrap().has_key);
+        let mut short = wg_request(0, 7);
+        attr(&mut short, 3, &[1; 31]);
+        assert!(device(7, &[short]).is_err());
     }
 
     #[test]
@@ -882,7 +1222,7 @@ mod tests {
             NEW_LINK,
             ACK | CREATE_EXCLUSIVE,
             18,
-            &create_link("mesh-wg"),
+            &create_link("mesh-wg", 1),
         );
         let mut body = (-22i32).to_ne_bytes().to_vec();
         body.extend(&request[..16]);
@@ -919,7 +1259,8 @@ mod tests {
                 key
             })
             .collect();
-        let frames = replace_peers(7, keys.iter().map(|key| (key, &addresses, None)));
+        let projects = BTreeSet::new();
+        let frames = replace_peers(7, keys.iter().map(|key| (key, &addresses, &projects, None)));
         assert!(frames.len() > 1);
         let mut peers = 0;
         for (index, frame) in frames.iter().enumerate() {
@@ -967,7 +1308,7 @@ mod tests {
 
     #[test]
     fn encodes_exclusive_owned_link_and_validates_frames() {
-        let body = create_link("cnv0");
+        let body = create_link("cnv0", 0x5eed_0001);
         let frame = request(NEW_LINK, ACK | CREATE_EXCLUSIVE, 9, &body);
         let reply = messages(&frame).unwrap();
         assert_eq!(reply[0].kind, NEW_LINK);
@@ -978,6 +1319,7 @@ mod tests {
             (link.name.as_str(), link.kind.as_str(), link.owner.as_str()),
             ("cnv0", "wireguard", "")
         );
+        assert_eq!(link.group, Some(0x5eed_0001));
         let alias = super::link(&set_link_alias(7, "canaveral/fixture")).unwrap();
         assert_eq!(
             (alias.index, alias.owner.as_str()),
@@ -1007,7 +1349,7 @@ mod tests {
         // Reduced RTM_NEWLINK reply fixtures. The live namespace suite also
         // reads the kernel's links after creation and when refusing adoption.
         let fixture = |name, owner| {
-            let mut bytes = create_link(name);
+            let mut bytes = create_link(name, 0x5eed_0001);
             bytes[4..8].copy_from_slice(&7u32.to_ne_bytes());
             if let Some(owner) = owner {
                 string(&mut bytes, 20, owner);
@@ -1048,7 +1390,10 @@ mod tests {
         attr(&mut frame, 1, &address.octets());
         attr(&mut frame, 4, &7u32.to_ne_bytes());
         attr(&mut frame, 15, &254u32.to_ne_bytes());
-        assert_eq!(route(&frame, 7).unwrap(), Some(address.into()));
+        assert_eq!(
+            route(&frame, 7).unwrap(),
+            Some(KernelRoute::expected(TunnelRoute::Host(address.into())))
+        );
         assert_eq!(route(&frame, 8).unwrap(), None);
 
         let mut gateway = frame.clone();
@@ -1056,6 +1401,26 @@ mod tests {
         assert!(route(&gateway, 7).is_err());
         frame[1] = 64;
         assert!(route(&frame, 7).is_err());
+    }
+
+    #[test]
+    fn keeps_mutated_owned_route_metric_for_exact_removal() {
+        for target in [
+            TunnelRoute::Host("fd00::2".parse().unwrap()),
+            TunnelRoute::Project(ProjectPrefix::try_from(Ipv4Addr::new(10, 128, 0, 64)).unwrap()),
+        ] {
+            let mut mutated = route_request(7, target);
+            attr(&mut mutated, 6, &47u32.to_ne_bytes());
+            let reported = overlay_route(&mutated, 7, &BTreeSet::new())
+                .unwrap()
+                .unwrap();
+            assert_ne!(reported, KernelRoute::expected(target));
+            assert_eq!(reported.delete_request(7), mutated);
+            mutated[5] = 4;
+            assert!(crate::NeedsOperator::is(
+                &overlay_route(&mutated, 7, &BTreeSet::new()).unwrap_err()
+            ));
+        }
     }
 
     #[test]
@@ -1079,24 +1444,89 @@ mod tests {
         assert_eq!(u32_at(flags.1, 0).unwrap(), 0x202);
 
         let owned = [local].into();
-        let mut kernel_local = route_request(index, local);
+        let mut kernel_local = route_request(index, TunnelRoute::Host(local));
         kernel_local[4..8].copy_from_slice(&[255, 2, 0, 2]);
         assert_eq!(overlay_route(&kernel_local, index, &owned).unwrap(), None);
         assert!(overlay_route(&kernel_local, index, &Default::default()).is_err());
-        let mut multicast = route_request(index, "ff00::".parse().unwrap());
+        let mut multicast = route_request(index, TunnelRoute::Host("ff00::".parse().unwrap()));
         multicast[1] = 8;
         multicast[4..8].copy_from_slice(&[255, 2, 0, 5]);
         assert_eq!(overlay_route(&multicast, index, &owned).unwrap(), None);
         multicast[7] = 1;
         assert!(overlay_route(&multicast, index, &owned).is_err());
 
-        let mut automatic_prefix = route_request(index, "fe80::".parse().unwrap());
+        let mut automatic_prefix =
+            route_request(index, TunnelRoute::Host("fe80::".parse().unwrap()));
         automatic_prefix[1] = 64;
         automatic_prefix[5] = 2;
         let error = overlay_route(&automatic_prefix, index, &owned).unwrap_err();
+        assert!(crate::NeedsOperator::is(&error));
         assert!(error
             .to_string()
             .contains("destination=fe80::/64 table=254 protocol=2 scope=0 type=1"));
+    }
+
+    #[test]
+    fn route_notifications_close_on_an_empty_receive() {
+        let message = |kind: u16, data: &[u8]| {
+            let mut bytes = u32::try_from(16 + data.len())
+                .unwrap()
+                .to_ne_bytes()
+                .to_vec();
+            bytes.extend(kind.to_ne_bytes());
+            bytes.extend([0; 10]);
+            bytes.extend(data);
+            bytes.resize(bytes.len().next_multiple_of(4), 0);
+            bytes
+        };
+        let host = TunnelRoute::Host("fd00::2".parse().unwrap());
+        let ours = message(NEW_ROUTE, &route_request(7, host));
+        assert!(route_change(&ours, false, 7).unwrap());
+        assert!(route_change(&message(DEL_ROUTE, &route_request(7, host)), false, 7).unwrap());
+        assert!(!route_change(&ours, false, 8).unwrap());
+        assert!(!route_change(&message(NEW_ADDR, &route_request(7, host)), false, 7).unwrap());
+        // Unreadable or truncated input asks for a check by dump.
+        assert!(route_change(&[1, 2, 3], false, 8).unwrap());
+        assert!(route_change(&ours, true, 8).unwrap());
+        let closed = route_change(&[], false, 7).unwrap_err();
+        assert_eq!(closed.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn project_route_accepts_only_the_owned_bridge_gateway_and_wire_prefix() {
+        let address: Ipv4Addr = "10.128.0.64".parse().unwrap();
+        let prefix = ProjectPrefix::try_from(address).unwrap();
+        let route = TunnelRoute::Project(prefix);
+        let mut frame = route_request(7, route);
+        assert_eq!(
+            overlay_route(&frame, 7, &BTreeSet::new()).unwrap(),
+            Some(KernelRoute::expected(route))
+        );
+        frame[5] = 2; // The bridge's connected route is installed by the kernel.
+        assert!(!project_bridge_route(&frame).unwrap());
+        attr(&mut frame, 7, &[10, 128, 0, 65]);
+        assert!(project_bridge_route(&frame).unwrap());
+        let mut foreign = frame.clone();
+        attr(&mut foreign, 5, &[10, 128, 0, 2]);
+        assert!(!project_bridge_route(&foreign).unwrap());
+        foreign = frame.clone();
+        foreign[1] = 25;
+        assert!(!project_bridge_route(&foreign).unwrap());
+
+        let mut link = Link {
+            kind: "bridge".into(),
+            name: "cb0123456789ab".into(),
+            owner: format!(
+                "canaveral-network:{}:{}{}",
+                uuid::Uuid::from_u128(1),
+                "0123456789ab",
+                "0".repeat(52)
+            ),
+            ..Link::default()
+        };
+        assert!(project_bridge(&link));
+        link.owner.clear();
+        assert!(!project_bridge(&link));
     }
 
     #[test]
@@ -1105,8 +1535,8 @@ mod tests {
             let addr = endpoint_address.parse().unwrap();
             assert_eq!(endpoint(&socket_address(addr)).unwrap(), addr);
             assert_eq!(
-                route(&route_request(2, addr.ip()), 2).unwrap(),
-                Some(addr.ip())
+                route(&route_request(2, TunnelRoute::Host(addr.ip())), 2).unwrap(),
+                Some(KernelRoute::expected(TunnelRoute::Host(addr.ip())))
             );
         }
     }
