@@ -1,9 +1,10 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { CanaveralClient, collectPages, generateCredential, paginate, setupAccountId, UncertainMutationError } from "../src/index.js";
-import type { Operation } from "../src/index.js";
+import { ApiError, CanaveralClient, composeJoinString, InvalidResponseError, collectPages, generateCredential, paginate, setupAccountId, UncertainMutationError } from "../src/index.js";
+import type { JoinMaterial, Operation } from "../src/index.js";
 import { operationIds, unwrappedOperationIds, validatedFetch } from "./contract.js";
 import type { FakeReply } from "./contract.js";
-import { account, audit, budgets, candidate, diagnostics, grant, id, identity, installation, issue, joinToken, key, listedOrganisation, me, node, nodeDefaults, now, organisation, orgMember, page, placement, project, roles, scope, session } from "./fixtures.js";
+import { account, amounts, controlSet, joinMaterial, nodeUsage, audit, budgets, candidate, diagnostics, grant, id, identity, installation, issue, joinToken, key, listedOrganisation, me, node, nodeDefaults, now, organisation, orgMember, page, placement, project, roles, scope, session } from "./fixtures.js";
 
 const baseUrl = "http://127.0.0.1/api/v1";
 const org = { organisationId: organisation.id };
@@ -24,6 +25,7 @@ type Wrapped = Exclude<Extract<keyof CanaveralClient, Operation>, "watchResource
 const cases = {
   getInstallation: [c => c.getInstallation(), ok(installation)],
   getInstallationDiagnostics: [c => c.getInstallationDiagnostics(), ok(diagnostics)],
+  getControlSet: [c => c.getControlSet(), ok(controlSet)],
   editInstallation: [c => c.editInstallation({ ...version, ...name }), ok(installation)],
   getNodeDefaults: [c => c.getNodeDefaults(), { ...ok(nodeDefaults), headers: { ETag: '"1"' } }],
   setNodeDefaults: [c => c.setNodeDefaults({ ...version, body: { roles, budgets } }), ok(nodeDefaults)],
@@ -41,6 +43,8 @@ const cases = {
     token: generateCredential("join"), ttlSeconds: 900, name: joinToken.name, roles,
   } }), created(joinToken)],
   revokeJoinToken: [c => c.revokeJoinToken({ joinTokenId: joinToken.id, ...version }), empty],
+  getNodeUsage: [c => c.getNodeUsage({ nodeId: node.id }), ok(nodeUsage)],
+  getJoinMaterial: [c => c.getJoinMaterial(), ok(joinMaterial)],
   listOrganisations: [c => c.listOrganisations(), ok(page([listedOrganisation]))],
   getOrganisation: [c => c.getOrganisation(org), { ...ok(organisation), headers: { ETag: '"17"' } }],
   createOrganisation: [c => c.createOrganisation({ ...name }), created(organisation)],
@@ -107,6 +111,107 @@ describe("contract methods", () => {
       if (operation === "getOrganisation") expect(result.version).toBe(17);
     });
   }
+});
+
+const { offer, encoded, invalidEndpoints } = JSON.parse(readFileSync(new URL("../../../api/fixtures/join-string-v1.json", import.meta.url), "utf8")) as {
+  offer: JoinMaterial & { token: string }; encoded: string; invalidEndpoints: string[];
+};
+
+it("encodes the CLI cnv1 enrolment offer byte for byte", () => {
+  const { token, ...material } = offer;
+  expect(composeJoinString(material, token) === encoded).toBe(true);
+  expect(() => composeJoinString({ ...material, endpoints: [] }, token)).toThrow(TypeError);
+  expect(() => composeJoinString({ ...material, authorities: [] }, token)).toThrow(TypeError);
+});
+
+it("rejects invalid and non-canonical enrolment sockets", () => {
+  const { token, ...material } = offer;
+  expect(invalidEndpoints.length).toBeGreaterThan(0);
+  for (const endpoint of [...invalidEndpoints, "127.0.0.1:021111", "[0:0:0:0:0:0:0:1]:21112", "[::A]:21112"]) {
+    expect(() => composeJoinString({ ...material, endpoints: [endpoint] }, token)).toThrow(TypeError);
+  }
+  for (const endpoint of ["[::ffff:192.0.2.1]:21112", "[fe80::1%1]:21112"]) {
+    expect(composeJoinString({ ...material, endpoints: [endpoint] }, token).startsWith("cnv1.")).toBe(true);
+  }
+});
+
+it("validates response status and required fields while discarding additive properties", async () => {
+  const clientFor = (data: unknown, status = 200) => new CanaveralClient({
+    baseUrl, fetch: async () => Response.json(data, { status }),
+  });
+  await expect(clientFor({ ledgerRevision: 7, unknown: "discard" }).getNodeUsage({ nodeId: node.id }))
+    .rejects.toBeInstanceOf(InvalidResponseError);
+  const invalidAmounts = { ...nodeUsage, permanent: { ...nodeUsage.permanent, reserved: { ...amounts, cpuMillicores: -1 } } };
+  await expect(clientFor(invalidAmounts).getNodeUsage({ nodeId: node.id })).rejects.toBeInstanceOf(InvalidResponseError);
+  await expect(clientFor(nodeUsage, 201).getNodeUsage({ nodeId: node.id })).rejects.toBeInstanceOf(InvalidResponseError);
+  const additive = { ...nodeUsage, unknown: "discard", permanent: { ...nodeUsage.permanent, future: [] } };
+  await expect(clientFor(additive).getNodeUsage({ nodeId: node.id })).resolves.toMatchObject({ data: nodeUsage });
+  const projected = await clientFor(additive).getNodeUsage({ nodeId: node.id });
+  expect(projected.data).toEqual(nodeUsage);
+  expect(projected.hasUnknownFields).toBe(true);
+  expect((await clientFor(nodeUsage).getNodeUsage({ nodeId: node.id })).hasUnknownFields).toBeUndefined();
+});
+
+it("rejects empty voter sets and empty constituent committees", async () => {
+  for (const voterSets of [[], [[]], [[node.id], []]]) {
+    const client = new CanaveralClient({ baseUrl, fetch: async () => Response.json({
+      ...controlSet, current: { ...controlSet.current, voterSets },
+    }) });
+    await expect(client.getControlSet()).rejects.toBeInstanceOf(InvalidResponseError);
+  }
+});
+
+it("rejects malformed problems and exposes only validated problem fields", async () => {
+  const clientFor = (body: unknown) => new CanaveralClient({ baseUrl, fetch: async () => Response.json(body, {
+    status: 404, headers: { "Content-Type": "application/problem+json" },
+  }) });
+  const problem = { type: "urn:canaveral:problem:not_found", status: 404, title: "Not found", code: "not_found" };
+  for (const malformed of [{ code: "not_found" }, { ...problem, status: 403 }, { ...problem, code: "forbidden" }, { ...problem, field: [] }]) {
+    await expect(clientFor(malformed).getNodeUsage({ nodeId: node.id })).rejects.toBeInstanceOf(InvalidResponseError);
+  }
+  const result = await clientFor({ ...problem, sensitive: "drop" }).getNodeUsage({ nodeId: node.id }).catch(error => error);
+  expect(result).toBeInstanceOf(ApiError);
+  expect(result.problem).toEqual(problem);
+});
+
+it("preserves safe replay when a mutation returns malformed success data", async () => {
+  const requests: { body: unknown; id: string | null; version: string | null }[] = [];
+  const client = new CanaveralClient({ baseUrl, mutationRetries: 0, fetch: async (_, init) => {
+    const headers = new Headers(init?.headers);
+    requests.push({ body: init?.body, id: headers.get("Operation-Id"), version: headers.get("If-Match") });
+    return Response.json(requests.length === 1 ? {} : node);
+  } });
+  const failure = await client.editNode({ nodeId: node.id, version: node.version, body: { name: node.name } }).catch(error => error);
+  if (!(failure instanceof UncertainMutationError)) throw new Error("Expected an uncertain mutation");
+  expect(failure.validationError).toBeInstanceOf(InvalidResponseError);
+  await expect(failure.retry()).resolves.toMatchObject({ data: node });
+  expect(requests[0]).toEqual(requests[1]);
+});
+
+it("omits an empty placement exclusion list", async () => {
+  const fixture = validatedFetch(call => {
+    expect(call.url.searchParams.has("excludedNodes")).toBe(false);
+    return ok({ decision: { kind: "blocked", reason: "no_eligible_node" }, nodes: [] });
+  });
+  await new CanaveralClient({ baseUrl, fetch: fixture.fetch }).explainPlacement({
+    ...amounts, cpuMillicores: 1, role: "vm", bucket: "permanent", architecture: "aarch64", excludedNodes: [],
+  });
+  fixture.assertValid();
+});
+
+it("replays the same join-token creation after a lost response and keeps structured cluster refusals", async () => {
+  let attempts = 0;
+  const fixture = validatedFetch(call => {
+    if (call.operation === "createJoinToken") return { ...created(joinToken), drop: ++attempts === 1 };
+    return issue(409, "last_control_node");
+  });
+  const client = new CanaveralClient({ baseUrl, fetch: fixture.fetch });
+  const result = await client.createJoinToken({ body: { token: generateCredential("join") } });
+  expect(result.data.id).toBe(joinToken.id);
+  expect(fixture.calls[1]).toEqual(fixture.calls[0]);
+  await expect(client.removeNode({ nodeId: node.id, version: node.version }))
+    .rejects.toMatchObject({ status: 409, code: "last_control_node" });
+  fixture.assertValid();
 });
 
 it("resends the same generated IDs, operation ID and body after a lost response", async () => {

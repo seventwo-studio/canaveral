@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { CanaveralClient, collectPages, generateCredential } from "@canaveral/sdk";
+import { ApiError, CanaveralClient, collectPages, composeJoinString, generateCredential } from "@canaveral/sdk";
+import type { Schemas } from "@canaveral/sdk";
 import { expect, test } from "@playwright/test";
 import { withDaemon } from "./daemon";
 
 test("TypeScript SDK HTTP methods against the real daemon", async () => {
-  await withDaemon(async ({ origin, setup }) => {
+  await withDaemon(async ({ origin, setup, enrolment, cli }) => {
     const baseUrl = origin + "/api/v1";
     const anonymous = new CanaveralClient({ baseUrl });
     const password = "Acceptance-" + randomUUID();
@@ -14,12 +15,19 @@ test("TypeScript SDK HTTP methods against the real daemon", async () => {
       if (data.delivery !== "bearer") throw new Error("Expected a bearer session");
       return new CanaveralClient({ baseUrl, credentials: { kind: "bearer", token: data.token } });
     }
-    const operator = await signIn(bootstrap.data.id);
+    const bearer = (await anonymous.signIn({ body: { accountId: bootstrap.data.id, password, delivery: "bearer" } })).data;
+    if (bearer.delivery !== "bearer" || !enrolment) throw new Error("Missing SDK test enrolment session");
+    const operator = new CanaveralClient({ baseUrl, credentials: { kind: "bearer", token: bearer.token } });
     const install = (await operator.getInstallation()).data;
     expect((await operator.editInstallation({ version: install.version, body: { name: "Test installation" } })).data.name)
       .toBe("Test installation");
     const diagnostic = (await operator.getInstallationDiagnostics()).data;
     const nodeId = diagnostic.nodeId;
+    const controlSet = (await operator.getControlSet()).data;
+    expect(controlSet.current.voterSets).toEqual([[nodeId]]);
+    expect(controlSet.awaitingConfirmation).toEqual([]);
+    expect(controlSet.pending).toBeNull();
+    expect(await cli(bearer.token, ["node", "control-set"])).toEqual(controlSet);
     await expect.poll(async () => (await operator.listNodes()).data.items.some(item => item.id === nodeId)).toBe(true);
     // Inventory reports can advance the version between the read and edit.
     await expect.poll(async () => {
@@ -52,6 +60,50 @@ test("TypeScript SDK HTTP methods against the real daemon", async () => {
       .toBe(true);
     await operator.revokeJoinToken({ joinTokenId: joinToken.id, version: joinToken.version });
 
+    const identityNode = (await operator.getNode({ nodeId })).data;
+    const changedIdentity = (await operator.rotateNodeIdentity({ nodeId, version: identityNode.version,
+      body: { meshPublicKey: "sdk-fixture-mesh", endpoints: [enrolment] } })).data;
+    expect(changedIdentity.cluster.identity.endpoints).toEqual([enrolment]);
+    const usage = (await operator.getNodeUsage({ nodeId })).data;
+    expect(usage.ledgerRevision).toBe(changedIdentity.cluster.ledgerRevision);
+    for (const bucket of ["permanent", "ephemeral"] as const) {
+      expect(usage[bucket].configured).toEqual(changedIdentity.cluster.budgets[bucket]);
+      expect(usage[bucket].free).toEqual(usage[bucket].configured);
+      expect(Object.values(usage[bucket].reserved).every(amount => amount === 0)).toBe(true);
+    }
+    await expect(operator.removeNode({ nodeId, version: changedIdentity.version }))
+      .rejects.toMatchObject({ status: 409, code: "last_control_node" });
+
+    const nextDefaults = (await operator.getNodeDefaults()).data;
+    const roles = { ...nextDefaults.roles, host: ["vm" as const] };
+    const configured = (await operator.setNodeDefaults({ version: nextDefaults.version, body: { budgets: nextDefaults.budgets, roles } })).data;
+    expect(configured.roles).toEqual(roles);
+    const placement = { architecture: local.inventory.architecture, role: "vm" as const, bucket: "permanent" as const,
+      cpuMillicores: 1, memoryBytes: 0, diskBytes: 0, gpuMemoryBytes: 0, excludedNodes: [nodeId] };
+    const placementPreview = (await operator.explainPlacement(placement)).data;
+    expect(placementPreview.nodes.find(item => item.node.nodeId === nodeId)?.decision)
+      .toEqual({ kind: "blocked", reason: "node_excluded" });
+
+    const tokenRequest = { operationId: randomUUID(), joinTokenId: randomUUID(), body: { token: generateCredential("join") } };
+    const join = (await operator.createJoinToken(tokenRequest)).data;
+    expect((await operator.createJoinToken(tokenRequest)).data).toEqual(join);
+    expect((await operator.listJoinTokens()).data.items.some(item => item.id === join.id)).toBe(true);
+    await operator.revokeJoinToken({ joinTokenId: join.id, version: join.version });
+    expect((await operator.listJoinTokens()).data.items.find(item => item.id === join.id)?.state).toBe("revoked");
+
+    // The Rust CLI exercises the same offer encoder used in the durable enrolment test.
+    // Keep the offer in memory and assert only equality, never credential values.
+    const material = (await operator.getJoinMaterial()).data;
+    expect(material.installationId).toBe(install.id);
+    expect(material.endpoints).toEqual([enrolment]);
+    expect(material.authorities.length > 0).toBe(true);
+    const offer = await cli(bearer.token, ["join-token", "create"]) as {
+      joinString: string; joinToken: Schemas["JoinToken"];
+    };
+    const offerSecret = JSON.parse(Buffer.from(offer.joinString.slice("cnv1.".length), "base64url").toString("utf8")).token;
+    expect(composeJoinString(material, offerSecret)
+      === offer.joinString, "SDK offer must match the CLI bytes").toBe(true);
+
     const ttlSeconds = 3600;
     const first = { id: randomUUID(), token: generateCredential("setup"), ttlSeconds };
     const created = await operator.createOrganisation({ body: { name: "SDK organisation", setup: first } });
@@ -79,6 +131,19 @@ test("TypeScript SDK HTTP methods against the real daemon", async () => {
     expect((await operator.getSetupAudit({ ...org, setupId })).data.memberId).toBe(seat.id);
     const account = (await anonymous.redeemSetup({ body: { token: invite.token, password, displayName: "SDK member" } })).data;
     const user = await signIn(account.id);
+    for (const read of [
+      () => user.listNodes(), () => user.getNode({ nodeId }), () => user.getNodeDefaults(),
+      () => user.listJoinTokens(), () => user.explainPlacement(placement),
+      () => user.getNodeUsage({ nodeId }), () => user.getJoinMaterial(),
+      () => user.getControlSet(),
+    ]) {
+      try {
+        await read();
+        throw new Error("Tenant account was given operator data");
+      } catch (error) {
+        expect(error instanceof ApiError && [403, 404].includes(error.status)).toBe(true);
+      }
+    }
     expect((await user.getMe()).data.account.id).toBe(account.id);
     expect((await user.editMe({ version: account.version, body: { displayName: "Renamed member" } })).data.displayName)
       .toBe("Renamed member");
@@ -115,5 +180,5 @@ test("TypeScript SDK HTTP methods against the real daemon", async () => {
     await operator.deleteOrganisationMember({ ...member, version: (await operator.getOrganisationMember(member)).data.version });
     await user.signOut();
     await expect(user.getMe()).rejects.toMatchObject({ status: 401 });
-  });
+  }, "directory", { enrolment: true });
 });

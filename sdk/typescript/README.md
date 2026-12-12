@@ -113,7 +113,7 @@ signing in. Check memberships after uncertain invitation acceptance and check
 ## First-owner invitations
 
 Operators can read `ownerSetup` on an organisation and call `issueFirstOwnerSetup`
-while it is pending. Pass the organisation ID, a fresh setup token and an expiry.
+while it is pending. Pass the organisation ID, a fresh setup token and `ttlSeconds`.
 The SDK generates the audit record ID unless you supply one. If the owner
 already accepted, the call returns `first_owner_setup_complete`.
 
@@ -123,11 +123,43 @@ Operators edit a node's name, roles, budgets and tenancy with `editNode`.
 An invalid budget returns 422 with a JSON Pointer in `error.problem.field`.
 `getNodeDefaults` and `setNodeDefaults` hold the roles and budgets a joining
 node starts with. Call `createJoinToken` with `generateCredential("join")`
-and a `ttlSeconds` between 60 and 86400. The generated type requires it
-because the contract gives it a default. The SDK generates the token ID unless
+and an optional `ttlSeconds` between 60 and 86400 (default 900). The SDK generates the token ID unless
 you supply one, and the token is never returned. `explainPlacement` previews a placement without reserving anything.
 Pass `excludedNodes` as an array; the SDK sends it as one comma-separated
 query value.
+
+## Cluster administration
+
+Operators can list, read, configure and remove nodes, rotate their public
+identity material, read and change node defaults, manage join tokens and
+preview placement. Use the resource version for node, default and token
+mutations. Node changes use the installation watch. Join-token pages have
+no watch cursor.
+
+Use `getControlSet()` for the committed voter configuration, pending
+membership intent, and the last confirmed configuration for enrolled hosts
+still awaiting confirmation.
+
+Use `getNodeUsage({ nodeId })` for configured, reserved and free capacity
+from one ledger revision. Headroom is returned as a configured amount.
+
+Read `getJoinMaterial()` before issuing a token. Generate the secret with
+`generateCredential("join")` and pass it to `createJoinToken` and
+`composeJoinString(material, token)`. The SDK and CLI share a golden for the
+`cnv1` offer, which includes the secret. The create response and list contain
+token metadata. Keep the token and offer only as long as needed for onboarding.
+
+## Response compatibility
+
+[Clients and the API](../../docs/architecture.md#clients-and-the-api) defines
+OpenAPI as the SDK contract. The SDK's response policy is to discard additive
+object fields, expose only known fields, and reject malformed known values.
+`ApiResponse.hasUnknownFields` records when projection occurred. When editing,
+send only the fields the user changed. If a route requires a replacement built
+from a read, refuse the write when that response projected unknown fields. An
+invalid HTTP payload reports `InvalidResponseError`. For a mutation that
+may have committed, `UncertainMutationError.validationError` carries the
+validation failure and the usual safe-replay path applies.
 
 ## Grant candidates
 
@@ -197,3 +229,7 @@ with openapi-typescript 7.10.1 (MIT). Generate the local HTML reference in
 `build/api/` with `npm run docs:api`. It uses Swagger UI Dist 5.31.0
 (Apache-2.0) and includes its licence and notice.
 Serve that directory to read the reference. Build output goes to `dist/`.
+The generator audits every OpenAPI schema and emits runtime routes and response
+rules for the client's bound HTTP methods and watch frames. Identical inline
+schemas and error response tables share their generated definitions. Unwrapped
+operations remain available in the complete generated public types.

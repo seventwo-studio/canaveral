@@ -15,6 +15,9 @@ const nativeModules = ["aria-hidden", "react-remove-scroll", "react-remove-scrol
 export default defineConfig({
   base: "/",
   plugins: [react(), tailwind(), bundledLicenses()],
+  // Two safe compression passes fold the SDK tables and React/Radix helpers
+  // further than the default minifier, keeping the complete app in budget.
+  build: { minify: "terser", terserOptions: { compress: { passes: 2 } } },
   resolve: {
     alias: [
       { find: "@", replacement: fileURLToPath(new URL("./src", import.meta.url)) },

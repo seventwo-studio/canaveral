@@ -47,12 +47,13 @@ export default class SafeReporter implements Reporter {
     this.results.set(test.id, recorded);
     if (project !== "sdk" && !/^(desktop|mobile)-(light|dark)$/.test(project)) return;
     const output = process.env.CANAVERAL_SHOTS_DIR;
-    if (result.status === "passed" && output) rmSync(join(output, project), { recursive: true, force: true });
+    const suite = basename(test.location.file) === "cluster.spec.ts" ? "cluster" : "foundation";
+    if (result.status === "passed" && output) rmSync(join(output, project, suite + "-last-checkpoint.png"), { force: true });
     const location = result.error?.location;
     const file = location && basename(location.file);
-    const source = location && (file === "foundation.spec.ts" || file === "sdk.spec.ts" || file === "daemon.ts" || file === "evidence.ts")
+    const source = location && (file === "foundation.spec.ts" || file === "cluster.spec.ts" || file === "sdk.spec.ts" || file === "daemon.ts" || file === "evidence.ts")
       ? ` (${file}:${location.line})` : "";
-    console.log(`${project}: ${result.status} (${result.duration} ms)${source}`);
+    console.log(`${project}${suite === "cluster" ? " cluster" : ""}: ${result.status} (${result.duration} ms)${source}`);
   }
 
   onError() { console.error("Playwright reported a runner error."); }

@@ -1,11 +1,14 @@
 import { watchView } from "./lib/watch";
+import { OperatorAccess } from "./lib/operator-access";
 import { collectPages, UncertainMutationError } from "@canaveral/sdk";
 import type { CanaveralClient, Schemas } from "@canaveral/sdk";
 import { Building2, Menu, Server, UserRound } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Account, Auth, authFailure, Brand } from "./components/account";
 import { CredentialConfirmation } from "./components/credential";
 import { Installation } from "./components/installation";
+import { ClusterNavigation, ClusterView, isClusterSection } from "./components/cluster";
+import type { ClusterSection } from "./components/cluster";
 import { Organisation } from "./components/organisation";
 import { Project } from "./components/project";
 import { Button } from "./components/ui/button";
@@ -13,17 +16,24 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Di
 import { Empty, Loading, NotAvailable, ViewError, uuidPattern } from "./components/shared";
 
 type Destination = "account" | "installation" | "organisation";
-type Route = { destination: Destination; active: string; project: string; operatorOrganisation?: string };
+type Route = { destination: Destination; active: string; project: string; operatorOrganisation?: string; clusterSection?: ClusterSection; nodeId?: string };
 
 const accountRoute: Route = { destination: "account", active: "", project: "" };
 const tenantPath = new RegExp("^/organisations/(" + uuidPattern + ")(?:/projects/(" + uuidPattern + "))?/?$");
 const operatorPath = new RegExp("^/installation/organisations/(" + uuidPattern + ")/?$");
+const nodePath = new RegExp("^/installation/nodes/(" + uuidPattern + ")/?$");
 
 function currentRoute(): Route {
   const match = location.pathname.match(tenantPath);
   if (match) return { destination: "organisation", active: match[1]!.toLowerCase(), project: match[2]?.toLowerCase() ?? "" };
   const operatorMatch = location.pathname.match(operatorPath);
   if (operatorMatch) return { ...accountRoute, destination: "installation", operatorOrganisation: operatorMatch[1]!.toLowerCase() };
+  const nodeMatch = location.pathname.match(nodePath);
+  if (nodeMatch) return { ...accountRoute, destination: "installation", clusterSection: "nodes", nodeId: nodeMatch[1]!.toLowerCase() };
+  const [, parent, section, extra] = location.pathname.replace(/\/$/, "").split("/");
+  if (parent === "installation" && section && !extra && isClusterSection(section)) {
+    return { ...accountRoute, destination: "installation", clusterSection: section };
+  }
   if (location.pathname === "/installation") return { ...accountRoute, destination: "installation" };
   if (location.pathname === "/organisations") return { ...accountRoute, destination: "organisation" };
   return accountRoute;
@@ -43,15 +53,18 @@ export function App({ client }: { client: CanaveralClient }) {
   const [expired, setExpired] = useState(false);
   const [sessionExpiry, setSessionExpiry] = useState<number>();
   const [route, setRoute] = useState(currentRoute);
-  const { destination, active, project, operatorOrganisation } = route;
+  const { destination, active, project, operatorOrganisation, clusterSection, nodeId } = route;
   const [menu, setMenu] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const accountRead = useRef(0);
+  const operatorGate = useRef<AbortController | undefined>(undefined);
   const signedIn = useRef(false);
   const heading = useRef<HTMLHeadingElement>(null);
 
   const clearSession = useCallback((wasExpired: boolean) => {
     accountRead.current++;
+    operatorGate.current?.abort();
+    operatorGate.current = undefined;
     signedIn.current = false;
     setExpired(wasExpired);
     setError(undefined);
@@ -68,6 +81,11 @@ export function App({ client }: { client: CanaveralClient }) {
       const { data } = await client.getMe();
       if (accountRead.current !== current) return;
       signedIn.current = true;
+      if (data.account.operator) operatorGate.current ??= new AbortController();
+      else {
+        operatorGate.current?.abort();
+        operatorGate.current = undefined;
+      }
       setMe(data);
       setError(undefined);
       if (data.memberships.length) {
@@ -99,6 +117,14 @@ export function App({ client }: { client: CanaveralClient }) {
   }, [client, clearSession]);
 
   const handleSignedOut = useCallback(() => clearSession(true), [clearSession]);
+  const denyOperator = useCallback(() => {
+    if (!operatorGate.current) return;
+    accountRead.current++;
+    operatorGate.current.abort();
+    operatorGate.current = undefined;
+    setMe(previous => previous && { ...previous, account: { ...previous.account, operator: false } });
+    setNames({});
+  }, []);
   useEffect(() => {
     const readRoute = () => { setRoute(currentRoute()); setMenu(false); };
     window.addEventListener("popstate", readRoute);
@@ -107,6 +133,25 @@ export function App({ client }: { client: CanaveralClient }) {
   const checkAccount = useCallback(() => { void loadAccount(); }, [loadAccount]);
   useEffect(() => { checkAccount(); }, [checkAccount]);
   const accountId = me?.account.id;
+  const operatorSignal = operatorGate.current?.signal;
+  const operatorAccess = useMemo(() => operatorSignal && {
+    signal: operatorSignal, deny: denyOperator, checkAccount: loadAccount,
+  }, [operatorSignal, denyOperator, loadAccount]);
+  useEffect(() => {
+    if (!operatorSignal || !clusterSection || clusterSection === "nodes" || destination !== "installation") return;
+    return client.watchResources({
+      scope: "installation", cursor: null,
+      async relist(signal) {
+        return (await client.listNodes({ limit: 1, signal })).data.watchCursor;
+      },
+      onChange: () => {},
+      onState(state) {
+        if (operatorSignal.aborted) return;
+        if (state === "access-lost") denyOperator();
+        if (state === "signed-out") handleSignedOut();
+      },
+    });
+  }, [client, clusterSection, destination, denyOperator, handleSignedOut, operatorSignal]);
   const watchedMembership = me?.memberships.find(member => member.organisationId === active) ?? me?.memberships[0];
   const watchedOrg = watchedMembership?.organisationId;
   const watchedMember = watchedMembership?.id;
@@ -141,7 +186,7 @@ export function App({ client }: { client: CanaveralClient }) {
     const timer = setTimeout(() => clearSession(true), Math.max(0, sessionExpiry * 1000 - Date.now()));
     return () => clearTimeout(timer);
   }, [sessionExpiry, clearSession]);
-  useEffect(() => { heading.current?.focus(); }, [destination, project, active, operatorOrganisation]);
+  useEffect(() => { heading.current?.focus(); }, [destination, project, active, operatorOrganisation, clusterSection, nodeId]);
 
   async function signOut() {
     setSigningOut(true);
@@ -233,9 +278,15 @@ export function App({ client }: { client: CanaveralClient }) {
       <main id="main" tabIndex={-1} className="mx-auto grid max-w-7xl gap-6 px-4 py-6 md:px-6">
         {!!error && <ViewError error={error} reload={checkAccount} />}
         {destination === "account" && <Account client={client} me={me} names={names} openOrganisation={openOrganisation} reload={loadAccount} />}
-        {destination === "installation" && (me.account.operator ?
-          <Installation key={operatorOrganisation ?? "installation"} client={client} organisationId={operatorOrganisation}
-            checkAccount={checkAccount} signedOut={handleSignedOut} /> : <Empty>Installation access requires the operator role.</Empty>)}
+        {destination === "installation" && (me.account.operator && operatorAccess ?
+          <OperatorAccess.Provider value={operatorAccess}>
+          <CredentialConfirmation signal={operatorAccess.signal}>
+          {clusterSection ? <ClusterView key={nodeId ?? clusterSection} section={clusterSection} nodeId={nodeId}
+            client={client} checkAccount={checkAccount} signedOut={handleSignedOut} /> :
+            <><ClusterNavigation /><Installation key={operatorOrganisation ?? "installation"} client={client} organisationId={operatorOrganisation}
+              checkAccount={checkAccount} signedOut={handleSignedOut} /></>}
+          </CredentialConfirmation></OperatorAccess.Provider> :
+          <Empty>Installation access requires the operator role.</Empty>)}
         {destination === "organisation" && (membership ?
           project && active === organisationId
             ? <Project key={`${organisationId}/${project}`} client={client} organisationId={membership.organisationId}

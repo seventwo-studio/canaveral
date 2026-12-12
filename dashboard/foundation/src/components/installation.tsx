@@ -104,11 +104,11 @@ export function Installation({ client, organisationId, checkAccount, signedOut }
     </>}
     {notice && <p role="status">{notice}</p>}
     {view.data && <Section title={organisationId ? "Organisation" : "Organisations"} action={!organisationId && <Mutation title="Create organisation" primary changed={changed}
-        description="Create an organisation for your team." prepare={form => {
+        description="Create an organisation for your team." prepare={(form, signal) => {
           const setup = form.get("firstOwner") === "on" ? undefined : {
             id: crypto.randomUUID(), token: generateCredential("setup"), ttlSeconds: invitationTtlSeconds,
           };
-          const request = { ...intent(), organisationId: crypto.randomUUID(), body: {
+          const request = { ...intent(), signal, organisationId: crypto.randomUUID(), body: {
             name: value(form, "name"), firstOwnerId: crypto.randomUUID(), setup,
           } };
           return {
@@ -131,8 +131,8 @@ export function Installation({ client, organisationId, checkAccount, signedOut }
                 <a className="underline underline-offset-4" href={`/installation/organisations/${org.id}`}>{org.name}</a>}</h3>
               <Mutation title={title} trigger={`${state === "disabled" ? "Disable" : "Re-enable"} ${org.name}`}
                 description={state === "disabled" ? `Disabling ${org.name} blocks tenant access.` : `Restore tenant access to ${org.name}.`}
-                rowAction danger={state === "disabled"} changed={changed} prepare={() => {
-                  const request = { ...intent(), organisationId: org.id, body: { state }, version: org.version };
+                rowAction danger={state === "disabled"} changed={changed} prepare={(_, signal) => {
+                  const request = { ...intent(), signal, organisationId: org.id, body: { state }, version: org.version };
                   return async () => { await client.editOrganisation(request); };
                 }} />
             </div>
@@ -151,9 +151,9 @@ export function Installation({ client, organisationId, checkAccount, signedOut }
                   view.reload();
                   return true;
                 }}
-                prepare={() => {
+                prepare={(_, signal) => {
                   const token = generateCredential("setup");
-                  const request = { ...intent(), organisationId: org.id,
+                  const request = { ...intent(), signal, organisationId: org.id,
                     body: { id: crypto.randomUUID(), token, ttlSeconds: invitationTtlSeconds } };
                   return {
                     submit: () => client.issueFirstOwnerSetup(request),

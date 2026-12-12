@@ -28,10 +28,11 @@ import { routes } from "./routes.js";
 import type { components, operations } from "./schema.js";
 import { startWatch } from "./watch.js";
 import type { WatchFactory, WatchOptions } from "./watch.js";
+import { discardedFields, inspectResponse } from "./validation.js";
 
 export type Schemas = components["schemas"];
 export type Operation = keyof operations;
-type HttpOperation = Exclude<Operation, "watchResources">;
+type HttpOperation = Exclude<keyof typeof routes, "watchResources">;
 type Path<K extends HttpOperation> = NonNullable<operations[K]["parameters"]["path"]>;
 type Query<K extends HttpOperation> = NonNullable<operations[K]["parameters"]["query"]>;
 type Header<K extends HttpOperation> = NonNullable<operations[K]["parameters"]["header"]>;
@@ -70,6 +71,7 @@ export interface ClientOptions {
 const receiptWindow = 24 * 60 * 60 * 1000;
 
 interface PreparedRequest {
+  operation: HttpOperation;
   url: URL;
   init: Omit<RequestInit, "signal">;
   operationId?: string;
@@ -79,6 +81,8 @@ interface PreparedRequest {
 
 export interface ApiResponse<T> {
   data: T;
+  /** Indicates that this SDK discarded additive fields while validating the response. */
+  hasUnknownFields?: true;
   /**
    * Parsed strong ETag when present. A single organisation's version is only
    * available here; organisation list items also carry it as `version`.
@@ -99,6 +103,14 @@ export class TransportError extends Error {
   constructor(options?: ErrorOptions) {
     super("Could not read the Canaveral API response.", options);
     this.name = "TransportError";
+  }
+}
+
+export class InvalidResponseError extends TransportError {
+  constructor(readonly status: number) {
+    super();
+    this.name = "InvalidResponseError";
+    this.message = "The Canaveral API response did not match the contract.";
   }
 }
 
@@ -143,6 +155,7 @@ type Replay<T> = (signal?: AbortSignal, credentials?: ReplayCredentials) => Prom
  */
 export class UncertainMutationError<T = unknown> extends Error {
   readonly #replay?: Replay<T>;
+  readonly validationError?: InvalidResponseError;
   /**
    * Earliest time, in milliseconds since the epoch, at which the replay dispatches. It
    * honours the last Retry-After and the backoff, including after an abort during a delay.
@@ -159,12 +172,13 @@ export class UncertainMutationError<T = unknown> extends Error {
      */
     readonly apiError?: ApiError,
     replay?: Replay<T>,
-    options?: ErrorOptions & { retryAt?: number },
+    options?: ErrorOptions & { retryAt?: number; validationError?: InvalidResponseError },
   ) {
     super("The Canaveral API mutation may have committed; its outcome is unknown.", options);
     this.name = "UncertainMutationError";
     this.#replay = replay;
     this.retryAt = options?.retryAt ?? 0;
+    this.validationError = options?.validationError;
   }
 
   /** The HTTP status of `apiError`, if one arrived. */
@@ -221,16 +235,19 @@ export class CanaveralClient {
 
   getInstallation = this.bind("getInstallation");
   getInstallationDiagnostics = this.bind("getInstallationDiagnostics");
+  getControlSet = this.bind("getControlSet");
   editInstallation = this.bind("editInstallation");
   getNodeDefaults = this.bind("getNodeDefaults");
   setNodeDefaults = this.bind("setNodeDefaults");
   explainPlacement = this.bind("explainPlacement");
   listNodes = this.bind("listNodes");
   getNode = this.bind("getNode");
+  getNodeUsage = this.bind("getNodeUsage");
   editNode = this.bind("editNode");
   removeNode = this.bind("removeNode");
   rotateNodeIdentity = this.bind("rotateNodeIdentity");
   listJoinTokens = this.bind("listJoinTokens");
+  getJoinMaterial = this.bind("getJoinMaterial");
   createJoinToken = this.bind("createJoinToken", "joinTokenId");
   revokeJoinToken = this.bind("revokeJoinToken");
   listOrganisations = this.bind("listOrganisations");
@@ -300,7 +317,8 @@ export class CanaveralClient {
       }));
       for (const field of query) {
         // Array parameters use OpenAPI's form style without explode: one comma-separated value.
-        if (input[field] != null) url.searchParams.set(field, String(input[field]));
+        const value = input[field];
+        if (value != null && (!Array.isArray(value) || value.length)) url.searchParams.set(field, String(value));
       }
       const body = input.body as Record<string, unknown> | undefined;
       const payload = owner && body && body[String(owner)] == null
@@ -313,7 +331,7 @@ export class CanaveralClient {
       if (payload) headers.set("Content-Type", "application/json");
       if (this.authorization) headers.set("Authorization", this.authorization);
       return this.send<Output<K>>({
-        url, operationId,
+        operation: key, url, operationId,
         // Authentication operations return or revoke a credential, so the daemon keeps no replayable receipt.
         replayable: !!operationId && !["signIn", "redeemSetup", "signOut"].includes(key),
         deadline: Date.now() + receiptWindow,
@@ -365,7 +383,8 @@ export class CanaveralClient {
           return this.send<T>(prepared, next, state);
         }
         : undefined;
-      return new UncertainMutationError<T>(operationId, outcome.reason, outcome.apiError, replay, { cause, retryAt });
+      return new UncertainMutationError<T>(operationId, outcome.reason, outcome.apiError, replay,
+        { cause, retryAt, validationError: outcome.validationError });
     };
     for (let automatic = replayable ? this.mutationRetries : 0; ; automatic--) {
       const earlier = progress.outcome;
@@ -381,19 +400,21 @@ export class CanaveralClient {
       }
       // From here the daemon may receive the request: the outcome is unknown until a response establishes it.
       const last = earlier.state === "unknown" ? earlier.apiError : undefined;
+      const lastValidation = earlier.state === "unknown" ? earlier.validationError : undefined;
       const answer = await this.exchange<T>(request, signal);
       switch (answer.kind) {
         case "success":
           return answer.value;
         case "aborted":
-          throw uncertain({ state: "unknown", reason: "aborted", apiError: last, cause: answer.cause }, progress);
+          throw uncertain({ state: "unknown", reason: "aborted", apiError: last, validationError: lastValidation, cause: answer.cause }, progress);
         case "refused":
           // A definite answer to the only dispatch, or an answer recorded under this operation ID.
           if (earlier.state === "not-sent" || establishesOutcome(answer.error)) throw answer.error;
-          throw uncertain({ state: "unknown", reason: "refused", apiError: answer.error, cause: answer.error },
+          throw uncertain({ state: "unknown", reason: "refused", apiError: answer.error, validationError: lastValidation, cause: answer.error },
             { ...progress, retryAt: Date.now() + answer.retryAfter });
         case "unknown": {
-          const outcome: Unknown = { state: "unknown", reason: answer.reason, apiError: answer.apiError ?? last, cause: answer.cause };
+          const outcome: Unknown = { state: "unknown", reason: answer.reason, apiError: answer.apiError ?? last,
+            validationError: answer.cause instanceof InvalidResponseError ? answer.cause : lastValidation, cause: answer.cause };
           progress = {
             outcome,
             failures: progress.failures + 1,
@@ -412,23 +433,28 @@ export class CanaveralClient {
     try {
       const response = await this.fetcher(new URL(request.url), { ...request.init, headers: new Headers(request.init.headers), signal });
       status = response.status;
+      retryAfter = retryAfterDelay(response.headers.get("retry-after"));
+      let body: unknown;
+      if (status !== 204) {
+        const type = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+        if (type !== (response.ok ? "application/json" : "application/problem+json")) throw new InvalidResponseError(status);
+        try { body = await response.json(); } catch { throw new InvalidResponseError(status); }
+      }
+      const checked = inspectResponse(request.operation, status, body);
+      if (!checked.valid) throw new InvalidResponseError(status);
       if (!response.ok) {
-        retryAfter = retryAfterDelay(response.headers.get("retry-after"));
-        if (response.headers.get("content-type")?.split(";")[0]?.trim() !== "application/problem+json") {
-          throw new TransportError();
-        }
-        const problem: Schemas["Problem"] = await response.json();
-        if (typeof problem?.code !== "string") throw new TransportError();
+        const problem = checked.value as Schemas["Problem"];
         const error = new ApiError(status, problem, response.headers.get("retry-after"));
         if (status === 408 || status >= 500) {
           return { kind: "unknown", reason: status === 408 ? "timeout" : "server", apiError: error, retryAfter, cause: error };
         }
         return { kind: "refused", error, apiError: error, retryAfter };
       }
-      const data = (status === 204 ? undefined : await response.json()) as T;
+      const data = checked.value as T;
       const etag = response.headers.get("etag")?.match(/^"([1-9][0-9]*)"$/);
       const version = etag ? Number(etag[1]) : undefined;
-      return { kind: "success", value: { data, version: Number.isSafeInteger(version) ? version : undefined } };
+      return { kind: "success", value: { data, version: Number.isSafeInteger(version) ? version : undefined,
+        ...(discardedFields(body, data) ? { hasUnknownFields: true } : {}) } };
     } catch (cause) {
       if (signal?.aborted) return { kind: "aborted", cause: signal.reason };
       const reason = status === 408 ? "timeout" : status !== undefined && status >= 500 ? "server" : "transport";
@@ -443,6 +469,7 @@ interface Unknown {
   reason: UncertainReason;
   /** The most recent API problem for this operation ID. */
   apiError?: ApiError;
+  validationError?: InvalidResponseError;
   cause: unknown;
 }
 

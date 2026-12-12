@@ -1,7 +1,8 @@
 import { ApiError, UncertainMutationError } from "@canaveral/sdk";
 import type { WatchState } from "@canaveral/sdk";
 import { Inbox } from "lucide-react";
-import { useContext, useId, useRef, useState } from "react";
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { OperatorAccess, resolveOperatorError } from "../lib/operator-access";
 import type { FormEvent, ReactNode, ComponentProps } from "react";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -37,6 +38,16 @@ export function problem(error: unknown): string {
       }
       case "already_exists": return "This resource or membership already exists.";
       case "membership_fanout_exceeded": return "This account belongs to too many organisations and projects to change its display name.";
+      case "last_control_node": return "Keep at least one active control node.";
+      case "node_has_reservations": return "This node still has reservations and cannot be removed.";
+      case "role_has_reservations": return "This role cannot be removed while it has reservations.";
+      case "node_not_active": return "This node is no longer active. Reload its current state.";
+      case "stale_incarnation": return "This node has rejoined. Reload its configuration before trying again.";
+      case "budget_cpu_exceeded": return "The combined budgets exceed the node’s reported CPU capacity.";
+      case "budget_memory_exceeded": return "The combined budgets exceed the node’s reported memory capacity.";
+      case "budget_disk_exceeded": return "The combined budgets exceed the node’s reported disk capacity.";
+      case "budget_gpu_memory_exceeded": return "The combined budgets exceed the node’s reported GPU memory capacity.";
+      case "invalid_failover_reserve": return "The configured reserve exceeds the ephemeral budget.";
       case "operation_conflict": return "This operation ID was already used for a different request.";
       case "invalid_request": return "Some details were rejected. Check the form and try again.";
       default: return "Canaveral could not complete the request.";
@@ -57,7 +68,7 @@ export class InputError extends Error {}
 export const unavailableMessage = "This page is unavailable or you no longer have access.";
 export const resourceUnavailable = (error: unknown) => error instanceof ApiError && [403, 404].includes(error.status);
 
-export function NotAvailable({ kind, href, backLabel }: { kind: "Organisation" | "Project"; href: string; backLabel: string }) {
+export function NotAvailable({ kind, href, backLabel }: { kind: "Organisation" | "Project" | "Node"; href: string; backLabel: string }) {
   return <section className="grid gap-3">
     <h2 className="text-xl font-semibold">{kind} not available</h2>
     <p role="alert">{unavailableMessage}</p>
@@ -135,93 +146,153 @@ interface PreparedAction { submit: () => Promise<unknown>; credential?: OneTimeC
 type Attempt = PreparedAction | (() => Promise<void>);
 
 
-export function Mutation({ title, subject, trigger, submitLabel = title, description, children, prepare, changed, reload = changed, handleError, danger, primary, rowAction }: {
+export function Mutation({ title, subject, trigger, submitLabel = title, description, children, prepare, changed, reload = changed, handleError, danger, primary, rowAction, pinOnOpen, available = true, focusMainOnSuccess }: {
   title: string; subject?: string; trigger?: string; submitLabel?: string; description: string; children?: ReactNode;
-  prepare(form: FormData): Attempt;
+  prepare(form: FormData, signal: AbortSignal): Attempt | Promise<Attempt>;
+  pinOnOpen?: boolean;
   handleError?(error: unknown): boolean;
   changed: () => void; reload?: () => void; danger?: boolean; primary?: boolean; rowAction?: boolean;
+  available?: boolean; focusMainOnSuccess?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<unknown>();
+  const [error, setError] = useState<{ message: string; stale: boolean }>();
   const showCredential = useContext(ShowCredential);
+  const operator = useContext(OperatorAccess);
+  const operatorSignal = operator?.signal;
+  const lifetime = useRef<AbortController | undefined>(undefined);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const reloadRef = useRef<HTMLButtonElement>(null);
   const handedOff = useRef(false);
-  const [retry, setRetry] = useState<PreparedAction>();
+  const focusMain = useRef(false);
+  const retryAction = useRef<PreparedAction | undefined>(undefined);
   const pending = useRef(false);
+  const openedPrepare = useRef<typeof prepare | undefined>(undefined);
+  const unconfirmedCredential = useRef<OneTimeCredential | undefined>(undefined);
+  useLayoutEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller;
+    const clear = () => {
+      if (unconfirmedCredential.current) unconfirmedCredential.current.secret = "";
+      unconfirmedCredential.current = undefined;
+      retryAction.current = undefined;
+      openedPrepare.current = undefined;
+    };
+    operatorSignal?.addEventListener("abort", clear);
+    return () => {
+      controller.abort();
+      operatorSignal?.removeEventListener("abort", clear);
+      clear();
+    };
+  }, [operatorSignal]);
 
   function close() {
     setOpen(false);
     setError(undefined);
-    setRetry(undefined);
+    if (retryAction.current?.credential) retryAction.current.credential.secret = "";
+    retryAction.current = undefined;
+    unconfirmedCredential.current = undefined;
+    openedPrepare.current = undefined;
   }
 
-  async function run(action: PreparedAction) {
-    if (pending.current) return;
+  async function run(prepareAction: (signal: AbortSignal) => Attempt | Promise<Attempt>) {
+    if (pending.current || !lifetime.current) return;
+    const signal = operatorSignal ? AbortSignal.any([lifetime.current.signal, operatorSignal]) : lifetime.current.signal;
+    if (signal.aborted) return;
     pending.current = true;
+    retryAction.current = undefined;
     setBusy(true);
     setError(undefined);
+    let action: PreparedAction | undefined;
     try {
+      const attempt = await prepareAction(signal);
+      action = typeof attempt === "function" ? { submit: attempt } : attempt;
+      if (signal.aborted) {
+        if (action.credential) action.credential.secret = "";
+        return;
+      }
+      unconfirmedCredential.current = action.credential;
       await action.submit();
+      if (signal.aborted) return;
       if (action.credential) {
         handedOff.current = true;
-        showCredential({ ...action.credential, returnTo: triggerRef.current });
+        showCredential({ value: action.credential, returnTo: triggerRef.current });
       }
+      focusMain.current = !!focusMainOnSuccess;
       close();
       changed();
     } catch (failure) {
+      if (signal.aborted) return;
+      await resolveOperatorError(operator, failure);
+      if (signal.aborted) return;
       if (handleError?.(failure)) {
         close();
         return;
       }
-      setError(failure);
-      setRetry(failure instanceof UncertainMutationError && failure.canRetry
-        ? { ...action, submit: () => failure.retry() } : undefined);
+      if (action && failure instanceof UncertainMutationError && failure.canRetry) {
+        retryAction.current = { ...action, submit: () => failure.retry(signal) };
+      } else if (action?.credential) {
+        action.credential.secret = "";
+      }
+      setError({ message: problem(failure), stale: failure instanceof ApiError && failure.status === 412 });
     } finally {
       pending.current = false;
-      setBusy(false);
+      if (!signal.aborted) setBusy(false);
     }
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    try {
-      const attempt = prepare(new FormData(event.currentTarget));
-      void run(typeof attempt === "function" ? { submit: attempt } : attempt);
-    } catch (failure) {
-      setError(failure);
-    }
+    if (!available || retryAction.current) return;
+    const form = new FormData(event.currentTarget);
+    void run(signal => (openedPrepare.current ?? prepare)(form, signal));
   }
 
-  const stale = error instanceof ApiError && error.status === 412;
+  const stale = error?.stale;
+  const retrying = !!retryAction.current;
+  useEffect(() => {
+    if (stale) reloadRef.current?.focus();
+  }, [stale]);
   return <Dialog open={open} onOpenChange={next => {
     if (next) {
       handedOff.current = false;
+      focusMain.current = false;
+      openedPrepare.current = pinOnOpen ? prepare : undefined;
       setOpen(true);
     }
     else if (!pending.current) {
       close();
-      if (retry) changed();
+      if (retrying) changed();
     }
   }}>
     <DialogTrigger asChild>
-      <Button ref={triggerRef} variant={danger ? "danger-outline" : rowAction ? "outline" : "default"} className="h-auto min-h-8 max-w-full whitespace-normal text-left [overflow-wrap:anywhere]" data-header-primary={primary || undefined}>{trigger ?? title}</Button>
+      <Button ref={triggerRef} hidden={!available} variant={danger ? "danger-outline" : rowAction ? "outline" : "default"} className="h-auto min-h-8 max-w-full whitespace-normal text-left [overflow-wrap:anywhere] aria-hidden:hidden" aria-hidden={!available || undefined} data-header-primary={primary || undefined}>{trigger ?? title}</Button>
     </DialogTrigger>
     <DialogContent showCloseButton={!busy}
       onEscapeKeyDown={event => { if (busy) event.preventDefault(); }}
       onPointerDownOutside={event => { if (busy) event.preventDefault(); }}
-      onCloseAutoFocus={event => { if (handedOff.current) event.preventDefault(); }}>
+      onCloseAutoFocus={event => {
+        if (handedOff.current) event.preventDefault();
+        else if (focusMain.current || !available) {
+          event.preventDefault();
+          document.getElementById("main")?.focus();
+        }
+      }}>
       <DialogHeader className={!children ? "border-b-0 pb-0" : undefined}><DialogTitle>{subject ? title + " for " + subject : title}</DialogTitle><DialogDescription>{description}</DialogDescription></DialogHeader>
       <form onSubmit={submit} className="grid gap-4">
-        {children && <fieldset disabled={busy || !!retry || stale} className="grid min-w-0 gap-4">{children}</fieldset>}
+        {children && !stale && <fieldset disabled={busy || retrying || !available} className="grid min-w-0 gap-4">{children}</fieldset>}
         {!!error && <div role="alert" className="rounded-sm bg-destructive-surface p-3 text-destructive">
-          {retry ? "The response was lost. Retry sends the same request and operation ID." : problem(error)}
+          {retrying ? "The response was lost. Retry sends the same request and operation ID." : error.message}
         </div>}
+        {!available && !retrying && !busy && <p role="status">This action is unavailable for the current resource state.</p>}
         <DialogFooter>
           <DialogClose asChild><Button disabled={busy} type="button" variant="outline">Cancel</Button></DialogClose>
-          {retry ? <Button type="button" disabled={busy} onClick={() => void run(retry)}>{busy ? "Retrying…" : "Retry safely"}</Button> :
-            stale ? <Button type="button" onClick={() => { close(); reload(); }}>Reload</Button> :
-            <Button type="submit" disabled={busy} variant={danger ? "destructive" : "default"}>{busy ? "Saving…" : submitLabel}</Button>}
+          {retrying ? <Button type="button" disabled={busy} onClick={() => {
+            const retry = retryAction.current;
+            if (retry) void run(() => retry);
+          }}>Retry safely</Button> :
+            stale ? <Button key="reload" ref={reloadRef} type="button" onClick={() => { close(); reload(); }}>Reload</Button> :
+            <Button type="submit" disabled={busy || !available} variant={danger ? "destructive" : "default"}>{busy ? "Saving…" : submitLabel}</Button>}
         </DialogFooter>
       </form>
     </DialogContent>

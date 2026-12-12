@@ -967,7 +967,15 @@ mod tests {
                     api_endpoints: BTreeMap::new(),
                     endpoints: BTreeMap::new(),
                     peers: BTreeMap::from([
-                        (seed.node_id, peer.clone()),
+                        // Only the explicit TLS probe below should dial the listener.
+                        // A background seed dial could consume its single accept.
+                        (
+                            seed.node_id,
+                            Peer {
+                                identity: peer.identity,
+                                addresses: Vec::new(),
+                            },
+                        ),
                         (
                             learner.node_id,
                             Peer {

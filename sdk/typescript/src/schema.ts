@@ -1528,7 +1528,7 @@ export interface components {
             timeoutSeconds: number;
             failureThreshold: number;
             /** @default 2 */
-            successThreshold: number;
+            successThreshold?: number;
         };
         PermanentServicePort: {
             name: string;
@@ -2108,7 +2108,7 @@ export interface components {
             /** @description Generate 32 CSPRNG bytes and encode as canonical unpadded base64url. */
             token: string;
             /** @default 900 */
-            ttlSeconds: number;
+            ttlSeconds?: number;
             name?: components["schemas"]["Name"] | null;
             roles?: components["schemas"]["NodeRoles"] | null;
         };
@@ -2343,7 +2343,7 @@ export interface components {
             id: components["schemas"]["Id"];
             token: components["schemas"]["SetupToken"];
             /** @default 86400 */
-            ttlSeconds: number;
+            ttlSeconds?: number;
         };
         NamePatch: {
             name: components["schemas"]["Name"];
@@ -2384,7 +2384,7 @@ export interface components {
             memberId: components["schemas"]["Id"];
             token: components["schemas"]["SetupToken"];
             /** @default 86400 */
-            ttlSeconds: number;
+            ttlSeconds?: number;
             /** @description Optional issuer label visible in the organisation's setup audit. Canaveral credential prefixes are reserved. */
             note?: components["schemas"]["Name"] | null;
         };
@@ -2393,7 +2393,7 @@ export interface components {
             id: components["schemas"]["Id"];
             token: components["schemas"]["SetupToken"];
             /** @default 86400 */
-            ttlSeconds: number;
+            ttlSeconds?: number;
             /** @description Optional issuer label visible in the organisation's setup audit. Canaveral credential prefixes are reserved. */
             note?: components["schemas"]["Name"] | null;
         };

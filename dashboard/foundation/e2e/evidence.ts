@@ -1,11 +1,11 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { expect } from "@playwright/test";
+import { expect, test } from "@playwright/test";
 import type { BrowserContext, Locator, Page } from "@playwright/test";
 
-const credentialPattern = "cnv_(setup|session|key)_[A-Za-z0-9_-]{43}";
+const credentialPattern = "cnv_(setup|session|key|join)_[A-Za-z0-9_-]{43}|cnv1\\.[A-Za-z0-9_-]+";
 const hasCredential = (value: string) => new RegExp(credentialPattern).test(value);
-const acceptanceSecretPattern = "cnv_(setup|session|key)_[A-Za-z0-9_-]+|Acceptance-[a-f0-9-]{36}";
+const acceptanceSecretPattern = credentialPattern + "|Acceptance-[a-f0-9-]{36}";
 
 export function audit(context: BrowserContext, origin: string, password: string, allowed: (url: URL, status: number) => boolean) {
   const unexpected: string[] = [];
@@ -198,7 +198,8 @@ export async function review(page: Page, variant: string, name: string) {
     if (ci && (page.frames().length !== 1 || await containsSecret())) return;
     const directory = join(output, variant);
     await mkdir(directory, { recursive: true });
-    await writeFile(join(directory, ci ? "last-checkpoint.png" : name + ".png"), screenshot);
+    const suite = test.info().file.endsWith("cluster.spec.ts") ? "cluster" : "foundation";
+    await writeFile(join(directory, ci ? suite + "-last-checkpoint.png" : name + ".png"), screenshot);
   }
 }
 
@@ -231,7 +232,7 @@ export async function firstLoad(page: Page, origin: string, variant: string) {
     return {
       interactiveMs,
       entries: entries.map(entry => ({
-        path: /cnv_(setup|session|key)_[A-Za-z0-9_-]{43}/.test(entry.name) ? "[redacted]" : new URL(entry.name).pathname,
+        path: /cnv_(setup|session|key|join)_[A-Za-z0-9_-]{43}/.test(entry.name) ? "[redacted]" : new URL(entry.name).pathname,
         transfer: entry.transferSize, encoded: entry.encodedBodySize, decoded: entry.decodedBodySize,
       })),
     };

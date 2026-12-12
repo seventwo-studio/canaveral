@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, CanaveralClient, establishesOutcome, UncertainMutationError } from "../src/index.js";
-import { project, scope } from "./fixtures.js";
+import { node, project, scope } from "./fixtures.js";
 
 // The mutation outcome invariant (src/client.ts): once a mutation has been dispatched and no
 // response has established its outcome, the outcome stays unknown for that operation ID.
@@ -19,6 +19,7 @@ interface Dispatch { at: number; url: string; operationId: string | null; author
 
 const problem = (status: number, code: string, headers: Record<string, string> = {}) => new Response(JSON.stringify({
   status, code, type: `urn:canaveral:problem:${code}`, title: "Test response",
+  ...(code === "budget_cpu_exceeded" ? { field: "/budgets/permanent/cpuMillicores" } : {}),
 }), { status, headers: { "Content-Type": "application/problem+json", ...headers } });
 const created = () => new Response(JSON.stringify(project), { status: 201, headers: { "Content-Type": "application/json" } });
 
@@ -108,14 +109,19 @@ describe("a refused same-ID retry", () => {
       return problem(status, code);
     });
     const client = new CanaveralClient({ baseUrl, fetch: fake.fetch });
-    const result = settle(create(client));
+    // Node edits document conditional and budget errors as well as common refusals.
+    const result = settle(client.editNode({ nodeId: node.id, version: node.version, body: { name: node.name } }));
     await vi.advanceTimersByTimeAsync(250);
     const { error } = await result as { error: Error };
     if (established) {
       expect(error).toBeInstanceOf(ApiError);
     } else {
       expect(error).toBeInstanceOf(UncertainMutationError);
-      expect(error).toMatchObject({ reason: "refused", status, canRetry: true });
+      // The trust-bundle error is internal-only. Public response validation rejects it,
+      // while preserving uncertainty and the same-ID replay.
+      expect(error).toMatchObject(code === "untrusted_certificate_issuer"
+        ? { reason: "transport", canRetry: true, validationError: { status } }
+        : { reason: "refused", status, canRetry: true });
     }
   });
 });
@@ -191,7 +197,7 @@ const events: Event[] = ["lost-before", "lost-after", "guard", "408", "500", "50
 /** Problems a daemon returns before the receipt lookup. The SDK must not treat them as established. */
 const guards = [
   [401, "unauthenticated"], [401, "invalid_credentials"], [403, "forbidden"], [404, "not_found"],
-  [400, "invalid_request"], [409, "stale_incarnation"], [409, "untrusted_certificate_issuer"],
+  [400, "invalid_request"], [409, "stale_incarnation"],
   [409, "node_not_active"], [429, "rate_limited"], [429, "receipt_quota_exceeded"],
 ] as const;
 /** Application rejections the daemon records in the receipt. */
@@ -226,7 +232,8 @@ async function scenario(seed: number) {
     receipt ??= next() < 0.7 ? { kind: "success" } : { kind: "rejected", ...(([status, code]) => ({ status, code }))(pick(rejections)) };
     return receipt;
   };
-  const reply = (outcome: Recorded) => outcome.kind === "success" ? created() : problem(outcome.status, outcome.code);
+  const reply = (outcome: Recorded) => outcome.kind === "success"
+    ? Response.json(project) : problem(outcome.status, outcome.code);
   const fake = daemon((dispatch, signal) => {
     // An assertion thrown here would reach the SDK as a transport failure, so record it.
     if (Date.now() < notBefore) early.push(dispatch);
@@ -263,7 +270,10 @@ async function scenario(seed: number) {
   const client = new CanaveralClient({
     baseUrl, fetch: fake.fetch, mutationRetries: Math.floor(next() * 4), credentials: { kind: "bearer", token: "session-0" },
   });
-  let call: () => Promise<unknown> = () => create(client, controller.signal);
+  // Conditional edits can record a version_conflict; creation has no precondition.
+  let call: () => Promise<unknown> = () => client.editProject({
+    ...scope, version: project.version, body: { name: project.name }, signal: controller.signal,
+  });
   for (let calls = 0; calls < 24; calls++) {
     // The caller may give up at any point: during a delay, a dispatch or not at all.
     const abortAfter = next() < 0.3 ? Math.floor(next() * 70_000) : undefined;

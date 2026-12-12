@@ -857,7 +857,7 @@ test('the browser reporter records every attempt, the configured retries and the
     console.log = () => {};
     const reporter = new SafeReporter();
     reporter.onBegin({ projects: [{ name: 'sdk', retries: 1 }] });
-    const testCase = { id: 'one', expectedStatus: 'passed', parent: { project: () => ({ name: 'sdk' }) }, titlePath: () => ['', 'sdk', 'sdk.spec.ts', 'methods'] };
+    const testCase = { id: 'one', location: { file: 'sdk.spec.ts' }, expectedStatus: 'passed', parent: { project: () => ({ name: 'sdk' }) }, titlePath: () => ['', 'sdk', 'sdk.spec.ts', 'methods'] };
     reporter.onTestEnd(testCase, { status: 'failed', retry: 0, duration: 1 });
     reporter.onTestEnd(testCase, { status: 'passed', retry: 1, duration: 1 });
     await reporter.onEnd({ status: 'passed' });

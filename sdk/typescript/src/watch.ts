@@ -23,6 +23,7 @@
 import { retryDelay } from "./backoff.js";
 import { ApiError } from "./client.js";
 import type { Schemas } from "./client.js";
+import { validateWatch } from "./validation.js";
 
 const protocol = "canaveral.watch.v1";
 
@@ -308,18 +309,7 @@ export function startWatch(
 function parseFrame(data: unknown): Schemas["WatchMessage"] | undefined {
   if (typeof data !== "string") return;
   try {
-    const message = JSON.parse(data);
-    if (message?.version !== 1) return;
-    if (message.type === "problem" && typeof message.problem?.code === "string" &&
-        typeof message.problem.status === "number") return message;
-    if (typeof message.cursor !== "string" || message.cursor.length === 0) return;
-    if (message.type === "checkpoint") return message;
-    if ((message.type === "upsert" || message.type === "delete") &&
-        typeof message.subject?.kind === "string" && typeof message.subject.id === "string" &&
-        Number.isSafeInteger(message.resourceVersion) && message.resourceVersion > 0 &&
-        (message.type === "delete" || (message.resource && typeof message.resource === "object"))) {
-      return message;
-    }
+    return validateWatch(JSON.parse(data));
   } catch {
     return;
   }
