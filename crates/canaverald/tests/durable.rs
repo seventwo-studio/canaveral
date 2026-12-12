@@ -203,6 +203,10 @@ impl Daemon {
 
     async fn login(&mut self, work: &WorkingDirectory) {
         let setup = self.setup_path().await;
+        self.login_with_setup(work, &setup).await;
+    }
+
+    async fn login_with_setup(&self, work: &WorkingDirectory, setup: &Path) {
         let redeemed = self
             .cli(
                 work,
@@ -1130,8 +1134,7 @@ async fn addressless_leader_can_commit_its_api_address() {
     let work = WorkingDirectory::new();
     let mut daemon =
         Daemon::from_child(Daemon::replicated_command(&work, 0).spawn().unwrap()).await;
-    daemon.login(&work).await;
-    let address = daemon.address;
+    let setup = daemon.setup_path().await;
     daemon.stop("-TERM").await;
     let store = open_fixture_replica(&work).await;
     let identity = PeerIdentity::from_marker(store.marker(), 1);
@@ -1156,7 +1159,11 @@ async fn addressless_leader_can_commit_its_api_address() {
     assert_eq!(store.leader_barrier().await.unwrap().api_address, None);
     store.shutdown().await.unwrap();
 
-    let daemon = Daemon::start(&work, address.port()).await;
+    // The old API port can be taken while the offline store is open.
+    // Authenticate on the restarted listener because sessions bind to an origin.
+    let daemon = Daemon::start(&work, 0).await;
+    let address = daemon.address;
+    daemon.login_with_setup(&work, &setup).await;
     let status = daemon.cli(&work, &["node", "control-set"]).await;
     let current = &status["current"];
     let expected =
