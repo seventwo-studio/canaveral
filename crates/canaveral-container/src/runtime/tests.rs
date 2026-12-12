@@ -35,12 +35,13 @@ fn containment_exit_is_excluded_by_membership_and_not_by_status_code() {
     );
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 struct Object {
     root: Uuid,
     owner: Execution,
     stamp: Uuid,
     state: EngineMember,
+    image: ImageDigest,
 }
 
 #[derive(Default)]
@@ -55,6 +56,9 @@ struct Fixture {
     fail_without_effect: bool,
     prune_unavailable: bool,
     extra_owned_artifact: bool,
+    start_preflight_unavailable: bool,
+    interrupt_start_after_prepare: bool,
+    replica_groups: BTreeSet<Execution>,
     contained: bool,
     require_registry: bool,
     preparer: bool,
@@ -153,11 +157,21 @@ impl Engine for Fake {
         Ok(Ok(0))
     }
 
-    fn prune(&mut self, _: Uuid, _: Execution, _: &ImageDigest) -> Result<(), Error> {
-        if self.0.lock().unwrap().prune_unavailable {
+    fn prune(
+        &mut self,
+        _: Uuid,
+        execution: Execution,
+        image: &ImageDigest,
+    ) -> Result<PruneResult, Error> {
+        let fixture = self.0.lock().unwrap();
+        if fixture.unavailable || fixture.prune_unavailable {
             Err(Error::EngineUnavailable)
+        } else if fixture.objects.values().any(|object| {
+            object.owner.organisation == execution.organisation && &object.image == image
+        }) {
+            Ok(PruneResult::Failed(PruneFailure::ImageReferenced))
         } else {
-            Ok(())
+            Ok(PruneResult::Pruned)
         }
     }
 
@@ -216,6 +230,9 @@ impl Engine for Fake {
                 object.state = EngineMember::Stopped;
             }
         }
+        if limit >= ids.len() {
+            fixture.replica_groups.remove(&target.execution);
+        }
         if std::mem::take(&mut fixture.lose_reply) || limit < ids.len() {
             Err(Error::EngineUnavailable)
         } else {
@@ -236,6 +253,9 @@ impl Engine for Fake {
         }
         if std::mem::take(&mut fixture.fail_without_effect) {
             return Err(Error::NoEffect);
+        }
+        if effect == Effect::Start && fixture.start_preflight_unavailable {
+            return Err(Error::EngineUnavailable);
         }
         let ids: Vec<_> = target
             .spec
@@ -273,10 +293,22 @@ impl Engine for Fake {
             fixture.namespace.get_or_insert(target.root);
         }
         fixture.calls.push(effect);
+        match effect {
+            Effect::Start => {
+                fixture.replica_groups.insert(target.execution);
+                if std::mem::take(&mut fixture.interrupt_start_after_prepare) {
+                    return Err(Error::EngineUnavailable);
+                }
+            }
+            Effect::Stop | Effect::Destroy => {
+                fixture.replica_groups.remove(&target.execution);
+            }
+            Effect::Create => {}
+        }
         let limit = fixture.stop_after.take().unwrap_or(ids.len());
         let lost = fixture.lose_reply;
         fixture.lose_reply = false;
-        for id in ids.iter().take(limit) {
+        for (id, member) in ids.iter().zip(&target.spec.containers).take(limit) {
             let state = match effect {
                 Effect::Create => EngineMember::Prepared,
                 Effect::Start => EngineMember::Running,
@@ -294,6 +326,7 @@ impl Engine for Fake {
                     owner: target.execution,
                     stamp: target.stamp,
                     state,
+                    image: member.image.clone(),
                 },
             );
         }
@@ -727,7 +760,7 @@ fn matching_object_stamp_is_required_to_clear_a_hold() {
         Outcome::Held
     );
     let id = req(2).execution.object(&replica().containers[0].name);
-    let actual = fake.0.lock().unwrap().objects[&id];
+    let actual = fake.0.lock().unwrap().objects[&id].clone();
     fake.0.lock().unwrap().objects.get_mut(&id).unwrap().stamp = Uuid::nil();
     drop(driver);
     let mut driver = reopen(&dir, &fake);
@@ -761,6 +794,7 @@ fn ownership_substitutions_and_foreign_objects_are_never_mutated() {
             owner: req(1).execution,
             stamp: Uuid::nil(),
             state: EngineMember::Running,
+            image: replica().containers[0].image.clone(),
         },
     );
     let observed = observe(&mut driver, 5, Readiness::Ready);
@@ -1312,6 +1346,132 @@ fn prune_is_journaled_and_refuses_referenced_digest() {
 }
 
 #[test]
+fn prune_failure_after_supervisor_exclusion_releases_creates_and_sealing() {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    let (dir, fake, driver) = fixture();
+    drop(driver);
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    let floors = AuthorityFloors::empty();
+    let mut driver = Runtime::build(
+        &dir.path().canonicalize().unwrap(),
+        req(1).execution.organisation,
+        &floors,
+        Box::new(fake.clone()),
+        Some(signer.public_key().as_ref().try_into().unwrap()),
+    )
+    .unwrap();
+    advance(&mut driver, 3);
+    fake.0.lock().unwrap().stop_after = Some(0);
+    assert_eq!(driver.destroy(req(4), &floors).unwrap(), Outcome::Held);
+    fake.0.lock().unwrap().unavailable = true;
+    let challenge = driver
+        .exclusion_challenge(req(4).execution, &floors)
+        .unwrap()
+        .unwrap();
+    let evidence = req(4).execution.permit;
+    let signature = signer.sign(&challenge.signing_bytes(evidence));
+    let proof = SupervisorStopProof::new(evidence, signature.as_ref().try_into().unwrap());
+    assert_eq!(
+        driver
+            .record_attested_exclusion(req(5), Some(proof), &floors)
+            .unwrap(),
+        Outcome::ExclusionRecorded
+    );
+
+    let image = replica().containers[0].image.clone();
+    assert_eq!(
+        driver
+            .prune_cached_image(req(6), image.clone(), &floors)
+            .unwrap(),
+        Outcome::Held
+    );
+    let mut fresh = req(7);
+    fresh.execution.slot += 1;
+    assert_eq!(
+        driver.create(fresh, replica(), &floors).unwrap(),
+        Outcome::Refused(Refusal::PruneInFlight)
+    );
+
+    drop(driver);
+    let mut driver = reopen(&dir, &fake);
+    let leftovers = {
+        let mut engine = fake.0.lock().unwrap();
+        engine.unavailable = false;
+        assert_eq!(engine.objects.len(), 2);
+        engine.objects.clone()
+    };
+    assert_eq!(
+        driver
+            .prune_cached_image(req(6), image.clone(), &floors)
+            .unwrap(),
+        Outcome::PruneFailed(PruneFailure::ImageReferenced)
+    );
+    assert_eq!(fake.0.lock().unwrap().objects, leftovers);
+    drop(driver);
+    let mut driver = reopen(&dir, &fake);
+    assert_eq!(
+        driver.prune_cached_image(req(6), image, &floors).unwrap(),
+        Outcome::PruneFailed(PruneFailure::ImageReferenced)
+    );
+    driver
+        .seal_operations_through(req(6).operation, &committed(6))
+        .unwrap();
+    assert_eq!(
+        driver.create(fresh, replica(), &floors).unwrap(),
+        Outcome::Applied(Effect::Create)
+    );
+}
+
+#[test]
+fn interrupted_start_retries_with_the_prepared_replica_cgroup() {
+    let (dir, fake, mut driver) = fixture();
+    advance(&mut driver, 1);
+    let prepared = fake.0.lock().unwrap().objects.clone();
+    fake.0.lock().unwrap().interrupt_start_after_prepare = true;
+    assert_eq!(
+        run(&mut driver, Effect::Start, req(2)).unwrap(),
+        Outcome::Held
+    );
+    {
+        let engine = fake.0.lock().unwrap();
+        assert!(engine.replica_groups.contains(&req(2).execution));
+        assert_eq!(engine.objects, prepared);
+    }
+
+    drop(driver);
+    let mut driver = reopen(&dir, &fake);
+    assert_eq!(
+        run(&mut driver, Effect::Start, req(2)).unwrap(),
+        Outcome::Applied(Effect::Start)
+    );
+    assert_eq!(
+        fake.0.lock().unwrap().calls,
+        [Effect::Create, Effect::Start, Effect::Start]
+    );
+}
+
+#[test]
+fn transient_start_predecessor_lookup_keeps_receipt_retryable() {
+    let (dir, fake, mut driver) = fixture();
+    advance(&mut driver, 1);
+    fake.0.lock().unwrap().start_preflight_unavailable = true;
+    assert_eq!(
+        run(&mut driver, Effect::Start, req(2)).unwrap(),
+        Outcome::Held
+    );
+    assert_eq!(fake.0.lock().unwrap().calls, [Effect::Create]);
+
+    drop(driver);
+    let mut driver = reopen(&dir, &fake);
+    fake.0.lock().unwrap().start_preflight_unavailable = false;
+    assert_eq!(
+        run(&mut driver, Effect::Start, req(2)).unwrap(),
+        Outcome::Applied(Effect::Start)
+    );
+}
+
+#[test]
 fn refusal_reserve_exhaustion_is_transport_backpressure() {
     let (_dir, fake, mut driver) = fixture();
     let filled = (MAX_RECEIPTS + RESERVED_REFUSALS) as u64;
@@ -1796,6 +1956,7 @@ fn an_operator_clears_only_an_empty_namespace_another_journal_labelled() {
     );
     // Anything left in the namespace refuses the clear and survives it.
     let stray = Object {
+        image: replica().containers[0].image.clone(),
         root: previous.root,
         owner: req(1).execution,
         stamp: Uuid::nil(),
@@ -1849,6 +2010,7 @@ fn an_emptied_namespace_is_retired_only_after_the_last_destroy() {
     }
     // A stray object keeps the namespace and its owner for a later retry.
     let stray = Object {
+        image: replica().containers[0].image.clone(),
         root: driver.root,
         owner: req(1).execution,
         stamp: Uuid::nil(),

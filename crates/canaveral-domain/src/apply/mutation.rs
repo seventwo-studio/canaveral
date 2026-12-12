@@ -202,7 +202,7 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
                 path: String::new(),
             });
         }
-        ReportInventory { .. } | ConfirmControlSet { .. } => {
+        ObserveHost { .. } | ReportInventory { .. } | ConfirmControlSet { .. } => {
             return Ok(Access {
                 action: Action::Internal,
                 target: Target::Public,
@@ -295,6 +295,7 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         CancelEphemeral {
             project,
             request_id,
+            ..
         } => (
             CANCEL_EPHEMERAL,
             Target::Project(project),
@@ -312,10 +313,21 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         ReleaseEphemeral {
             project,
             request_id,
+            ..
         } => (
             RELEASE_EPHEMERAL,
             Target::Project(project),
             &[project.organisation_id, project.project_id, request_id],
+        ),
+        IssueLeaseKey { scope, .. } => (
+            ISSUE_LEASE_KEY,
+            Target::Project(scope.project),
+            &[
+                scope.project.organisation_id,
+                scope.project.project_id,
+                scope.request_id,
+                scope.lease_id,
+            ],
         ),
         AdmitEphemeral { .. }
         | ReadyEphemeral { .. }
@@ -488,6 +500,29 @@ pub(super) fn prepare(
             time,
             action,
         } => remote_service::prepare(reader, identity, command, *controller, *time, action),
+        Mutation::CreateVolume { .. }
+        | Mutation::GrowVolume { .. }
+        | Mutation::DeleteVolume { .. }
+        | Mutation::AllocateVolume { .. }
+        | Mutation::BeginVolumeOperation { .. }
+        | Mutation::ReportVolume { .. }
+        | Mutation::ClearVolumeHold { .. }
+        | Mutation::DiscardVolumeCopy { .. }
+        | Mutation::GrantVolumeAttachments { .. }
+        | Mutation::RefreshPermanentVolumes { .. } => storage::prepare(reader, identity, command),
+        Mutation::CreatePermanent { .. }
+        | Mutation::EditPermanent { .. }
+        | Mutation::DeletePermanent { .. }
+        | Mutation::ManagePermanent { .. }
+        | Mutation::PermitPermanentReport { .. }
+        | Mutation::ReportPermanent { .. }
+        | Mutation::SetPermanentProtection { .. }
+        | Mutation::ReportServiceProbe { .. }
+        | Mutation::RefreshServiceReadiness { .. }
+        | Mutation::UpdatePermanentRun { .. }
+        | Mutation::FencePermanentExecution { .. }
+        | Mutation::FinishServiceScaleDown { .. }
+        | Mutation::ConfirmPermanentRemoval { .. } => permanent::prepare(reader, identity, command),
         Mutation::AdmitProtectedExecution { admission } => {
             crate::lease::check_admission(reader, admission)?.map_err(|reason| match reason {
                 LeaseRefusal::SharedContainerHost => ErrorCode::NoEligibleNode,
@@ -526,6 +561,12 @@ pub(super) fn prepare(
                 RecordKey::LeaseAdmission(id),
                 Record::LeaseLedger(Box::new(ledger.record(renewal, *committing_term)??)),
             );
+            let node = renewal.execution.node;
+            let contact = crate::host_contact::observe(reader, node, None)??;
+            plan.put(
+                RecordKey::HostContact(node.node_id),
+                Record::HostContact(contact),
+            );
             Ok(plan)
         }
         Mutation::RetireProtectedExecution {
@@ -543,29 +584,6 @@ pub(super) fn prepare(
             }
             Ok(plan)
         }
-        Mutation::CreateVolume { .. }
-        | Mutation::GrowVolume { .. }
-        | Mutation::DeleteVolume { .. }
-        | Mutation::AllocateVolume { .. }
-        | Mutation::BeginVolumeOperation { .. }
-        | Mutation::ReportVolume { .. }
-        | Mutation::ClearVolumeHold { .. }
-        | Mutation::DiscardVolumeCopy { .. }
-        | Mutation::GrantVolumeAttachments { .. }
-        | Mutation::RefreshPermanentVolumes { .. } => storage::prepare(reader, identity, command),
-        Mutation::CreatePermanent { .. }
-        | Mutation::EditPermanent { .. }
-        | Mutation::DeletePermanent { .. }
-        | Mutation::ManagePermanent { .. }
-        | Mutation::PermitPermanentReport { .. }
-        | Mutation::ReportPermanent { .. }
-        | Mutation::SetPermanentProtection { .. }
-        | Mutation::ReportServiceProbe { .. }
-        | Mutation::RefreshServiceReadiness { .. }
-        | Mutation::UpdatePermanentRun { .. }
-        | Mutation::FencePermanentExecution { .. }
-        | Mutation::FinishServiceScaleDown { .. }
-        | Mutation::ConfirmPermanentRemoval { .. } => permanent::prepare(reader, identity, command),
         Mutation::RelativeTime { .. } | Mutation::AdvanceClock { .. } => {
             Err(StoreError::Corrupt.into())
         }
@@ -1108,6 +1126,20 @@ pub(super) fn prepare(
             );
             Ok(plan)
         }
+        Mutation::IssueLeaseKey {
+            scope,
+            generation,
+            previous,
+            verifier,
+        } => lease_key::issue(
+            reader,
+            identity,
+            at,
+            *scope,
+            *generation,
+            *previous,
+            *verifier,
+        ),
         mutation
             if ephemeral::internal_command(mutation)
                 || matches!(

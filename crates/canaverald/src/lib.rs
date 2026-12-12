@@ -1,3 +1,4 @@
+#![cfg(unix)]
 #![forbid(unsafe_code)]
 
 //! HTTP control plane and local host supervision for Canaveral.
@@ -6,12 +7,16 @@ pub mod acme;
 mod api;
 mod asset_types;
 mod auth;
+mod capability_host;
+#[doc(hidden)]
+pub mod container_output;
 pub mod control_features;
 pub mod control_membership;
 pub use control_membership::{ControlDomainEffect, ControlMembershipRequest, MembershipRefusal};
 pub mod control_proof;
 pub mod control_renewal;
 mod cursor;
+pub use capability_host::remote as capability_channel;
 mod dashboard;
 mod diagnostics;
 mod host;
@@ -23,7 +28,18 @@ mod watch;
 pub mod workload_host;
 
 pub use api::{
-    router, router_with_diagnostics, ApiConfig, HostnameTxtResolver, TxtLookup, API_ROUTES,
+    router, router_with_capability_channel, router_with_connector, router_with_diagnostics,
+    ApiConfig, HostnameTxtResolver, TxtLookup, API_ROUTES,
+};
+pub use capability_host::{
+    AgentConnection, CapabilityCall, CapabilityCaller, CapabilityFuture, CapabilityHop,
+    CapabilityProvider, CapabilityResult, DisplayImage, DisplayStream, FileTransferRoute,
+    HostCapabilityProvider, LifecycleAttempt, LifecycleAuthority, LifecycleDriver,
+    LifecycleObservation, LifecycleOperation, LifecyclePower, LifecycleProvider, LifecycleSequence,
+    LifecycleStatus, NetworkEvent, NetworkHandle, NetworkOperation, ProviderBindings, RfbEndpoint,
+    RfbProvider, RfbSocket, SshBinding, SshCredential, SshEndpoint, SshHostKey, SshKey,
+    SshProjectSecret, SshProvider, SshSecretResolver, SshSocket, SshTransports, SshUnresolved,
+    TargetAdvertisement, TargetConnector,
 };
 pub use dashboard::embedded_digest;
 pub use diagnostics::{ControlSetReport, Diagnostics, UnconfirmedMember};
@@ -58,6 +74,7 @@ impl From<StoreError> for ApiError {
         match error {
             StoreError::Corrupt => ErrorCode::Internal,
             StoreError::Unavailable => ErrorCode::Unavailable,
+            StoreError::LossRetentionFull => ErrorCode::LossRetentionFull,
         }
         .into()
     }
@@ -93,15 +110,20 @@ impl ApiError {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json"),
         );
-        let retry = match self.0 {
-            ErrorCode::RateLimited => Some(60),
-            ErrorCode::HostnameVerificationLimited => {
-                Some(canaveral_domain::HOSTNAME_FAILED_PROOF_INTERVAL)
+        match self.0 {
+            ErrorCode::RateLimited | ErrorCode::LossRetentionFull => {
+                headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
             }
-            _ => None,
-        };
-        if let Some(seconds) = retry {
-            headers.insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+            ErrorCode::CapabilityBusy | ErrorCode::LeaseKeyClaimRaced => {
+                headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            }
+            ErrorCode::HostnameVerificationLimited => {
+                headers.insert(
+                    header::RETRY_AFTER,
+                    HeaderValue::from(canaveral_domain::HOSTNAME_FAILED_PROOF_INTERVAL),
+                );
+            }
+            _ => {}
         }
         response
     }

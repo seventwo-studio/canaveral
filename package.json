@@ -117,6 +117,7 @@
   ],
   "scripts": {
     "setup": "node script/tasks.mjs install",
+    "hooks": "git config core.hooksPath .githooks",
     "prepare": "node script/tasks.mjs prepare",
     "build": "node script/tasks.mjs build",
     "typecheck": "node script/tasks.mjs typecheck",

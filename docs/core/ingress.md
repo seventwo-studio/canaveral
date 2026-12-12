@@ -414,7 +414,7 @@ records are scoped to the installation and the production or staging
 directory. Each certificate attempt gets a new leaf key, sealed before CSR
 submission. The authenticated data binds it to the installation, project,
 route, hostname, claim generation and order attempt. The encrypted rows use
-ChaCha20-Poly1305 and are part of the unreleased 34/31 store format.
+ChaCha20-Poly1305 and are part of the unreleased 50/47 store format.
 Finalisation verifies the issued leaf against the saved key and exact hostname
 before replacing the live certificate record. Renewal failures preserve that
 record through its expiry.

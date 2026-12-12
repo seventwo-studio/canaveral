@@ -245,7 +245,7 @@ mod native {
         let config = InterfaceConfig {
             scope,
             node: subject.node_id,
-            private_key,
+            private_key: canaveral_mesh::PrivateKey::new(private_key),
             overlay_addresses: [address].into(),
             listen: SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), listen_port),
         };
@@ -563,7 +563,9 @@ mod native {
                     Condition::AwaitingMeshAdmission
                 },
                 gate: match running.deadline {
-                    Some(deadline) if now < deadline && stamp.is_some() => GateState::Open,
+                    Some(deadline) if now < deadline && running.mesh.kernel_grant_open() => {
+                        GateState::Open
+                    }
                     Some(_) => GateState::Expired,
                     None => GateState::Closed,
                 },

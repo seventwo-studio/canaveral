@@ -18,9 +18,11 @@ The foundation daemon and store currently target Linux and macOS.
 | Tenant and authorization matrix | Drive the OpenAPI actor scopes through domain policy and the running router. Exercise the operator, organisation and project owners, members, viewers, keys, unrelated tenants, anonymous callers and expired or revoked credentials. Compare missing and hidden responses byte for byte. | Core foundation |
 | Deterministic simulation | Run the same prepared commands against memory and SQLite with the same logical clock. Assert receipts, changes, retention, role transitions and restart invariants. Extend this layer for mesh and cluster partitions, delayed and reordered messages, and loss of a leader. | Core foundation and future package jobs |
 | Multi-process integration | Start the real `canaverald` executable on loopback with an ephemeral port and isolated state. Drive it with the real CLI and prove that acknowledged writes survive kill and restart. Wait for structured readiness and verify the restarted state independently. | Core foundation |
-| Browser end to end | Drive the built dashboard and generated SDK against the real daemon. Test sign-in, tenant selection, a mutation, watch recovery and same-origin assets in a browser. | Add with the core dashboard and SDK |
-| Installer | Use a fake root and service manager to verify install, repair, upgrade and rollback, permissions, bootstrap credential delivery and removal. Run the daemon separately to check the contract at the service boundary. | Add with the installer |
-| Model checking | Run bounded TLA+ configurations for node and lease protocols. Check invariants for fencing and forced recovery, and keep counterexamples as replayable regressions. | Core lease protocol model, Linux. Runs the full, mutation and witness suites. |
+| SDK contract generation | Check the generated OpenAPI bindings for drift and build the API reference. | Core foundation web, Linux |
+| SDK and dashboard unit tests | Check SDK request and response schemas, dashboard states and interaction failures. | Core foundation web, Linux, macOS and Windows |
+| SDK and browser end to end | Exercise SDK HTTP methods against the real daemon and the built dashboard on desktop and mobile in both themes. Verify watch recovery, text contrast and embedded same-origin assets. | Core foundation browser, Linux and macOS |
+| Installer | Use a fake root and service manager to verify install, repair, upgrade and rollback, permissions, bootstrap credential delivery and removal. Run the daemon separately to check the contract at the service boundary. | Core installer on Linux and macOS. Windows runs CLI feature gating and unsupported-platform checks. |
+| Model checking | Run bounded TLA+ configurations for node and lease protocols. Check invariants for fencing and forced recovery, and keep counterexamples as replayable regressions. | Core lease protocol model, Linux. Four jobs run the proof, projection, mutation and witness suites. |
 | Privileged Linux | Create a disposable network namespace and verify loopback inside it. Add mesh dataplane tests in isolated namespaces and KVM smoke tests on runners where the device is usable. | Core Linux capability job |
 | Hardware trials | Record real boot, guest isolation, host loss, suspend and resume, partition, failover timing and storage writer exclusion as specified in the architecture. | Explicit trials on real Linux and Apple hardware, recorded separately from CI coverage |
 
@@ -34,22 +36,33 @@ smoke test must report an explicit skip when the device is absent and fail
 when an available device cannot run the test. [GitHub-hosted runner support](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners)
 and [Ubuntu 24.04 runner image](https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md).
 
+The [Linux rehearsal lab](lab.md) runs privileged Linux suites in disposable
+Lima guests on Apple silicon, including nested KVM when available.
+
 ## Required pull request jobs
 
 [Validate Canaveral](../../.github/workflows/validate.yaml) calls the
 [core workflow](../../.github/workflows/core.yaml) on every pull request.
 `ci-required` requires both `validate` and the `core` caller to succeed.
-The foundation group's fixture tests and license/advisory checks keep their
-30-minute bound. The Linux capability job is bounded to 5 minutes. The
+On Linux and macOS, `core/foundation` tests the domain, store and default
+daemon and checks licenses and advisories. In parallel,
+`core/foundation-embedded` lints and tests the daemon with the embedded
+dashboard fixture. Both jobs build their own test agent because the HTTP
+tests expect it beside the test binaries. Both are required on ready PRs
+and merge groups. Drafts select them from the same source areas.
+The Linux capability job is bounded to 5 minutes. The
 `validate` job has 15 minutes, including compilation of test binaries to
 list their names. The jobs run in parallel.
 
-The lease protocol model job has a 15-minute bound. It verifies the
-checksum of the cached TLC artifact before running the three suites.
+The lease protocol model runs proofs, projections, mutations and witnesses
+in four required Linux jobs, each with a 15-minute bound. Each job
+uses a commit-keyed TLC cache. On a cache miss the runner verifies the
+pinned source archive checksum and builds TLC before running its suite.
 The coverage checker lists the model checks using the same shell
 dispatch as the hosted job, without starting TLC. It rejects missing
 configuration files, removed checks, and checks without a coverage
-mapping. Mutation and witness runs assert their expected TLC result in
+mapping. The runner also rejects a configuration whose specification,
+invariants or properties differ from the list pinned in `check.sh`. Mutation and witness runs assert their expected TLC result in
 the runner.
 
 Add a bounded package job at the marker in `core.yaml`. Its only condition is
@@ -76,7 +89,7 @@ The `-embedded` suffix selects the dashboard feature build. The job
 | `command:RefreshOperatorSetup` | `core/foundation` | `canaveral_store::tests::operator_setup_rotation_is_durable_and_single_use` |
 | `config-limit:watch_ping_seconds` | `core/foundation` | `durable::daemon_configuration_applies_transport_limits` |
 
-The checker derives operations and error codes from OpenAPI and lifecycle
+The checker derives API operations, SDK methods and error codes from OpenAPI and lifecycle
 states from its state schemas. It reads command and query variants, adapter
 trait methods and limit fields from Rust declarations. CLI paths come from
 the compiled Clap command tree. Register each new driver's or adapter's
@@ -91,15 +104,47 @@ When the server lands, replace the entry with checks that drive the route.
 
 The checker builds the Rust test targets using the job's package and feature
 arguments and reads their libtest inventories. It runs the registered
-JavaScript tests and collects their names from Node's test events. Rust tests skipped by their registered command and
+JavaScript tests and collects their names from Node's test events.
+
+Vitest and Playwright suites earn credit only from the required test step
+itself, on that runner, in that job run. The job's evidence step,
+`node script/core/web-evidence.mjs` with an `id`, creates a fresh directory
+under `$RUNNER_TEMP` and a random nonce. Each registered test step and the
+per-job check step receive both as `CANAVERAL_EVIDENCE_DIR` and
+`CANAVERAL_EVIDENCE_NONCE` from that step's outputs. The Vitest evidence
+reporter and the Playwright safe reporter write their results there with the
+nonce. Each suite runs once per nonce: before any test runs, the reporter
+records an attempt under a random invocation identity and creates the suite's
+start record exclusively, and it writes the result exclusively with the same
+identity. No record is ever replaced or removed, so a second invocation, such
+as `vitest run || vitest run` inside a package script, fails to start. The
+check rejects a suite with more than one attempt or whose result and start
+record name different invocations. The check reads those files and never runs
+the tests again. It rejects a file without the matching nonce, a directory
+inside the checkout and, on a hosted runner, one outside `$RUNNER_TEMP`. The
+registry check requires the evidence step before the test steps, the check
+step after them and the evidence wiring on each of them. A Playwright test
+target is named `browser-<project>`.
+
+Only an ordinary first-attempt pass earns credit. Vitest tests marked `fails`,
+skipped, todo, retried or repeated, and Playwright tests expected to fail or
+skip (`test.fail`, `test.fixme`) or with more than one attempt, are reported
+as skipped, which fails the check unless quarantined. The reporters record
+every attempt, and configured retries above zero for a suite or an acceptance
+project fail the check. A checker test also scans the web test sources for
+expected-failure markers and retry settings. Commands such as
+generated-client drift and embedded smoke checks can also provide evidence
+through a check's `commands` when they run unconditionally in a mandatory job.
+
+Rust tests skipped by their registered command and
 skipped or TODO JavaScript tests cannot supply coverage. A
 missing capability, missing test, missing or conditional job, or missing
 required dependency fails validation. An entry establishes that the named
 test runs. Reviewers check that its assertions prove the capability.
 
-Record a gated lease feature under `unhosted` with its `capability` ID
-and a `reason` explaining the missing evidence. These entries do not count
-as hosted coverage.
+Record a gated feature under `uncovered` with its `capability` ID and
+a `reason` explaining the missing evidence. These entries are reported
+separately and do not count as hosted coverage.
 
 Run locally from the repository root.
 
@@ -109,6 +154,21 @@ node --test script/core/check-coverage.test.mjs script/core/workflow-startup.tes
 node script/core/check-coverage.mjs
 ```
 
+To check a web job's inventory, create the evidence directory and nonce, run
+that job's install, build and test commands in the same shell, then run the
+check, for example:
+
+```sh
+eval "$(node script/core/web-evidence.mjs)"
+npm --prefix sdk/typescript test
+npm --prefix sdk/typescript run build
+npm --prefix dashboard/foundation test
+node script/core/check-coverage.mjs --job core/foundation-web
+```
+
+For the browser job, run `CI=true npm --prefix dashboard/foundation run test:browser`
+in that shell so the safe reporter records the results.
+
 ## Time, seeds and flakes
 
 Use logical or injected clocks for expiry, backoff and retries. For
@@ -117,6 +177,12 @@ frame or other observable transition. If no event is available, poll the
 specific condition with a monotonic deadline and a diagnostic on failure.
 Keep retry loops, subprocess waits and network reads bounded. Use temporary
 roots and OS-assigned ports. Do not retry a failed assertion to get green CI.
+
+Paused Tokio time advances only while the runtime is idle. Poll under paused
+time with a sleep, never a `yield_now` loop: the loop keeps the runtime busy,
+so no timer fires, including the timeout meant to bound it. A long seeded
+simulation on paused time also needs a wall-clock bound that reports the seed
+and its last progress, as the replication membership liveness test has.
 
 Print every simulation seed before running it and add a small, fixed
 regression reproducing a failed seed. A seed reproduces the inputs. A
@@ -130,6 +196,13 @@ test binary three times, runs the extended crash and replication schedules,
 and runs the two ignored store measurements. The summary records each run's result and
 seed. A measurement is diagnostic and has no shared-runner throughput gate.
 Reproduce with `CANAVERAL_TEST_SEED=1729 bash script/core/repeat-tests.sh`.
+
+The scheduled Linux lease job checks the repeated-carry safety invariant
+with every independent per-tick clock-rate choice of 1 or 2, within that
+model's bounds of two voters and one target. The required pull-request
+suite checks the same invariant with the host fixed at the slower rate
+and the controller and voters at the faster rate.
+Run the scheduled check locally with `models/lease/check.sh soak`.
 
 Fix a flaky test by finding the missing synchronization or product defect.
 If a temporary quarantine is necessary, list the qualified test ID, owner,
@@ -153,6 +226,7 @@ listed in the schedule and provide additional evidence.
 | SQLite failed apply recovery | Bounded polling waits for OpenRaft to report the core stopped. | Await an OpenRaft metrics change or shutdown completion once the test observes that signal. |
 | SQLite crash window sampling | Seed-derived delay follows the child's `GO` marker. Fixed crash points already park on explicit events. | Keep seeded sampling for scheduler interleavings. Convert any reproducible failure to a parked boundary test. |
 | Listener accept backoff | The unit test verifies a monotonic minimum delay inside a two-second outer timeout. | Drive the retry timer with paused Tokio time and assert the retry sequence. |
+| Browser dialog dismissal | Radix restores focus after the portal and focus guards disappear. | Wait for the opening control to regain focus before checking the page's Tab order. |
 
 ### Package-specific inventories
 
@@ -162,12 +236,23 @@ Register package-specific sources and suites in a file ending in
 after its tests. The central check verifies that the required job has both
 commands. The job inventories its own tests on each runner in its matrix.
 Register a command's checkout-relative `cwd` if it runs below the root.
+Register Vitest and Playwright suites as `webRuns` with a `format`, the
+`results` file their reporter writes, the `jobs` that run the command and
+`platformJob: true`, and list each job's exact runners in the file's
+`runners` export. Each listed job then inventories its own results on every
+runner in its matrix, so a test skipped on one platform is never credited
+there from another. The per-job check is the only source of credit for these
+suites. The central check verifies the job and its commands but credits
+nothing, and reports these capabilities separately, so a skipped or cancelled
+job earns no coverage. `foundation-web.coverage.mjs` also derives an
+`sdk-method` capability for every OpenAPI operation. Until the SDK wraps an
+operation, record it under `uncovered` with `package: sdk/typescript` and a
+reason.
 Custom Rust harnesses list their executed cases with `--list --format terse`
 and a `: test` suffix on each name.
 On macOS, the Apple helper job inventories the built XCTest package with
 `swift test list --skip-build` and uses the same filter as its test step.
 Swift coverage IDs use `Target::Suite.testMethod`.
-
 For a privileged libtest harness, gate its entry points behind a dedicated
 Cargo feature and explicitly launch them in the hosted script. Register the
 script as the job command, the feature build as `inventoryCommand`, and the
@@ -178,6 +263,16 @@ Record hardware evidence outside CI in the map's `unhosted` list with a
 `capability` and `reason`. These entries are excluded from coverage totals.
 An ignored libtest native trial also belongs in the quarantine file's
 `extended` list, with its platform job if the central inventory cannot see it.
+
+Installer errors, platforms, operations, phases, result variants and the
+`Host` and `FixtureDaemon` trait methods are derived from the Rust
+declarations in [installer.coverage.mjs](../../script/core/installer.coverage.mjs).
+Installer flags come from the compiled Clap tree that the foundation run
+reports. The `core/installer` job runs on Linux and macOS and
+`core/installer-windows` checks feature gating and the unsupported-platform
+errors. Each ends with its own `--job` inventory, so every test mapped to it
+must run on each runner in its matrix. Real service-manager changes are
+listed under `unhosted`.
 
 ## Required CI and draft feedback
 
@@ -199,7 +294,7 @@ against the base it merged onto:
 | `browser-vm-image` | `tools/browser-image/`, the browser runtime sources and coordination manifests | Build-only disk image. Its guest boot is dispatch-only. |
 | `native-compile` (Linux, macOS) | `VirtualMachines/`, `tools/macos-image/`, coordination and the native build scripts | Build, packaging and a filtered Swift unit test lane. Its scripts and their discovered reads are in the `swift`, `typescript` and `sdk` areas. |
 | `container-images` | The Dockerfile stages behind the `orchestrator` and `dashboard` targets | Build-only, cache-only image build. Every file those stages copy selects it. |
-| `core/lease-proofs`, `-projection`, `-mutations`, `-witnesses` | `models/lease/` and a checksum-pinned TLC release | `check.sh` changes into `models/lease/` and reads nothing outside it. |
+| `core/lease-proofs`, `-projection`, `-mutations`, `-witnesses` | `models/lease/` and a checksum-pinned upstream TLC source archive | `check.sh` runs the model checks from `models/lease/` and builds TLC on a cache miss. |
 
 Everything else runs on every ready pull request: formatting, lint, the
 boundary and dependency checks, the coverage audit and tooling regressions in
@@ -212,8 +307,8 @@ the second is the event's head, and it compares that tree with its first
 parent, so the scope is the exact merge tree against the tested base. The
 event's `base.sha` is not used: GitHub remakes the merge commit when the base
 moves, and on 2026-12-10 run 48636343415 reported base `7d57a79a` for a merge
-commit made on `125f38a2`. The gate's freshness check pins that first parent
-to the live base tip. It reads no earlier
+commit made on `125f38a2`. The gate compares that first parent with the live
+base tip and checks for a merge queue if the base has moved. It reads no earlier
 run: no draft proof, checkpoint or carried job stands in for a job. A fork, the
 `ci:full` label, a rerun, an unverified merge checkout and any change the
 planner cannot classify select every job, as on a draft: a workflow or anything
@@ -245,9 +340,43 @@ label does not schedule another check.
 
 On a ready pull request, adding any other label or editing the title or body
 changes no validation input. That run uses its own concurrency group, so it never
-cancels the full run for the same head. It skips every job and reports
-`ci-unchanged`, which cannot satisfy `ci-required`. Changing the base branch
-is an input change and runs the full set.
+cancels the full run for the same head, and it skips every job. GitHub still
+gives it a new check suite for the head commit, and it reads the required
+check only from the newest suite of this workflow. A `ci-required` in the
+full run's older suite no longer counts. PR #217 could not enter the merge
+queue after a body edit landed one second after a push, and PR #221 after an
+edit made 42 seconds after its full run had passed. So the run is titled
+`Carry forward ci-required (unchanged input)` and its gate reports
+`ci-required` with the conclusion of the newest full run of the same pull
+request against its current base for the same head.
+
+Every full ready pull request run's gate uploads a `ci-required-proof`
+artifact, pass or fail. It records the pull request number, base branch, base
+and head commits, run and attempt. The carried gate considers only runs from
+the same head repository and branch. It takes the proof, not GitHub's
+`pull_requests` list on the run, as the record of whose run it is. That list
+is computed live from the open pull requests that share the head, so it names
+a stacked pull request's run as this pull request's run, shows an old-base
+run under the current base, and is empty once a same-branch pull request
+closes. A run whose proof names another pull request or an earlier base is
+passed over. A full run without a readable proof, such as one from before
+proofs or one past the artifact's 30-day retention, fails closed until a push
+or `ci:full` starts a new full run.
+
+The carried gate waits for any run still in progress. A finished run counts
+as a full run by its jobs, since every full run runs `validate`. A finished
+run with no jobs fails closed, unless it is titled as a carried run that a
+newer edit replaced while it was pending; a spoofed title then only passes it
+over to an older run, which still needs its own proof. The gate waits up to two
+hours, polling once a minute, and allows three polls for GitHub to list a new
+run. It fails if there is no full run, if that run's `ci-required` did not
+pass, if it reported only `ci-draft`, or if the head moves. After re-running a
+failed full run, re-run the carried run's `ci-required` job too, or edit the
+PR again: only the newest suite counts. The reverse also holds: a carried
+success stays in the newest suite if the full run is later re-run and fails.
+Re-run the carried run then as well. The `merge_group` run validates the
+change again before it merges.
+Changing the base branch is an input change and runs the full set.
 
 A ready pull request's run tests GitHub's merge commit of the head into the
 base tip at the time of the event. After every job has finished, the gate
@@ -257,12 +386,16 @@ Nightly and release validation call this workflow, so their calling jobs grant
 to start a called workflow that requests a permission its caller did not
 grant. The tooling suite checks every caller of every local reusable workflow,
 at every depth, against the permissions the callee requests.
-It fails if the base branch has moved past the tested base, if the head has
-moved, if the PR now targets another branch, or if the API cannot be read
-after two retries. Re-running the job re-reads the base but keeps the old
-merge commit. To test the current base, push, update the branch, or close
-and reopen the PR. A base that moves after the gate has finished is caught
-only by the repository's up-to-date rule.
+The gate fails if the head has moved, if the PR now targets another branch,
+or if it cannot re-read the tested merge commit, pull request or base tip
+after two retries. If the base has moved, the gate reads the target branch's
+active rules with the same token and retries. A confirmed merge queue lets
+the ready run pass the base freshness check because the full `merge_group`
+run validates against the current base. If the queue is absent or the rule
+lookup fails, the base-moved error still applies. Re-running the job re-reads
+the base but keeps the old merge commit. To test the current base, push,
+update the branch, or close and reopen the PR. A base move after the gate
+finishes is covered by the repository's up-to-date rule or merge queue.
 
 Each required job and each job inside a reusable workflow it calls must keep
 every step. `continue-on-error` is rejected at job and step level. A step may
@@ -332,7 +465,10 @@ The check reports a script it cannot resolve to a tracked file, a script run
 from a working directory it cannot resolve, a program that is not a literal
 (`"$tool"`, `"${command[@]}"`, `eval`), a Cargo command with a computed
 package or subcommand, and a `child_process` function passed as a value,
-aliased other than by `promisify` or loaded any other way. A job that runs on
+aliased other than by `promisify` or loaded any other way. Nested code (`bash -c`,
+a here-document fed to a shell, a followed script) starts in its caller's
+working directory, so after a `cd` the check cannot resolve, a relative script
+it runs is reported too. A job that runs on
 every event needs no area and is not checked.
 
 A file whose unread forms are known to stay within some areas is declared in
@@ -584,10 +720,11 @@ for the same revisions is at least 2,457. The replay script is not checked in.
   recognizes the correct required check. If workflow startup fails, GitHub
   posts no `ci-required` check. The missing check stays expected and
   blocks merging. The startup annotation may only appear on the run page.
-- [ ] While a ready PR's full run is in progress, edit its title and add a
-  label other than `ci:full`. Confirm each starts a `ci-unchanged` run that
-  skips every job, and that the full run continues and still posts
-  `ci-required`.
+- [ ] While a ready PR's full run is in progress, edit its body and add a
+  label other than `ci:full`. Confirm each starts a carried run that skips
+  every job, that a later carried run cancels the earlier one, that the full
+  run continues, and that the carried `ci-required` passes once the full run
+  passes. Confirm the PR can then enter the merge queue.
 - [ ] On a ready PR that changes only dashboard sources, confirm `detect`
   plans the merge commit, the browser image, native compile and lease jobs
   are skipped, and `ci-required` passes and lists them as omitted. Then

@@ -60,6 +60,15 @@ pub(crate) struct Config {
 }
 
 impl Config {
+    pub(crate) fn member(self) -> MemberMesh {
+        let (probe, requests) = probe_channel();
+        MemberMesh {
+            config: self,
+            probe,
+            requests,
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<(), Failure> {
         if self
             .advertise
@@ -878,10 +887,16 @@ fn ahead(clock: &impl ContinuousClock, bound: Option<(Uuid, Duration)>) -> bool 
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn runtime_grant(runtime: &Path, state: &Path, controller: Uuid) -> Option<u64> {
+pub(super) fn runtime_grant(
+    runtime: &Path,
+    state: &Path,
+    subject: SubjectId,
+    controller: Uuid,
+) -> Option<u64> {
     runtime_grant_at(
         runtime,
         state,
+        subject,
         controller,
         &canaveral_mesh::linux::LinuxClock::open().ok()?,
     )
@@ -894,19 +909,71 @@ pub(super) fn runtime_grant(runtime: &Path, state: &Path, controller: Uuid) -> O
 fn runtime_grant_at(
     runtime: &Path,
     state: &Path,
+    subject: SubjectId,
     controller: Uuid,
     clock: &impl ContinuousClock,
 ) -> Option<u64> {
-    fresh_report(runtime, state, clock)?
-        .status
-        .grant_remaining_at(controller, clock)
+    fresh_report(runtime, state, clock)?.status.grant_at(
+        subject,
+        controller,
+        clock.boot_id(),
+        clock.now(),
+    )
 }
 
 type ProbeRequest = (Uuid, tokio::sync::oneshot::Sender<Option<u64>>);
-pub(super) type Probe = tokio::sync::mpsc::Sender<ProbeRequest>;
+pub(crate) type Probe = tokio::sync::mpsc::Sender<ProbeRequest>;
+
+pub(crate) struct MemberMesh {
+    pub(super) config: Config,
+    pub(crate) probe: Probe,
+    pub(super) requests: tokio::sync::mpsc::Receiver<ProbeRequest>,
+}
 
 pub(super) fn probe_channel() -> (Probe, tokio::sync::mpsc::Receiver<ProbeRequest>) {
-    tokio::sync::mpsc::channel(1)
+    // Allow the placement client and listener to queue one probe each.
+    tokio::sync::mpsc::channel(2)
+}
+
+async fn next_probe(
+    probes: &mut Option<tokio::sync::mpsc::Receiver<ProbeRequest>>,
+) -> Option<ProbeRequest> {
+    match probes {
+        Some(probes) => probes.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn fetch_while_probing<T>(
+    probes: &mut Option<tokio::sync::mpsc::Receiver<ProbeRequest>>,
+    fetch: impl std::future::Future<Output = T>,
+    refresh: &mut tokio::time::Interval,
+    mut answer: impl AsyncFnMut(Option<ProbeRequest>) -> Result<(), Failure>,
+) -> Result<T, Failure> {
+    tokio::pin!(fetch);
+    loop {
+        tokio::select! {
+            result = &mut fetch => return Ok(result),
+            _ = refresh.tick() => answer(None).await?,
+            request = next_probe(probes) => match request {
+                Some(request) => answer(Some(request)).await?,
+                None => *probes = None,
+            },
+        }
+    }
+}
+
+async fn answer_probe(
+    lane: &mut worker::Client,
+    subject: SubjectId,
+    (controller, reply): ProbeRequest,
+) -> Result<(), Failure> {
+    if !reply.is_closed() {
+        // A failed RPC invalidates this stream. Let drive reopen it.
+        let remaining = lane.status().await?.grant_remaining(subject, controller);
+        let _ = reply.send(remaining);
+    }
+    Ok(())
 }
 
 pub(super) async fn probe_grant(probe: &Probe, controller: Uuid) -> Option<u64> {
@@ -919,37 +986,109 @@ pub(super) async fn probe_grant(probe: &Probe, controller: Uuid) -> Option<u64> 
 }
 
 impl Status {
-    fn grant_remaining(&self, controller: Uuid) -> Option<u64> {
+    fn grant_remaining(&self, subject: SubjectId, controller: Uuid) -> Option<u64> {
         #[cfg(target_os = "linux")]
         {
             let clock = canaveral_mesh::linux::LinuxClock::open().ok()?;
-            self.grant_remaining_at(controller, &clock)
+            self.grant_at(subject, controller, clock.boot_id(), clock.now())
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = controller;
+            let _ = (subject, controller);
             None
         }
     }
 
-    /// Milliseconds left of the kernel deadline on `clock`, while the gate
-    /// is open and the controller has a verified direct path.
     #[cfg(any(test, target_os = "linux"))]
-    fn grant_remaining_at(&self, controller: Uuid, clock: &impl ContinuousClock) -> Option<u64> {
+    fn grant_at(
+        &self,
+        subject: SubjectId,
+        controller: Uuid,
+        boot: Uuid,
+        now: Duration,
+    ) -> Option<u64> {
+        // The worker session is bound to this subject. A local controller has
+        // no WireGuard peer, but still needs the worker's live kernel gate.
         if !matches!(self.gate, GateState::Open)
-            || !self
-                .peers
-                .iter()
-                .any(|peer| peer.node_id == controller && peer.direct_path_verified)
+            || (controller != subject.node_id
+                && !self
+                    .peers
+                    .iter()
+                    .any(|peer| peer.node_id == controller && peer.direct_path_verified))
         {
             return None;
         }
-        let (boot, until) = self.kernel_deadline?;
-        if clock.boot_id() != boot {
+        let (gate_boot, until) = self.kernel_deadline?;
+        if boot != gate_boot || now >= until {
             return None;
         }
-        until.checked_sub(clock.now())?.as_millis().try_into().ok()
+        (until - now).as_millis().try_into().ok()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn self_probe_requires_an_open_gate_on_the_current_boot() {
+    let subject = SubjectId {
+        installation_id: Uuid::from_u128(1),
+        node_id: Uuid::from_u128(2),
+        incarnation: 1,
+    };
+    let boot = Uuid::from_u128(3);
+    let now = Duration::from_secs(10);
+    let mut status = Status::unavailable();
+    status.kernel_deadline = Some((boot, now + Duration::from_secs(15)));
+    assert_eq!(status.grant_at(subject, subject.node_id, boot, now), None);
+    status.gate = GateState::Open;
+    assert_eq!(
+        status.grant_at(subject, subject.node_id, boot, now),
+        Some(15_000)
+    );
+    assert_eq!(
+        status.grant_at(subject, subject.node_id, Uuid::from_u128(4), now),
+        None
+    );
+    assert_eq!(
+        status.grant_at(
+            subject,
+            subject.node_id,
+            boot,
+            now + Duration::from_secs(15)
+        ),
+        None
+    );
+    assert_eq!(
+        status.grant_at(subject, Uuid::from_u128(5), boot, now),
+        None
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn mesh_fetch_answers_both_probes_before_the_plan_arrives() {
+    let controller = Uuid::from_u128(2);
+    let (probe, receiver) = probe_channel();
+    let mut probes = Some(receiver);
+    let (release, plan) = tokio::sync::oneshot::channel();
+    let mut refresh = tokio::time::interval(STATUS_REFRESH);
+    let fetch = fetch_while_probing(&mut probes, plan, &mut refresh, async |request| {
+        let Some((node, reply)) = request else {
+            return Ok(());
+        };
+        assert_eq!(node, controller);
+        reply.send(Some(15_000)).unwrap();
+        Ok(())
+    });
+    let requests = async {
+        let (client, listener) = tokio::join!(
+            probe_grant(&probe, controller),
+            probe_grant(&probe, controller)
+        );
+        assert_eq!((client, listener), (Some(15_000), Some(15_000)));
+        release.send(42).unwrap();
+    };
+    let (result, ()) = tokio::join!(fetch, requests);
+    assert_eq!(result.unwrap().unwrap(), 42);
 }
 
 pub(super) async fn drive<F, Fut>(
@@ -998,18 +1137,15 @@ pub(super) async fn drive<F, Fut>(
                 }
                 continue;
             }
-            request = async {
-                match &mut probes {
-                    Some(probes) => probes.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                if let Some((controller, reply)) = request {
-                    let remain = match &mut client {
-                        Some(client) => client.status().await.ok().and_then(|status| status.grant_remaining(controller)),
-                        None => None,
-                    };
-                    let _ = reply.send(remain);
+            request = next_probe(&mut probes) => {
+                if let Some(request) = request {
+                    if let Some(lane) = &mut client {
+                        if answer_probe(lane, subject, request).await.is_err() {
+                            client = None;
+                        }
+                    } else {
+                        let _ = request.1.send(None);
+                    }
                 } else {
                     probes = None;
                 }
@@ -1031,22 +1167,41 @@ pub(super) async fn drive<F, Fut>(
                 floor: turn.floor,
                 applied: turn.applied,
             };
-            let fetching = tokio::time::timeout(CONTACT_INTERVAL, fetch(request));
-            tokio::pin!(fetching);
-            let result = loop {
-                tokio::select! {
-                    result = &mut fetching => break result,
-                    _ = refresh.tick() => write_report(runtime, &canonical_state, lane.status().await?, &mut underlay, endpoint),
-                }
-            };
+            let result = fetch_while_probing(
+                &mut probes,
+                tokio::time::timeout(CONTACT_INTERVAL, fetch(request)),
+                &mut refresh,
+                async |request| {
+                    if let Some(request) = request {
+                        answer_probe(lane, subject, request).await?;
+                    } else {
+                        write_report(
+                            runtime,
+                            &canonical_state,
+                            lane.status().await?,
+                            &mut underlay,
+                            endpoint,
+                        );
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
             let fetch_error = match &result {
                 Ok(Ok(_)) => None,
-                Ok(Err(error)) => Some(error.to_string()),
-                Err(_) => Some("mesh plan request timed out".into()),
+                Ok(Err(error)) => Some((
+                    super::member::control_contact_condition(error)
+                        .unwrap_or("mesh_plan_fetch_failed"),
+                    error.to_string(),
+                )),
+                Err(_) => Some((
+                    "mesh_plan_fetch_timeout",
+                    "mesh plan request timed out".into(),
+                )),
             };
             if fetch_error != previous_fetch_error {
-                if let Some(error) = &fetch_error {
-                    tracing::warn!(%error, "mesh plan fetch failed");
+                if let Some((condition, error)) = &fetch_error {
+                    tracing::warn!(condition, %error, "mesh plan fetch failed");
                 }
                 previous_fetch_error = fetch_error;
             }

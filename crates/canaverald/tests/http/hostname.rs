@@ -25,7 +25,7 @@ async fn hostname_claim_verifies_replays_hides_and_withdraws_via_http() {
     let f = Fixture::build_with_ingress(true).await;
     ingress_cases::seed_hostnames(&f, false).await;
     let txt = Arc::new(TxtFixture::default());
-    let diagnostics = Server::fixture_diagnostics(f.s.as_ref(), txt.clone()).await;
+    let diagnostics = Server::fixture_diagnostics::<_, false>(f.s.as_ref(), txt.clone()).await;
     let app = canaverald::router_with_diagnostics(
         Arc::clone(&f.s),
         canaverald::ApiConfig {

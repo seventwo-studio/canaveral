@@ -6,15 +6,20 @@ use crate::oci;
 use crate::registry::PulledImage;
 use cgroup::Cgroups;
 pub use cgroup::{CgroupBudget, ExitCutoffs};
+mod output;
+pub use output::OutputReader;
 mod rpc;
 mod stop_watchdog;
 mod wire;
 pub use stop_watchdog::StopWatchdog;
 
 use crate::runtime::{
-    retain_member_exit, Engine, EngineMember, ExclusionInventory, PrepareImages, Probe, Target,
+    retain_member_exit, Engine, EngineMember, ExclusionInventory, PrepareImages, Probe,
+    PruneResult, Target,
 };
-use crate::{spec, AttachedNetwork, AuthorityFloors, ContainerSpec, Effect, Error, Id, Runtime};
+use crate::{
+    spec, AttachedNetwork, AuthorityFloors, ContainerSpec, Effect, Error, Id, PruneFailure, Runtime,
+};
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -23,7 +28,7 @@ use std::io::{self, Seek};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use wire as w;
 
@@ -101,6 +106,8 @@ struct Native {
     shared: Arc<Shared>,
     executor: tokio::runtime::Runtime,
     exit_watches: Mutex<BTreeMap<String, rpc::ExitWatch>>,
+    output: Arc<OnceLock<output::Collector>>,
+    capture_unavailable: fn(crate::Execution),
 }
 
 /// What the controller and its image preparer share: the verified engine
@@ -129,6 +136,15 @@ impl Runtime {
         config: ContainerdConfig,
         floors: &AuthorityFloors,
     ) -> Result<Self, Error> {
+        Self::open_with_output(path, config, floors, |_| {}).map(|(runtime, _)| runtime)
+    }
+
+    pub fn open_with_output(
+        path: &Path,
+        config: ContainerdConfig,
+        floors: &AuthorityFloors,
+        capture_unavailable: fn(crate::Execution),
+    ) -> Result<(Self, OutputReader), Error> {
         let uid = rustix::process::geteuid().as_raw();
         verify_socket(&config.socket, uid)?;
         config.ctr.verify()?;
@@ -141,6 +157,7 @@ impl Runtime {
         let disk = Disk::open(&config.image_disk, path)?;
         let cgroups = Cgroups::open(&config.cgroups)?;
         let config_key = config.supervisor_key;
+        let output = Arc::new(OnceLock::new());
         let native = Native {
             shared: Arc::new(Shared {
                 config,
@@ -151,16 +168,32 @@ impl Runtime {
             }),
             executor,
             exit_watches: Mutex::new(BTreeMap::new()),
+            output: Arc::clone(&output),
+            capture_unavailable,
         };
         native.executor.block_on(native.check_version())?;
         native.cgroups.configure()?;
-        Self::build(
+        let runtime = Self::build(
             path,
             native.config.organisation,
             floors,
             Box::new(native),
             config_key,
-        )
+        )?;
+        // The journal and engine can run without capture. Leave the collector
+        // unset on setup failure and report the condition for each affected task.
+        let reader = match output::Collector::open(path) {
+            Ok(collector) => {
+                let reader = collector.reader();
+                let _ = output.set(collector);
+                reader
+            }
+            Err(error) => {
+                eprintln!("host_executor_output_capture_unavailable: {error}");
+                OutputReader::default()
+            }
+        };
+        Ok((runtime, reader))
     }
 }
 
@@ -388,7 +421,7 @@ impl Engine for Native {
         root: uuid::Uuid,
         execution: crate::Execution,
         image: &crate::ImageDigest,
-    ) -> Result<(), Error> {
+    ) -> Result<PruneResult, Error> {
         self.executor.block_on(async {
             self.check_version().await?;
             self.disk.check_journal()?;
@@ -402,7 +435,7 @@ impl Engine for Native {
                 return Err(Error::EngineUnavailable);
             }
             let Some(registered) = self.registered_image(&org, image).await? else {
-                return Ok(());
+                return Ok(PruneResult::Pruned);
             };
             let target = required(registered.target)?;
             if registered.name != image.as_str()
@@ -420,7 +453,10 @@ impl Engine for Native {
                 .iter()
                 .any(|object| object.image == image.as_str())
             {
-                return Err(Error::EngineUnavailable);
+                // Prune admission excludes every live journal reference.
+                // A positive engine reference therefore needs reconciliation
+                // outside this prune; leave both the image and object intact.
+                return Ok(PruneResult::Failed(PruneFailure::ImageReferenced));
             }
             required(
                 self.rpc::<w::Empty>(
@@ -438,7 +474,7 @@ impl Engine for Native {
             if self.registered_image(&org, image).await?.is_some() {
                 return Err(Error::EngineUnavailable);
             }
-            Ok(())
+            Ok(PruneResult::Pruned)
         })
     }
 
@@ -491,6 +527,35 @@ impl Engine for Native {
 
 fn required<T>(value: Option<T>) -> Result<T, Error> {
     value.ok_or(Error::EngineUnavailable)
+}
+
+fn require_predecessor<T>(
+    lookup: Result<Option<T>, Error>,
+    matches: impl FnOnce(&T) -> Result<bool, Error>,
+) -> Result<T, Error> {
+    let object = required(lookup?)?;
+    if matches(&object)? {
+        Ok(object)
+    } else {
+        Err(Error::NoEffect)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn predecessor_lookup_preserves_transient_errors() {
+    assert!(matches!(
+        require_predecessor::<()>(Err(Error::EngineUnavailable), |_| Ok(true)),
+        Err(Error::EngineUnavailable)
+    ));
+    assert!(matches!(
+        require_predecessor::<()>(Ok(None), |_| Ok(true)),
+        Err(Error::EngineUnavailable)
+    ));
+    assert!(matches!(
+        require_predecessor(Ok(Some(())), |_| Ok(false)),
+        Err(Error::NoEffect)
+    ));
 }
 
 fn labels(target: &Target<'_>) -> BTreeMap<String, String> {
@@ -1126,10 +1191,7 @@ impl Native {
         prior: uuid::Uuid,
         effect: Effect,
     ) -> Result<(), Error> {
-        let containers = self
-            .preceding_containers(target, prior, effect)
-            .await
-            .map_err(|_| Error::NoEffect)?;
+        let containers = self.preceding_containers(target, prior, effect).await?;
         if effect != Effect::Start {
             return self.contain(target, prior, effect).await;
         }
@@ -1161,8 +1223,11 @@ impl Native {
         for container in &mut containers {
             self.mark(&org, target, container, "starting").await?;
         }
-        for container in &containers {
-            match self.prepare_task(target, &org, &container.id).await {
+        for (container, member) in containers.iter().zip(&target.spec.containers) {
+            match self
+                .prepare_task(target, &org, &container.id, member.name.as_str())
+                .await
+            {
                 Ok(()) => {}
                 Err(Error::EngineRejected) => {
                     // The pinned shim returned a terminal create error. No
@@ -1221,7 +1286,7 @@ impl Native {
         org: &str,
         containers: &mut [w::Container],
     ) -> Result<(), Error> {
-        for container in containers.iter() {
+        for (container, member) in containers.iter().zip(&target.spec.containers) {
             if self
                 .task(org, &container.id)
                 .await?
@@ -1230,6 +1295,12 @@ impl Native {
                 return Err(Error::EngineUnavailable);
             }
             self.stop_task(target, org, &container.id).await?;
+            if let Some(output) = self.output.get() {
+                output.finish(target.execution, member.name.as_str()).await;
+            }
+        }
+        if let Some(output) = self.output.get() {
+            output.discard(target.execution);
         }
         if !self.cgroups.replica_empty(target.root, target.execution)? {
             return Err(Error::EngineUnavailable);
@@ -1254,21 +1325,26 @@ impl Native {
         effect: Effect,
     ) -> Result<Vec<w::Container>, Error> {
         let org = target.execution.namespace();
-        let namespace = required(self.namespace(&org).await?)?;
-        if !Self::owns_namespace(target, &namespace) {
-            return Err(Error::EngineUnavailable);
-        }
+        require_predecessor(self.namespace(&org).await, |namespace| {
+            Ok(Self::owns_namespace(target, namespace))
+        })?;
         let mut containers = Vec::new();
+        let prior = prior.to_string();
         for member in &target.spec.containers {
             let id = target.execution.object(&member.name);
-            let container = required(self.container(&org, &id).await?)?;
-            let snapshot = required(self.snapshot(&org, &id).await?)?;
-            if !self.owns_container(target, member, &id, &container, effect == Effect::Start)?
-                || !Self::owns_snapshot(target, &id, &snapshot)
-                || container.labels.get(STAMP) != Some(&prior.to_string())
-            {
-                return Err(Error::EngineUnavailable);
-            }
+            let container = require_predecessor(self.container(&org, &id).await, |container| {
+                Ok(container.labels.get(STAMP) == Some(&prior)
+                    && self.owns_container(
+                        target,
+                        member,
+                        &id,
+                        container,
+                        effect == Effect::Start,
+                    )?)
+            })?;
+            require_predecessor(self.snapshot(&org, &id).await, |snapshot| {
+                Ok(Self::owns_snapshot(target, &id, snapshot))
+            })?;
             containers.push(container);
         }
         Ok(containers)
@@ -1315,11 +1391,14 @@ impl Native {
             objects.push((id, container, snapshot.is_some()));
         }
 
-        for (id, container, _) in &mut objects {
+        for ((id, container, _), member) in objects.iter_mut().zip(&target.spec.containers) {
             if let Some(container) = container {
                 self.mark(&org, target, container, "stopping").await?;
                 self.stop_task(target, &org, id).await?;
                 self.mark(&org, target, container, "stopped").await?;
+            }
+            if let Some(output) = self.output.get() {
+                output.finish(target.execution, member.name.as_str()).await;
             }
         }
         if !self.cgroups.replica_empty(target.root, target.execution)? {
@@ -1349,6 +1428,11 @@ impl Native {
                 return Err(Error::EngineUnavailable);
             }
             self.remove_exit_watch(id)?;
+        }
+        if effect == Effect::Destroy {
+            if let Some(output) = self.output.get() {
+                output.discard(target.execution);
+            }
         }
         if target.network.is_none() || effect == Effect::Destroy {
             self.cgroups.remove(target.root, target.execution)?;
@@ -1387,7 +1471,13 @@ impl Native {
         Ok(())
     }
 
-    async fn prepare_task(&self, target: &Target<'_>, org: &str, id: &str) -> Result<(), Error> {
+    async fn prepare_task(
+        &self,
+        target: &Target<'_>,
+        org: &str,
+        id: &str,
+        member: &str,
+    ) -> Result<(), Error> {
         if self.task(org, id).await?.is_some() || !self.cgroup_empty(target, id)? {
             return Err(Error::EngineUnavailable);
         }
@@ -1400,6 +1490,12 @@ impl Native {
         if rootfs.is_empty() {
             return Err(Error::EngineUnavailable);
         }
+        let [stdout, stderr] = output::task_streams(
+            self.output
+                .get()
+                .and_then(|output| output.open_member(target.execution, member, id)),
+            || (self.capture_unavailable)(target.execution),
+        );
         required(
             self.rpc::<w::Empty>(
                 org,
@@ -1409,8 +1505,8 @@ impl Native {
                     container_id: id.into(),
                     rootfs,
                     stdin: String::new(),
-                    stdout: String::new(),
-                    stderr: String::new(),
+                    stdout,
+                    stderr,
                     options: Some(self.runc_options()?),
                     runtime_path: self.config.shim.path_string()?,
                 },

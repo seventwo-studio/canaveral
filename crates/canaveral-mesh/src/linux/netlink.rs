@@ -8,6 +8,7 @@ use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 use tokio::io::{unix::AsyncFd, Interest};
+use zeroize::{Zeroize, Zeroizing};
 
 const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(5);
 const BATCH_BYTES: usize = 24 * 1024;
@@ -144,10 +145,13 @@ impl Socket {
         commands: impl IntoIterator<Item = (u16, u16, &'a [u8])>,
     ) -> io::Result<()> {
         let until = Instant::now() + TRANSACTION_TIMEOUT;
-        let mut requests = Vec::new();
+        // Request frames can carry the WireGuard private key. Reserve the
+        // batch size up front and scrub on reuse and drop, so no copy is
+        // left behind in a freed or reallocated buffer.
+        let mut requests = Zeroizing::new(Vec::with_capacity(BATCH_BYTES));
         let mut expected = BTreeMap::new();
         for (kind, flags, body) in commands {
-            let frame = self.frame(kind, flags | wire::ACK, body)?;
+            let frame = Zeroizing::new(self.frame(kind, flags | wire::ACK, body)?);
             // Route requests are small, but each ACK uses its own receive
             // skb. Bound the outstanding ACKs independently of request bytes.
             if expected.len() == BATCH_ACKS
@@ -155,10 +159,10 @@ impl Socket {
             {
                 self.write(&requests, until)?;
                 self.acknowledge(&mut expected, until)?;
-                requests.clear();
+                requests.zeroize();
             }
             expected.insert(wire::u32_at(&frame, 8)?, frame[..16].try_into().unwrap());
-            requests.extend(frame);
+            requests.extend_from_slice(&frame);
         }
         if !requests.is_empty() {
             self.write(&requests, until)?;
@@ -188,11 +192,18 @@ impl Socket {
         Ok(())
     }
 
-    pub fn request(&self, kind: u16, flags: u16, body: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+    /// Replies are scrubbed on drop: a WireGuard device dump includes the
+    /// private key for a privileged caller.
+    pub fn request(
+        &self,
+        kind: u16,
+        flags: u16,
+        body: &[u8],
+    ) -> io::Result<Zeroizing<Vec<Vec<u8>>>> {
         let dump = flags & wire::DUMP == wire::DUMP && flags & wire::ECHO == 0;
         let flags = if dump { flags } else { flags | wire::ACK };
         let until = Instant::now() + TRANSACTION_TIMEOUT;
-        let frame = self.frame(kind, flags, body)?;
+        let frame = Zeroizing::new(self.frame(kind, flags, body)?);
         let header = frame[..16].try_into().unwrap();
         let sequence = wire::u32_at(&frame, 8)?;
         let response_kind = match (self.protocol, kind) {
@@ -202,8 +213,8 @@ impl Socket {
             _ => kind,
         };
         self.write(&frame, until)?;
-        let mut buffer = vec![0; 65536];
-        let mut replies = Vec::new();
+        let mut buffer = Zeroizing::new(vec![0; 65536]);
+        let mut replies = Zeroizing::new(Vec::new());
         let mut total = 0;
         loop {
             let size = self.read(&mut buffer, until)?;

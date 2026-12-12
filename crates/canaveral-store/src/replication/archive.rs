@@ -1,10 +1,9 @@
 use super::{
     control::{self, ControlState},
-    CommittedTrustEvidence, LogPosition, MembershipError, Replication, Revision,
+    CommittedTrustEvidence, LogPosition, MembershipError, Revision,
 };
 use crate::{raft::Prepared, SqliteStore};
 use canaveral_domain::{Fingerprint, StorageResult};
-use futures_util::StreamExt;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -42,7 +41,7 @@ impl CommittedTrustEvidence {
             archived_signatures: Default::default(),
         };
         let bytes = anchor.checkpoint_bytes(None).ok()?;
-        Some(Fingerprint::of(&bytes).into_bytes())
+        Some(Fingerprint::of(&bytes).bytes())
     }
 }
 
@@ -168,14 +167,10 @@ impl SqliteStore {
         if !evidence.archived_signatures.is_empty() {
             return Ok(());
         }
-        let writer = cluster.clone();
         let position = archive.position;
-        let task = tokio::spawn(async move { writer.submit_archive(archive).await });
-        super::transport::deadline(cluster.clock(), super::RPC_TIMEOUT, async {
-            task.await.map_err(std::io::Error::other)?
-        })
-        .await
-        .map_err(|_| MembershipError::Unavailable)?;
+        cluster
+            .submit_control(Prepared::ArchiveTrust(Box::new(archive)))
+            .await?;
         self.committed_trust_evidence(position)
             .await
             .and_then(|evidence| {
@@ -183,22 +178,5 @@ impl SqliteStore {
                     .then_some(())
                     .ok_or(MembershipError::EvidenceUnavailable)
             })
-    }
-}
-
-impl Replication {
-    async fn submit_archive(&self, archive: TrustCheckpointArchive) -> std::io::Result<()> {
-        self.allow_local(&[]).await?;
-        let (mut responses, first) = self
-            .submit_batch(vec![Prepared::ArchiveTrust(Box::new(archive))])
-            .await?;
-        match first {
-            Some(first) => first,
-            None => responses.next().await,
-        }
-        .and_then(Result::ok)
-        .and_then(Result::ok)
-        .map(|_| ())
-        .ok_or_else(super::unavailable)
     }
 }
