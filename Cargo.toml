@@ -14,3 +14,8 @@ uuid = { version = "1", features = ["serde"] }
 # Optimize the digest implementation while retaining the test profile's checks.
 [profile.test.package."sha2:0.10.9"]
 opt-level = 3
+
+# Exercise the 100,000-request scheduler benchmark with optimized domain
+# code while keeping the test profile's debug assertions and overflow checks.
+[profile.test.package.canaveral-domain]
+opt-level = 1
