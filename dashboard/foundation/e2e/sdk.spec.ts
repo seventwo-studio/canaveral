@@ -27,7 +27,17 @@ test("TypeScript SDK HTTP methods against the real daemon", async () => {
     expect(controlSet.current.voterSets).toEqual([[nodeId]]);
     expect(controlSet.awaitingConfirmation).toEqual([]);
     expect(controlSet.pending).toBeNull();
-    expect(await cli(bearer.token, ["node", "control-set"])).toEqual(controlSet);
+    // The committed clock can advance the local applied index between reads.
+    const report = await cli(bearer.token, ["node", "control-set"]) as Schemas["ControlSetReport"];
+    expect(controlSet.progress).toHaveLength(1);
+    const [localProgress] = controlSet.progress;
+    if (!localProgress?.applied || localProgress.nodeId !== nodeId) throw new Error("Missing local progress");
+    const index = report.progress[0]?.applied?.index;
+    expect(index).toBeGreaterThanOrEqual(localProgress.applied.index);
+    expect(report).toEqual({
+      ...controlSet,
+      progress: [{ ...localProgress, applied: { ...localProgress.applied, index } }],
+    });
     await expect.poll(async () => (await operator.listNodes()).data.items.some(item => item.id === nodeId)).toBe(true);
     // Inventory reports can advance the version between the read and edit.
     await expect.poll(async () => {

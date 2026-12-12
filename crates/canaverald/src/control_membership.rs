@@ -309,7 +309,9 @@ impl ConsensusGate for ControlRelayGate {
                 incarnation,
                 ..
             } => *node_id == actor.node_id && *incarnation == actor.incarnation,
-            Mutation::ConfirmControlSet { node, .. } => *node == actor,
+            Mutation::ObserveHost { node, .. } | Mutation::ConfirmControlSet { node, .. } => {
+                *node == actor
+            }
             Mutation::RotateNodeIdentity { node, identity } => {
                 *node == actor && command.if_match.is_some() && identity.mesh_endpoint().is_some()
             }

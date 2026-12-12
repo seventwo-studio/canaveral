@@ -891,7 +891,7 @@ async fn refuse_foreign_certificates(fixture: &Fixture, leader: &mut Process) {
                 .with_root_certificates(roots(fixture.issuer.der().clone()))
                 .with_client_auth_cert(vec![leaf], key)
                 .unwrap();
-        config.alpn_protocols = vec![b"canaveral-store/25".to_vec()];
+        config.alpn_protocols = vec![crate::format::ALPN.to_vec()];
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         let result = tokio::time::timeout(TEST_TIMEOUT, async {
             let socket = TcpStream::connect(target.addresses[0]).await.unwrap();
@@ -1223,7 +1223,7 @@ async fn frames_in_flight_end_when_a_certificate_expires() {
             .with_root_certificates(roots(ca.der().clone()))
             .with_client_auth_cert(vec![short], short_key)
             .unwrap();
-    config.alpn_protocols = vec![b"canaveral-store/25".to_vec()];
+    config.alpn_protocols = vec![crate::format::ALPN.to_vec()];
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let address = server.local_addr().unwrap();
     let name = ServerName::try_from(identity(1).certificate_dns_name()).unwrap();
@@ -1566,6 +1566,17 @@ async fn obsolete_alpn_is_refused_as_a_version_mismatch() {
         b"canaveral-store/12",
         b"canaveral-store/13",
         b"canaveral-store/14",
+        b"canaveral-store/15",
+        b"canaveral-store/16",
+        b"canaveral-store/17",
+        b"canaveral-store/18",
+        b"canaveral-store/19",
+        b"canaveral-store/20",
+        b"canaveral-store/21",
+        b"canaveral-store/22",
+        b"canaveral-store/23",
+        b"canaveral-store/24",
+        b"canaveral-store/25",
     ] {
         let (leaf, key) = certificate(&fixture.issuer, fixture.identities[1]);
         let mut old =

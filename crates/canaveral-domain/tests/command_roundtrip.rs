@@ -263,6 +263,21 @@ fn samples() -> Golden {
                 node_id: id,
                 incarnation: 1,
             }),
+            Mutation::ObserveHost {
+                received_at: 100,
+                node: NodeActor {
+                    node_id: id,
+                    incarnation: 1,
+                },
+                previous_revision: 0,
+                inventory: inventory.clone(),
+            },
+        ),
+        (
+            Actor::Node(NodeActor {
+                node_id: id,
+                incarnation: 1,
+            }),
             Mutation::ReportInventory {
                 node_id: id,
                 incarnation: 1,

@@ -1041,6 +1041,14 @@ coverage:
           - canaveral_store::replication::tests::held_loss_slot_survives_compaction_with_or_without_leader_change
           - canaveral_store::replication::loss_retention::watermark_refuses_only_fresh_loss_intents
   - capabilities:
+      - feature:operator-loss-retention-condition
+    checks:
+      - job: core/foundation
+        tests:
+          - http::loss_retention_condition_is_operator_only
+          - canaveral_store::replication::loss_retention::watermark_refuses_only_fresh_loss_intents
+          - canaveral_store::replication::tests::the_loss_byte_budget_blocks_local_and_forwarded_writes_but_preserves_recovery
+  - capabilities:
       - feature:loss-retention-byte-budget
     checks:
       - job: core/foundation
@@ -9442,6 +9450,16 @@ coverage:
         tests:
           - durable::provisioned_replica_refuses_to_bootstrap_after_database_loss
           - durable::acknowledged_cli_writes_survive_sigkill
+  - capabilities:
+      - command:ObserveHost
+      - query:HostContact
+      - feature:authenticated-committed-host-contact
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::host_contact_is_incarnation_bound_and_replay_safe
+          - command_roundtrip::command_roundtrip
+          - durable::joined_daemon_reports_over_mtls_and_survives_restart
   - capabilities:
       - command:AdmitProtectedExecution
       - command:RenewProtectedExecution

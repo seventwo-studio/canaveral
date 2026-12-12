@@ -25,7 +25,8 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 The SQLite application ID identifies Canaveral. Open requires SQLite schema
-and state format 45 and Raft format 42 before replay. These markers add
+and state format 46 and Raft format 43 before replay. These markers add host
+observations to format 45 and Raft 42. The previous markers added
 remote placement progress and issuer margins to format 44 and Raft 41, which added
 protected execution admission, renewal ledgers and retirement to format 43
 and Raft 40. Those markers added
@@ -93,7 +94,7 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-Snapshot install requires the exact marker `CNVSNP37` and Raft format 42.
+Snapshot install requires the exact marker `CNVSNP38` and Raft format 43.
 The header includes committed control membership state. `CNVSNP37` adds
 remote placement progress. `CNVSNP36` adds
 protected execution ledgers to `CNVSNP35`, which added
@@ -203,7 +204,7 @@ socket's existing address, so a port can be handed over without a
 release-and-rebind gap.
 
 Each TLS connection uses TLS 1.3, client and server certificate validation,
-and ALPN `canaveral-store/25`. Version 2 carried the membership entries and
+and ALPN `canaveral-store/26`. Version 2 carried the membership entries and
 reports applied positions in append replies. Version 3 adds leaf pins,
 endpoint updates, trust archives and the `ActiveLeafPin` query. Its single leaf needs the URI SAN
 `urn:canaveral:store:<installation>:<node>:<incarnation>:<epoch>` and the
@@ -229,7 +230,7 @@ and write races that deadline, so a peer that stalls inside a frame or
 stops reading cannot hold the channel past it. Renew a node's certificate
 before it expires and bind a new transport with it.
 
-On TLS, a four-byte network-order length prefixes each wire v25 `CNVQ` frame. The
+On TLS, a four-byte network-order length prefixes each wire v26 `CNVR` frame. The
 frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
 64-bit correlation ID and the sender and destination identities. Control
 bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.
@@ -290,8 +291,8 @@ encoding; forwarded entries wrap it with the member's identity.
 | `RotateNodeIdentity` with an operator session | A voter | The member is a voter; the domain checks the session | Nothing: refused |
 | `RotateNodeIdentity` as a node | The member's own node | The node and incarnation are the member's own | Rotate its own node's identity |
 | Conditional mesh publication relayed | A voter for a nonmember | Exact node and incarnation, version and mesh endpoint required. The domain preserves other endpoints and certificate identity. | Nothing: refused |
-| `ReportInventory` or `ConfirmControlSet` for itself | The member's own node | The node and incarnation are the member's own | Report or confirm only for itself |
-| `ReportInventory` or `ConfirmControlSet` relayed | A voter, for a node outside the replication membership | The member is a voter; the reported node is no member when the entry applies | Nothing: refused |
+| `ReportInventory`, `ConfirmControlSet` or `ObserveHost` for itself | The member's own node | The node and incarnation are the member's own | Report or confirm only for itself |
+| `ReportInventory`, `ConfirmControlSet` or `ObserveHost` relayed | A voter, for a node outside the replication membership | The member is a voter; the reported node is no member when the entry applies | Nothing: refused |
 | `ActivateNode`, `ReplaceNodeEnrolmentKey` | A voter acting as its own node | The member is a voter; the domain checks its control role and, for activation, that the issuer is its CA | Nothing: refused |
 | `Assign`, `AssignPermanent`, `Unassign`, `SetPlacementHold` | A voter acting as its own node, as the scheduler, for any target node | The member is a voter; the domain checks its active control role and the target's ledger revision | Nothing: refused, because the target may be any node |
 | `AdmitEphemeral`, `ExpireEphemeral`, `NoticeEphemeralPreemption`, `CancelEphemeralPreemption`, `FinishEphemeralPreemption` | A voter acting as its own node, as the ephemeral scheduler | The member is a voter; the domain checks its active control role | Nothing: refused, because the lease may be on any node |

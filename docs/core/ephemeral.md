@@ -417,6 +417,7 @@ departing-voter dispositions, domain-effect versions and trust archives.
 Schema and state 43, Raft 40 and `CNVSNP35` add leader-proven internal
 commands, renewal confirmations and the loss prefix hold.
 Schema and state 44, Raft 41 and `CNVSNP36` add protected executions.
-Schema and state 45, Raft 42 and `CNVSNP37` add remote placement and issuer margins.
+Schema and state 46, Raft 43 and `CNVSNP38` add host observations.
+Schema and state 45, Raft 42 and `CNVSNP37` added remote placement and issuer margins.
 Earlier markers are refused. The command envelope stays
 at 2 and the outcome envelope at 1.

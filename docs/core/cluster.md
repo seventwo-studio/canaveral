@@ -306,8 +306,9 @@ and a loss log prefix that holds until all pinned voters apply the resolving
 slot. Schema and state 44, Raft 41 and `CNVSNP36` add protected execution
 admissions, renewal identities and retirement records. Control checkpoints
 sign committed HTTP API endpoints alongside enrolment endpoints and peer pins.
-Schema and state 45, Raft 42 and `CNVSNP37` add remote placement progress
-and committed-clock issuer margins. Wire v25 uses `CNVQ` and ALPN `canaveral-store/25`.
+Schema and state 46, Raft 43 and `CNVSNP38` add host observations.
+Schema and state 45, Raft 42 and `CNVSNP37` added remote placement progress
+and committed-clock issuer margins. Wire v26 uses `CNVR` and ALPN `canaveral-store/26`.
 The store exposes applied trust evidence
 for the last 16 membership positions.
 `CNVSNP29` added permanent reconcile records to `CNVSNP28`. Open checks the
@@ -351,3 +352,26 @@ observed that intent committed and applied. The clock driver resets its elapsed-
 baseline whenever authority changes. Only a stable single voter can confirm
 ticks. Bare ticks, joint configurations and multi-voter configurations
 leave the replicated clock unchanged.
+
+### Inert loss recording and retention
+
+A loss record names one host-only incarnation. It preserves allocation,
+placement, permit, lease and revocation state. Failover will need independent
+physical stop evidence, mesh session exclusion and per-engine writer exclusion
+before placing work elsewhere. Control voters and learners being promoted
+remain outside recording authority. Fresh admission uses the deciding
+leader's suspend-counting clock. It waits from the later of leader
+installation and the target's applicable cut-offs. A heartbeat must be
+bound to the enrolled incarnation even when it runs no protected
+executions. Inventory fields reported during enrolment carry no evidence
+of a later heartbeat.
+
+Operator-only `GET /installation/diagnostics` reports `loss_retention_held`
+from the answering store. It shows the held span, byte thresholds and voters
+whose durable progress through the resolving slot remains unproved. The hold
+has no expiry. At 4,096 held entries the store refuses fresh loss intents.
+At the byte limit it also refuses ordinary writes with `loss_retention_full`.
+Resolution and release remain admissible. Restore connectivity to the
+original voter database so the store can prove every pinned voter's applied
+progress. Monitor disk use and preserve the database for operator recovery
+if the required history cannot be recovered.

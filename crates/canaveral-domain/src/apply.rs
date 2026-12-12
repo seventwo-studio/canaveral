@@ -97,6 +97,7 @@ pub enum RecordKey {
     PruneQueue(u64),
     SchedulerMaintenance,
     SchedulerPruneQueue(u64),
+    HostContact(Uuid),
     LeaseAdmission(Uuid),
     LeasePermit(Version),
 }
@@ -310,6 +311,7 @@ pub enum Record {
         fingerprint: Fingerprint,
         outcome: Outcome,
     },
+    HostContact(HostContact),
     LeaseLedger(LeaseLedger),
     LeaseExecution(Uuid),
 }
@@ -1014,7 +1016,9 @@ fn settle(tx: &impl Reader, command: &CommandV2) -> Decision<Settled> {
     if access.method != Some("INTERNAL")
         && !matches!(
             command.mutation,
-            Mutation::ReportInventory { .. } | Mutation::ConfirmControlSet { .. }
+            Mutation::ReportInventory { .. }
+                | Mutation::ConfirmControlSet { .. }
+                | Mutation::ObserveHost { .. }
         )
         && !matches!(
             (&command.mutation, identity),
@@ -1395,6 +1399,10 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
         QueryKind::LocalNode { node_id } => {
             check(reader, identity, Action::Internal, Target::Public)?;
             View::Resource(required(reader, obj(Collection::Nodes, node_id))?)
+        }
+        QueryKind::HostContact { node } => {
+            check(reader, identity, Action::Internal, Target::Public)?;
+            View::HostContact(crate::host_contact::read(reader, node)?)
         }
         QueryKind::LeaseAdmission {
             execution_generation,

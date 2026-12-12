@@ -5963,6 +5963,25 @@ components:
               anyOf:
                 - {type: integer, minimum: 0}
                 - {type: "null"}
+        lossRetention:
+          type: object
+          description: The answering replica's held loss prefix and latest durable voter evidence.
+          additionalProperties: false
+          required: [condition, oldestRetainedSlot, resolvingSlot, entries, bytes, warningBytes, maxBytes, warning, votersWithoutProof]
+          properties:
+            condition: {type: string, enum: [loss_retention_held]}
+            oldestRetainedSlot: {type: integer, minimum: 1}
+            resolvingSlot: {type: integer, minimum: 1}
+            entries: {type: integer, minimum: 0}
+            bytes: {type: integer, minimum: 0}
+            warningBytes: {type: integer, minimum: 1}
+            maxBytes: {type: integer, minimum: 1}
+            warning: {type: boolean}
+            votersWithoutProof:
+              type: array
+              uniqueItems: true
+              maxItems: 32
+              items: {$ref: "#/components/schemas/Id"}
     NodeInventory:
       type: object
       additionalProperties: false

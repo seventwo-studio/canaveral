@@ -14,8 +14,7 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 45;
-pub(crate) const RAFT_FORMAT: u32 = 42;
+pub(crate) use crate::format::{RAFT_FORMAT, SCHEMA_VERSION};
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -1014,7 +1013,7 @@ fn migrate(
         .map_err(open_sql)?;
     // Schema IDs 10 through 37 belong to other drafts.
     // Existing stores must pass the format check before this initializer runs.
-    for next in (version + 1..=9).chain([38, 39, 40, 41, 42, 43, 44, SCHEMA_VERSION]) {
+    for next in (version + 1..=9).chain([38, 39, 40, 41, 42, 43, 44, 45, SCHEMA_VERSION]) {
         match next {
             1 => {
                 tx.execute_batch(include_str!("schema_v1.sql"))
@@ -1106,6 +1105,11 @@ fn migrate(
                     .map_err(open_sql)?;
             }
             // Format 45 adds remote placement progress and committed-clock margins.
+            45 => {
+                tx.execute("UPDATE identity SET raft_format = 42", [])
+                    .map_err(open_sql)?;
+            }
+            // Format 46 records contact for each enrolled host incarnation.
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;

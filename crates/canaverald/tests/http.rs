@@ -275,6 +275,13 @@ impl Server {
     }
 
     async fn start_with<S: Store + 'static>(store: Arc<S>, config: ListenConfig) -> Self {
+        Self::start_with_health::<S, false>(store, config).await
+    }
+
+    async fn start_with_health<S: Store + 'static, const HELD: bool>(
+        store: Arc<S>,
+        config: ListenConfig,
+    ) -> Self {
         let listener = BoundListener::bind(config).await.unwrap();
         let node = store
             .read(Query {
@@ -324,7 +331,21 @@ impl Server {
             health: |_| {
                 Box::pin(async {
                     Ok(StoreHealth {
-                        loss_retention: None,
+                        loss_retention: HELD.then(|| {
+                            use canaveral_store::replication::{
+                                LossRetentionHealth, LossRetentionLimits,
+                            };
+                            let limits = LossRetentionLimits::default();
+                            LossRetentionHealth {
+                                oldest_retained_slot: 12,
+                                resolving_slot: 15,
+                                entries: 4_096,
+                                bytes: limits.max_bytes,
+                                limits,
+                                warning: true,
+                                voters_without_proof: [id(6)].into_iter().collect(),
+                            }
+                        }),
                         peer_progress: Default::default(),
                         schema_version: 0,
                         raft_running: true,
@@ -1875,6 +1896,56 @@ async fn adapter_rejections_match_openapi() {
         .await
         .code(ErrorCode::UpgradeRequired);
     server.stop().await;
+}
+
+#[tokio::test]
+async fn loss_retention_condition_is_operator_only() {
+    let fixture = Fixture::build().await;
+    let path = "/installation/diagnostics";
+    let ordinary = fixture.serve().await;
+    let clear = ordinary
+        .send(Method::GET, path, fixture.auth("operator"), None, None)
+        .await;
+    clear.assert_status(200);
+    assert!(clear.json().get("lossRetention").is_none());
+    ordinary.stop().await;
+
+    let held = Server::start_with_health::<_, true>(
+        Arc::clone(&fixture.s),
+        ListenConfig {
+            bind: ([127, 0, 0, 1], 0).into(),
+            ..ListenConfig::default()
+        },
+    )
+    .await;
+    let operator = held
+        .send(Method::GET, path, fixture.auth("operator"), None, None)
+        .await;
+    operator.assert_status(200);
+    assert_eq!(
+        operator.json()["lossRetention"],
+        json!({
+            "condition": "loss_retention_held",
+            "oldestRetainedSlot": 12,
+            "resolvingSlot": 15,
+            "entries": 4_096,
+            "bytes": 256 * 1024 * 1024,
+            "warningBytes": 192 * 1024 * 1024,
+            "maxBytes": 256 * 1024 * 1024,
+            "warning": true,
+            "votersWithoutProof": [id(6)]
+        })
+    );
+    held.send(
+        Method::GET,
+        path,
+        fixture.auth("organisation_owner"),
+        None,
+        None,
+    )
+    .await
+    .code(ErrorCode::NotFound);
+    held.stop().await;
 }
 
 #[tokio::test]

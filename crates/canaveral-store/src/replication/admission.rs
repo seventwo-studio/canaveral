@@ -142,7 +142,9 @@ fn node_bound(actor: NodeActor, command: &CommandV2) -> Option<Relay> {
         Mutation::ReportInventory { .. } => {
             reports_itself(actor, command).then_some(Relay::OwnNode)
         }
-        Mutation::ConfirmControlSet { node, .. } => (*node == actor).then_some(Relay::OwnNode),
+        Mutation::ObserveHost { node, .. } | Mutation::ConfirmControlSet { node, .. } => {
+            (*node == actor).then_some(Relay::OwnNode)
+        }
         Mutation::RotateNodeIdentity { node, .. } => (*node == actor).then_some(Relay::OwnNode),
         // Publishing a CA adds a trust anchor for every node.
         Mutation::PublishControlCa { node, .. } => (*node == actor).then_some(Relay::Voter),
@@ -193,7 +195,7 @@ fn node_bound(actor: NodeActor, command: &CommandV2) -> Option<Relay> {
     }
 }
 
-/// An inventory report that names its own actor, as the domain requires.
+/// A report or confirmation that names its own actor, as the domain requires.
 fn reports_itself(actor: NodeActor, command: &CommandV2) -> bool {
     match command.mutation {
         Mutation::RotateNodeIdentity { node, ref identity } => {
@@ -209,7 +211,9 @@ fn reports_itself(actor: NodeActor, command: &CommandV2) -> bool {
                 incarnation,
             } == actor
         }
-        Mutation::ConfirmControlSet { node, .. } => node == actor,
+        Mutation::ObserveHost { node, .. } | Mutation::ConfirmControlSet { node, .. } => {
+            node == actor
+        }
         _ => false,
     }
 }
@@ -237,6 +241,7 @@ fn credential_authorized(mutation: &Mutation) -> bool {
         // Node or internal authority only.
         Mutation::Initialise { .. }
         | Mutation::RefreshOperatorSetup { .. }
+        | Mutation::ObserveHost { .. }
         | Mutation::ConfirmControlSet { .. }
         | Mutation::AdmitProtectedExecution { .. }
         | Mutation::RenewProtectedExecution { .. }
@@ -335,9 +340,11 @@ mod tests {
             | "admit_protected_execution"
             | "renew_protected_execution"
             | "retire_protected_execution" => None,
-            "initialise" | "report_inventory" | "rotate_node_identity" | "confirm_control_set" => {
-                Some(Relay::OwnNode)
-            }
+            "initialise"
+            | "report_inventory"
+            | "observe_host"
+            | "rotate_node_identity"
+            | "confirm_control_set" => Some(Relay::OwnNode),
             "begin_volume_operation"
             | "report_volume"
             | "grant_volume_attachments"
@@ -635,7 +642,8 @@ mod tests {
                 *node_id = other.node_id;
                 *incarnation = other.incarnation;
             }
-            Mutation::ConfirmControlSet { node, .. }
+            Mutation::ObserveHost { node, .. }
+            | Mutation::ConfirmControlSet { node, .. }
             | Mutation::ActivateNode { node, .. }
             | Mutation::PublishControlCa { node, .. }
             | Mutation::ReplaceNodeEnrolmentKey { node, .. }
@@ -684,7 +692,7 @@ mod tests {
         let learner = peer(3, 1);
         let commands = fixtures();
         let kinds: BTreeSet<_> = commands.iter().map(|(kind, _)| kind.as_str()).collect();
-        assert_eq!(kinds.len(), 81, "the fixture names every mutation kind");
+        assert_eq!(kinds.len(), 82, "the fixture names every mutation kind");
         for (kind, command) in &commands {
             let rule = table(kind);
             // The originator's own command follows the table.
@@ -850,7 +858,10 @@ mod tests {
         };
         for (kind, command) in fixtures() {
             let relayed = with_actor(&with_node(&command, worker), Actor::Node(worker));
-            let report = matches!(kind.as_str(), "report_inventory" | "confirm_control_set");
+            let report = matches!(
+                kind.as_str(),
+                "report_inventory" | "observe_host" | "confirm_control_set"
+            );
             assert_eq!(
                 requirement(&relayed, peer(1, 1)),
                 report.then_some(Relay::Report {

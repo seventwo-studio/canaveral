@@ -2211,6 +2211,19 @@ export interface components {
                 sizeBytes: number;
                 lastApplied: number | null;
             };
+            /** @description The answering replica's held loss prefix and latest durable voter evidence. */
+            lossRetention?: {
+                /** @enum {string} */
+                condition: "loss_retention_held";
+                oldestRetainedSlot: number;
+                resolvingSlot: number;
+                entries: number;
+                bytes: number;
+                warningBytes: number;
+                maxBytes: number;
+                warning: boolean;
+                votersWithoutProof: components["schemas"]["Id"][];
+            };
         };
         NodeInventory: {
             /** @enum {string} */

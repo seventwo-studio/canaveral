@@ -1767,15 +1767,44 @@ async fn report(
             }
         }
     }
-    propose(
-        store.as_ref(),
-        signal,
-        Actor::Node(subject.actor()),
+    let mutation = if replicated
+        && current
+            .nodes
+            .iter()
+            .any(|node| node.id == subject.node_id && !node.cluster.roles.host.is_empty())
+    {
+        let read = store
+            .read(Query {
+                actor: Actor::Internal,
+                at: now(),
+                kind: QueryKind::HostContact {
+                    node: subject.actor(),
+                },
+            })
+            .await
+            .map_err(|_| Failure::Api(ErrorCode::Unavailable))?
+            .map_err(Failure::Api)?;
+        let View::HostContact(current) = read.value else {
+            return Err(Failure::Api(ErrorCode::Internal));
+        };
+        Mutation::ObserveHost {
+            node: subject.actor(),
+            received_at: now(),
+            previous_revision: current.map_or(0, |contact| contact.revision),
+            inventory,
+        }
+    } else {
         Mutation::ReportInventory {
             node_id: subject.node_id,
             incarnation: subject.incarnation,
             inventory,
-        },
+        }
+    };
+    propose(
+        store.as_ref(),
+        signal,
+        Actor::Node(subject.actor()),
+        mutation,
         None,
     )
     .await?;

@@ -1749,7 +1749,8 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         Mutation::Unassign { .. } => Unassign,
         Mutation::SetPlacementHold { .. } => Hold,
         Mutation::EditNode { .. } => EditNode,
-        Mutation::AdmitProtectedExecution { .. }
+        Mutation::ObserveHost { .. }
+        | Mutation::AdmitProtectedExecution { .. }
         | Mutation::RenewProtectedExecution { .. }
         | Mutation::RetireProtectedExecution { .. }
         | Mutation::Initialise { .. }
@@ -4468,5 +4469,101 @@ fn operator_cannot_commit_a_malformed_or_conflicting_mesh_endpoint() {
             )
         ),
         Applied::Resource(Resource::Node(_))
+    ));
+}
+
+#[test]
+fn host_contact_is_incarnation_bound_and_replay_safe() {
+    let (mut tx, operator) = fixture();
+    let query = QueryKind::HostContact { node: HOST };
+    assert_eq!(
+        read_as(&tx, Actor::Internal, query.clone()),
+        Ok(View::HostContact(None))
+    );
+    let contact = |actor, seq, revision| {
+        command(
+            Actor::Node(actor),
+            seq,
+            None,
+            Mutation::ObserveHost {
+                node: HOST,
+                received_at: AT + seq,
+                previous_revision: revision,
+                inventory: inventory([4, 4096, 4096, 0], 1),
+            },
+        )
+    };
+    assert!(matches!(
+        run(&mut tx, contact(SECOND, 10, 0)),
+        Applied::Rejected(_)
+    ));
+    assert_eq!(run(&mut tx, contact(HOST, 10, 0)), Applied::Empty);
+    assert_eq!(
+        run(&mut tx, contact(HOST, 15, 0)),
+        Applied::Rejected(ErrorCode::VersionConflict)
+    );
+    assert_eq!(
+        run(&mut tx, contact(HOST, 11, 1)),
+        Applied::Rejected(ErrorCode::RateLimited)
+    );
+    assert_eq!(run(&mut tx, contact(HOST, 15, 1)), Applied::Empty);
+    assert_eq!(
+        read_as(&tx, Actor::Internal, query.clone()),
+        Ok(View::HostContact(Some(HostContact {
+            node: HOST,
+            revision: 2,
+            last_report_at: Some(25),
+        })))
+    );
+    assert!(read_as(&tx, operator, query).is_err());
+    let mut node = fixture_node(&tx, HOST);
+    node.cluster.placement.fenced = true;
+    put_node(&mut tx, node.clone());
+    assert_eq!(
+        run(&mut tx, contact(HOST, 20, 2)),
+        Applied::Rejected(ErrorCode::Forbidden)
+    );
+    node.cluster.placement.fenced = false;
+    node.cluster.placement.draining = true;
+    put_node(&mut tx, node.clone());
+    // Draining stops new placements. Existing workloads can still renew.
+    assert!(crate::host_contact::observe(&tx, HOST, None)
+        .unwrap()
+        .is_ok());
+    let mut report = contact(HOST, 20, 2);
+    let Mutation::ObserveHost {
+        received_at,
+        inventory,
+        ..
+    } = &mut report.mutation
+    else {
+        unreachable!()
+    };
+    *received_at = 3;
+    inventory.reported_at = node.inventory.reported_at + 1;
+    let committed = maintenance::clock(&tx).unwrap().at;
+    let result = apply(&mut tx, Command::V2(report)).unwrap();
+    assert!(!matches!(result, Outcome::V1(Applied::Rejected(_))));
+    node = fixture_node(&tx, HOST);
+    assert_eq!(node.cluster.updated_at, committed);
+    let recorded = crate::host_contact::read(&tx, HOST).unwrap().unwrap();
+    assert_eq!((recorded.revision, recorded.last_report_at), (3, Some(3)));
+    assert_eq!(
+        crate::host_contact::observe(&tx, HOST, Some((3, 4))).unwrap(),
+        Err(ErrorCode::RateLimited)
+    );
+    node.cluster.placement.draining = false;
+    node.cluster.state = NodeState::Removed;
+    put_node(&mut tx, node.clone());
+    assert!(matches!(
+        run(&mut tx, contact(HOST, 20, 2)),
+        Applied::Rejected(_)
+    ));
+    node.cluster.state = NodeState::Active;
+    node.cluster.incarnation += 1;
+    put_node(&mut tx, node);
+    assert!(matches!(
+        run(&mut tx, contact(HOST, 20, 2)),
+        Applied::Rejected(_)
     ));
 }

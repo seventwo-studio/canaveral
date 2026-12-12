@@ -228,6 +228,8 @@ struct Report {
     uptime_seconds: u64,
     roles: Vec<&'static str>,
     store: Persistence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loss_retention: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -340,6 +342,19 @@ pub(crate) async fn get<S: Store>(state: &State<S>, actor: Actor) -> ApiResult<R
         daemon_version: env!("CARGO_PKG_VERSION"),
         uptime_seconds: config.started.elapsed().as_secs(),
         roles,
+        loss_retention: health.loss_retention.map(|held| {
+            serde_json::json!({
+                "condition": "loss_retention_held",
+                "oldestRetainedSlot": held.oldest_retained_slot,
+                "resolvingSlot": held.resolving_slot,
+                "entries": held.entries,
+                "bytes": held.bytes,
+                "warningBytes": held.limits.warning_bytes,
+                "maxBytes": held.limits.max_bytes,
+                "warning": held.warning,
+                "votersWithoutProof": held.voters_without_proof,
+            })
+        }),
         store: Persistence {
             schema_version: health.schema_version,
             size_bytes: health.size_bytes,
