@@ -1289,6 +1289,15 @@ fn apply_report(
         (VolumeOperation::Observe, VolumeEvent::Observed { state, size_bytes }) => {
             let detached = match copy.attachment {
                 None => true,
+                // A grant alone has not given the engine a holder.
+                Some(attachment)
+                    if attachment.first_dispatch.is_none()
+                        && !attachment.attached
+                        && state == VolumeEngineState::Ready
+                        && size_bytes == Some(copy.reserved_bytes) =>
+                {
+                    true
+                }
                 Some(attachment)
                     if attachment.refused_without_holder
                         && state == VolumeEngineState::Ready
@@ -1309,6 +1318,9 @@ fn apply_report(
                     validate_size(bytes).is_ok() && bytes <= copy.reserved_bytes
                 })
             {
+                if let Some(attachment) = &mut copy.attachment {
+                    attachment.held = false;
+                }
                 copy.observed_bytes = size_bytes;
                 copy.provisioned = true;
                 copy.ownership_uncertain = false;

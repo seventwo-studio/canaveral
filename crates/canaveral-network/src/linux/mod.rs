@@ -1,4 +1,4 @@
-mod dns_tcp;
+mod ingress;
 mod routed;
 
 use crate::link::Link;
@@ -202,7 +202,7 @@ struct DnsClient {
 
 struct Listener {
     socket: UdpSocket,
-    tcp: dns_tcp::Listener,
+    tcp: crate::dns_tcp::Listener,
     rotation: Rotation,
     queries: BTreeMap<AttachmentId, (Instant, u8)>,
 }
@@ -261,6 +261,10 @@ fn creation_mac(hash: &str) -> String {
         &hash[18..20],
         &hash[20..22]
     )
+}
+
+fn peer_name(port: &Port) -> String {
+    format!("vp{}", &port.name[2..])
 }
 
 fn port_creation_mac(endpoint: &Endpoint) -> String {
@@ -381,6 +385,21 @@ impl Linux {
 
     fn nft(&self, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, Error> {
         self.run_tool(&self.config.nft, args, input)
+    }
+
+    /// Turn off kernel IPv6 address generation on a project link, in
+    /// `target` or in the engine's namespace (see [`policy::ipv4_only`]).
+    /// A kernel without IPv6 has nothing to turn off.
+    fn ipv4_only(&self, target: Option<&NetNamespace>, link: &str) -> Result<(), Error> {
+        if !std::path::Path::new("/proc/net/if_inet6").exists() {
+            return Ok(());
+        }
+        let args = policy::ipv4_only(link);
+        match target {
+            Some(target) => self.guest(target, &args),
+            None => self.ip(&args),
+        }
+        .map(drop)
     }
 
     fn guest(&self, target: &NetNamespace, args: &[&str]) -> Result<Vec<u8>, Error> {
@@ -616,7 +635,7 @@ impl Linux {
                 socket.set_nonblocking(true)?;
                 Ok(Listener {
                     socket,
-                    tcp: dns_tcp::Listener::bind(address)?,
+                    tcp: crate::dns_tcp::Listener::bind(address)?,
                     rotation: Rotation::default(),
                     queries: BTreeMap::new(),
                 })
@@ -654,9 +673,7 @@ impl Linux {
         ])?;
         // RTM_NEWLINK creation accepts the address but does not apply IFLA_IFALIAS.
         self.ip(&["link", "set", "dev", bridge, "alias", &names.label])?;
-        if after.subnet.routed() {
-            self.ip(&["link", "set", "dev", bridge, "addrgenmode", "none"])?;
-        }
+        self.ipv4_only(None, bridge)?;
         if !self.bridge(names, &self.links()?)? {
             fixture_note(format_args!(
                 "Ensure created {} but bridge read-back is absent",
@@ -690,7 +707,7 @@ impl Linux {
         self.admit(&endpoint.spec, target)
             .map_err(|_| Error::Engine)?;
         let port = names.port(endpoint);
-        let peer = format!("vp{}", &port.name[2..]);
+        let peer = peer_name(&port);
         let links = self.links()?;
         if links
             .iter()
@@ -729,6 +746,7 @@ impl Linux {
             "address",
             &port.mac,
         ])?;
+        self.ipv4_only(None, &port.name)?;
         self.ip(&["link", "set", "dev", &port.name, "master", &names.bridge])?;
         if !self.port(names, &port, &self.links()?)? {
             fixture_note(format_args!(
@@ -743,6 +761,9 @@ impl Linux {
         // Local delivery to the attachment address, including TCP health
         // checks from within this namespace, uses its loopback device.
         self.guest(target, &["link", "set", "dev", "lo", "up"])?;
+        // A move to another namespace resets IPv6 settings, so the workload's
+        // side is made IPv4-only there, before it comes up.
+        self.ipv4_only(Some(target), &peer)?;
         // The guest needs an up interface for its connected route. The
         // host port stays down until the filtering transaction is installed.
         self.guest(target, &["link", "set", "dev", &peer, "up"])?;
@@ -850,7 +871,7 @@ impl Linux {
             }
             self.ip(&["link", "delete", "dev", &port.name])?;
         }
-        let peer = format!("vp{}", &port.name[2..]);
+        let peer = peer_name(&port);
         if self.links()?.iter().any(|link| {
             link.ifname == port.name
                 || link.ifname == peer
@@ -892,7 +913,7 @@ impl Linux {
                     PortReadBack::AllowAbsent => false,
                     PortReadBack::Require(handle) => endpoint.handle == handle,
                 };
-                let peer = format!("vp{}", &port.name[2..]);
+                let peer = peer_name(&port);
                 if required || links.iter().any(|link| link.ifname == peer) {
                     return Ok(false);
                 }

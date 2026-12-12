@@ -8,15 +8,191 @@ use canaveral_store::SqliteStore;
 use canaverald::ChangeSignal;
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    future::Future,
     io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
+};
+use tokio::{
+    task::{AbortHandle, Id, JoinSet},
+    time::Instant,
 };
 use uuid::Uuid;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_IMAGE_LOOKUPS: usize = 4;
+const IMAGE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(8);
+const IMAGE_RETRY_INITIAL: Duration = Duration::from_secs(4);
+const IMAGE_RETRY_CAP: Duration = Duration::from_secs(60);
+/// A replica's next execution waits out the restart back-off that control
+/// records for an exit it counts. Logged once when this controller first
+/// finds the slot held, and once with the held time when it no longer is.
+/// Containment after a host executor restart reports `absent`, not an
+/// exit, so it should never appear here.
+pub(crate) const RESTART_BACKOFF_HELD: &str = "control_restart_backoff_held";
+pub(crate) const RESTART_BACKOFF_RELEASED: &str = "control_restart_backoff_released";
+/// The replica's restart policy declined another execution at this
+/// generation (`never`, or a successful exit under `on_failure`). This is
+/// not a timed wait: only a new generation or deletion ends it. Logged once
+/// when this controller first finds the slot held, and once with the held
+/// time when a new generation ends it.
+pub(crate) const RESTART_POLICY_HELD: &str = "control_restart_policy_held";
+pub(crate) const RESTART_POLICY_RELEASED: &str = "control_restart_policy_released";
+/// Control reserved a host for a replica, then offered it a permit: the
+/// start of the replacement path the host milestones continue. An offer
+/// with `purpose=cleanup` hands the old permit back for its ordered
+/// cleanup; `purpose=start` offers the new permit. A start offer says
+/// whether this controller reserved the host for it (`reservation=new`) or
+/// the slot kept the host's existing reservation (`reservation=kept`), as
+/// after a restart back-off or a containment report.
+pub(crate) const REPLACEMENT_RESERVED: &str = "control_replacement_reserved";
+pub(crate) const REPLACEMENT_OFFERED: &str = "control_replacement_offered";
+/// Bounds the reservations remembered for the offer milestone. Forgetting
+/// one only labels a later offer `reservation=kept`.
+const RESERVED_REMEMBERED: usize = 4096;
+/// The most visits one slot gets in a pass: two cleanup offers, which a
+/// committed exit can need to retire and then release the old permit, then
+/// the start offer.
+const SLOT_VISITS: usize = 3;
+
+/// What one visit to a slot did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Visit {
+    /// Handed the old permit back for cleanup; the slot can move on now.
+    CleanedUp,
+    /// Anything else.
+    Done,
+}
+
+/// Why a slot's next execution is held.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hold {
+    /// A timed restart back-off.
+    Backoff,
+    /// The restart policy declined another execution at this generation.
+    Policy,
+}
+
+impl Hold {
+    fn of(blocked: bool, timed: bool) -> Option<Self> {
+        blocked.then_some(if timed { Self::Backoff } else { Self::Policy })
+    }
+}
+
+/// Slots this controller found held, with the kind of hold and when it
+/// first did.
+#[derive(Default)]
+struct BackoffHolds(BTreeMap<(Object, u16), (Hold, std::time::Instant)>);
+
+#[derive(Debug, PartialEq)]
+enum BackoffChange {
+    Held(Hold),
+    Released(Hold, Duration),
+}
+
+impl BackoffHolds {
+    /// The change to log for this slot, once per change. A hold of another
+    /// kind starts a new hold.
+    fn note(
+        &mut self,
+        slot: (Object, u16),
+        hold: Option<Hold>,
+        now: std::time::Instant,
+    ) -> Option<BackoffChange> {
+        let Some(hold) = hold else {
+            return self.0.remove(&slot).map(|(kind, since)| {
+                BackoffChange::Released(kind, now.saturating_duration_since(since))
+            });
+        };
+        if self.0.get(&slot).is_some_and(|(kind, _)| *kind == hold) {
+            return None;
+        }
+        self.0.insert(slot, (hold, now));
+        Some(BackoffChange::Held(hold))
+    }
+}
+
+/// The condition each hold change is logged under.
+fn hold_condition(change: &BackoffChange) -> &'static str {
+    match change {
+        BackoffChange::Held(Hold::Backoff) => RESTART_BACKOFF_HELD,
+        BackoffChange::Held(Hold::Policy) => RESTART_POLICY_HELD,
+        BackoffChange::Released(Hold::Backoff, _) => RESTART_BACKOFF_RELEASED,
+        BackoffChange::Released(Hold::Policy, _) => RESTART_POLICY_RELEASED,
+    }
+}
+
+fn log_hold(change: BackoffChange, object: Object, replica: u16, generation: Version) {
+    let condition = hold_condition(&change);
+    match change {
+        BackoffChange::Held(Hold::Backoff) => tracing::info!(
+            condition,
+            service = %object.id,
+            replica,
+            generation,
+            "replica's next execution held by the restart back-off"
+        ),
+        BackoffChange::Held(Hold::Policy) => tracing::info!(
+            condition,
+            service = %object.id,
+            replica,
+            generation,
+            "replica not restarted: its restart policy declines another execution at this generation"
+        ),
+        BackoffChange::Released(hold, held) => tracing::info!(
+            condition,
+            service = %object.id,
+            replica,
+            generation,
+            held_ms = u64::try_from(held.as_millis()).unwrap_or(u64::MAX),
+            "{}",
+            if hold == Hold::Backoff {
+                "restart back-off over; the replica may be offered again"
+            } else {
+                "restart policy hold over; the slot has a new generation"
+            }
+        ),
+    }
+}
+
+/// Why control offered a permit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Offer {
+    /// The old permit, for its ordered cleanup.
+    Cleanup,
+    /// The new permit, on a reservation this controller made (`true`) or
+    /// one the slot kept.
+    Start { reserved_here: bool },
+}
+
+impl Offer {
+    /// The `purpose` and `reservation` fields of the offer milestone.
+    fn fields(self) -> (&'static str, Option<&'static str>) {
+        match self {
+            Self::Cleanup => ("cleanup", None),
+            Self::Start { reserved_here } => {
+                ("start", Some(if reserved_here { "new" } else { "kept" }))
+            }
+        }
+    }
+}
+
+fn log_offer(object: Object, replica: u16, node: NodeActor, generation: Version, offer: Offer) {
+    let (purpose, reservation) = offer.fields();
+    tracing::info!(
+        condition = REPLACEMENT_OFFERED,
+        service = %object.id,
+        replica,
+        node = %node.node_id,
+        generation,
+        purpose,
+        reservation,
+        "offered a replica permit to its reserved host"
+    );
+}
 
 pub(crate) fn boot_time() -> Result<PlacementTime, Failure> {
     let (boot, elapsed) = canaveral_supervisor::BootClock::open()
@@ -35,6 +211,17 @@ pub(crate) async fn submit(
     action: RemotePlacement,
     signal: Option<&ChangeSignal>,
 ) -> Result<Applied, Failure> {
+    submit_at(store, replicated, controller, action, signal, boot_time()?).await
+}
+
+pub(crate) async fn submit_at(
+    store: &SqliteStore,
+    replicated: bool,
+    controller: NodeActor,
+    action: RemotePlacement,
+    signal: Option<&ChangeSignal>,
+    time: PlacementTime,
+) -> Result<Applied, Failure> {
     let command = Command::V2(CommandV2 {
         actor: Actor::Internal,
         at: 0,
@@ -42,7 +229,7 @@ pub(crate) async fn submit(
         if_match: None,
         mutation: Mutation::RemotePlacement {
             controller,
-            time: boot_time()?,
+            time,
             action: Box::new(action),
         },
     });
@@ -96,8 +283,9 @@ impl RegistryCredentials for Anonymous {
 }
 
 /// A project-scoped import catalogue supplied on the control process.
+#[derive(Clone)]
 pub(crate) struct ImportCatalogue {
-    imports: BTreeMap<(ProjectScope, Uuid), RegistryReference>,
+    imports: Arc<BTreeMap<(ProjectScope, Uuid), RegistryReference>>,
     staging: PathBuf,
     #[cfg(all(test, target_os = "linux", feature = "native-host-fixture"))]
     pub(crate) fixture_ca: Option<Vec<u8>>,
@@ -148,7 +336,7 @@ impl ImportCatalogue {
         private_file::private_state_dir(&staging)
             .map_err(|_| local("could not open private registry resolution directory"))?;
         Ok(Self {
-            imports,
+            imports: Arc::new(imports),
             staging,
             #[cfg(all(test, target_os = "linux", feature = "native-host-fixture"))]
             fixture_ca: None,
@@ -215,10 +403,137 @@ impl ImportCatalogue {
     }
 }
 
+async fn bounded_image_lookup(
+    lookup: impl Future<Output = Option<ServiceImages>>,
+) -> Option<ServiceImages> {
+    tokio::time::timeout(IMAGE_LOOKUP_TIMEOUT, lookup)
+        .await
+        .ok()
+        .flatten()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ImageWork {
+    object: Object,
+    generation: Version,
+    // A scale-only edit preserves the generation but still resets retry pacing.
+    replicas: u16,
+}
+
+struct ImageRetry {
+    work: ImageWork,
+    delay: Duration,
+    ready_at: Instant,
+    seen: bool,
+}
+
+#[derive(Default)]
+struct ImageResolutions {
+    tasks: JoinSet<Option<ServiceImages>>,
+    active: HashMap<Id, (ImageWork, AbortHandle)>,
+    retries: BTreeMap<Object, ImageRetry>,
+}
+
+impl ImageResolutions {
+    fn eligible(&mut self, work: ImageWork) -> bool {
+        let ready = self.retries.get_mut(&work.object).is_none_or(|retry| {
+            retry.seen = true;
+            retry.work != work || Instant::now() >= retry.ready_at
+        });
+        if self
+            .retries
+            .get(&work.object)
+            .is_some_and(|retry| retry.work != work)
+        {
+            self.retries.remove(&work.object);
+        }
+        let mut already_active = false;
+        for (running, handle) in self.active.values() {
+            if running.object == work.object {
+                already_active = true;
+                if *running != work {
+                    handle.abort();
+                }
+            }
+        }
+        ready && !already_active && self.tasks.len() < MAX_IMAGE_LOOKUPS
+    }
+
+    fn spawn(
+        &mut self,
+        work: ImageWork,
+        lookup: impl Future<Output = Option<ServiceImages>> + Send + 'static,
+    ) {
+        let handle = self.tasks.spawn(lookup);
+        self.active.insert(handle.id(), (work, handle));
+    }
+
+    fn finish(&mut self) -> Option<(ImageWork, Option<ServiceImages>)> {
+        while let Some(joined) = self.tasks.try_join_next_with_id() {
+            let (id, images) = match joined {
+                Ok((id, images)) => (id, images),
+                Err(error) if error.is_cancelled() => {
+                    self.active.remove(&error.id());
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(task = %error.id(), "service image resolution task failed");
+                    (error.id(), None)
+                }
+            };
+            let (work, _) = self.active.remove(&id).expect("tracked image lookup");
+            return Some((work, images));
+        }
+        None
+    }
+
+    fn forget(&mut self, object: Object) {
+        self.retries.remove(&object);
+        for (work, handle) in self.active.values() {
+            if work.object == object {
+                handle.abort();
+            }
+        }
+    }
+
+    fn failed(&mut self, work: ImageWork) {
+        let delay = self
+            .retries
+            .get(&work.object)
+            .filter(|retry| retry.work == work)
+            .map_or(IMAGE_RETRY_INITIAL, |retry| {
+                (2 * retry.delay).min(IMAGE_RETRY_CAP)
+            });
+        self.retries.insert(
+            work.object,
+            ImageRetry {
+                work,
+                delay,
+                ready_at: Instant::now() + delay,
+                seen: true,
+            },
+        );
+    }
+
+    fn end_scan(&mut self) {
+        // Deleted services no longer appear in scans. Retain only retry
+        // state seen on this pass or created by a completion during it.
+        self.retries
+            .retain(|_, retry| std::mem::take(&mut retry.seen));
+    }
+}
+
 pub(crate) struct PlacementReconciler {
     controller: NodeActor,
     after: Option<Uuid>,
     current: Option<(Object, u16, u16, Option<u16>)>,
+    images: ImageResolutions,
+    #[cfg(test)]
+    test_time: Option<PlacementTime>,
+    backoff: BackoffHolds,
+    /// Slots and generations this controller reserved a host for and has
+    /// not yet offered a permit, for the offer milestone only.
+    reserved: BTreeSet<(Object, u16, Version)>,
 }
 
 impl PlacementReconciler {
@@ -227,7 +542,46 @@ impl PlacementReconciler {
             controller,
             after: None,
             current: None,
+            backoff: BackoffHolds::default(),
+            reserved: BTreeSet::new(),
+            images: ImageResolutions::default(),
+            #[cfg(test)]
+            test_time: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_at(controller: NodeActor, time: PlacementTime) -> Self {
+        Self {
+            test_time: Some(time),
+            ..Self::new(controller)
+        }
+    }
+
+    fn placement_time(&self) -> Result<PlacementTime, Failure> {
+        #[cfg(test)]
+        if let Some(time) = self.test_time {
+            return Ok(time);
+        }
+        boot_time()
+    }
+
+    async fn submit(
+        &self,
+        store: &SqliteStore,
+        replicated: bool,
+        action: RemotePlacement,
+        signal: Option<&ChangeSignal>,
+    ) -> Result<Applied, Failure> {
+        submit_at(
+            store,
+            replicated,
+            self.controller,
+            action,
+            signal,
+            self.placement_time()?,
+        )
+        .await
     }
 
     fn next_slot(&mut self) -> Option<(Object, u16)> {
@@ -258,6 +612,73 @@ impl PlacementReconciler {
         imports: Option<&ImportCatalogue>,
         signal: Option<&ChangeSignal>,
     ) -> Result<bool, Failure> {
+        self.step_with_resolver(store, replicated, signal, |project, spec| {
+            imports.map(|imports| {
+                let imports = imports.clone();
+                let spec = spec.clone();
+                bounded_image_lookup(async move { imports.resolve(project, &spec).await.ok() })
+            })
+        })
+        .await
+    }
+
+    async fn record_images(
+        &mut self,
+        store: &SqliteStore,
+        replicated: bool,
+        signal: Option<&ChangeSignal>,
+        work: ImageWork,
+        images: Option<ServiceImages>,
+    ) -> Result<(), Failure> {
+        let success = images.is_some();
+        let result = self
+            .submit(
+                store,
+                replicated,
+                RemotePlacement::ResolveImages {
+                    object: work.object,
+                    generation: work.generation,
+                    images,
+                },
+                signal,
+            )
+            .await;
+        match result {
+            // The mutation checks the desired generation atomically with
+            // the write. A removed service or a concurrent pin is finished too.
+            Ok(_) if success => self.images.forget(work.object),
+            Ok(_) => self.images.failed(work),
+            Err(Failure::Api(
+                ErrorCode::PermanentReportStale
+                | ErrorCode::NotFound
+                | ErrorCode::OperationConflict,
+            )) => {}
+            Err(Failure::Api(ErrorCode::InvalidRequest)) if success => {
+                // For example, policy no longer permits registry images.
+                self.images.failed(work);
+            }
+            Err(error) => {
+                self.images.failed(work);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn step_with_resolver<F>(
+        &mut self,
+        store: &SqliteStore,
+        replicated: bool,
+        signal: Option<&ChangeSignal>,
+        resolve: impl FnOnce(ProjectScope, &ServiceSpec) -> Option<F>,
+    ) -> Result<bool, Failure>
+    where
+        F: Future<Output = Option<ServiceImages>> + Send + 'static,
+    {
+        if let Some((work, images)) = self.images.finish() {
+            self.record_images(store, replicated, signal, work, images)
+                .await?;
+        }
         if self.current.is_none() {
             let View::PermanentReconcile { items, next_after } = self
                 .read(
@@ -283,12 +704,41 @@ impl PlacementReconciler {
                 .then_some((item.object, 0, item.replicas, item.retiring))
             });
             if items.is_empty() {
+                self.images.end_scan();
                 return Ok(false);
             }
         }
         let Some((object, replica)) = self.next_slot() else {
             return Ok(true);
         };
+        // A cleanup offer retires the old permit, so the same slot is
+        // visited again at once: its start offer does not wait for the next
+        // scan. Each visit makes at most one offer, and a slot gets at most
+        // SLOT_VISITS visits in a pass.
+        let mut resolve = Some(resolve);
+        for _ in 0..SLOT_VISITS {
+            if self
+                .visit(store, replicated, &mut resolve, signal, object, replica)
+                .await?
+                != Visit::CleanedUp
+            {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
+    /// One look at a slot: read its committed state and submit at most one
+    /// placement action.
+    async fn visit<F: Future<Output = Option<ServiceImages>> + Send + 'static>(
+        &mut self,
+        store: &SqliteStore,
+        replicated: bool,
+        resolve: &mut Option<impl FnOnce(ProjectScope, &ServiceSpec) -> Option<F>>,
+        signal: Option<&ChangeSignal>,
+        object: Object,
+        replica: u16,
+    ) -> Result<Visit, Failure> {
         let View::PermanentExecution(view) = self
             .read(store, QueryKind::PermanentExecution { object, replica })
             .await?
@@ -298,11 +748,14 @@ impl PlacementReconciler {
         let resource = &view.resource;
         let deleting = resource.state == PermanentState::Deleting;
         let scaling_down = view.retiring_replica == Some(replica);
+        if resource.state != PermanentState::Desired {
+            self.images.forget(object);
+        }
         if !scaling_down && replica >= resource.spec.replica_count() {
-            return Ok(true);
+            return Ok(Visit::Done);
         }
         if resource.state != PermanentState::Desired && !deleting {
-            return Ok(true);
+            return Ok(Visit::Done);
         }
         let ready_to_clean = |permit| {
             view.runs.iter().any(|run| {
@@ -326,6 +779,20 @@ impl PlacementReconciler {
                             && run.hold.is_none()))
             })
         };
+        if !deleting && !scaling_down {
+            let change = self.backoff.note(
+                (object, replica),
+                Hold::of(view.restart_blocked, view.restart_reserved),
+                std::time::Instant::now(),
+            );
+            if let Some(change) = change {
+                log_hold(change, object, replica, resource.generation);
+            }
+        } else {
+            self.backoff.0.remove(&(object, replica));
+            self.reserved
+                .retain(|(held, slot, _)| (*held, *slot) != (object, replica));
+        }
         if deleting || scaling_down {
             // Renewal is withdrawn. A possibly running permit waits for
             // the host's ordered report before reconciliation can release it.
@@ -336,26 +803,25 @@ impl PlacementReconciler {
                     generation: permit.generation,
                     node: permit.node,
                 },
-                Some(_) => return Ok(true),
+                Some(_) => return Ok(Visit::Done),
                 None if scaling_down
                     || view.reservation.is_some()
                     || replica + 1 == resource.spec.replica_count() =>
                 {
                     RemotePlacement::Release { object, replica }
                 }
-                None => return Ok(true),
+                None => return Ok(Visit::Done),
             };
-            return match submit(store, replicated, self.controller, action, signal).await {
-                Ok(_) | Err(Failure::Api(ErrorCode::PermanentBusy)) => Ok(true),
+            return match self.submit(store, replicated, action, signal).await {
+                Ok(_) | Err(Failure::Api(ErrorCode::PermanentBusy)) => Ok(Visit::Done),
                 Err(error) => Err(error),
             };
         }
         if let Some(permit) = view.permit {
             if ready_to_clean(permit) {
-                submit(
+                self.submit(
                     store,
                     replicated,
-                    self.controller,
                     RemotePlacement::Offer {
                         object,
                         replica,
@@ -365,25 +831,37 @@ impl PlacementReconciler {
                     signal,
                 )
                 .await?;
+                log_offer(
+                    object,
+                    replica,
+                    permit.node,
+                    permit.generation,
+                    Offer::Cleanup,
+                );
+                return Ok(Visit::CleanedUp);
             }
-            return Ok(true);
+            return Ok(Visit::Done);
         }
+        // An older generation's reservation, or one the restart policy
+        // leaves unused at this generation, goes back to the host's budget
+        // once the old permit is cleaned up. A timed back-off keeps its
+        // reservation for the restart.
         if view
             .reservation
             .is_some_and(|held| held.generation < resource.generation)
+            || (view.reservation.is_some() && view.restart_blocked && !view.restart_reserved)
         {
-            submit(
+            self.submit(
                 store,
                 replicated,
-                self.controller,
                 RemotePlacement::Release { object, replica },
                 signal,
             )
             .await?;
-            return Ok(true);
+            return Ok(Visit::Done);
         }
         if view.restart_blocked {
-            return Ok(true);
+            return Ok(Visit::Done);
         }
         let View::ServicePlacement {
             images_pinned,
@@ -395,7 +873,7 @@ impl PlacementReconciler {
                 QueryKind::ServicePlacement {
                     object,
                     replica,
-                    time: boot_time()?,
+                    time: self.placement_time()?,
                 },
             )
             .await?
@@ -403,31 +881,37 @@ impl PlacementReconciler {
             return Err(local("unexpected service placement state"));
         };
         let generation = resource.generation;
-        let action = if !images_pinned {
-            // Resolve once per service generation. Other replicas will read
-            // the same committed pin on their own passes.
-            if replica != 0 {
-                return Ok(true);
+        if !images_pinned {
+            // Other replicas use the same committed pin.
+            if replica == 0 {
+                let work = ImageWork {
+                    object,
+                    generation,
+                    replicas: resource.spec.replica_count(),
+                };
+                if self.images.eligible(work) {
+                    let PermanentConfig::Service(spec) = &resource.spec.workload else {
+                        return Err(local("unexpected service specification"));
+                    };
+                    if let Some(lookup) = registry_allowed
+                        .then(|| {
+                            resolve
+                                .take()
+                                .and_then(|lookup| lookup(resource.project, spec))
+                        })
+                        .flatten()
+                    {
+                        self.images.spawn(work, lookup);
+                    } else {
+                        self.record_images(store, replicated, signal, work, None)
+                            .await?;
+                    }
+                }
             }
-            let images = if let (true, Some(imports), PermanentConfig::Service(spec)) =
-                (registry_allowed, imports, &resource.spec.workload)
-            {
-                tokio::time::timeout(
-                    Duration::from_secs(8),
-                    imports.resolve(resource.project, spec),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-            } else {
-                None
-            };
-            RemotePlacement::ResolveImages {
-                object,
-                generation,
-                images,
-            }
-        } else if let Some(reservation) = view
+            return Ok(Visit::Done);
+        }
+        self.images.forget(object);
+        let action = if let Some(reservation) = view
             .reservation
             .filter(|reservation| reservation.generation == generation)
         {
@@ -451,10 +935,42 @@ impl PlacementReconciler {
                 ledger_revision: expected_revision,
             }
         } else {
-            return Ok(true);
+            return Ok(Visit::Done);
         };
-        submit(store, replicated, self.controller, action, signal).await?;
-        Ok(true)
+        let milestone = match &action {
+            RemotePlacement::Offer { node, .. } => Some((REPLACEMENT_OFFERED, *node)),
+            RemotePlacement::Reserve { node, .. } => Some((REPLACEMENT_RESERVED, *node)),
+            _ => None,
+        };
+        self.submit(store, replicated, action, signal).await?;
+        match milestone {
+            Some((REPLACEMENT_OFFERED, node)) => {
+                let reserved_here = self.reserved.remove(&(object, replica, generation));
+                log_offer(
+                    object,
+                    replica,
+                    node,
+                    generation,
+                    Offer::Start { reserved_here },
+                );
+            }
+            Some((_, node)) => {
+                if self.reserved.len() >= RESERVED_REMEMBERED {
+                    self.reserved.clear();
+                }
+                self.reserved.insert((object, replica, generation));
+                tracing::info!(
+                    condition = REPLACEMENT_RESERVED,
+                    service = %object.id,
+                    replica,
+                    node = %node.node_id,
+                    generation,
+                    "reserved a host for a replica"
+                );
+            }
+            None => {}
+        }
+        Ok(Visit::Done)
     }
 }
 
@@ -487,6 +1003,124 @@ pub(crate) async fn run(
 mod tests {
     use super::*;
 
+    /// A slot held by the restart back-off is logged once when the hold is
+    /// first seen and once, with the held time, when it ends; other slots
+    /// and repeated scans log nothing.
+    #[test]
+    fn a_restart_backoff_hold_is_logged_once_when_held_and_once_when_released() {
+        let object = |id| Object {
+            collection: Collection::Permanent {
+                project: ProjectScope {
+                    organisation_id: Uuid::from_u128(2),
+                    project_id: Uuid::from_u128(3),
+                },
+                resource_kind: PermanentKind::Service,
+            },
+            id: Uuid::from_u128(id),
+        };
+        let start = std::time::Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let backoff = Hold::of(true, true);
+        let mut holds = BackoffHolds::default();
+        assert_eq!(holds.note((object(4), 0), None, at(0)), None);
+        assert_eq!(
+            holds.note((object(4), 0), backoff, at(1)),
+            Some(BackoffChange::Held(Hold::Backoff))
+        );
+        assert_eq!(holds.note((object(4), 0), backoff, at(3)), None);
+        assert_eq!(
+            holds.note((object(4), 1), backoff, at(3)),
+            Some(BackoffChange::Held(Hold::Backoff))
+        );
+        assert_eq!(
+            holds.note((object(4), 0), None, at(13)),
+            Some(BackoffChange::Released(
+                Hold::Backoff,
+                Duration::from_secs(12)
+            ))
+        );
+        assert_eq!(holds.note((object(4), 0), None, at(15)), None);
+        assert_eq!(holds.note((object(5), 1), None, at(15)), None);
+        assert_eq!(
+            holds.note((object(4), 1), None, at(16)),
+            Some(BackoffChange::Released(
+                Hold::Backoff,
+                Duration::from_secs(13)
+            ))
+        );
+        assert!(holds.0.is_empty());
+    }
+
+    /// A slot whose restart policy declines another execution (blocked with
+    /// no retry time) is a policy hold, named apart from the timed back-off
+    /// so it is not read as a wait. It is logged once and ends, with its
+    /// own name, only when the slot is no longer blocked.
+    #[test]
+    fn a_policy_hold_is_named_apart_from_the_restart_backoff() {
+        assert_eq!(Hold::of(false, false), None);
+        assert_eq!(Hold::of(false, true), None);
+        assert_eq!(Hold::of(true, true), Some(Hold::Backoff));
+        assert_eq!(Hold::of(true, false), Some(Hold::Policy));
+        let object = Object {
+            collection: Collection::Permanent {
+                project: ProjectScope {
+                    organisation_id: Uuid::from_u128(2),
+                    project_id: Uuid::from_u128(3),
+                },
+                resource_kind: PermanentKind::Service,
+            },
+            id: Uuid::from_u128(4),
+        };
+        let start = std::time::Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let policy = Hold::of(true, false);
+        let mut holds = BackoffHolds::default();
+        let held = holds.note((object, 0), policy, at(0)).unwrap();
+        assert_eq!(held, BackoffChange::Held(Hold::Policy));
+        assert_eq!(hold_condition(&held), "control_restart_policy_held");
+        assert_eq!(holds.note((object, 0), policy, at(60)), None);
+        let released = holds.note((object, 0), None, at(90)).unwrap();
+        assert_eq!(
+            released,
+            BackoffChange::Released(Hold::Policy, Duration::from_secs(90))
+        );
+        assert_eq!(hold_condition(&released), "control_restart_policy_released");
+        // A hold that changes kind starts again under the new name.
+        holds.note((object, 1), Hold::of(true, true), at(0));
+        let changed = holds.note((object, 1), policy, at(5)).unwrap();
+        assert_eq!(hold_condition(&changed), "control_restart_policy_held");
+        assert_eq!(
+            hold_condition(&BackoffChange::Held(Hold::Backoff)),
+            "control_restart_backoff_held"
+        );
+        assert_eq!(
+            hold_condition(&BackoffChange::Released(Hold::Backoff, Duration::ZERO)),
+            "control_restart_backoff_released"
+        );
+    }
+
+    /// The offer milestone says whether it hands back the old permit for
+    /// cleanup or offers the new one, and for a start whether this
+    /// controller reserved the host or the slot kept its reservation.
+    #[test]
+    fn an_offer_names_its_purpose_and_reservation() {
+        assert_eq!(Offer::Cleanup.fields(), ("cleanup", None));
+        assert_eq!(
+            Offer::Start {
+                reserved_here: true
+            }
+            .fields(),
+            ("start", Some("new"))
+        );
+        assert_eq!(
+            Offer::Start {
+                reserved_here: false
+            }
+            .fields(),
+            ("start", Some("kept"))
+        );
+    }
+
     #[test]
     fn visits_highest_retiring_slot_before_desired_replicas() {
         let controller = NodeActor {
@@ -510,6 +1144,92 @@ mod tests {
         assert_eq!(reconciler.next_slot(), Some((object, 1)));
         assert_eq!(reconciler.next_slot(), None);
     }
+    fn image_work(id: u128) -> ImageWork {
+        ImageWork {
+            object: Object {
+                collection: Collection::Permanent {
+                    project: ProjectScope {
+                        organisation_id: Uuid::from_u128(2),
+                        project_id: Uuid::from_u128(3),
+                    },
+                    resource_kind: PermanentKind::Service,
+                },
+                id: Uuid::from_u128(id),
+            },
+            generation: 1,
+            replicas: 1,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn image_retries_double_to_the_cap_and_reset() {
+        let mut images = ImageResolutions::default();
+        let work = image_work(4);
+        for seconds in [4, 8, 16, 32, 60, 60] {
+            assert!(images.eligible(work));
+            images.failed(work);
+            assert!(!images.eligible(work));
+            assert!(images.eligible(image_work(5)));
+            let delay = Duration::from_secs(seconds);
+            tokio::time::advance(delay - Duration::from_millis(1)).await;
+            assert!(!images.eligible(work));
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        // A successful pin forgets failure history.
+        images.forget(work.object);
+        images.failed(work);
+        assert_eq!(images.retries[&work.object].delay, IMAGE_RETRY_INITIAL);
+        // An edited spec is ready immediately, even after a failure.
+        for edited in [
+            ImageWork {
+                generation: 2,
+                ..work
+            },
+            ImageWork {
+                replicas: 2,
+                ..work
+            },
+        ] {
+            images.failed(work);
+            assert!(images.eligible(edited));
+            images.failed(edited);
+            assert_eq!(images.retries[&work.object].delay, IMAGE_RETRY_INITIAL);
+        }
+        images.end_scan();
+        images.end_scan();
+        assert!(images.retries.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn image_lookup_pool_limits_duplicates_and_total_in_flight() {
+        let mut images = ImageResolutions::default();
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        for id in 4..4 + MAX_IMAGE_LOOKUPS as u128 {
+            let work = image_work(id);
+            assert!(images.eligible(work));
+            let started = started.clone();
+            images.spawn(
+                work,
+                bounded_image_lookup(async move {
+                    started.send(id).unwrap();
+                    std::future::pending().await
+                }),
+            );
+            assert!(!images.eligible(work));
+        }
+        for _ in 0..MAX_IMAGE_LOOKUPS {
+            starts.recv().await.unwrap();
+        }
+        let extra = image_work(99);
+        assert!(!images.eligible(extra));
+        assert_eq!(images.tasks.len(), MAX_IMAGE_LOOKUPS);
+        tokio::time::advance(IMAGE_LOOKUP_TIMEOUT).await;
+        tokio::task::yield_now().await;
+        let (_, result) = images.finish().expect("hung lookup must time out");
+        assert!(result.is_none());
+        assert!(images.eligible(extra));
+    }
+
     use std::{fs, os::unix::fs::PermissionsExt};
 
     #[test]

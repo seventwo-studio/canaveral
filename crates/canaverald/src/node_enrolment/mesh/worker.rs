@@ -245,7 +245,7 @@ mod native {
         let config = InterfaceConfig {
             scope,
             node: subject.node_id,
-            private_key,
+            private_key: canaveral_mesh::PrivateKey::new(private_key),
             overlay_addresses: [address].into(),
             listen: SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), listen_port),
         };
@@ -391,8 +391,8 @@ mod native {
                     if !guard_ready(project_guard, running.clock.boot_id()) {
                         plan.project_networks.routes.clear();
                     }
-                    if let Err(error) = running.receive(plan) {
-                        tracing::warn!(%error, "mesh plan did not open the gate");
+                    if let Err(refusal) = running.receive(plan) {
+                        tracing::warn!(reason = %refusal, "mesh plan did not open the gate");
                         // A replay, mismatch or incomplete apply never opens
                         // a gate; stay connected to recover above the floor.
                         paths.status(running).into()
@@ -449,10 +449,17 @@ mod native {
         evidence: PathEvidence,
     }
 
+    #[derive(Default)]
+    struct Handshakes {
+        read: Option<(Duration, AppliedRevision)>,
+        last: BTreeMap<Uuid, Option<Duration>>,
+    }
+
     struct Probes {
         socket: UdpSocket,
         awaiting: BTreeMap<Uuid, Probe>,
         routes: Option<RouteChanges>,
+        handshakes: Handshakes,
     }
 
     impl Probes {
@@ -481,24 +488,44 @@ mod native {
             Ok(Self {
                 socket,
                 awaiting: BTreeMap::new(),
+                handshakes: Handshakes::default(),
                 routes,
             })
         }
 
-        fn status(&self, running: &NativeMesh) -> Status {
+        fn status(&mut self, running: &NativeMesh) -> Status {
             let now = running.clock.now();
             let stamp = running.mesh.enforced();
+            // Status is read every half second; handshake times are a
+            // diagnostic, so the per-peer WireGuard reads run at most once per
+            // check interval or revision. Ages are still computed now.
+            if let Some(stamp) = stamp.filter(|&stamp| {
+                self.handshakes.read.is_none_or(|(at, read)| {
+                    read != stamp || now.saturating_sub(at) >= PROBE_INTERVAL
+                })
+            }) {
+                self.handshakes.last = running
+                    .peers()
+                    .into_iter()
+                    .map(|node| {
+                        let stats = running.mesh.peer_stats(node).ok().flatten();
+                        (node, stats.and_then(|stats| stats.last_handshake))
+                    })
+                    .collect();
+                self.handshakes.read = Some((now, stamp));
+            }
             let peers = stamp.map_or_else(Vec::new, |stamp| {
                 running
                     .peers()
                     .into_iter()
                     .map(|node| {
-                        let age = running
-                            .mesh
-                            .peer_stats(node)
-                            .ok()
+                        let age = self
+                            .handshakes
+                            .last
+                            .get(&node)
+                            .copied()
                             .flatten()
-                            .and_then(|stats| now.checked_sub(stats.last_handshake?));
+                            .and_then(|at| now.checked_sub(at));
                         PeerStatus {
                             node_id: node,
                             node_incarnation: running
@@ -519,6 +546,12 @@ mod native {
                                 .flatten()
                                 .copied()
                                 .collect(),
+                            endpoint: running
+                                .verified
+                                .as_ref()
+                                .and_then(|plan| plan.peers.get(&node))
+                                .and_then(|peer| peer.candidate_endpoints.first().copied()),
+                            underlay_route_missing: false,
                         }
                     })
                     .collect()
@@ -530,7 +563,9 @@ mod native {
                     Condition::AwaitingMeshAdmission
                 },
                 gate: match running.deadline {
-                    Some(deadline) if now < deadline && stamp.is_some() => GateState::Open,
+                    Some(deadline) if now < deadline && running.mesh.kernel_grant_open() => {
+                        GateState::Open
+                    }
                     Some(_) => GateState::Expired,
                     None => GateState::Closed,
                 },
@@ -538,6 +573,7 @@ mod native {
                 kernel_deadline: running
                     .deadline
                     .map(|deadline| (running.clock.boot_id(), deadline)),
+                needs_operator: None,
             }
         }
 

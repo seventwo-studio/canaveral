@@ -296,23 +296,32 @@ async fn admit_with_permit(
         voter_keys_digest: heartbeat.policy.voter_keys_digest,
     };
     let authority = store.leader_command_authority().await.unwrap();
-    assert_eq!(
-        store
-            .propose_leader_command(
-                authority,
-                Command::V2(CommandV2 {
-                    actor: Actor::Internal,
-                    at: 0,
-                    operation: None,
-                    if_match: None,
-                    mutation: Mutation::AdmitProtectedExecution { admission }
-                })
-            )
-            .await
-            .unwrap()
-            .outcome,
-        Outcome::V1(Applied::Empty)
-    );
+    let command = Command::V2(CommandV2 {
+        actor: Actor::Internal,
+        at: 0,
+        operation: None,
+        if_match: None,
+        mutation: Mutation::AdmitProtectedExecution { admission },
+    });
+    // Fixture setup can lose a quorum reply. An identical active admission
+    // is idempotent. Keep both the original authority and admission position.
+    let receipt = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match store
+                .propose_leader_command(authority, command.clone())
+                .await
+            {
+                Err(canaveral_domain::StoreError::Unavailable) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                result => break result,
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("fixture admission for permit {permit_id} did not settle"))
+    .unwrap();
+    assert_eq!(receipt.outcome, Outcome::V1(Applied::Empty));
 }
 
 pub(super) fn verified_grant(reply: Reply, checkpoint: &Checkpoint) -> RenewalGrant {
@@ -753,13 +762,128 @@ pub(super) fn serve_renewal_listener(
                 &directory,
                 true,
                 600,
-                None,
+                // Refresh the TLS membership when enrolment commits, before accepting the new certificate.
+                Some(ChangeSignal::default()),
                 receiver,
             )
             .await;
         })
     };
     (stop, server)
+}
+
+#[tokio::test]
+async fn same_node_poll_requires_the_server_s_local_mesh_gate() {
+    let fixture = RenewalFixture::start().await;
+    let (local_probe, mut local_requests) = mesh::probe_channel();
+    let subject = fixture.subject;
+    let remaining = Arc::new(AtomicU64::new(0));
+    let observed = remaining.clone();
+    let local_worker = tokio::spawn(async move {
+        while let Some((node, reply)) = local_requests.recv().await {
+            assert_eq!(node, subject.node_id);
+            let _ = reply.send(Some(observed.load(Ordering::Acquire)));
+        }
+    });
+    let (client_probe, mut client_requests) = mesh::probe_channel();
+    let client = tokio::spawn(async move {
+        while let Some((_, reply)) = client_requests.recv().await {
+            let _ = reply.send(Some(15_000));
+        }
+    });
+    let mut listener = Listener {
+        socket: Some(fixture.listener),
+        ..Listener::new(None)
+    };
+    listener.set_replicated();
+    listener
+        .enable_ordinary_renewal(&fixture.store)
+        .await
+        .unwrap();
+    listener.set_local_placement_probe(local_probe);
+    let (stop, receiver) = tokio::sync::watch::channel(());
+    let directory = fixture.directory.path();
+    let server = listen(
+        listener,
+        fixture.store.clone(),
+        directory,
+        true,
+        600,
+        None,
+        receiver,
+    );
+    let exercise = async {
+        let mesh_key = mesh::LocalKey::generate().unwrap();
+        let public_key = STANDARD
+            .decode(mesh_key.public_string())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        mesh::IdentityFile::open_or_create(directory, subject, Some(mesh_key)).unwrap();
+        let state = MemberState::bootstrap(
+            directory,
+            subject,
+            &STANDARD.encode(fixture.key.serialize_der()),
+            fixture.checkpoint,
+        )
+        .await
+        .unwrap();
+        member::contact_mesh(
+            &state,
+            &fixture.key,
+            mesh::Request {
+                nonce: Uuid::new_v4(),
+                public_key,
+                endpoint: "192.0.2.33:51820".parse().unwrap(),
+                publish_new_key: true,
+                previous_public: None,
+                floor: None,
+                applied: None,
+            },
+        )
+        .await
+        .unwrap();
+        let poll = || {
+            member::contact_placement(
+                &state,
+                &fixture.key,
+                placement::Request::Poll {
+                    nonce: Uuid::new_v4(),
+                    after: None,
+                },
+                client_probe.clone(),
+            )
+        };
+        assert!(matches!(
+            poll().await,
+            Err(Failure::Api(ErrorCode::Unavailable))
+        ));
+        remaining.store(15_000, Ordering::Release);
+        assert!(matches!(
+            poll().await,
+            Ok(placement::Reply::Dispatch { controller, recipient, dispatch: None, .. })
+                if controller == subject.actor() && recipient == subject
+        ));
+        remaining.store(9_999, Ordering::Release);
+        assert!(matches!(
+            poll().await,
+            Err(Failure::Api(ErrorCode::Unavailable))
+        ));
+        local_worker.abort();
+        assert!(matches!(
+            poll().await,
+            Err(Failure::Api(ErrorCode::Unavailable))
+        ));
+        stop.send(()).unwrap();
+    };
+    tokio::join!(server, exercise);
+    client.abort();
+    Arc::try_unwrap(fixture.store)
+        .ok()
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1281,7 +1405,9 @@ async fn fifty_enrolled_hosts_share_the_fifo_renewal_lane() {
         50,
     )
     .await;
-    let lane = Arc::new(renewal::Lane::new(OrdinaryRenewal::FixedEpoch));
+    let lane = Arc::new(renewal::Lane::for_integration_test(
+        OrdinaryRenewal::FixedEpoch,
+    ));
     let attempt = Some(first_attempt(&fixture.store).await);
     let mut calls = JoinSet::new();
     let blocked = lane.pause().await;
@@ -1758,3 +1884,86 @@ async fn project_endpoint_reads_run_as_the_authenticated_host() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn ingress_snapshot_uses_authenticated_ingress_node_over_mtls() {
+    let RenewalFixture {
+        directory,
+        store,
+        listener,
+        authority,
+        operator,
+        ..
+    } = RenewalFixture::start().await;
+    let endpoint = listener.local_addr().unwrap();
+    let (stop, server) = serve_renewal_listener(
+        listener,
+        store.clone(),
+        directory.path().to_owned(),
+        Arc::new(renewal::Lane::new(OrdinaryRenewal::FixedEpoch)),
+    );
+    let trusted = [authority.certificate.clone()];
+    let mut inventory = canaverald::inventory(directory.path(), true).await.unwrap();
+    inventory.platform = HostPlatform::Linux;
+    inventory.architecture = "aarch64".into();
+    let (key, leaf) = tests::enrol_host(
+        &store,
+        operator,
+        &inventory,
+        endpoint,
+        &trusted,
+        [47; 32],
+        (canaveral_domain::HostRole::Ingress, None),
+    )
+    .await;
+    let fetch = async |credentials| {
+        let nonce = Uuid::new_v4();
+        let reply = tokio::time::timeout(DEADLINE, async {
+            let mut connection = connect(&[endpoint], &trusted, credentials)
+                .await
+                .expect("connect to ingress control listener over TLS");
+            ingress::exchange(
+                &mut connection,
+                ingress::Request::Snapshot {
+                    nonce,
+                    observations: IngressObservations::Complete(Default::default()),
+                    challenge_ack: None,
+                },
+            )
+            .await
+            .expect("exchange ingress snapshot over TLS")
+        })
+        .await
+        .expect("ingress snapshot exchange timed out");
+        (nonce, reply)
+    };
+    let (_, anonymous) = fetch(None).await;
+    assert!(matches!(
+        anonymous,
+        Reply::Rejected {
+            code: ErrorCode::InvalidCredentials
+        }
+    ));
+    let (nonce, authenticated) = fetch(Some((&key, &leaf))).await;
+    let reply = match authenticated {
+        Reply::IngressV1 { reply } => reply,
+        Reply::Rejected { code } => panic!("authenticated projection refused: {code:?}"),
+        _ => panic!("unexpected authenticated projection reply"),
+    };
+    assert!(reply.matches(nonce, leaf.subject, authority.node, true));
+    let projection = reply.projection.unwrap();
+    assert_eq!(projection.node, leaf.subject.actor());
+    assert!(projection.publications.is_empty());
+    assert!(projection.preparations.is_empty());
+    assert!(projection.withdrawals.is_empty());
+    stop.send(()).unwrap();
+    server.await.unwrap();
+    Arc::try_unwrap(store)
+        .unwrap_or_else(|_| panic!("fixture store still held"))
+        .shutdown()
+        .await
+        .unwrap();
+}
+
+#[path = "hostname_challenge_tests.rs"]
+mod hostname_challenge_tests;

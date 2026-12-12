@@ -1,6 +1,8 @@
 use super::*;
 use std::collections::BTreeMap;
 
+pub(super) const IMAGE_RESOLUTION_UNCONFIRMED: &str = "registry_resolution_unconfirmed";
+
 const ADMISSION_SECONDS: u64 = 5;
 const ADMISSION_NANOS: u64 = ADMISSION_SECONDS * 1_000_000_000;
 
@@ -25,7 +27,7 @@ fn service(reader: &impl Reader, object: Object) -> Decision<(PermanentResource,
 
 /// How a host's mesh admission is checked. The controller also requires its
 /// own grant, observed recently on its boot clock. A status read has only
-/// committed state: any unexpired grant. No controller attests itself.
+/// committed state: any unexpired grant.
 #[derive(Clone, Copy)]
 pub(super) enum Gate {
     Controller {
@@ -157,8 +159,7 @@ fn nodes(reader: &impl Reader) -> StorageResult<Vec<Node>> {
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum HostVerdict {
-    /// The controller itself, or a host the service's organisation must not
-    /// learn about.
+    /// A host the service's organisation must not learn about.
     Hidden,
     Refused(PlacementBlockReason),
     /// Passed every host check; the scheduler explanation says whether its
@@ -179,9 +180,6 @@ pub(super) fn host_verdict(
 ) -> Decision<HostVerdict> {
     use PlacementBlockReason::*;
     let cluster = &node.cluster;
-    if matches!(gate, Gate::Controller { controller, .. } if controller.node_id == node.id) {
-        return Ok(HostVerdict::Hidden);
-    }
     let container_role = cluster.roles.host.contains(&HostRole::Container);
     if cluster.tenancy
         != (NodeTenancy::Dedicated {
@@ -272,9 +270,15 @@ pub(super) fn replica_steps(
     {
         return Ok(Vec::new());
     }
+    let images_pinned = pinned(reader, object, value.generation)?.is_some();
     let service_block = if !registry_allowed(reader, value.project)? {
         Some(PlacementBlockReason::ImageSourceNotAllowed)
-    } else if pinned(reader, object, value.generation)?.is_none() {
+    } else if !images_pinned
+        && value
+            .conditions
+            .iter()
+            .any(|condition| condition.reason == IMAGE_RESOLUTION_UNCONFIRMED)
+    {
         Some(PlacementBlockReason::ImagesUnresolved)
     } else {
         None
@@ -297,6 +301,7 @@ pub(super) fn replica_steps(
             }
             None => match service_block {
                 Some(reason) => RemotePlacementStep::Blocked { reason },
+                None if !images_pinned => RemotePlacementStep::Pending,
                 None => host_step(reader, object, replica, value, &nodes, clock)?,
             },
         };
@@ -323,6 +328,9 @@ fn host_step(
         });
     }
     let assignment = permanent_assignment(object, replica);
+    // Ranked by whether the host could ever take the replica, then by
+    // progress, so a host waiting on admission, a network slot, a hold or
+    // budget in use is shown over one that never could.
     let mut shown = None;
     for node in nodes {
         let reason = match host_verdict(
@@ -335,7 +343,19 @@ fn host_step(
             Gate::Committed,
         )? {
             HostVerdict::Hidden => continue,
-            HostVerdict::Refused(reason) => reason,
+            HostVerdict::Refused(reason) => {
+                use PlacementBlockReason::*;
+                let possible = match reason {
+                    ProjectNetworkPoolExhausted
+                    | ProjectHostSlicesExhausted
+                    | ProjectHostAddressesExhausted
+                    | HostProjectNetworkLimit
+                    | ProjectNetworkCleanupPending
+                    | CapacityHeld => fits_when_empty(value, node)?,
+                    _ => !never_eligible(reason),
+                };
+                (possible, reason)
+            }
             HostVerdict::Candidate(NodePlacementExplanation {
                 decision: PlacementDecision::Place { .. },
                 ..
@@ -343,13 +363,40 @@ fn host_step(
             HostVerdict::Candidate(NodePlacementExplanation {
                 decision: PlacementDecision::Blocked { reason, .. },
                 ..
-            }) => allocation_refusal(reason),
+            }) => (fits_when_empty(value, node)?, allocation_refusal(reason)),
         };
         shown = shown.max(Some(reason));
     }
     Ok(RemotePlacementStep::Blocked {
-        reason: shown.unwrap_or(PlacementBlockReason::NoEligibleHost),
+        reason: shown.map_or(PlacementBlockReason::NoEligibleHost, |(_, reason)| reason),
     })
+}
+
+/// Host refusals that no change of state, admission or use can lift.
+fn never_eligible(reason: PlacementBlockReason) -> bool {
+    use PlacementBlockReason::*;
+    matches!(
+        reason,
+        TenancyNotDedicated | PlatformUnsupported | RoleMissing | HostRemoved
+    )
+}
+
+/// Whether the host could take the replica with nothing reserved on it:
+/// false for an architecture mismatch or a budget below the replica.
+fn fits_when_empty(value: &PermanentResource, node: &Node) -> Decision<bool> {
+    let request = value
+        .spec
+        .placement_for(value.project, node)
+        .ok_or(StoreError::Corrupt)?;
+    let empty = CapacityLedger::default();
+    Ok(scheduler::allocation(
+        &request,
+        PlacementNode {
+            node,
+            ledger: &empty,
+        },
+    )
+    .is_ok())
 }
 
 /// Add the derived placement status to a service read. A blocked slot also
@@ -634,8 +681,7 @@ pub(super) fn prepare(
             observed,
         } => {
             let target = standing(reader, node)?;
-            if node == controller
-                || target.cluster.identity.mesh_endpoint().is_none()
+            if target.cluster.identity.mesh_endpoint().is_none()
                 || target.cluster.identity.revision != identity_revision
                 || time
                     .elapsed_since(observed)
@@ -672,7 +718,7 @@ pub(super) fn prepare(
                 }
                 return Ok(plan);
             }
-            let reason = "registry_resolution_unconfirmed";
+            let reason = IMAGE_RESOLUTION_UNCONFIRMED;
             if let Some(images) = images {
                 let ids: std::collections::BTreeSet<_> = spec
                     .containers
@@ -791,8 +837,7 @@ pub(super) fn prepare(
                 return Ok(plan);
             }
             let target = standing(reader, node)?;
-            if node == controller
-                || value.generation != generation
+            if value.generation != generation
                 || !eligible(&target, value.project)
                 || pinned(reader, object, generation)?.is_none()
                 || !admitted(reader, &target, clock, controller, time)?
@@ -831,7 +876,15 @@ pub(super) fn prepare(
             let retiring = permanent::retiring_replica(reader, object, &value)? == Some(replica);
             let superseded = value.state == PermanentState::Desired
                 && reservation.is_some_and(|held| held.generation < value.generation);
-            if !retiring && (!(deleting || superseded) || replica >= value.spec.replica_count()) {
+            // The restart policy declined another execution at this
+            // generation, so nothing will reuse the host's reservation.
+            let suppressed = value.state == PermanentState::Desired
+                && reservation.is_some_and(|held| held.generation == value.generation)
+                && permanent::restart_suppressed(reader, object, replica, value.generation)?;
+            if !retiring
+                && (!(deleting || superseded || suppressed)
+                    || replica >= value.spec.replica_count())
+            {
                 return Err(ErrorCode::PermanentReportStale.into());
             }
             // Unassign can accept committed stop evidence with a permit
@@ -882,7 +935,10 @@ pub(super) fn prepare(
             if !disjoint_workload_range(range_base, range_prefix) {
                 return Err(ErrorCode::InvalidRequest.into());
             }
-            if !eligible(&standing(reader, node)?, project) {
+            let host = standing(reader, node)?;
+            if !eligible(&host, project)
+                && !ingress::may_activate_slice(reader, &host, project, generation)?
+            {
                 return Err(ErrorCode::PermanentReportAuthority.into());
             }
             project_network::activate(&mut plan, reader, project, node, generation)?;
@@ -1038,7 +1094,7 @@ fn report(
                 && registry_allowed(reader, view.resource.project)? =>
         {
             update(PermanentRunUpdate::MarkDispatched {
-                operation_id: Uuid::from_u128(work.permit.id.into()),
+                operation_id: permanent::remote_operation(work),
                 unstarted: true,
             })
         }
@@ -1123,10 +1179,7 @@ fn report(
                     RemoteRefusal::ExecutorRefused => "remote_executor_refused",
                 }
                 .into(),
-                message: Some(format!(
-                    "Replica {}, permit {}",
-                    work.replica, work.permit.id
-                )),
+                message: Some(permanent::refusal_message(work.replica, work.permit.id)),
                 ..PermanentConditionType::HostUncertain.condition()
             });
             let mut plan = Plan::new(Applied::Empty);

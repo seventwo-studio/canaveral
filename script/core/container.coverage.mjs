@@ -7,6 +7,12 @@ export const rustRuns = [
   },
   {
     job: 'core/container-native',
+    command: 'cargo test -p canaveral-container --lib --locked',
+    targets: ['canaveral_container'],
+    platformJob: true,
+  },
+  {
+    job: 'core/container-native',
     command: 'cargo test -p canaveral-container --features native-fixture --test containerd_native --locked',
     targets: ['containerd_native'],
     customTargets: ['containerd_native'],
@@ -33,6 +39,9 @@ export const rustRuns = [
     platformJob: true,
     explicitIgnored: [
       'node_enrolment::control::renewal_tests::host_executor_native::enrolled_container_stops_when_its_control_grants_end',
+      'node_enrolment::executor::worker::ingress::native::routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse',
+      'node_enrolment::executor::worker::ingress::tests::ingress_platform_retries_startup_after_a_local_failure',
+      'node_enrolment::executor::worker::ingress::tests::obsolete_ingress_cleanup_rotates_past_a_held_row',
     ],
   },
 ];

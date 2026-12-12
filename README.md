@@ -27,6 +27,11 @@ The runtime requires Node.js 24 or later and the Rust binaries needed by the sel
 
 Coding agents and CI jobs lease devices through the [agent surfaces](docs/agent-surfaces.md): `canaveral mcp` (an MCP server over stdio), `canaveral lease hold` (a lease that is held, renewed and released on exit), lease-key device commands, and `canaveral instructions` / `canaveral setup` for agent rules. Only Android emulator leases execute today; these surfaces have fixture coverage and no native acceptance.
 
+The [core `canaverald mcp` server](docs/core/mcp.md) caches one-time lease keys in
+memory. A temporary grant loss can evict a live lease's key. Restoring the grant
+does not restore MCP target access to that lease. End the lease and request a
+new one to regain access.
+
 For installation boundaries, use the [target matrix](docs/running.md#installation-and-target-boundaries); keep [operator acceptance](docs/runtime-updates.md#operator-acceptance-prepare-only-separate-authorization-required) separate from portable fixtures.
 
 Start with [self-hosting](docs/self-hosting.md), [running](docs/running.md) and the [technical guide](docs/project-guidance.md). The CLI source is `coordination/src/cli.ts`; the controller modules are in `coordination/src/control`. The [consumer SDK](docs/consumer-sdk.md) and its terminal, visual and accessibility clients are TypeScript. Rust workspace components cover execution ownership, runner identity, model execution, Apple supervision and the guest wire protocol.

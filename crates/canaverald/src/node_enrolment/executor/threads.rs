@@ -57,22 +57,25 @@ pub(super) fn spawn<T: Send + 'static>(
 }
 
 /// Read every `period` until `apply` reports the publication gone. `read`
-/// builds each request on this thread and it runs on `io` under `bound`.
+/// builds each request on this thread, with the context its answer needs,
+/// and the request runs on `io` under `bound`. A request still unanswered
+/// at `bound` failed in transit: `apply` gets its context with
+/// `Failure::Network`, as for any other read control never answered.
 /// The thread ends only through `apply` or a panic; its owner treats any
 /// other end as a failure.
-pub(super) fn spawn_reads<T, F>(
+pub(super) fn spawn_reads<C, T, F>(
     io: Arc<tokio::runtime::Runtime>,
     bound: Duration,
     period: Duration,
-    mut read: impl FnMut() -> Result<F, Failure> + Send + 'static,
-    mut apply: impl FnMut(Result<T, Failure>) -> bool + Send + 'static,
+    mut read: impl FnMut() -> Result<(C, F), Failure> + Send + 'static,
+    mut apply: impl FnMut(Result<(C, Result<T, Failure>), Failure>) -> bool + Send + 'static,
 ) -> std::io::Result<JoinHandle<Option<()>>>
 where
     F: Future<Output = Result<T, Failure>>,
 {
     spawn("host-endpoint-reads", move || loop {
         let next = std::time::Instant::now() + period;
-        let result = read().and_then(|request| bounded(&io, bound, request));
+        let result = read().map(|(context, request)| (context, bounded(&io, bound, request)));
         if !apply(result) {
             return;
         }
@@ -80,51 +83,62 @@ where
     })
 }
 
-/// A fixed period on the monotonic clock for work a polling thread does less
-/// often than it polls. The first call is due.
-pub(super) struct Every {
+/// A polling thread: its name, period and the conditions it reports.
+pub(super) struct Poller {
+    name: &'static str,
     period: Duration,
-    next: std::sync::Mutex<Option<std::time::Instant>>,
+    /// A pause between polls longer than this is reported.
+    gap: Duration,
+    gap_condition: &'static str,
+    restarted_condition: &'static str,
+    unavailable_condition: &'static str,
 }
 
-impl Every {
-    pub(super) fn new(period: Duration) -> Self {
-        Self {
-            period,
-            next: std::sync::Mutex::new(None),
-        }
-    }
+/// Project DNS, polled every 20 ms.
+pub(super) const DNS: Poller = Poller {
+    name: "host-project-dns",
+    period: Duration::from_millis(20),
+    gap: Duration::from_millis(500),
+    gap_condition: "host_executor_dns_poll_gap",
+    restarted_condition: "host_executor_dns_thread_restarted",
+    unavailable_condition: "host_executor_dns_thread_unavailable",
+};
 
-    pub(super) fn due(&self, now: std::time::Instant) -> bool {
-        let Ok(mut next) = self.next.lock() else {
-            return true;
-        };
-        if next.is_some_and(|next| now < next) {
-            return false;
-        }
-        *next = Some(now + self.period);
-        true
-    }
-}
+/// The mesh's installed project prefixes, re-read every 250 ms on a routed
+/// host, beside DNS so a slow read never delays a lookup.
+pub(super) const MESH_PREFIXES: Poller = Poller {
+    name: "host-mesh-prefixes",
+    period: Duration::from_millis(250),
+    gap: Duration::from_millis(1000),
+    gap_condition: "host_executor_mesh_prefix_poll_gap",
+    restarted_condition: "host_executor_mesh_prefix_thread_restarted",
+    unavailable_condition: "host_executor_mesh_prefix_thread_unavailable",
+};
 
-const DNS_THREAD: &str = "host-project-dns";
-const DNS_PERIOD: Duration = Duration::from_millis(20);
-const DNS_RESTART: Duration = Duration::from_secs(1);
+/// How long a read of the mesh prefixes may be used: four periods, so a
+/// stalled or ended refresh thread stops remote answers within a second.
+pub(super) const MESH_PREFIX_FRESHNESS: Duration = Duration::from_secs(1);
 
-/// Project DNS polled every 20 ms on a thread of its own. A thread that
-/// ends while the executor runs is reported at error level and restarted at
-/// most once a second: it keeps no state, and every execution's DNS
-/// depends on it. Dropping this stops the thread.
-pub(super) struct DnsPolling {
+const RESTART: Duration = Duration::from_secs(1);
+
+/// A poll repeated on a thread of its own. A thread that ends while the
+/// executor runs is reported at error level and restarted at most once a
+/// second: it keeps no state of its own. Dropping this stops the thread.
+pub(super) struct Polling {
+    poller: &'static Poller,
     poll: Arc<dyn Fn() + Send + Sync>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<Option<()>>>,
     started: std::time::Instant,
 }
 
-impl DnsPolling {
-    pub(super) fn start(poll: impl Fn() + Send + Sync + 'static) -> std::io::Result<Self> {
+impl Polling {
+    pub(super) fn start(
+        poller: &'static Poller,
+        poll: impl Fn() + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
         let mut polling = Self {
+            poller,
             poll: Arc::new(poll),
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
@@ -135,23 +149,23 @@ impl DnsPolling {
     }
 
     fn launch(&mut self) -> std::io::Result<()> {
-        let (poll, stop) = (self.poll.clone(), self.stop.clone());
+        let (poller, poll, stop) = (self.poller, self.poll.clone(), self.stop.clone());
         self.started = std::time::Instant::now();
-        self.thread = Some(spawn(DNS_THREAD, move || {
+        self.thread = Some(spawn(poller.name, move || {
             let mut polled = std::time::Instant::now();
             while !stop.load(Ordering::Acquire) {
                 let gap = polled.elapsed();
-                if gap > Duration::from_millis(500) {
+                if gap > poller.gap {
                     tracing::warn!(
-                        thread = DNS_THREAD,
-                        condition = "host_executor_dns_poll_gap",
+                        thread = poller.name,
+                        condition = poller.gap_condition,
                         gap_ms = gap.as_millis() as u64,
-                        "project DNS was not polled"
+                        "executor thread was not polled"
                     );
                 }
                 polled = std::time::Instant::now();
                 poll();
-                std::thread::sleep(DNS_PERIOD);
+                std::thread::sleep(poller.period);
             }
         })?);
         Ok(())
@@ -160,35 +174,81 @@ impl DnsPolling {
     /// Restart the thread if it has ended. Returns whether it did.
     pub(super) fn check(&mut self) -> bool {
         if !self.thread.as_ref().is_some_and(JoinHandle::is_finished)
-            || self.started.elapsed() < DNS_RESTART
+            || self.started.elapsed() < RESTART
         {
             return false;
         }
         let _ = self.thread.take().map(JoinHandle::join);
         tracing::error!(
-            thread = DNS_THREAD,
-            condition = "host_executor_dns_thread_restarted",
-            "project DNS thread ended; restarting it"
+            thread = self.poller.name,
+            condition = self.poller.restarted_condition,
+            "executor thread ended; restarting it"
         );
         if let Err(error) = self.launch() {
             tracing::error!(
-                thread = DNS_THREAD,
-                condition = "host_executor_dns_thread_unavailable",
+                thread = self.poller.name,
+                condition = self.poller.unavailable_condition,
                 %error,
-                "project DNS thread could not restart"
+                "executor thread could not restart"
             );
         }
         true
     }
 }
 
-impl Drop for DnsPolling {
+impl Drop for Polling {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
+}
+
+/// A value a polling thread keeps current. Readers see it only while its
+/// last refresh is recent, so a stalled or ended thread fails closed.
+pub(super) struct Fresh<T> {
+    within: Duration,
+    value: std::sync::Mutex<Option<(std::time::Instant, T)>>,
+}
+
+impl<T> Fresh<T> {
+    pub(super) fn new(within: Duration) -> Self {
+        Self {
+            within,
+            value: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn set(&self, at: std::time::Instant, value: T) {
+        if let Ok(mut held) = self.value.lock() {
+            *held = Some((at, value));
+        }
+    }
+
+    /// Run `read` on the value if it was refreshed within the window
+    /// before `now`, and on `None` otherwise.
+    pub(super) fn read<R>(&self, now: std::time::Instant, read: impl FnOnce(Option<&T>) -> R) -> R {
+        let held = self.value.lock().ok();
+        read(held.as_ref().and_then(|held| {
+            held.as_ref()
+                .filter(|(at, _)| now.saturating_duration_since(*at) < self.within)
+                .map(|(_, value)| value)
+        }))
+    }
+}
+
+/// Keep `target` current from `read` on its own polling thread.
+pub(super) fn refreshing<T: Send + 'static>(
+    poller: &'static Poller,
+    target: Arc<Fresh<T>>,
+    read: impl Fn() -> T + Send + Sync + 'static,
+) -> std::io::Result<Polling> {
+    Polling::start(poller, move || {
+        // Stamped before the read, so the value never looks newer than it is.
+        let at = std::time::Instant::now();
+        target.set(at, read());
+    })
 }
 
 #[cfg(test)]
@@ -208,7 +268,8 @@ mod tests {
     /// a plain OS thread and the shared runtime built by `io_runtime`. Each
     /// read sleeps on the runtime's timer under the read bound, so a timer
     /// or timeout built outside the runtime panics the thread and the read
-    /// never completes. A read past its bound is a network failure.
+    /// never completes. A read past its bound is a network failure that
+    /// keeps its context, so its owner can record it as failed in transit.
     #[test]
     fn endpoint_reads_complete_on_a_plain_thread_under_their_bound() {
         outside_runtime();
@@ -223,13 +284,14 @@ mod tests {
                 outside_runtime();
                 reads += 1;
                 let read = reads;
-                Ok(async move {
+                Ok(((), async move {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     Ok(read)
-                })
+                }))
             },
-            move |result: Result<u32, Failure>| {
-                sent.send(result.ok()).unwrap();
+            move |result: Result<((), Result<u32, Failure>), Failure>| {
+                sent.send(result.ok().and_then(|(_, read)| read.ok()))
+                    .unwrap();
                 false
             },
         )
@@ -245,9 +307,10 @@ mod tests {
             io,
             Duration::from_millis(50),
             Duration::from_millis(10),
-            || Ok(std::future::pending::<Result<(), Failure>>()),
+            || Ok((7_u8, std::future::pending::<Result<(), Failure>>())),
             move |result| {
-                sent.send(matches!(result, Err(Failure::Network))).unwrap();
+                sent.send(matches!(result, Ok((7, Err(Failure::Network)))))
+                    .unwrap();
                 false
             },
         )
@@ -265,7 +328,7 @@ mod tests {
             io,
             endpoints::READ_BOUND,
             Duration::from_millis(10),
-            || -> Result<std::future::Ready<Result<(), Failure>>, Failure> {
+            || -> Result<((), std::future::Ready<Result<(), Failure>>), Failure> {
                 panic!("read failed")
             },
             |_| true,
@@ -274,20 +337,61 @@ mod tests {
         assert_eq!(thread.join().unwrap(), None);
     }
 
-    /// The DNS thread re-reads the mesh's installed project prefixes on this
-    /// period, whatever else the executor is doing.
+    /// The mesh-prefix thread keeps re-reading on its period, and readers
+    /// stop seeing its value once refreshes stop.
     #[test]
-    fn every_is_due_once_per_period_and_first_at_once() {
-        let every = Every::new(Duration::from_millis(250));
-        let start = std::time::Instant::now();
-        assert!(every.due(start));
-        assert!(!every.due(start + Duration::from_millis(249)));
-        assert!(every.due(start + Duration::from_millis(250)));
-        assert!(!every.due(start + Duration::from_millis(499)));
-        // A late call starts the next period from itself.
-        assert!(every.due(start + Duration::from_millis(900)));
-        assert!(!every.due(start + Duration::from_millis(1149)));
-        assert!(every.due(start + Duration::from_millis(1150)));
+    fn refreshing_repeats_on_its_period_and_goes_stale_when_stopped() {
+        let within = MESH_PREFIX_FRESHNESS;
+        // One late refresh must not make the value stale.
+        assert!(MESH_PREFIXES.period * 4 <= within);
+        let target = Arc::new(Fresh::new(within));
+        assert_eq!(
+            target.read(std::time::Instant::now(), |value| value.copied()),
+            None
+        );
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        let started = std::time::Instant::now();
+        let polling = refreshing(&MESH_PREFIXES, target.clone(), move || {
+            outside_runtime();
+            counted.fetch_add(1, Ordering::AcqRel) + 1
+        })
+        .unwrap();
+        let deadline = started + Duration::from_secs(10);
+        loop {
+            let seen = target.read(std::time::Instant::now(), |value| value.copied());
+            if seen.is_some_and(|seen| seen >= 3) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "refresh stopped at {seen:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The third read follows two full periods.
+        assert!(started.elapsed() >= MESH_PREFIXES.period * 2);
+        drop(polling);
+        let stopped = reads.load(Ordering::Acquire);
+        let now = std::time::Instant::now();
+        assert_eq!(target.read(now, |value| value.copied()), Some(stopped));
+        assert_eq!(target.read(now + within, |value| value.copied()), None);
+    }
+
+    /// A read that panics never publishes a value.
+    #[test]
+    fn a_failing_refresh_leaves_no_value() {
+        let target = Arc::new(Fresh::<u32>::new(Duration::from_secs(1)));
+        let polling = refreshing(&MESH_PREFIXES, target.clone(), || panic!("read failed")).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !polling.thread.as_ref().is_some_and(JoinHandle::is_finished) {
+            assert!(std::time::Instant::now() < deadline, "the read did not run");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            target.read(std::time::Instant::now(), |value| value.copied()),
+            None
+        );
     }
 
     /// The DNS thread polls on a plain thread and comes back, once a
@@ -296,7 +400,7 @@ mod tests {
     fn dns_polling_runs_on_a_plain_thread_and_restarts_after_a_panic() {
         let polls = Arc::new(AtomicUsize::new(0));
         let counted = polls.clone();
-        let mut dns = DnsPolling::start(move || {
+        let mut dns = Polling::start(&DNS, move || {
             outside_runtime();
             if counted.fetch_add(1, Ordering::AcqRel) == 2 {
                 panic!("poll failed");

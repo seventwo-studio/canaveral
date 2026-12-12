@@ -48,24 +48,6 @@ fn samples() -> Golden {
     };
     let password: PasswordHash =
         serde_json::from_value(serde_json::json!("fixture-phc-placeholder")).unwrap();
-    let position = LeasePosition {
-        term: 1,
-        index: 2,
-        leader: id,
-    };
-    let execution = ProtectedExecution {
-        installation_id: id,
-        workload_id: id,
-        node: NodeActor {
-            node_id: id,
-            incarnation: 1,
-        },
-        generation: 1,
-        execution_generation: id,
-        epoch: LEASE_EPOCH,
-        boot_origin: id,
-        supervisor_origin: 1,
-    };
     let remote_service = Object {
         collection: Collection::Permanent {
             project,
@@ -121,7 +103,235 @@ fn samples() -> Golden {
             enrolment_key: "fixture-enrolled-public-key".into(),
         })
     };
+    let position = LeasePosition {
+        term: 1,
+        index: 2,
+        leader: id,
+    };
+    let execution = ProtectedExecution {
+        installation_id: id,
+        workload_id: id,
+        node: NodeActor {
+            node_id: id,
+            incarnation: 1,
+        },
+        generation: 1,
+        execution_generation: id,
+        epoch: LEASE_EPOCH,
+        boot_origin: id,
+        supervisor_origin: 1,
+    };
+    let route = Object {
+        collection: Collection::Permanent {
+            project,
+            resource_kind: PermanentKind::Route,
+        },
+        id,
+    };
+    let ingress_member = Object {
+        collection: Collection::ProjectMembers { project },
+        id,
+    };
+    let session = Actor::Session(verifier);
+    let listener_address = "192.0.2.1".parse().unwrap();
+    let wrapped_key = WrappedHostnameKey {
+        version: 1,
+        nonce: [1; 12],
+        ciphertext: vec![5; 48],
+    };
+    let proof = HostnameVerification {
+        generation: 1,
+        result: HostnameProofResult::Matched,
+        observed_at: 99,
+        verifier: controller,
+    };
     let mutations = [
+        (
+            session,
+            Mutation::SetHostnameLimits {
+                limits: HostnameLimits::default(),
+            },
+        ),
+        (
+            session,
+            Mutation::SetSharedWebListeners {
+                node_id: remote_node.node_id,
+                listeners: SharedWebListeners {
+                    addresses: vec![listener_address],
+                    ports: vec![80, 443],
+                },
+            },
+        ),
+        (
+            session,
+            Mutation::ClaimHostname {
+                route,
+                route_generation: 1,
+                nodes: vec![remote_node.node_id],
+            },
+        ),
+        (
+            session,
+            Mutation::VerifyHostname {
+                route,
+                verification: Some(proof),
+                ownership_epoch: 1,
+            },
+        ),
+        (session, Mutation::WithdrawHostname { route }),
+        (
+            Actor::Node(remote_node),
+            Mutation::ObserveHostnameNode {
+                route,
+                generation: 1,
+                node: remote_node,
+                identity_revision: Some(3),
+                withdrawn: true,
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::RefreshHostnameProof {
+                route,
+                verification: proof,
+                ownership_epoch: 1,
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::AuthorizeHostnameServing {
+                route,
+                generation: 1,
+                node: remote_node,
+                deadline: 120,
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::BeginHostnameOrder {
+                route,
+                generation: 1,
+                attempt_id: id,
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::FinishHostnameOrder {
+                route,
+                generation: 1,
+                attempt_id: id,
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::CheckHostnameWrappingKey {
+                check: HostnameWrappingKeyCheck::Present([9; 32]),
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::UpdateHostnameAcmeAccount {
+                environment: AcmeEnvironment::Staging,
+                expected_revision: 0,
+                update: HostnameAcmeAccountUpdate::Prepare {
+                    key: wrapped_key.clone(),
+                },
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::UpdateHostnameOrder {
+                route,
+                generation: 1,
+                attempt_id: id,
+                expected_revision: 5,
+                update: HostnameOrderUpdate::DispatchFinalise { key: wrapped_key },
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::UpdateHostnameOrder {
+                route,
+                generation: 1,
+                attempt_id: id,
+                expected_revision: 2,
+                update: HostnameOrderUpdate::PublishChallenge {
+                    authority_order: "https://example.com/orders/1".into(),
+                    response: HostnameChallengeResponse::new(
+                        "A".repeat(22),
+                        format!("{}.{}", "A".repeat(22), "B".repeat(43)),
+                    )
+                    .unwrap(),
+                },
+            },
+        ),
+        (
+            session,
+            Mutation::SetIngressLimits {
+                limits: IngressLimits::default(),
+            },
+        ),
+        (
+            session,
+            Mutation::SetIngressAddresses {
+                node_id: remote_node.node_id,
+                addresses: vec![listener_address],
+            },
+        ),
+        (
+            session,
+            Mutation::SetIngressDelegation {
+                project,
+                ranges: vec![IngressPortRange {
+                    first: 9000,
+                    last: 9100,
+                }],
+            },
+        ),
+        (
+            session,
+            Mutation::SetIngressPermission {
+                member: ingress_member,
+                allowed: true,
+            },
+        ),
+        (
+            session,
+            Mutation::PublishIngress {
+                route,
+                route_generation: 1,
+                binds: vec![IngressBind {
+                    node_id: remote_node.node_id,
+                    addresses: vec![listener_address],
+                }],
+            },
+        ),
+        (session, Mutation::WithdrawIngress { route }),
+        (
+            Actor::Node(remote_node),
+            Mutation::IssueIngressProjection {
+                node: remote_node,
+                identity_revision: 3,
+                challenge_ack: Some(1),
+                observations: vec![IngressObservation {
+                    listener: IngressRetirement {
+                        route,
+                        generation: 1,
+                    },
+                    state: IngressRuntimeState::ProjectConnectionShareExhausted,
+                }]
+                .into(),
+            },
+        ),
+        (
+            Actor::Node(remote_node),
+            Mutation::ConfirmIngressWithdrawal {
+                route,
+                node: remote_node,
+                identity_revision: Some(3),
+                generation: 1,
+            },
+        ),
         remote(RemotePlacement::AttestMesh {
             node: remote_node,
             identity_revision: 3,
@@ -196,6 +406,39 @@ fn samples() -> Golden {
         }),
         remote_report(RemoteResult::Absent),
         (
+            Actor::ProjectKey(verifier),
+            Mutation::IssueLeaseKey {
+                scope: LeaseScope {
+                    project,
+                    request_id: id,
+                    lease_id: id,
+                },
+                generation: 1,
+                previous: None,
+                verifier,
+            },
+        ),
+        (
+            Actor::ProjectKey(verifier),
+            Mutation::IssueLeaseKey {
+                scope: LeaseScope {
+                    project,
+                    request_id: id,
+                    lease_id: id,
+                },
+                generation: 1,
+                previous: Some(Fingerprint::of(verifier.as_bytes())),
+                verifier,
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::AdvanceClock {
+                expected_at: at,
+                elapsed_seconds: 1,
+            },
+        ),
+        (
             Actor::Internal,
             Mutation::AdmitProtectedExecution {
                 admission: LeaseAdmission {
@@ -256,13 +499,6 @@ fn samples() -> Golden {
         ),
         (
             Actor::Internal,
-            Mutation::AdvanceClock {
-                expected_at: at,
-                elapsed_seconds: 1,
-            },
-        ),
-        (
-            Actor::Internal,
             Mutation::Initialise {
                 installation_id: id,
                 node_id: id,
@@ -276,6 +512,21 @@ fn samples() -> Golden {
             Actor::Internal,
             Mutation::RefreshOperatorSetup {
                 setup: setup.clone(),
+            },
+        ),
+        (
+            Actor::Node(NodeActor {
+                node_id: id,
+                incarnation: 1,
+            }),
+            Mutation::ObserveHost {
+                received_at: 100,
+                node: NodeActor {
+                    node_id: id,
+                    incarnation: 1,
+                },
+                previous_revision: 0,
+                inventory: inventory.clone(),
             },
         ),
         (
@@ -582,6 +833,7 @@ fn samples() -> Golden {
                     required_node: Some(id),
                     excluded_nodes: Default::default(),
                 },
+                slot: None,
             },
         ),
         (
@@ -670,6 +922,7 @@ fn samples() -> Golden {
             Mutation::CancelEphemeralPreemption {
                 node,
                 workload_id: id,
+                hold_id: id,
             },
         ),
         (
@@ -684,6 +937,7 @@ fn samples() -> Golden {
             Mutation::FailEphemeral {
                 project,
                 request_id: id,
+                generation: 7,
                 lease_id: id,
             },
         ),
@@ -707,6 +961,7 @@ fn samples() -> Golden {
             Mutation::CancelEphemeral {
                 project,
                 request_id: id,
+                generation: 7,
             },
         ),
         (
@@ -715,6 +970,7 @@ fn samples() -> Golden {
                 expected: EphemeralAdmission {
                     project,
                     request_id: id,
+                    generation: 7,
                     node,
                     expected_revision: 3,
                 },
@@ -726,6 +982,7 @@ fn samples() -> Golden {
             Mutation::ReadyEphemeral {
                 project,
                 request_id: id,
+                generation: 7,
                 lease_id: id,
             },
         ),
@@ -734,6 +991,7 @@ fn samples() -> Golden {
             Mutation::RenewEphemeral {
                 project,
                 request_id: id,
+                generation: 7,
                 deadline: expires_at,
             },
         ),
@@ -742,6 +1000,7 @@ fn samples() -> Golden {
             Mutation::ReleaseEphemeral {
                 project,
                 request_id: id,
+                generation: 7,
             },
         ),
         (
@@ -749,6 +1008,7 @@ fn samples() -> Golden {
             Mutation::ExpireEphemeral {
                 project,
                 request_id: id,
+                generation: 7,
             },
         ),
         (
@@ -757,6 +1017,7 @@ fn samples() -> Golden {
                 trigger: EphemeralPreemption::HigherPriority {
                     project,
                     request_id: id,
+                    generation: 7,
                 },
             },
         ),
@@ -765,7 +1026,9 @@ fn samples() -> Golden {
             Mutation::FinishEphemeralPreemption {
                 project,
                 request_id: id,
+                generation: 7,
                 lease_id: id,
+                hold_id: id,
             },
         ),
         (
@@ -773,6 +1036,7 @@ fn samples() -> Golden {
             Mutation::DestroyEphemeral {
                 project,
                 request_id: id,
+                generation: 7,
                 lease_id: id,
             },
         ),
@@ -1023,6 +1287,34 @@ fn samples() -> Golden {
         ),
         (
             Actor::Node(node),
+            Mutation::Assign {
+                node,
+                expected_revision: 3,
+                workload_id: permanent_assignment(permanent_object, 0),
+                request: PlacementRequest {
+                    organisation_id: Some(id),
+                    workload_kind: WorkloadKind::IsolatedService,
+                    preemptible: false,
+                    bucket: Bucket::Permanent,
+                    architecture: "aarch64".into(),
+                    role: HostRole::Container,
+                    resources: Resources {
+                        cpu_millicores: 200,
+                        ..Resources::default()
+                    },
+                    failover: false,
+                    required_node: Some(id),
+                    excluded_nodes: Default::default(),
+                },
+                slot: Some(PermanentSlot {
+                    object: permanent_object,
+                    replica: 0,
+                    generation: 1,
+                }),
+            },
+        ),
+        (
+            Actor::Node(node),
             Mutation::ReportPermanent {
                 object: permanent_object,
                 report: report.clone(),
@@ -1249,6 +1541,7 @@ fn samples() -> Golden {
             .into_iter()
             .collect(),
             replica_steps: Vec::new(),
+            ingress_routes: Vec::new(),
         }))
     });
     let resources = [
@@ -1376,9 +1669,11 @@ fn samples() -> Golden {
                 _ => Some(EphemeralLease { id, node, admitted_at: at, deadline: issuer_deadline(at, 600).unwrap(), max_deadline: issuer_deadline(at, 3600).unwrap(),
                     notice_deadline: (state == EphemeralState::PreemptionNotice).then_some(issuer_deadline(at, 15).unwrap()),
                     ended_as: match state { EphemeralState::Released | EphemeralState::Expired | EphemeralState::Preempted => Some(state), EphemeralState::Destroyed => Some(EphemeralState::Released), _ => None },
-                    notice_from: None, fenced: false })
+                    notice_from: None,
+                    notice_hold: (state == EphemeralState::PreemptionNotice).then_some(id),
+                    fenced: false })
             };
-            let value = serde_json::from_value(serde_json::json!({ "id": id, "project": project, "spec": spec, "createdAt": at, "version": version, "state": state, "refusal": (state == EphemeralState::Refused).then_some(ErrorCode::EphemeralQuota), "lease": lease, "sequence": 0, "submittedTurn": 0 })).unwrap();
+            let value = serde_json::from_value(serde_json::json!({ "id": id, "generation": 7, "project": project, "spec": spec, "createdAt": at, "version": version, "state": state, "refusal": (state == EphemeralState::Refused).then_some(ErrorCode::EphemeralQuota), "lease": lease, "sequence": 0, "submittedTurn": 0 })).unwrap();
             Applied::Resource(Resource::Ephemeral(Box::new(value)))
         }))
         .chain([
@@ -1388,16 +1683,38 @@ fn samples() -> Golden {
                 created_at: at,
                 expires_at,
             }),
-            Applied::EphemeralNotices(vec![EphemeralNotice { project, request_id: id, lease_id: id, node, deadline: issuer_deadline(at, 15).unwrap() }]),
+            Applied::EphemeralHold(Some(EphemeralHoldGrant { node_id: id, hold_id: id, expires_at: issuer_deadline(at, 60).unwrap(), notices: vec![EphemeralNotice { project, request_id: id, generation: 7, lease_id: id, node, hold_id: id, deadline: issuer_deadline(at, 15).unwrap() }] })),
+            Applied::EphemeralHold(None),
             Applied::PermanentPermit(ReportPermit { id: 1, reservation_revision: Some(2), node, generation: 1, protection: PermanentProtection::Local }),
             Applied::PermanentReceipt { version: 1 },
+            Applied::IngressProjection(Box::new(IngressProjection {
+                version: INGRESS_PROJECTION_VERSION, node: remote_node, revision: 1, clock: at, grant_deadline: at + 35,
+                hostname_challenges: Vec::new(),
+                hostname_http: Vec::new(),
+                hostname_https: Vec::new(),
+                limits: IngressLimits::default(), publications: Vec::new(), preparations: vec![IngressPreparation { listener: IngressRetirement { route, generation: 1 }, assignment_id: id, source: "10.128.0.2".parse().unwrap(), source_slice_generation: 1 }], withdrawals: vec![IngressRetirement { route, generation: 1 }],
+            })),
+            Applied::IngressStatus(IngressStatus {
+                route_id: id,
+                port: Some(9000),
+                claim_generation: Some(1),
+                state: IngressState::Pending,
+                reason: IngressReason::ListenerPending,
+            }),
             Applied::VolumeDispatch(dispatch),
+            Applied::Recorded { version: 4 },
             Applied::PermanentVersionConflict { version: 2 },
             Applied::EphemeralPolicyChanged { waiting: 1, held: 2 },
             Applied::Timed { outcome: Box::new(Applied::Empty), expires_at: issuer_deadline(at, 900).unwrap() },
             Applied::Empty,
         ])
-        .chain(ErrorCode::ALL.iter().copied().map(Applied::Rejected))
+        .chain(
+            ErrorCode::ALL
+                .iter()
+                .copied()
+                .filter(|code| *code != ErrorCode::LossRetentionFull)
+                .map(Applied::Rejected),
+        )
         .map(Outcome::from)
         .collect();
     Golden { commands, outcomes }
@@ -1432,6 +1749,14 @@ fn command_roundtrip() {
         .unwrap();
         return;
     }
+    assert!(serde_json::to_string(&Outcome::from(Applied::Rejected(
+        ErrorCode::LossRetentionFull
+    )))
+    .is_err());
+    assert!(serde_json::from_str::<Outcome>(
+        r#"{"version":"1","outcome":{"kind":"rejected","value":"loss_retention_full"}}"#
+    )
+    .is_err());
     let golden = include_str!("command_v2.json");
     assert_eq!(encoded, golden);
     assert_eq!(serde_json::from_str::<Golden>(golden).unwrap(), fixture);
@@ -1525,4 +1850,27 @@ enum PredecessorStep {
 enum PredecessorBinding {
     Vm,
     Container { work: serde_json::Value },
+}
+
+#[test]
+fn hostname_verification_command_golden() {
+    let json = concat!(
+        r#"{"version":"2","command":{"actor":{"kind":"internal"},"at":100,"operation":null,"ifMatch":null,"mutation":{"kind":"refresh_hostname_proof","route":{"collection":{"kind":"permanent","project":{"organisationId":"00000000-0000-0000-0000-000000000001","projectId":"00000000-0000-0000-0000-000000000002"},"resourceKind":"route"},"id":"00000000-0000-0000-0000-000000000003"},"#,
+        r#""verification":{"generation":7,"result":"matched","observedAt":99,"verifier":{"nodeId":"00000000-0000-0000-0000-000000000004","incarnation":2}},"ownershipEpoch":5}}}"#,
+    );
+    let command: Command = serde_json::from_str(json).unwrap();
+    let Command::V2(ref envelope) = command;
+    assert!(matches!(
+        envelope.mutation,
+        Mutation::RefreshHostnameProof {
+            verification: HostnameVerification {
+                result: HostnameProofResult::Matched,
+                generation: 7,
+                ..
+            },
+            ownership_epoch: 5,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_string(&command).unwrap(), json);
 }

@@ -264,13 +264,7 @@ impl Cgroups {
     pub(super) fn prepare(&self, root: Uuid, execution: Execution) -> Result<File, Error> {
         self.verify()?;
         let name = Self::replica(root, execution);
-        fs::mkdirat(&self.parent, name.as_str(), Mode::RWXU)?;
-        let replica = File::from(fs::openat(
-            &self.parent,
-            name.as_str(),
-            DIRECTORY,
-            Mode::empty(),
-        )?);
+        let replica = open_for_prepare(&self.parent, &name)?;
         enable(&replica)?;
         Ok(replica)
     }
@@ -360,6 +354,19 @@ impl Cgroups {
     }
 }
 
+fn open_for_prepare(parent: &File, name: &str) -> Result<File, Error> {
+    let existing = match fs::mkdirat(parent, name, Mode::RWXU) {
+        Ok(()) => false,
+        Err(Errno::EXIST) => true,
+        Err(error) => return Err(error.into()),
+    };
+    let replica = File::from(fs::openat(parent, name, DIRECTORY, Mode::empty())?);
+    if existing && !empty(&replica)? {
+        return Err(Error::EngineUnavailable);
+    }
+    Ok(replica)
+}
+
 fn outside_parent(membership: &str, parent: &str) -> bool {
     membership
         .lines()
@@ -401,6 +408,29 @@ fn service_must_be_outside_workload_subtree() {
 }
 
 #[cfg(test)]
+#[test]
+fn prepare_reuses_only_an_empty_replica_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = File::open(dir.path()).unwrap();
+    assert!(open_for_prepare(&parent, "replica").is_ok());
+
+    let events = dir.path().join("replica/cgroup.events");
+    std::fs::write(&events, "populated 0\nfrozen 0\n").unwrap();
+    assert!(open_for_prepare(&parent, "replica").is_ok());
+    std::fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
+    assert!(matches!(
+        open_for_prepare(&parent, "replica"),
+        Err(Error::EngineUnavailable)
+    ));
+    std::fs::remove_file(events).unwrap();
+    assert!(open_for_prepare(&parent, "replica").is_err());
+    std::fs::write(dir.path().join("replica/cgroup.events"), "populated 0\n").unwrap();
+    std::os::unix::fs::symlink("replica", dir.path().join("link")).unwrap();
+    assert!(open_for_prepare(&parent, "link").is_err());
+    std::fs::write(dir.path().join("file"), "").unwrap();
+    assert!(open_for_prepare(&parent, "file").is_err());
+}
+
 #[test]
 fn containment_requests_kill_even_when_freeze_fails() {
     let directory = tempfile::tempdir().unwrap();

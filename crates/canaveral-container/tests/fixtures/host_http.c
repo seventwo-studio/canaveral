@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,6 +25,21 @@ static int write_all(int fd, const char *bytes, size_t count) {
     return 1;
 }
 
+/* Task stdio is a pipe or /dev/null. send() only works on sockets. */
+static int write_stdio(int fd, const char *bytes, size_t count) {
+    while (count != 0) {
+        ssize_t written = write(fd, bytes, count);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) {
+            if (written < 0) perror("fixture write to task stdio");
+            return 0;
+        }
+        count -= (size_t)written;
+        bytes += written;
+    }
+    return 1;
+}
+
 static void timeout(int fd) {
     const struct timeval limit = { .tv_sec = 1 };
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
@@ -31,6 +47,8 @@ static void timeout(int fd) {
 }
 
 static int serve(void) {
+    const char ready[] = "fixture: running output\n";
+    if (!write_stdio(STDOUT_FILENO, ready, sizeof ready - 1)) return 5;
     for (;;) {
         int server = socket(AF_INET, SOCK_STREAM, 0);
         if (server < 0) return 1;
@@ -198,26 +216,29 @@ static int steady(const char *name, unsigned long seconds) {
 
 // The fixture's observer: from a namespace it joined with nsenter, look up
 // `name` every 250 ms for `seconds` through the nameserver in `config`, and
-// print one timestamped line per lookup, starting with `label`. It never
-// fails on a lookup.
+// print one timestamped line per lookup, starting with `label`. Attached
+// mode requires the first query to resolve within the fixture's bound.
 static int watch(const char *name, unsigned long seconds, const char *config,
-                 const char *label) {
+                 const char *label, int require_first) {
     const struct timespec step = { .tv_nsec = 250000000 };
     for (unsigned long sample = 0; sample < seconds * 4; ++sample) {
-        struct timespec sent, done;
+        struct timespec sent, started, done;
         struct in_addr address;
         int rcode;
         (void)clock_gettime(CLOCK_REALTIME, &sent);
+        (void)clock_gettime(CLOCK_MONOTONIC, &started);
         enum lookup_result result = query(config, name, &address, &rcode);
-        (void)clock_gettime(CLOCK_REALTIME, &done);
+        (void)clock_gettime(CLOCK_MONOTONIC, &done);
         char text[INET_ADDRSTRLEN] = "-";
         if (result == LOOKUP_OK) (void)inet_ntop(AF_INET, &address, text, sizeof text);
-        long took = (done.tv_sec - sent.tv_sec) * 1000 + (done.tv_nsec - sent.tv_nsec) / 1000000;
+        long took = (done.tv_sec - started.tv_sec) * 1000 + (done.tv_nsec - started.tv_nsec) / 1000000;
         (void)fprintf(stderr, "%s %lld.%03ld #%lu %s rcode=%d address=%s took_ms=%ld\n",
                       label, (long long)sent.tv_sec, sent.tv_nsec / 1000000, sample,
                       result == LOOKUP_OK ? "ok"
                           : result == LOOKUP_SILENT ? "silent" : "no-address",
                       rcode, text, took);
+        if (require_first && sample == 0 && (result != LOOKUP_OK || took > 250))
+            return FETCH_DNS;
         (void)nanosleep(&step, NULL);
     }
     return 0;
@@ -229,14 +250,22 @@ static int seconds_argument(const char *text, unsigned long *seconds) {
     return end != text && !*end && *seconds != 0 && *seconds <= 600;
 }
 
+static int fail_with_output(void) {
+    const char line[] = "fixture: known container stderr\n";
+    return write_stdio(STDERR_FILENO, line, sizeof line - 1) ? 42 : 5;
+}
+
 int main(int argc, char **argv) {
     unsigned long seconds;
+    if (argc == 2 && !strcmp(argv[1], "fail-with-output")) return fail_with_output();
     if (argc == 2 && !strcmp(argv[1], "serve")) return serve();
     if (argc == 4 && !strcmp(argv[1], "steady"))
         return seconds_argument(argv[3], &seconds) ? steady(argv[2], seconds) : 5;
-    if ((argc == 5 || argc == 6) && !strcmp(argv[1], "watch"))
+    if ((argc == 5 || argc == 6)
+        && (!strcmp(argv[1], "watch") || !strcmp(argv[1], "watch-attached")))
         return seconds_argument(argv[3], &seconds)
-            ? watch(argv[2], seconds, argv[4], argc == 6 ? argv[5] : "client-dns") : 5;
+            ? watch(argv[2], seconds, argv[4], argc == 6 ? argv[5] : "client-dns",
+                    !strcmp(argv[1], "watch-attached")) : 5;
     if (argc != 3 || strcmp(argv[1], "fetch")) return 5;
     const struct timespec retry = { .tv_nsec = 100000000 };
     enum fetch_result furthest = FETCH_DNS;

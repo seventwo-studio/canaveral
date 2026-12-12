@@ -11,6 +11,7 @@ name = "canaveral"
 path = "src/main.rs"
 
 [dependencies]
+sha2 = "0.10"
 base64 = "0.22"
 canaveral-domain = { path = "../canaveral-domain" }
 clap = { version = "4", features = ["derive", "env"] }

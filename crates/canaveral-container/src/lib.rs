@@ -12,11 +12,14 @@ mod native;
 #[cfg(any(target_os = "linux", test))]
 #[path = "native/oci.rs"]
 mod oci;
+mod output;
 pub mod registry;
 #[cfg(any(target_os = "linux", test))]
 mod runtime;
 mod spec;
 mod stop_proof;
+#[cfg(any(target_os = "linux", test))]
+mod stop_task;
 mod unpack;
 
 #[cfg(target_os = "linux")]
@@ -24,10 +27,13 @@ pub use attached_network::AttachedNetwork;
 #[cfg(all(test, not(target_os = "linux")))]
 use attached_network::AttachedNetwork;
 #[cfg(target_os = "linux")]
+pub use native::OutputReader;
+#[cfg(target_os = "linux")]
 pub use native::{
     CgroupBudget, Containerd, ContainerdConfig, ExitCutoffs, ImageDiskBudget, StopWatchdog,
     VerifiedTool,
 };
+pub use output::{MemberOutput, StreamTail, STREAM_TAIL_BYTES};
 #[cfg(any(target_os = "linux", test))]
 pub use runtime::{ImagePreparer, Runtime};
 pub use spec::*;
@@ -85,9 +91,49 @@ pub enum Outcome {
     Superseded,
     ExclusionRecorded,
     CachePruned,
+    PruneFailed(PruneFailure),
     Observed(Observation),
     Held,
     Refused(Refusal),
+}
+
+/// Which journal the organisation's engine namespace names, read without any
+/// effect to explain an [`Refusal::Ownership`] refusal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NamespaceClaim {
+    /// The organisation has no engine namespace.
+    Absent,
+    /// The namespace names this journal.
+    ThisJournal,
+    /// The namespace names another journal, such as one a previous
+    /// incarnation of this host left behind. Every create is refused until
+    /// an operator clears it.
+    OtherJournal(uuid::Uuid),
+    /// The namespace exists without a readable journal label.
+    Unlabelled,
+}
+
+/// Why a namespace was not removed. Nothing is deleted when any applies.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClearRefusal {
+    /// The named journal is the one this runtime has open; clearing it
+    /// would remove live state.
+    LiveJournal,
+    /// The organisation has no container namespace.
+    Absent,
+    /// The namespace names another journal, or none.
+    OtherLabel(Option<uuid::Uuid>),
+    /// Objects remain that removal must not touch: containers, tasks,
+    /// active snapshots, leases, or images the named journal did not label.
+    Present(Vec<String>),
+    /// This journal still accounts for a replica that is not destroyed, or
+    /// for an operation that is still pending.
+    ReplicasRemain,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum PruneFailure {
+    ImageReferenced,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

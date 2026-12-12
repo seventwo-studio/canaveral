@@ -15,6 +15,7 @@ pub const MAX_HOST_PROJECT_NETWORKS: usize = 8;
 #[serde(deny_unknown_fields)]
 pub struct ProjectNetwork {
     slot: u8,
+    #[serde(deserialize_with = "numbered_slots")]
     slices: BTreeMap<u8, Slice>,
 }
 
@@ -26,8 +27,33 @@ struct Slice {
     members: BTreeMap<Uuid, u8>,
     #[serde(default)]
     routed: bool,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "numbered_slots"
+    )]
     retired: BTreeMap<u8, Version>,
+}
+
+// Snapshot rows are tagged envelopes. Their buffered maps retain JSON
+// object keys as strings, including keys serialized from numeric slots.
+fn numbered_slots<'de, D, V>(decoder: D) -> Result<BTreeMap<u8, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    BTreeMap::<String, V>::deserialize(decoder)?
+        .into_iter()
+        .map(|(key, value)| {
+            let slot = key.parse::<u8>().map_err(serde::de::Error::custom)?;
+            if slot.to_string() != key {
+                return Err(serde::de::Error::custom(
+                    "noncanonical project network slot",
+                ));
+            }
+            Ok((slot, value))
+        })
+        .collect()
 }
 
 /// A generation binds authority and cleanup to one incarnation of a slice.
@@ -311,17 +337,34 @@ pub(super) fn reserve(
     project: ProjectScope,
     node: NodeActor,
     assignment: Uuid,
-) -> Decision<()> {
-    let mut network = committed_project_network(reader, project)?;
-    let allocation = allocation(reader, network.as_ref(), node, assignment)?
-        .map_err(|_| ErrorCode::NoEligibleNode)?;
+) -> Decision<(Ipv4Addr, Version)> {
+    reserve_with_error(plan, reader, project, node, assignment, |_| {
+        ErrorCode::NoEligibleNode
+    })
+}
+
+pub(super) fn reserve_with_error(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    project: ProjectScope,
+    node: NodeActor,
+    assignment: Uuid,
+    refusal: impl FnOnce(PlacementBlockReason) -> ErrorCode,
+) -> Decision<(Ipv4Addr, Version)> {
+    let network_key = RecordKey::ProjectNetwork(project);
+    let mut network = match plan.get(reader, &network_key)? {
+        Some(Record::ProjectNetwork(network)) => Some(network),
+        None => None,
+        _ => return Err(StoreError::Corrupt.into()),
+    };
+    let allocation = allocation(reader, network.as_ref(), node, assignment)?.map_err(refusal)?;
     let (host_slot, offset) = match allocation {
         Allocation::Existing { host_slot, offset } => (host_slot, offset),
         Allocation::NewSlice {
             project_slot,
             host_slot,
         } => {
-            let generation = match reader.get(&RecordKey::ProjectNetworkSequence)? {
+            let generation = match plan.get(reader, &RecordKey::ProjectNetworkSequence)? {
                 Some(Record::ExecutionRevision(generation)) => {
                     generation.checked_add(1).ok_or(StoreError::Corrupt)?
                 }
@@ -366,17 +409,49 @@ pub(super) fn reserve(
         }
     };
     let mut network = network.ok_or(StoreError::Corrupt)?;
-    network
+    let address = (network.base(host_slot) + u32::from(offset)).into();
+    let slice = network
         .slices
         .get_mut(&host_slot)
-        .ok_or(StoreError::Corrupt)?
-        .members
-        .insert(assignment, offset);
+        .ok_or(StoreError::Corrupt)?;
+    slice.members.insert(assignment, offset);
+    let generation = slice.generation;
+    plan.put(network_key, Record::ProjectNetwork(network));
+    Ok((address, generation))
+}
+
+/// Quarantine the address until the network worker confirms flow cleanup.
+pub(super) fn retire_ingress_attachment(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    project: ProjectScope,
+    attachment: &IngressAttachment,
+    retirement: Version,
+) -> StorageResult<()> {
+    let Some(mut network) = committed_project_network(reader, project)? else {
+        return Ok(());
+    };
+    let Some((slot, slice)) = network.slice(attachment.node.node_id) else {
+        return Ok(());
+    };
+    if slice.node != attachment.node || slice.generation != attachment.slice_generation {
+        return Ok(());
+    }
+    let slice = network.slices.get_mut(&slot).ok_or(StoreError::Corrupt)?;
+    if let Some(offset) = slice.members.remove(&attachment.assignment_id) {
+        if slice.retired.insert(offset, retirement).is_some() {
+            return Err(StoreError::Corrupt);
+        }
+    }
     plan.put(
         RecordKey::ProjectNetwork(project),
         Record::ProjectNetwork(network),
     );
     Ok(())
+}
+
+pub(super) fn ingress_address_conflicts(address: Ipv4Addr) -> bool {
+    u32::from(address) >> 20 == POOL >> 20
 }
 
 /// Retain an empty slice while the host removes its owned network generation.
@@ -521,15 +596,73 @@ pub(super) fn release(
     Ok(())
 }
 
+/// Confirmed fencing stops the old slice routing. Its exact ingress source
+/// remains reserved until the listener deadline or the old holder's proof.
+pub(super) fn release_fenced_ingress(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    project: ProjectScope,
+    attachment: &IngressAttachment,
+) -> StorageResult<()> {
+    let node = attachment.node;
+    let Some(mut network) = committed_project_network(reader, project)? else {
+        return Ok(());
+    };
+    let Some((slot, slice)) = network.slice(node.node_id) else {
+        return Ok(());
+    };
+    if slice.node != node || slice.generation != attachment.slice_generation {
+        return Ok(());
+    }
+    let slice = network.slices.get_mut(&slot).ok_or(StoreError::Corrupt)?;
+    if slice.members.remove(&attachment.assignment_id).is_none() {
+        return Ok(());
+    }
+    if !slice.members.is_empty() {
+        plan.put(
+            RecordKey::ProjectNetwork(project),
+            Record::ProjectNetwork(network),
+        );
+        return Ok(());
+    }
+    if let Some(slot) = remove_slice(plan, project, network, slot) {
+        let mut busy = slots(reader)?;
+        busy.retain(|entry| *entry != slot);
+        plan.put(
+            RecordKey::ProjectNetworkSlots,
+            Record::ProjectNetworkSlots(busy),
+        );
+    }
+    let mut projects = committed_host_networks(reader, node.node_id)?;
+    projects.retain(|entry| *entry != project);
+    write_host(plan, node.node_id, projects);
+    Ok(())
+}
+
 pub(super) fn fence(plan: &mut Plan, reader: &impl Reader, node: NodeActor) -> StorageResult<()> {
+    let ingress = ingress::claimed_assignments(reader, node)?;
     let projects = committed_host_networks(reader, node.node_id)?;
     let mut retained = Vec::new();
     let mut retired = Vec::new();
     for &project in &projects {
-        let network = committed_project_network(reader, project)?.ok_or(StoreError::Corrupt)?;
+        let mut network = committed_project_network(reader, project)?.ok_or(StoreError::Corrupt)?;
         let (slot, slice) = network.slice(node.node_id).ok_or(StoreError::Corrupt)?;
         if slice.node == node {
-            retired.extend(remove_slice(plan, project, network, slot));
+            let entry = network.slices.get_mut(&slot).ok_or(StoreError::Corrupt)?;
+            entry
+                .members
+                .retain(|assignment, _| ingress.contains(assignment));
+            if entry.members.is_empty() {
+                retired.extend(remove_slice(plan, project, network, slot));
+                continue;
+            }
+            entry.routed = false;
+            entry.retired.clear();
+            plan.put(
+                RecordKey::ProjectNetwork(project),
+                Record::ProjectNetwork(network),
+            );
+            retained.push(project);
         } else {
             retained.push(project);
         }

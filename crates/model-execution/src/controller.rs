@@ -425,6 +425,17 @@ pub fn update_status(config: &RunnerConfig) -> Result<bool> {
     })
 }
 
+/// The status probe's exclusive lock, released on drop.
+struct ProbeLock(std::fs::File);
+impl Drop for ProbeLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // A concurrent spawn holds a copy of this description until it execs.
+        // Release the lock before the descriptor closes.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 /// Inspect under the same existing exclusive lock as ordinary execution; never create or repair state.
 fn with_update_status_lock(
     path: &std::path::Path,
@@ -452,6 +463,7 @@ fn with_update_status_lock(
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Ok(false);
     }
+    let _held = ProbeLock(lock);
     let check = || -> Result<()> {
         let current = private::walk(path)?
             .metadata()
@@ -482,6 +494,33 @@ fn update_path_absent(path: &std::path::Path) -> Result<bool> {
 mod update_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn dropping_the_status_probe_lock_releases_an_inherited_description() {
+        use std::os::fd::AsRawFd;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lock");
+        let open = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .unwrap()
+        };
+        let lock = |file: &std::fs::File| unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0
+        };
+        let file = open();
+        assert!(lock(&file));
+        let probe = ProbeLock(file);
+        // Like a spawn before exec, a duplicate keeps the same open file
+        // description alive after the probe's descriptor is closed.
+        let inherited = probe.0.try_clone().unwrap();
+        drop(probe);
+        assert!(lock(&open()));
+        drop(inherited);
+    }
     fn fixture() -> (tempfile::TempDir, RunnerConfig) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();

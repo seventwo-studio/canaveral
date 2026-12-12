@@ -110,10 +110,10 @@ const staticAssetCrates = new Set([
 ]);
 const localCommands = new Set([
   'Serve', 'Join', 'ControlRequest', 'Install', 'Uninstall', 'SetupCredential',
-  'MeshWorker', 'HostExecutor', 'MeshRotateLocal', 'Status',
+  'MeshWorker', 'HostExecutor', 'HostExecutorClearNamespace', 'Installer', 'MeshRotateLocal', 'Status',
 ]);
 
-export function coreDependencyViolations(metadata) {
+export function coreDependencyViolations(metadata, sources = []) {
   const members = new Set(metadata.workspace_members);
   const packages = new Map(metadata.packages.map(pkg => [pkg.id, pkg]));
   const graph = new Map(metadata.resolve.nodes.map(node => [node.id, node.deps]));
@@ -142,6 +142,19 @@ export function coreDependencyViolations(metadata) {
     if (name === daemon) {
       for (const dependency of pkg.dependencies) {
         if (dependency.kind === 'dev') continue;
+        // Hostname issuance needs an ACME transport. Confine the Hyper client
+        // to that adapter and its fixture, keeping API clients out of the daemon.
+        if (dependency.name === 'hyper-util' && dependency.features.includes('client-legacy')
+          && dependency.features.every(feature => ['client-legacy', 'service', 'tokio'].includes(feature))
+          && sources.some(([path]) => path === 'crates/canaverald/src/acme/transport.rs')) {
+          for (const [path, source] of sources) {
+            if (!/^crates\/canaverald\/src\/acme\/(?:transport|tests)\.rs$/.test(path)
+              && /\b(?:hyper_rustls|HttpsConnectorBuilder|client\s*::\s*legacy)\b/.test(source)) {
+              violations.add(path + ' uses the ACME HTTP client outside its adapter');
+            }
+          }
+          continue;
+        }
         if (httpClients.has(dependency.name)
           || (['hyper', 'hyper-util'].includes(dependency.name)
             && dependency.features.some(feature => feature === 'full' || feature.startsWith('client')))) {
@@ -232,7 +245,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   ].map(path => [posix(relative(ROOT, path)), readFileSync(path, 'utf8')]);
   const core = [
     ...daemonAssetViolations(daemonPackage, daemonSources),
-    ...coreDependencyViolations(metadata),
+    ...coreDependencyViolations(metadata, daemonSources),
     ...daemonCommandViolations(readFileSync(join(ROOT, 'crates/canaverald/src/local_cli.rs'), 'utf8')),
   ];
   for (const violation of core) console.error(`Core boundary crossing: ${violation}`);

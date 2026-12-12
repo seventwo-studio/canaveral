@@ -43,7 +43,7 @@ pub struct Execution {
 impl Execution {
     #[cfg(target_os = "linux")]
     pub(crate) fn namespace(self) -> String {
-        format!("org-{}", self.organisation.0.simple())
+        organisation_namespace(self.organisation)
     }
     pub(crate) fn owner(self) -> String {
         format!(
@@ -282,4 +282,10 @@ impl ReplicaSpec {
             .iter()
             .any(|member| !member.volumes.is_empty() || !member.secrets.is_empty())
     }
+}
+
+/// The containerd namespace that holds one organisation's executions.
+#[cfg(target_os = "linux")]
+pub(crate) fn organisation_namespace(organisation: Id) -> String {
+    format!("org-{}", organisation.0.simple())
 }

@@ -339,3 +339,6 @@ The check therefore does not determine which transitive HTTP libraries or
 additive features are active in a daemon-only build, or whether a transitive
 library makes requests to the public API. The container engine legitimately
 uses HTTP for OCI registry requests.
+
+The daemon uses Hyper for ACME certificate issuance. The boundary check
+limits the client adapter to the ACME transport and its tests.

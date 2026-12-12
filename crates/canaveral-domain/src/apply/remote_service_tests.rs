@@ -196,6 +196,7 @@ fn reserve_replica(tx: &mut MemoryTransaction, object: Object, replica: u16) -> 
     else {
         panic!("no placement: {:?}", placement(tx, object, replica));
     };
+    let generation = permanent::row(tx, object).ok().unwrap().generation;
     assert!(matches!(
         remote(
             tx,
@@ -203,7 +204,7 @@ fn reserve_replica(tx: &mut MemoryTransaction, object: Object, replica: u16) -> 
             RemotePlacement::Reserve {
                 object,
                 replica,
-                generation: 1,
+                generation,
                 node,
                 ledger_revision: expected_revision,
             }
@@ -236,6 +237,85 @@ fn dispatch(
         panic!("no dispatch view");
     };
     (dispatch, next_after)
+}
+
+#[test]
+fn controller_can_host_only_with_fresh_admission_and_normal_eligibility() {
+    let (mut tx, object, _, _) = fixture_with_hosts(&[CONTROL], 1, None);
+    resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: Some(images()),
+        },
+    ));
+    let blocked = |tx: &MemoryTransaction| {
+        assert!(matches!(
+            placement(tx, object, 0),
+            View::ServicePlacement {
+                decision: PlacementDecision::Blocked { .. },
+                ..
+            }
+        ));
+    };
+    blocked(&tx);
+    let original = fixture_node(&tx, CONTROL);
+    let mut without_mesh = original.clone();
+    without_mesh.cluster.identity.endpoints.clear();
+    put_node(&mut tx, without_mesh);
+    let expires_at = maintenance::clock(&tx).unwrap().at + 5;
+    assert_eq!(
+        remote(
+            &mut tx,
+            CONTROL,
+            RemotePlacement::AttestMesh {
+                node: CONTROL,
+                identity_revision: original.cluster.identity.revision,
+                expires_at,
+                observed: SAMPLE,
+            },
+        ),
+        Applied::Rejected(ErrorCode::InvalidRequest)
+    );
+    put_node(&mut tx, original.clone());
+    attest(&mut tx, CONTROL);
+    for deny in [
+        |node: &mut Node| node.cluster.tenancy = NodeTenancy::Shared,
+        |node: &mut Node| {
+            node.cluster.roles.host.remove(&HostRole::Container);
+        },
+        |node: &mut Node| node.cluster.budgets.permanent = Resources::default(),
+        |node: &mut Node| node.cluster.identity.revision += 1,
+    ] {
+        let mut node = original.clone();
+        deny(&mut node);
+        put_node(&mut tx, node);
+        blocked(&tx);
+    }
+    put_node(&mut tx, original.clone());
+    assert_eq!(reserve_replica(&mut tx, object, 0), CONTROL);
+    let offer = || RemotePlacement::Offer {
+        object,
+        replica: 0,
+        generation: 1,
+        node: CONTROL,
+    };
+    let mut node = original;
+    node.cluster.identity.revision += 1;
+    put_node(&mut tx, node);
+    assert_eq!(
+        remote(&mut tx, CONTROL, offer()),
+        Applied::Rejected(ErrorCode::PermanentReportAuthority)
+    );
+    attest(&mut tx, CONTROL);
+    assert!(matches!(
+        remote(&mut tx, CONTROL, offer()),
+        Applied::PermanentPermit(_)
+    ));
+    let (dispatch, _) = dispatch(&tx, CONTROL, None);
+    assert_eq!(dispatch.unwrap().work.node(), CONTROL);
 }
 
 #[test]
@@ -577,25 +657,23 @@ fn replacement_after_host_loss_prefers_a_host_without_a_replica() {
 
 fn fence(tx: &mut MemoryTransaction, seq: u64, node: NodeActor) {
     let revision = mutation::node_ledger(tx, node.node_id).unwrap().revision;
-    assert!(matches!(
-        run(
-            tx,
-            command(
-                Actor::Node(CONTROL),
-                seq,
-                None,
-                Mutation::SetPlacementHold {
-                    node,
-                    expected_revision: revision,
-                    hold: PlacementHold {
-                        fenced: true,
-                        draining: false,
-                    },
+    let result = run(
+        tx,
+        command(
+            Actor::Node(CONTROL),
+            seq,
+            None,
+            Mutation::SetPlacementHold {
+                node,
+                expected_revision: revision,
+                hold: PlacementHold {
+                    fenced: true,
+                    draining: false,
                 },
-            ),
+            },
         ),
-        Applied::Resource(Resource::Node(_))
-    ));
+    );
+    assert!(matches!(result, Applied::Recorded { .. }), "{result:?}");
 }
 
 #[test]
@@ -1081,7 +1159,7 @@ fn remote_outcome_replays_bind_permit_incarnation_and_enrolled_key() {
     assert!(held
         .conditions
         .iter()
-        .any(|entry| entry.reason == PermanentHold::Start.reason()));
+        .any(|entry| entry.reason == PermanentHold::LAUNCH_UNCONFIRMED));
     let outcome = remote(
         &mut tx,
         CONTROL,
@@ -1549,7 +1627,7 @@ fn a_proven_absence_clears_the_hold_and_releases_the_permit() {
         assert!(!resource
             .conditions
             .iter()
-            .any(|entry| entry.reason == PermanentHold::Start.reason()));
+            .any(|entry| PermanentHold::is_start_reason(&entry.reason)));
         if started {
             let replica = resource
                 .observed
@@ -1837,7 +1915,7 @@ fn deletion_after_lease_loss_retires_the_exact_permit_and_finishes() {
     assert!(!resource
         .conditions
         .iter()
-        .any(|entry| entry.reason == PermanentHold::Start.reason()));
+        .any(|entry| PermanentHold::is_start_reason(&entry.reason)));
     let run = execution(&tx).runs[0];
     assert_eq!(run.hold, None);
     assert_eq!(run.resolution, Some(PermanentResolution::Absent));
@@ -2101,7 +2179,7 @@ fn remote_natural_exit_reoffers_only_after_policy_backoff() {
         assert!(!exited
             .conditions
             .iter()
-            .any(|entry| entry.reason == PermanentHold::Start.reason()));
+            .any(|entry| PermanentHold::is_start_reason(&entry.reason)));
         let offer = RemotePlacement::Offer {
             object,
             replica: 0,
@@ -2110,13 +2188,59 @@ fn remote_natural_exit_reoffers_only_after_policy_backoff() {
         };
         let exit_at = maintenance::clock(&tx).unwrap().at;
         let retry_at = issuer_deadline(exit_at, 2).unwrap();
-        resource_reply(remote(&mut tx, CONTROL, offer.clone()));
-        resource_reply(remote(&mut tx, CONTROL, offer.clone()));
-        assert!(permanent::report_permit(&tx, object, 0).unwrap().is_none());
+        if policies == [Never, Never] && exit_status != 0 {
+            let report = exited
+                .observed
+                .iter()
+                .find(|row| row.permit_id == work.permit.id)
+                .unwrap();
+            assert_eq!(report.exits, 1);
+            assert_eq!(report.state, ReplicaState::NotReady);
+            assert_eq!(report.stop_evidence, None);
+        }
+        let stopped = resource_reply(remote(&mut tx, CONTROL, offer.clone()));
+        let report = stopped
+            .observed
+            .iter()
+            .find(|row| row.permit_id == work.permit.id)
+            .unwrap();
+        assert_eq!(
+            (report.replica, report.generation),
+            (work.replica, work.generation())
+        );
+        assert_eq!(report.exits, 1);
+        assert_eq!(report.state, ReplicaState::Stopped);
+        assert_eq!(report.stop_evidence, Some(StopEvidence::AbsenceConfirmed));
+        let cleaned = resource_reply(remote(&mut tx, CONTROL, offer.clone()));
+        assert!(cleaned.observed.contains(report));
+        let View::PermanentExecution(cleaned) = read_as(
+            &tx,
+            Actor::Node(CONTROL),
+            QueryKind::PermanentExecution { object, replica: 0 },
+        )
+        .unwrap() else {
+            panic!("expected cleaned execution");
+        };
+        assert!(cleaned.permit.is_none() && cleaned.runs.is_empty());
+        assert!(cleaned.restart_blocked);
+        assert_eq!(
+            cleaned.reservation,
+            Some(PermanentReservation {
+                object: work.object,
+                replica: work.replica,
+                generation: work.generation(),
+                node: work.node(),
+            })
+        );
+        assert_eq!(
+            cleaned.reservation_revision,
+            work.permit.reservation_revision
+        );
         assert_eq!(
             tx.get(&RecordKey::PermanentRestart(object, 0)).unwrap(),
             Some(Record::PermanentRestart(PermanentRestart {
                 generation: 1,
+                attempts: 1,
                 retry_at: restarts.then_some(retry_at),
             }))
         );
@@ -2135,6 +2259,114 @@ fn remote_natural_exit_reoffers_only_after_policy_backoff() {
             assert!(dispatch(&tx, HOST, None).0.unwrap().progress.is_none());
         } else {
             assert_eq!(outcome, Applied::Rejected(ErrorCode::PermanentBusy));
+        }
+    }
+}
+
+/// A slot whose restart policy declines another execution at its
+/// generation releases the host's reservation once the old permit is
+/// cleaned up, so its status reads `pending` and the host's budget is
+/// free. A slot waiting out a timed back-off keeps its reservation for the
+/// restart.
+#[test]
+fn a_policy_suppressed_slot_releases_its_reservation() {
+    use RestartPolicy::{Always, Never, OnFailure};
+    for (policy, container, exit_status, suppressed) in [
+        (Never, 0, 0, true),
+        (Never, 1, 17, true),
+        (OnFailure, 0, 0, true),
+        (OnFailure, 1, 17, false),
+        (Always, 0, 0, false),
+    ] {
+        let (mut tx, object, owner, _) = fixture_with_restart_policy(Some(policy));
+        attest(&mut tx, HOST);
+        remote(
+            &mut tx,
+            CONTROL,
+            RemotePlacement::ResolveImages {
+                object,
+                generation: 1,
+                images: Some(images()),
+            },
+        );
+        assert_eq!(place_replica(&mut tx, object, 0), HOST);
+        let work = dispatch(&tx, HOST, None).0.unwrap().work;
+        for (sequence, result) in [
+            (1, RemoteResult::Accepted),
+            (2, RemoteResult::Started),
+            (
+                3,
+                RemoteResult::Exited {
+                    container,
+                    exit_status,
+                },
+            ),
+        ] {
+            assert!(!matches!(
+                remote(
+                    &mut tx,
+                    CONTROL,
+                    RemotePlacement::Report {
+                        progress: RemoteProgress {
+                            work,
+                            sequence,
+                            result
+                        },
+                        enrolment_key: HOST_KEY.into(),
+                    }
+                ),
+                Applied::Rejected(_)
+            ));
+        }
+        let release = RemotePlacement::Release { object, replica: 0 };
+        let placed = RemotePlacementStep::Placed {
+            node_id: HOST.node_id,
+        };
+        let reservation = RecordKey::PermanentReservation(permanent_assignment(object, 0));
+        // The old permit's cleanup comes first: until it retires the
+        // permit, nothing records the policy's decision.
+        assert!(matches!(
+            remote(&mut tx, CONTROL, release.clone()),
+            Applied::Rejected(_)
+        ));
+        assert!(tx.get(&reservation).unwrap().is_some());
+        let offer = RemotePlacement::Offer {
+            object,
+            replica: 0,
+            generation: 1,
+            node: HOST,
+        };
+        resource_reply(remote(&mut tx, CONTROL, offer.clone()));
+        resource_reply(remote(&mut tx, CONTROL, offer.clone()));
+        assert!(permanent::report_permit(&tx, object, 0).unwrap().is_none());
+        assert_eq!(steps(&tx, owner, object)[0], placed);
+        if suppressed {
+            assert!(matches!(
+                remote(&mut tx, CONTROL, release.clone()),
+                Applied::Resource(Resource::Node(_))
+            ));
+            assert_eq!(tx.get(&reservation).unwrap(), None);
+            assert_eq!(steps(&tx, owner, object)[0], PENDING);
+            // Nothing is placed at this generation, however long it waits.
+            let later = issuer_deadline(maintenance::clock(&tx).unwrap().at, 64).unwrap();
+            maintenance::advance(&mut tx, later).unwrap();
+            attest(&mut tx, HOST);
+            assert_eq!(
+                remote(&mut tx, CONTROL, offer),
+                Applied::Rejected(ErrorCode::PermanentBusy)
+            );
+            assert_eq!(steps(&tx, owner, object)[0], PENDING);
+            assert_eq!(
+                remote(&mut tx, CONTROL, release),
+                Applied::Rejected(ErrorCode::PermanentReportStale)
+            );
+        } else {
+            assert_eq!(
+                remote(&mut tx, CONTROL, release),
+                Applied::Rejected(ErrorCode::PermanentReportStale)
+            );
+            assert!(tx.get(&reservation).unwrap().is_some());
+            assert_eq!(steps(&tx, owner, object)[0], placed);
         }
     }
 }
@@ -2708,14 +2940,87 @@ fn placement_status_names_the_host_and_clears_once_placed() {
     ));
     assert_eq!(edited.generation, 2);
     assert!(edited.replica_steps.is_empty());
+    assert_eq!(steps(&tx, owner, object), [PENDING, PENDING, PENDING]);
+}
+
+#[test]
+fn image_resolution_pending_and_failure_follow_the_committed_generation() {
+    let (mut tx, object, owner, desired) = fixture_with_service();
+    assert_eq!(steps(&tx, owner, object), [PENDING, PENDING]);
+    assert_eq!(blocked_condition(&shown(&tx, owner, object)), None);
+
+    let failed = resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: None,
+        },
+    ));
     assert_eq!(
         steps(&tx, owner, object),
-        [
-            PENDING,
-            PENDING,
-            blocked(PlacementBlockReason::ImagesUnresolved)
-        ]
+        [blocked(PlacementBlockReason::ImagesUnresolved); 2]
     );
+
+    let PermanentConfig::Service(mut spec) = desired.workload else {
+        unreachable!();
+    };
+    spec.containers[0].command = Some(vec!["/bin/true".into()]);
+    let edited = resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            2,
+            Some(failed.version),
+            patch_spec(
+                object,
+                serde_json::json!({"workload":{"config":{"containers":spec.containers}}}),
+            ),
+        ),
+    ));
+    assert_eq!(edited.generation, 2);
+    assert_eq!(steps(&tx, owner, object), [PENDING, PENDING]);
+    assert_eq!(blocked_condition(&shown(&tx, owner, object)), None);
+    assert_eq!(
+        remote(
+            &mut tx,
+            CONTROL,
+            RemotePlacement::ResolveImages {
+                object,
+                generation: 1,
+                images: None
+            }
+        ),
+        Applied::Rejected(ErrorCode::PermanentReportStale)
+    );
+    assert_eq!(steps(&tx, owner, object), [PENDING, PENDING]);
+    resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 2,
+            images: None,
+        },
+    ));
+    assert_eq!(
+        steps(&tx, owner, object),
+        [blocked(PlacementBlockReason::ImagesUnresolved); 2]
+    );
+    resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 2,
+            images: Some(images()),
+        },
+    ));
+    attest(&mut tx, HOST);
+    assert_eq!(steps(&tx, owner, object), [PENDING, PENDING]);
+    assert_eq!(reserve_replica(&mut tx, object, 0), HOST);
+    assert_eq!(steps(&tx, owner, object)[0], placed(HOST));
 }
 
 #[test]
@@ -2783,6 +3088,7 @@ fn every_placement_block_reason_is_reachable_and_shown() {
             RecordKey::PermanentRestart(object, 0),
             Record::PermanentRestart(PermanentRestart {
                 generation: 1,
+                attempts: 1,
                 retry_at: None,
             }),
         ),
@@ -2806,6 +3112,7 @@ fn every_placement_block_reason_is_reachable_and_shown() {
         "trigger": EphemeralPreemption::HigherPriority {
             project: scope,
             request_id: id(4_041),
+            generation: 1,
         },
         "expires_at": maintenance::clock(&tx).unwrap().at + 100,
         "deadline_key": object,
@@ -2990,6 +3297,16 @@ fn every_placement_block_reason_is_reachable_and_shown() {
     .unwrap();
     tx.put(RecordKey::PinnedServiceImages(object), Record::Pruned)
         .unwrap();
+    assert_eq!(steps(&tx, owner, object), [PENDING]);
+    resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: None,
+        },
+    ));
     shows(&tx, ImagesUnresolved);
     reached.insert(ImagesUnresolved);
 
@@ -3033,17 +3350,74 @@ fn the_shown_reason_is_the_furthest_progress_and_other_tenants_stay_hidden() {
     let no_role: fn(&mut Node) = |node| {
         node.cluster.roles.host.remove(&HostRole::Container);
     };
-    // Whichever host refuses with the further reason, that reason is shown.
-    for (first, other) in [(draining, no_budget), (no_budget, draining)] {
-        set(&mut tx, &host, first);
-        set(&mut tx, &second, other);
-        assert_eq!(steps(&tx, owner, object), [blocked(InsufficientBudget)]);
+    let no_admission: fn(&mut Node) = |node| node.cluster.identity.revision += 1;
+    let other_architecture: fn(&mut Node) = |node| node.inventory.architecture = "x86_64".into();
+    // A host that could take the replica once its state, admission or use
+    // changes is shown over one that never could, in either host order:
+    // a budget below the replica even when empty, another architecture or
+    // a missing role. Among the rest the furthest reason is shown.
+    for (could, never, reason) in [
+        (draining, no_budget, HostDraining),
+        (no_admission, no_budget, MeshAdmissionMissing),
+        (no_admission, other_architecture, MeshAdmissionMissing),
+        (draining, no_role, HostDraining),
+        (no_role, no_budget, InsufficientBudget),
+    ] {
+        for (first, other) in [(could, never), (never, could)] {
+            set(&mut tx, &host, first);
+            set(&mut tx, &second, other);
+            assert_eq!(steps(&tx, owner, object), [blocked(reason)], "{reason:?}");
+        }
     }
-    for (first, other) in [(draining, no_role), (no_role, draining)] {
-        set(&mut tx, &host, first);
-        set(&mut tx, &second, other);
-        assert_eq!(steps(&tx, owner, object), [blocked(HostDraining)]);
-    }
+    // A network refusal must not hide an architecture mismatch when
+    // ranking that host against one that can run after admission.
+    let scope = object.collection.project().unwrap();
+    let mut limited = tx.clone();
+    set(&mut limited, &host, other_architecture);
+    set(&mut limited, &second, no_admission);
+    limited
+        .put(
+            RecordKey::ProjectNetworkHost(HOST.node_id),
+            Record::ProjectNetworkHost(
+                (0..MAX_HOST_PROJECT_NETWORKS)
+                    .map(|index| ProjectScope {
+                        project_id: id(4500 + index as u128),
+                        ..scope
+                    })
+                    .collect(),
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        steps(&limited, owner, object),
+        [blocked(MeshAdmissionMissing)]
+    );
+    put_node(&mut limited, host.clone());
+    assert_eq!(
+        steps(&limited, owner, object),
+        [blocked(HostProjectNetworkLimit)]
+    );
+    limited
+        .put(
+            RecordKey::EphemeralHold(SECOND.node_id),
+            Record::EphemeralHold(
+                serde_json::from_value(serde_json::json!({
+                    "trigger": EphemeralPreemption::HigherPriority {
+                        project: scope,
+                        request_id: id(4_041),
+                        generation: 1,
+                    },
+                    "expires_at": maintenance::clock(&limited).unwrap().at + 100,
+                    "deadline_key": object,
+                    "victims": [],
+                }))
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+    put_node(&mut limited, second.clone());
+    assert_eq!(steps(&limited, owner, object), [blocked(CapacityHeld)]);
+
     // One qualified host is enough for the slot to be pending.
     set(&mut tx, &host, draining);
     put_node(&mut tx, second.clone());
@@ -3262,7 +3636,7 @@ fn routed_prefixes_follow_committed_reservations_and_exact_cleanup() {
                 }
             ),
         ),
-        Applied::Resource(Resource::Node(_))
+        Applied::Recorded { version: 3 }
     ));
     let network = committed_project_network(&tx, project).unwrap().unwrap();
     assert!(
@@ -3328,7 +3702,7 @@ fn returning_host_must_fence_or_clean_its_old_networks_before_reenrolment() {
                 }
             )
         ),
-        Applied::Resource(Resource::Node(_))
+        Applied::Recorded { version: 3 }
     ));
     let network = committed_project_network(&tx, project).unwrap().unwrap();
     let slice = network.slices().next().unwrap();
@@ -3518,6 +3892,48 @@ fn project_endpoint_snapshot_reads_ready_remote_replicas_and_withdraws_only_the_
             View::ProjectEndpoints(page) => page,
             _ => panic!("expected project endpoint view"),
         };
+
+    let route = obj(
+        Collection::Permanent {
+            project,
+            resource_kind: PermanentKind::Route,
+        },
+        id(991),
+    );
+    let assignment_id = id(992);
+    let mut plan = Plan::new(Applied::Empty);
+    let (address, slice_generation) =
+        project_network::reserve(&mut plan, &tx, project, HOST, assignment_id)
+            .unwrap_or_else(|_| panic!("reserve ingress source"));
+    for (key, value) in plan.writes {
+        tx.put(key, value).unwrap();
+    }
+    tx.put(
+        RecordKey::IngressProject(project),
+        Record::IngressRoutes(vec![route]),
+    )
+    .unwrap();
+    tx.put(
+        RecordKey::IngressClaim(route),
+        Record::IngressClaim(Box::new(IngressClaim {
+            route,
+            route_generation: 1,
+            generation: 1,
+            port: 9000,
+            withdrawal_reason: None,
+            attachments: vec![IngressAttachment {
+                node: HOST,
+                addresses: vec!["192.0.2.1".parse().unwrap()],
+                assignment_id,
+                address,
+                slice_generation,
+                grant_deadline: None,
+                withdrawal_requested: false,
+                withdrawn: false,
+            }],
+        })),
+    )
+    .unwrap();
     let before = snapshot(&tx);
     assert_eq!(before.project, project);
     assert_eq!(before.slices.len(), 2);
@@ -3707,3 +4123,291 @@ fn project_discovery_reads_a_different_service_on_another_host() {
         "10.128.0.66".parse::<std::net::Ipv4Addr>().unwrap()
     );
 }
+
+#[test]
+fn a_service_shows_only_the_newest_refusal_and_none_once_a_later_permit_reports() {
+    let (mut tx, object, _, _) = fixture_with_service();
+    attest(&mut tx, HOST);
+    let _ = remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: Some(images()),
+        },
+    );
+    assert_eq!(place_replica(&mut tx, object, 0), HOST);
+    let offer = RemotePlacement::Offer {
+        object,
+        replica: 0,
+        generation: 1,
+        node: HOST,
+    };
+    let report = |work, sequence, result| RemotePlacement::Report {
+        progress: RemoteProgress {
+            work,
+            sequence,
+            result,
+        },
+        enrolment_key: HOST_KEY.into(),
+    };
+    let refusals = |resource: &PermanentResource| -> Vec<String> {
+        resource
+            .conditions
+            .iter()
+            .filter(|condition| condition.reason == "remote_executor_refused")
+            .map(|condition| condition.message.clone().unwrap())
+            .collect()
+    };
+    let reoffer = |tx: &mut MemoryTransaction| {
+        let _ = remote(tx, CONTROL, offer.clone());
+        assert!(matches!(
+            remote(tx, CONTROL, offer.clone()),
+            Applied::PermanentPermit(_)
+        ));
+    };
+    for round in 0..3 {
+        if round > 0 {
+            reoffer(&mut tx);
+        }
+        let work = dispatch(&tx, HOST, None).0.unwrap().work;
+        assert_eq!(
+            remote(&mut tx, CONTROL, report(work, 1, RemoteResult::Accepted)),
+            Applied::Empty
+        );
+        let refused = resource_reply(remote(
+            &mut tx,
+            CONTROL,
+            report(
+                work,
+                2,
+                RemoteResult::Refused {
+                    reason: RemoteRefusal::ExecutorRefused,
+                },
+            ),
+        ));
+        // Each refusal replaces the one before it for the same replica.
+        assert_eq!(
+            refusals(&refused),
+            [format!("Replica 0, permit {}", work.permit.id)]
+        );
+    }
+    reoffer(&mut tx);
+    let work = dispatch(&tx, HOST, None).0.unwrap().work;
+    assert_eq!(
+        remote(&mut tx, CONTROL, report(work, 1, RemoteResult::Accepted)),
+        Applied::Empty
+    );
+    let started = resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        report(work, 2, RemoteResult::Started),
+    ));
+    assert!(started
+        .observed
+        .iter()
+        .any(|observed| observed.permit_id == work.permit.id));
+    assert!(refusals(&started).is_empty());
+}
+
+#[test]
+fn a_remote_start_hold_names_its_history_and_replaces_the_generic_reason() {
+    let (mut tx, object, _, _) = fixture_with_service();
+    attest(&mut tx, HOST);
+    attest(&mut tx, SECOND);
+    let _ = remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: Some(images()),
+        },
+    );
+    assert_eq!(place_replica(&mut tx, object, 0), HOST);
+    assert_eq!(place_replica(&mut tx, object, 1), SECOND);
+    let launched = dispatch(&tx, HOST, None).0.unwrap().work;
+    let supervised = dispatch(&tx, SECOND, None).0.unwrap().work;
+    let report = |work, sequence, result| RemotePlacement::Report {
+        progress: RemoteProgress {
+            work,
+            sequence,
+            result,
+        },
+        enrolment_key: HOST_KEY.into(),
+    };
+    let shown = |resource: &PermanentResource, work: PermanentWork| -> Vec<String> {
+        let message = format!("Replica {}, permit {}", work.replica, work.permit.id);
+        resource
+            .conditions
+            .iter()
+            .filter(|condition| condition.message.as_deref() == Some(message.as_str()))
+            .map(|condition| {
+                assert_eq!(condition.kind, PermanentConditionType::HostUncertain);
+                assert_eq!(condition.choices, ["observe_again", "clear_hold"]);
+                condition.reason.clone()
+            })
+            .collect()
+    };
+    let held = |tx: &MemoryTransaction, replica| {
+        let View::PermanentExecution(view) = read_as(
+            tx,
+            Actor::Node(CONTROL),
+            QueryKind::PermanentExecution { object, replica },
+        )
+        .unwrap() else {
+            panic!("expected execution");
+        };
+        view.runs[0].hold
+    };
+
+    // Accepted, then unknown: the host never confirmed a start.
+    for (work, sequence, result) in [
+        (launched, 1, RemoteResult::Accepted),
+        (supervised, 1, RemoteResult::Accepted),
+    ] {
+        assert_eq!(
+            remote(&mut tx, CONTROL, report(work, sequence, result)),
+            Applied::Empty
+        );
+    }
+    let unconfirmed = resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        report(launched, 2, RemoteResult::Unknown),
+    ));
+    assert_eq!(held(&tx, 0), Some(PermanentHold::Start));
+    assert_eq!(
+        shown(&unconfirmed, launched),
+        [PermanentHold::LAUNCH_UNCONFIRMED]
+    );
+
+    // A hold stored under the generic start reason is recognised and
+    // replaced, not duplicated, on the next run change.
+    let mut stored = permanent::row(&tx, object).ok().unwrap();
+    for condition in &mut stored.conditions {
+        if condition.reason == PermanentHold::LAUNCH_UNCONFIRMED {
+            condition.reason = PermanentHold::Start.reason().into();
+        }
+    }
+    put_resource(
+        &mut tx,
+        Subject::Object(object),
+        Resource::Permanent(Box::new(stored)),
+    );
+    let started = resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        report(supervised, 2, RemoteResult::Started),
+    ));
+    assert_eq!(
+        shown(&started, launched),
+        [PermanentHold::LAUNCH_UNCONFIRMED]
+    );
+    assert!(shown(&started, supervised).is_empty());
+    assert_eq!(held(&tx, 0), Some(PermanentHold::Start));
+
+    // Started, then unknown: the host stopped confirming that it still
+    // supervises the replica. A probe report can only follow a started one,
+    // which already recorded the start, so a probed run is named the same.
+    let lost = resource_reply(remote(
+        &mut tx,
+        CONTROL,
+        report(supervised, 3, RemoteResult::Unknown),
+    ));
+    assert_eq!(held(&tx, 1), Some(PermanentHold::Start));
+    assert_eq!(shown(&lost, supervised), [PermanentHold::SUPERVISION_LOST]);
+    assert_eq!(shown(&lost, launched), [PermanentHold::LAUNCH_UNCONFIRMED]);
+    assert!(!lost
+        .conditions
+        .iter()
+        .any(|condition| condition.reason == PermanentHold::Start.reason()));
+
+    let runbook = include_str!("../../../../docs/core/containers.md");
+    for reason in [
+        PermanentHold::LAUNCH_UNCONFIRMED,
+        PermanentHold::SUPERVISION_LOST,
+        PermanentHold::Start.reason(),
+    ] {
+        assert!(runbook.contains(&format!("`{reason}`")), "{reason}");
+    }
+}
+
+/// A host reports executing work without a mesh grant, so control's own
+/// checks must refuse a fenced or stale-incarnation host for every
+/// executing result, before looking at the result itself.
+#[test]
+fn reports_of_executing_work_need_standing_not_a_mesh_grant() {
+    let (mut tx, object, _, _) = fixture_with_service();
+    attest(&mut tx, HOST);
+    let _ = remote(
+        &mut tx,
+        CONTROL,
+        RemotePlacement::ResolveImages {
+            object,
+            generation: 1,
+            images: Some(images()),
+        },
+    );
+    assert_eq!(place_replica(&mut tx, object, 0), HOST);
+    let work = dispatch(&tx, HOST, None).0.unwrap().work;
+    let report = |sequence, result| RemotePlacement::Report {
+        progress: RemoteProgress {
+            work,
+            sequence,
+            result,
+        },
+        enrolment_key: HOST_KEY.into(),
+    };
+    assert_eq!(
+        remote(&mut tx, CONTROL, report(1, RemoteResult::Accepted)),
+        Applied::Empty
+    );
+    assert!(!matches!(
+        remote(&mut tx, CONTROL, report(2, RemoteResult::Started)),
+        Applied::Rejected(_)
+    ));
+    let executing = [
+        RemoteResult::Started,
+        RemoteResult::Probe {
+            sample: ServiceProbeReport {
+                version: 1,
+                container: 0,
+                sequence: 1,
+                passed: true,
+            },
+        },
+        RemoteResult::Exited {
+            container: 0,
+            exit_status: 0,
+        },
+    ];
+    let healthy = fixture_node(&tx, HOST);
+    let mut fenced = healthy.clone();
+    fenced.cluster.placement.fenced = true;
+    let mut stale = healthy.clone();
+    stale.cluster.incarnation += 1;
+    for node in [fenced, stale] {
+        put_node(&mut tx, node);
+        for result in executing {
+            assert!(
+                matches!(
+                    remote(&mut tx, CONTROL, report(3, result)),
+                    Applied::Rejected(
+                        ErrorCode::PermanentReportAuthority | ErrorCode::StaleIncarnation
+                    )
+                ),
+                "{result:?}"
+            );
+        }
+    }
+    put_node(&mut tx, healthy);
+    assert!(!matches!(
+        remote(&mut tx, CONTROL, report(3, RemoteResult::Started)),
+        Applied::Rejected(_)
+    ));
+}
+
+#[path = "remote_service_tests/ingress.rs"]
+mod ingress_projection;

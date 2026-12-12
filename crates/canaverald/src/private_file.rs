@@ -88,7 +88,7 @@ pub fn read(path: &Path) -> io::Result<String> {
     read_small(open_private(path, false)?)
 }
 
-pub fn read_owned_credential(path: &Path) -> io::Result<String> {
+pub fn open_owned_credential(path: &Path) -> io::Result<File> {
     let bad_owner = || {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -101,7 +101,11 @@ pub fn read_owned_credential(path: &Path) -> io::Result<String> {
     if metadata.uid() != uid || metadata.mode() & 0o7777 != 0o600 {
         return Err(bad_owner());
     }
-    read_small(file)
+    Ok(file)
+}
+
+pub fn read_owned_credential(path: &Path) -> io::Result<String> {
+    read_small(open_owned_credential(path)?)
 }
 
 fn read_small(file: File) -> io::Result<String> {
@@ -153,10 +157,39 @@ pub fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
+pub(crate) fn hostname_wrapping_key(
+    path: &Path,
+) -> Result<canaverald::acme::WrappingKey, canaveral_domain::ErrorCode> {
+    let unavailable = |_| canaveral_domain::ErrorCode::HostnameWrappingKeyUnavailable;
+    let mut file = open_owned_credential(path).map_err(unavailable)?;
+    let mut bytes = zeroize::Zeroizing::new([0; 32]);
+    file.read_exact(&mut bytes[..]).map_err(unavailable)?;
+    if file.read(&mut [0]).map_err(unavailable)? != 0 {
+        return Err(canaveral_domain::ErrorCode::HostnameWrappingKeyUnavailable);
+    }
+    Ok(canaverald::acme::WrappingKey::from_bytes(&bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn hostname_wrapping_key_refuses_absent_truncated_and_exposed_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("wrapping-key");
+        let unavailable = canaveral_domain::ErrorCode::HostnameWrappingKeyUnavailable;
+        assert!(matches!(hostname_wrapping_key(&path), Err(error) if error == unavailable));
+        write_durable(&path, &[0; 31], false).unwrap();
+        assert!(matches!(hostname_wrapping_key(&path), Err(error) if error == unavailable));
+        write_durable(&path, &[0; 33], true).unwrap();
+        assert!(matches!(hostname_wrapping_key(&path), Err(error) if error == unavailable));
+        write_durable(&path, &[0; 32], true).unwrap();
+        assert!(hostname_wrapping_key(&path).is_ok());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(hostname_wrapping_key(&path), Err(error) if error == unavailable));
+    }
 
     #[test]
     fn node_state_directory_rejects_unsafe_ancestors_and_leaf() {

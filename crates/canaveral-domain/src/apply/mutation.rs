@@ -28,6 +28,23 @@ impl Plan {
         }
     }
 
+    pub(super) fn get(
+        &self,
+        reader: &impl Reader,
+        key: &RecordKey,
+    ) -> StorageResult<Option<Record>> {
+        match self
+            .writes
+            .iter()
+            .rev()
+            .find(|(candidate, _)| candidate == key)
+        {
+            Some((_, Record::Pruned)) => Ok(None),
+            Some((_, row)) => Ok(Some(row.clone())),
+            None => reader.get(key),
+        }
+    }
+
     pub(super) fn put(&mut self, key: RecordKey, row: Record) {
         self.writes.push((key, row));
     }
@@ -59,6 +76,65 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
     use crate::routes::*;
     use Mutation::*;
     let (route, target, ids): (HttpRoute, Target, &[Uuid]) = match *mutation {
+        IssueIngressProjection { .. } => {
+            return Ok(Access {
+                action: Action::Internal,
+                target: Target::Public,
+                method: None,
+                path: String::new(),
+            })
+        }
+        SetHostnameLimits { .. } => (SET_HOSTNAME_LIMITS, Target::Installation, &[]),
+        SetSharedWebListeners { ref node_id, .. } => (
+            SET_SHARED_WEB_LISTENERS,
+            Target::Installation,
+            std::slice::from_ref(node_id),
+        ),
+        ClaimHostname { route, .. } => return ingress::route_access(route, CLAIM_HOSTNAME),
+        VerifyHostname { route, .. } => return ingress::route_access(route, VERIFY_HOSTNAME),
+        WithdrawHostname { route } => return ingress::route_access(route, WITHDRAW_HOSTNAME),
+        AuthorizeHostnameServing { route, .. } => {
+            return permanent::internal_path(route, "hostname-serving")
+        }
+        ObserveHostnameNode { route, .. } => {
+            return permanent::internal_path(route, "hostname-observe")
+        }
+        CheckHostnameWrappingKey { .. } | UpdateHostnameAcmeAccount { .. } => {
+            return Ok(Access {
+                action: Action::Internal,
+                target: Target::Public,
+                method: None,
+                path: String::new(),
+            });
+        }
+        RefreshHostnameProof { .. } | BeginHostnameOrder { .. } | UpdateHostnameOrder { .. } => {
+            // Claim generations and order revisions guard these internal
+            // commands. The controller polls without public operation receipts.
+            return Ok(Access {
+                action: Action::Internal,
+                target: Target::Public,
+                method: None,
+                path: String::new(),
+            });
+        }
+        FinishHostnameOrder { route, .. } => {
+            return permanent::internal_path(route, "hostname-finish-order")
+        }
+        SetIngressLimits { .. } => (SET_INGRESS_LIMITS, Target::Installation, &[]),
+        SetIngressAddresses { ref node_id, .. } => {
+            (SET_INGRESS_ADDRESSES, Target::Installation, &[*node_id])
+        }
+        SetIngressDelegation { project, .. } => (
+            SET_INGRESS_DELEGATION,
+            Target::Installation,
+            &[project.organisation_id, project.project_id],
+        ),
+        SetIngressPermission { member, .. } => return ingress::member_access(member),
+        PublishIngress { route, .. } => return ingress::route_access(route, PUBLISH_INGRESS),
+        WithdrawIngress { route } => return ingress::route_access(route, WITHDRAW_INGRESS),
+        ConfirmIngressWithdrawal { route, .. } => {
+            return permanent::internal_path(route, "ingress-withdrawn")
+        }
         RemotePlacement { .. } => {
             return Ok(Access {
                 action: Action::Internal,
@@ -126,7 +202,7 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
                 path: String::new(),
             });
         }
-        ReportInventory { .. } | ConfirmControlSet { .. } => {
+        ObserveHost { .. } | ReportInventory { .. } | ConfirmControlSet { .. } => {
             return Ok(Access {
                 action: Action::Internal,
                 target: Target::Public,
@@ -219,6 +295,7 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         CancelEphemeral {
             project,
             request_id,
+            ..
         } => (
             CANCEL_EPHEMERAL,
             Target::Project(project),
@@ -236,10 +313,21 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         ReleaseEphemeral {
             project,
             request_id,
+            ..
         } => (
             RELEASE_EPHEMERAL,
             Target::Project(project),
             &[project.organisation_id, project.project_id, request_id],
+        ),
+        IssueLeaseKey { scope, .. } => (
+            ISSUE_LEASE_KEY,
+            Target::Project(scope.project),
+            &[
+                scope.project.organisation_id,
+                scope.project.project_id,
+                scope.request_id,
+                scope.lease_id,
+            ],
         ),
         AdmitEphemeral { .. }
         | ReadyEphemeral { .. }
@@ -386,11 +474,55 @@ pub(super) fn prepare(
     let at = command.at;
     let version = command.if_match;
     match &command.mutation {
+        Mutation::SetHostnameLimits { .. }
+        | Mutation::SetSharedWebListeners { .. }
+        | Mutation::ClaimHostname { .. }
+        | Mutation::VerifyHostname { .. }
+        | Mutation::RefreshHostnameProof { .. }
+        | Mutation::WithdrawHostname { .. }
+        | Mutation::AuthorizeHostnameServing { .. }
+        | Mutation::ObserveHostnameNode { .. }
+        | Mutation::CheckHostnameWrappingKey { .. }
+        | Mutation::UpdateHostnameAcmeAccount { .. }
+        | Mutation::BeginHostnameOrder { .. }
+        | Mutation::UpdateHostnameOrder { .. }
+        | Mutation::FinishHostnameOrder { .. } => hostname::prepare(reader, identity, command),
+        Mutation::IssueIngressProjection { .. }
+        | Mutation::SetIngressLimits { .. }
+        | Mutation::SetIngressAddresses { .. }
+        | Mutation::SetIngressDelegation { .. }
+        | Mutation::SetIngressPermission { .. }
+        | Mutation::PublishIngress { .. }
+        | Mutation::WithdrawIngress { .. }
+        | Mutation::ConfirmIngressWithdrawal { .. } => ingress::prepare(reader, identity, command),
         Mutation::RemotePlacement {
             controller,
             time,
             action,
         } => remote_service::prepare(reader, identity, command, *controller, *time, action),
+        Mutation::CreateVolume { .. }
+        | Mutation::GrowVolume { .. }
+        | Mutation::DeleteVolume { .. }
+        | Mutation::AllocateVolume { .. }
+        | Mutation::BeginVolumeOperation { .. }
+        | Mutation::ReportVolume { .. }
+        | Mutation::ClearVolumeHold { .. }
+        | Mutation::DiscardVolumeCopy { .. }
+        | Mutation::GrantVolumeAttachments { .. }
+        | Mutation::RefreshPermanentVolumes { .. } => storage::prepare(reader, identity, command),
+        Mutation::CreatePermanent { .. }
+        | Mutation::EditPermanent { .. }
+        | Mutation::DeletePermanent { .. }
+        | Mutation::ManagePermanent { .. }
+        | Mutation::PermitPermanentReport { .. }
+        | Mutation::ReportPermanent { .. }
+        | Mutation::SetPermanentProtection { .. }
+        | Mutation::ReportServiceProbe { .. }
+        | Mutation::RefreshServiceReadiness { .. }
+        | Mutation::UpdatePermanentRun { .. }
+        | Mutation::FencePermanentExecution { .. }
+        | Mutation::FinishServiceScaleDown { .. }
+        | Mutation::ConfirmPermanentRemoval { .. } => permanent::prepare(reader, identity, command),
         Mutation::AdmitProtectedExecution { admission } => {
             crate::lease::check_admission(reader, admission)?.map_err(|reason| match reason {
                 LeaseRefusal::SharedContainerHost => ErrorCode::NoEligibleNode,
@@ -429,6 +561,12 @@ pub(super) fn prepare(
                 RecordKey::LeaseAdmission(id),
                 Record::LeaseLedger(Box::new(ledger.record(renewal, *committing_term)??)),
             );
+            let node = renewal.execution.node;
+            let contact = crate::host_contact::observe(reader, node, None)??;
+            plan.put(
+                RecordKey::HostContact(node.node_id),
+                Record::HostContact(contact),
+            );
             Ok(plan)
         }
         Mutation::RetireProtectedExecution {
@@ -446,29 +584,6 @@ pub(super) fn prepare(
             }
             Ok(plan)
         }
-        Mutation::CreateVolume { .. }
-        | Mutation::GrowVolume { .. }
-        | Mutation::DeleteVolume { .. }
-        | Mutation::AllocateVolume { .. }
-        | Mutation::BeginVolumeOperation { .. }
-        | Mutation::ReportVolume { .. }
-        | Mutation::ClearVolumeHold { .. }
-        | Mutation::DiscardVolumeCopy { .. }
-        | Mutation::GrantVolumeAttachments { .. }
-        | Mutation::RefreshPermanentVolumes { .. } => storage::prepare(reader, identity, command),
-        Mutation::CreatePermanent { .. }
-        | Mutation::EditPermanent { .. }
-        | Mutation::DeletePermanent { .. }
-        | Mutation::ManagePermanent { .. }
-        | Mutation::PermitPermanentReport { .. }
-        | Mutation::ReportPermanent { .. }
-        | Mutation::SetPermanentProtection { .. }
-        | Mutation::ReportServiceProbe { .. }
-        | Mutation::RefreshServiceReadiness { .. }
-        | Mutation::UpdatePermanentRun { .. }
-        | Mutation::FencePermanentExecution { .. }
-        | Mutation::FinishServiceScaleDown { .. }
-        | Mutation::ConfirmPermanentRemoval { .. } => permanent::prepare(reader, identity, command),
         Mutation::RelativeTime { .. } | Mutation::AdvanceClock { .. } => {
             Err(StoreError::Corrupt.into())
         }
@@ -873,6 +988,9 @@ pub(super) fn prepare(
                 Subject::Object(object),
                 bumped(Resource::ProjectMember(value))?,
             );
+            if *role == ProjectRole::Viewer {
+                plan.put(RecordKey::IngressPermission(object), Record::Pruned);
+            }
             if changed {
                 touch_project_member(reader, &mut plan, *project, membership)?;
             }
@@ -1008,6 +1126,20 @@ pub(super) fn prepare(
             );
             Ok(plan)
         }
+        Mutation::IssueLeaseKey {
+            scope,
+            generation,
+            previous,
+            verifier,
+        } => lease_key::issue(
+            reader,
+            identity,
+            at,
+            *scope,
+            *generation,
+            *previous,
+            *verifier,
+        ),
         mutation
             if ephemeral::internal_command(mutation)
                 || matches!(
@@ -1566,8 +1698,11 @@ fn delete(reader: &impl Reader, object: Object, version: Option<Version>) -> Dec
                     Record::Tombstone,
                 );
                 touch_project_member(reader, &mut plan, scope, organisation_member_id)?;
+                plan.put(RecordKey::IngressPermission(owner), Record::Pruned);
                 plan.delete(owner, version)?;
             }
+            plan.put(RecordKey::IngressDelegation(scope), Record::Pruned);
+            ingress::cleanup_budget(&mut plan, scope);
             ephemeral::drop_project(&mut plan, reader, scope)?;
             change_org_count(
                 &mut plan,
@@ -1577,6 +1712,7 @@ fn delete(reader: &impl Reader, object: Object, version: Option<Version>) -> Dec
             )?;
         }
         Resource::ProjectMember(member) => {
+            plan.put(RecordKey::IngressPermission(object), Record::Pruned);
             other_project_owner(reader, object, &member)?;
             plan.put(
                 RecordKey::ProjectGrant(member.project, member.organisation_member_id),

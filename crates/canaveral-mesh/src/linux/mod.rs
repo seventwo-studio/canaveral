@@ -13,9 +13,11 @@ mod native;
 mod netlink;
 
 #[cfg(target_os = "linux")]
-pub use native::{LinuxAdapter, LinuxClock, LinuxConfig};
+pub use native::{check_namespace_routes, host_route, LinuxAdapter, LinuxClock, LinuxConfig};
 #[cfg(target_os = "linux")]
 pub use netlink::RouteChanges;
+#[cfg(target_os = "linux")]
+pub use wire::{MatchedRoute, OWNED_ROUTE_PROTOCOL};
 
 #[cfg(target_os = "linux")]
 fn context<T>(result: std::io::Result<T>, operation: impl std::fmt::Display) -> std::io::Result<T> {

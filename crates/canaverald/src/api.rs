@@ -23,7 +23,13 @@ use std::{
 use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
+mod capabilities;
+mod capability_display;
+mod capability_network;
+pub(crate) mod hostname;
+pub use hostname::{HostnameTxtResolver, TxtLookup};
 pub(crate) mod input;
+mod output;
 
 #[derive(Clone)]
 pub struct ApiConfig {
@@ -36,6 +42,11 @@ pub struct ApiConfig {
 pub(crate) struct State<S> {
     pub store: Arc<S>,
     pub diagnostics: Option<Diagnostics<S>>,
+    pub capabilities: Arc<dyn crate::CapabilityHop>,
+    pub capability_sockets: Arc<capabilities::SocketAdmission>,
+    pub capability_clock: Arc<crate::capability_host::ClockProgress>,
+    pub capability_node: Option<NodeActor>,
+    pub capability_remote_files: bool,
     pub archive_failure: std::sync::Mutex<Option<crate::control_membership::ArchiveFailure>>,
     pub config: ApiConfig,
     pub sealer: Sealer,
@@ -44,6 +55,7 @@ pub(crate) struct State<S> {
     pub setup_slots: Arc<Semaphore>,
     pub watch_limits: watch::Admission,
     proposals: Arc<Semaphore>,
+    hostname_verifier: hostname::Verifier,
     pub rate: Arc<Mutex<RateLimit>>,
     pub shutdown: Option<tokio::sync::watch::Receiver<()>>,
     // Order watch snapshots with API mutations. Socket I/O never takes this permit.
@@ -88,6 +100,23 @@ impl<S: Store> State<S> {
         }
     }
 
+    /// The committed outcome of `command`'s operation, without proposing it.
+    /// `None` means the operation has not committed and would be new work.
+    pub async fn replay(&self, command: CommandV2) -> ApiResult<Option<Applied>> {
+        let View::Replay(outcome) = self
+            .read(command.actor, QueryKind::Replay(Box::new(command)))
+            .await?
+            .value
+        else {
+            return Err(ErrorCode::Internal.into());
+        };
+        match outcome {
+            None => Ok(None),
+            Some(Outcome::V1(Applied::Rejected(code))) => Err(code.into()),
+            Some(Outcome::V1(applied)) => Ok(Some(applied)),
+        }
+    }
+
     pub async fn owner(&self, actor: Actor) -> ApiResult<Owner> {
         match actor {
             Actor::Session(_) => match self.read(actor, QueryKind::Session).await?.value {
@@ -102,10 +131,17 @@ impl<S: Store> State<S> {
 
 #[derive(Clone, Copy)]
 enum Endpoint {
+    HostnameLimits,
+    SharedWebListeners,
+    Hostname,
+    HostnameVerification,
+    IngressLimits,
+    IngressAddresses,
+    IngressDelegation,
+    IngressPermission,
+    IngressPublication,
     Installation,
     Diagnostics,
-    ControlSet,
-    ControlMembership,
     Volumes,
     Volume,
     VolumeRecovery,
@@ -114,6 +150,8 @@ enum Endpoint {
     PermanentList(PermanentKind),
     PermanentItem(PermanentKind),
     PermanentManagement(PermanentKind),
+    ControlSet,
+    ControlMembership,
     Nodes,
     Placement,
     EphemeralRequests,
@@ -122,6 +160,10 @@ enum Endpoint {
     RenewEphemeral,
     ReleaseEphemeral,
     ExplainEphemeral,
+    LeaseKey,
+    CapabilityAdvertisement,
+    CapabilityInvoke,
+    CapabilityStream,
     OrganisationEphemeralPolicy,
     OrganisationEphemeralCeiling,
     ProjectEphemeralPolicy,
@@ -178,6 +220,25 @@ macro_rules! routes {
 }
 
 routes! {
+    GET "/installation/hostname-limits" => HostnameLimits,
+    PUT "/installation/hostname-limits" => HostnameLimits,
+    GET "/nodes/{nodeId}/shared-web-listeners" => SharedWebListeners,
+    PUT "/nodes/{nodeId}/shared-web-listeners" => SharedWebListeners,
+    GET "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/hostname" => Hostname,
+    PUT "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/hostname" => Hostname,
+    DELETE "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/hostname" => Hostname,
+    POST "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/hostname/verification" => HostnameVerification,
+    GET "/installation/ingress-limits" => IngressLimits,
+    PUT "/installation/ingress-limits" => IngressLimits,
+    GET "/nodes/{nodeId}/ingress-addresses" => IngressAddresses,
+    PUT "/nodes/{nodeId}/ingress-addresses" => IngressAddresses,
+    GET "/organisations/{organisationId}/projects/{projectId}/ingress-delegation" => IngressDelegation,
+    PUT "/organisations/{organisationId}/projects/{projectId}/ingress-delegation" => IngressDelegation,
+    GET "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}/ingress-permission" => IngressPermission,
+    PUT "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}/ingress-permission" => IngressPermission,
+    GET "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/publication" => IngressPublication,
+    PUT "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/publication" => IngressPublication,
+    DELETE "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/publication" => IngressPublication,
     GET "/organisations/{organisationId}/projects/{projectId}/volumes" => Volumes,
     GET "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}" => Volume,
     PUT "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}" => Volume,
@@ -225,6 +286,10 @@ routes! {
     GET "/organisations/{organisationId}/ephemeral-ceiling" => OrganisationEphemeralCeiling,
     PUT "/organisations/{organisationId}/ephemeral-ceiling" => OrganisationEphemeralCeiling,
     GET "/ephemeral-queue" => EphemeralQueue,
+    PUT "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/key" => LeaseKey,
+    GET "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities" => CapabilityAdvertisement,
+    PUT "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities/{capabilityOperation}" => CapabilityInvoke,
+    GET "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capability-stream" => CapabilityStream,
     GET "/nodes/{nodeId}" => Node,
     GET "/nodes/{nodeId}/usage" => NodeUsage,
     GET "/installation/join-material" => JoinMaterial,
@@ -280,14 +345,72 @@ pub async fn router<S: Store + 'static>(
     router_with_shutdown(store, config, None, None).await
 }
 
+/// Build the API with the local control context supplied by the caller.
+pub async fn router_with_diagnostics<S: Store + 'static>(
+    store: Arc<S>,
+    config: ApiConfig,
+    diagnostics: Diagnostics<S>,
+) -> Result<Router, ErrorCode> {
+    router_with_shutdown(store, config, None, Some(diagnostics)).await
+}
+
 pub(crate) async fn router_with_shutdown<S: Store + 'static>(
     store: Arc<S>,
     config: ApiConfig,
     shutdown: Option<tokio::sync::watch::Receiver<()>>,
     diagnostics: Option<Diagnostics<S>>,
 ) -> Result<Router, ErrorCode> {
+    make_router(store, config, shutdown, diagnostics, None, None).await
+}
+
+/// Build an API with the local host's connector supplied by its supervisor.
+pub async fn router_with_connector<S: Store + 'static>(
+    store: Arc<S>,
+    config: ApiConfig,
+    node: NodeActor,
+    connector: Arc<dyn crate::TargetConnector>,
+    shutdown: tokio::sync::watch::Receiver<()>,
+) -> Result<Router, ErrorCode> {
+    let local = crate::capability_channel::LocalCapabilityHop::start(
+        store.clone(),
+        node,
+        connector,
+        config.change_signal.clone(),
+        shutdown.clone(),
+    )
+    .await;
+    make_router(store, config, Some(shutdown), None, Some(local), None).await
+}
+
+/// Build the control API using the session registry shared with the host listener.
+pub async fn router_with_capability_channel<S: Store + 'static>(
+    mut config: ApiConfig,
+    local: Arc<crate::capability_channel::LocalCapabilityHop<S>>,
+    channel: crate::capability_channel::Client<S>,
+) -> Result<Router, ErrorCode> {
+    config.change_signal = local.changes.clone();
+    make_router(
+        local.store.clone(),
+        config,
+        local.shutdown.clone(),
+        None,
+        Some(local),
+        Some(channel),
+    )
+    .await
+}
+
+async fn make_router<S: Store + 'static>(
+    store: Arc<S>,
+    config: ApiConfig,
+    shutdown: Option<tokio::sync::watch::Receiver<()>>,
+    diagnostics: Option<Diagnostics<S>>,
+    local: Option<Arc<crate::capability_channel::LocalCapabilityHop<S>>>,
+    remote: Option<crate::capability_channel::Client<S>>,
+) -> Result<Router, ErrorCode> {
     let limits = config.limits;
-    let state = build_state(store, config, shutdown, diagnostics).await?;
+    let state =
+        build_state_with_connector(store, config, shutdown, diagnostics, local, remote).await?;
     let missing = || async { crate::ApiError(ErrorCode::NotFound) };
     let api = register()
         .fallback(missing)
@@ -309,11 +432,23 @@ pub(crate) async fn router_with_shutdown<S: Store + 'static>(
         .route("/api/{*rest}", axum::routing::any(missing_api)))
 }
 
-pub(crate) async fn build_state<S: Store>(
+#[cfg(test)]
+pub(crate) async fn build_state<S: Store + 'static>(
     store: Arc<S>,
     config: ApiConfig,
     shutdown: Option<tokio::sync::watch::Receiver<()>>,
     diagnostics: Option<Diagnostics<S>>,
+) -> Result<Arc<State<S>>, ErrorCode> {
+    build_state_with_connector(store, config, shutdown, diagnostics, None, None).await
+}
+
+async fn build_state_with_connector<S: Store + 'static>(
+    store: Arc<S>,
+    config: ApiConfig,
+    shutdown: Option<tokio::sync::watch::Receiver<()>>,
+    diagnostics: Option<Diagnostics<S>>,
+    local: Option<Arc<crate::capability_channel::LocalCapabilityHop<S>>>,
+    remote: Option<crate::capability_channel::Client<S>>,
 ) -> Result<Arc<State<S>>, ErrorCode> {
     if !config.limits.valid() {
         return Err(ErrorCode::InvalidRequest);
@@ -325,9 +460,48 @@ pub(crate) async fn build_state<S: Store>(
     .await
     .map_err(|_| ErrorCode::Internal)?
     .map_err(|_| ErrorCode::Internal)?;
+    let local = match local {
+        Some(local) => local,
+        None => {
+            let node = diagnostics.as_ref().map(|context| NodeActor {
+                node_id: context.node_id,
+                incarnation: context.incarnation,
+            });
+            let clock =
+                crate::capability_host::ClockProgress::start(&store, shutdown.clone()).await;
+            Arc::new(crate::capability_host::LocalCapabilityHop::new(
+                store.clone(),
+                node,
+                clock,
+                Arc::new(crate::capability_host::RefusingConnector),
+                config.change_signal.clone(),
+                shutdown.clone(),
+            ))
+        }
+    };
+    let capability_clock = local.clock.clone();
+    let node = local.node;
+    let capability_remote_files = remote
+        .as_ref()
+        .is_some_and(|client| client.has_data_route());
+    let capabilities = Arc::new(crate::capability_host::remote::RoutingHop { local, remote });
+    let (node_id, resolver) = diagnostics.as_ref().map_or_else(
+        || {
+            (
+                crate::NodeIdentity::TRANSIENT_NODE_ID,
+                Arc::new(hostname::SystemResolver) as Arc<dyn HostnameTxtResolver>,
+            )
+        },
+        |local| (local.node_id, Arc::clone(&local.hostname_resolver)),
+    );
     Ok(Arc::new(State {
         archive_failure: std::sync::Mutex::new(None),
         store,
+        capabilities,
+        capability_sockets: Arc::default(),
+        capability_clock,
+        capability_node: node,
+        capability_remote_files,
         diagnostics,
         config,
         dummy,
@@ -339,6 +513,7 @@ pub(crate) async fn build_state<S: Store>(
         watch_limits: watch::Admission::new(limits),
         proposals: Arc::new(Semaphore::new(limits.connections)),
         changes: RwLock::default(),
+        hostname_verifier: hostname::Verifier::new(node_id, resolver),
     }))
 }
 
@@ -378,6 +553,8 @@ struct Ids {
     project_member_id: Option<Uuid>,
     key_id: Option<Uuid>,
     session_id: Option<Uuid>,
+    lease_id: Option<Uuid>,
+    capability_operation: Option<String>,
 }
 
 fn required(id: Option<Uuid>) -> ApiResult<Uuid> {
@@ -491,6 +668,15 @@ async fn dispatch<S: Store + 'static>(
     if matches!(endpoint, Endpoint::Watch) {
         return watch::upgrade(state, parts).await;
     }
+    if matches!(
+        endpoint,
+        Endpoint::LeaseKey
+            | Endpoint::CapabilityAdvertisement
+            | Endpoint::CapabilityInvoke
+            | Endpoint::CapabilityStream
+    ) {
+        return capabilities::dispatch(state, endpoint, parts, body).await;
+    }
     let protected = expected != Method::GET;
     if protected {
         auth::origin(&parts.headers, &state.config.origin, false)?;
@@ -515,21 +701,25 @@ async fn dispatch<S: Store + 'static>(
         .await
         .map_err(|_| ErrorCode::InvalidRequest)?;
 
+    // Work that needs the logical clock is refused while the store cannot
+    // advance it. A read is refused at once. A command is refused only as new
+    // work: a retry of an operation that already committed replays its
+    // receipt first, as apply would.
     let requires_ephemeral_clock = matches!(
         endpoint,
         Endpoint::RenewEphemeral | Endpoint::ExplainEphemeral
     ) || (matches!(endpoint, Endpoint::EphemeralRequest)
         && protected);
-    if requires_ephemeral_clock
+    let clock_frozen = requires_ephemeral_clock
         && !state
             .store
             .ephemeral_clock_available()
             .await
-            .map_err(crate::ApiError::from)?
-    {
-        return Err(ErrorCode::EphemeralClockUnavailable.into());
-    }
+            .map_err(crate::ApiError::from)?;
     if expected == Method::GET {
+        if clock_frozen {
+            return Err(ErrorCode::EphemeralClockUnavailable.into());
+        }
         let mut response =
             get(&state, endpoint, &ids, credentials.actor, parts.uri.query()).await?;
         if matches!(
@@ -563,8 +753,10 @@ async fn dispatch<S: Store + 'static>(
         let request = self::body(Request::from_parts(parts, body)).await?;
         return diagnostics::membership(&state, id, request).await;
     }
-    let if_match = if matches!(endpoint, Endpoint::PermanentManagement(_))
-        || expected == Method::PATCH
+    let if_match = if matches!(
+        endpoint,
+        Endpoint::PermanentManagement(_) | Endpoint::HostnameVerification
+    ) || expected == Method::PATCH
         || (expected == Method::DELETE && !matches!(endpoint, Endpoint::Logout))
     {
         version(&parts.headers)?
@@ -598,7 +790,20 @@ async fn dispatch<S: Store + 'static>(
         let ip = source(&request);
         return auth::sign_in(&state, request, ip, required(ids.session_id)?, id).await;
     }
-    let (actor, mutation) = if matches!(endpoint, Endpoint::Setup) {
+    let (actor, mutation) = if matches!(endpoint, Endpoint::HostnameVerification) {
+        let route = Endpoint::PermanentItem(PermanentKind::Route).object(&ids)?;
+        let actor = credentials.actor;
+        let (verification, ownership_epoch) =
+            hostname::verification(&state, actor, route, if_match, id).await?;
+        (
+            actor,
+            Mutation::VerifyHostname {
+                route,
+                verification,
+                ownership_epoch,
+            },
+        )
+    } else if matches!(endpoint, Endpoint::Setup) {
         let ip = source(&request);
         input::redeem(&state, request, credentials.actor, ip).await?
     } else {
@@ -608,15 +813,21 @@ async fn dispatch<S: Store + 'static>(
         )
     };
     let fingerprint = input::fingerprint(&mutation, actor, if_match)?;
-    let outcome = state
-        .propose(CommandV2 {
-            actor,
-            at: now(),
-            operation: Some(Operation { id, fingerprint }),
-            if_match,
-            mutation,
-        })
-        .await?;
+    let command = CommandV2 {
+        actor,
+        at: now(),
+        operation: Some(Operation { id, fingerprint }),
+        if_match,
+        mutation,
+    };
+    let outcome = if clock_frozen {
+        state
+            .replay(command)
+            .await?
+            .ok_or(ErrorCode::EphemeralClockUnavailable)?
+    } else {
+        state.propose(command).await?
+    };
     let (outcome, expiry) = match outcome {
         Applied::Timed {
             outcome,
@@ -625,6 +836,14 @@ async fn dispatch<S: Store + 'static>(
         other => (other, None),
     };
     match outcome {
+        Applied::HostnameStatus(status) => Ok(hostname_status(*status)),
+        Applied::IngressStatus(status) => {
+            let mut response = Json(&status).into_response();
+            if let Some(generation) = status.claim_generation {
+                set_etag(&mut response, generation);
+            }
+            Ok(response)
+        }
         Applied::EphemeralPolicyChanged { waiting, held } => Ok(Json(
             serde_json::json!({ "waitingOverLimit": waiting, "heldOverLimit": held }),
         )
@@ -746,6 +965,10 @@ fn source(request: &Request) -> IpAddr {
 }
 
 pub(crate) async fn body<T: DeserializeOwned>(request: Request) -> ApiResult<T> {
+    bounded_body(request, 16 * 1024).await
+}
+
+async fn bounded_body<T: DeserializeOwned>(request: Request, limit: usize) -> ApiResult<T> {
     let kind = auth::single_header(
         request.headers(),
         header::CONTENT_TYPE.as_str(),
@@ -757,14 +980,13 @@ pub(crate) async fn body<T: DeserializeOwned>(request: Request) -> ApiResult<T> 
     {
         return Err(ErrorCode::UnsupportedMediaType.into());
     }
-    // A valid request contains at most one 1 KiB password, even before JSON escaping.
     let wait = request
         .extensions()
         .get::<Limits>()
         .copied()
         .unwrap_or_default()
         .body_timeout;
-    let bytes = tokio::time::timeout(wait, to_bytes(request.into_body(), 16 * 1024))
+    let bytes = tokio::time::timeout(wait, to_bytes(request.into_body(), limit))
         .await
         .map_err(|_| ErrorCode::RequestTimeout)?
         .map_err(|_| ErrorCode::PayloadTooLarge)?;
@@ -806,6 +1028,29 @@ async fn get<S: Store>(
     query: Option<&str>,
 ) -> ApiResult<Response> {
     let kind = match endpoint {
+        Endpoint::PermanentItem(PermanentKind::Service) => {
+            return output::get(state, actor, endpoint.object(ids)?, query).await;
+        }
+        Endpoint::HostnameLimits => QueryKind::Hostname(HostnameQuery::Limits),
+        Endpoint::SharedWebListeners => QueryKind::Hostname(HostnameQuery::SharedListeners {
+            node_id: required(ids.node_id)?,
+        }),
+        Endpoint::Hostname => QueryKind::Hostname(HostnameQuery::Status {
+            route: Endpoint::PermanentItem(PermanentKind::Route).object(ids)?,
+        }),
+        Endpoint::IngressLimits => QueryKind::Ingress(IngressQuery::Limits),
+        Endpoint::IngressAddresses => QueryKind::Ingress(IngressQuery::Addresses {
+            node_id: required(ids.node_id)?,
+        }),
+        Endpoint::IngressDelegation => QueryKind::Ingress(IngressQuery::Delegation {
+            project: ids.project()?,
+        }),
+        Endpoint::IngressPermission => QueryKind::Ingress(IngressQuery::Permission {
+            member: Endpoint::ProjectMember.object(ids)?,
+        }),
+        Endpoint::IngressPublication => QueryKind::Ingress(IngressQuery::Publication {
+            route: Endpoint::PermanentItem(PermanentKind::Route).object(ids)?,
+        }),
         Endpoint::Installation => QueryKind::Get(Subject::Installation),
         Endpoint::NodeDefaults => QueryKind::NodeDefaults,
         Endpoint::Me => QueryKind::Me,
@@ -813,10 +1058,6 @@ async fn get<S: Store>(
             object: endpoint.object(ids)?,
         },
         Endpoint::Placement => QueryKind::ExplainPlacement(placement_request(query)?),
-        Endpoint::NodeUsage => QueryKind::NodeUsage {
-            node_id: required(ids.node_id)?,
-        },
-        Endpoint::JoinMaterial => QueryKind::JoinMaterial,
         Endpoint::OrganisationEphemeralCeiling => QueryKind::EphemeralCeiling {
             organisation_id: ids.organisation()?,
         },
@@ -833,6 +1074,10 @@ async fn get<S: Store>(
         Endpoint::ProjectEphemeralPolicy => QueryKind::EphemeralPolicy(EphemeralScope::Project {
             project: ids.project()?,
         }),
+        Endpoint::NodeUsage => QueryKind::NodeUsage {
+            node_id: required(ids.node_id)?,
+        },
+        Endpoint::JoinMaterial => QueryKind::JoinMaterial,
         Endpoint::Diagnostics => return diagnostics::get(state, actor).await,
         Endpoint::ControlSet => return diagnostics::control_set(state, actor).await,
         Endpoint::GrantCandidates => return grant_candidates(state, actor, ids, query).await,
@@ -855,9 +1100,24 @@ async fn get<S: Store>(
         View::Resource(resource) => {
             timed_resource_response(state, StatusCode::OK, resource, None).await
         }
+        View::HostnameLimits(limits) => Ok(Json(limits).into_response()),
+        View::SharedWebListeners(listeners) => Ok(Json(listeners).into_response()),
+        View::HostnameStatus(status) => Ok(hostname_status(*status)),
+        View::IngressLimits(limits) => Ok(Json(limits).into_response()),
+        View::IngressAddresses(addresses) => {
+            Ok(Json(json!({ "addresses": addresses })).into_response())
+        }
+        View::IngressDelegation(ranges) => Ok(Json(json!({ "ranges": ranges })).into_response()),
+        View::IngressPermission(allowed) => Ok(Json(json!({ "allowed": allowed })).into_response()),
+        View::IngressStatus(status) => {
+            let mut response = Json(&status).into_response();
+            if let Some(generation) = status.claim_generation {
+                set_etag(&mut response, generation);
+            }
+            Ok(response)
+        }
         View::Me(me) => Ok(Json(me).into_response()),
         View::VolumeRecovery(status) => Ok(Json(status).into_response()),
-        View::Placement(explanation) => Ok(Json(explanation).into_response()),
         View::NodeUsage(usage) => Ok(Json(usage).into_response()),
         View::JoinMaterial(mut material) => {
             if let Some(probe) = state
@@ -866,12 +1126,19 @@ async fn get<S: Store>(
                 .and_then(|config| config.join_material)
             {
                 material = probe(&state.store).await?;
+            } else if let Some(address) = state
+                .diagnostics
+                .as_ref()
+                .and_then(|config| config.enrolment_address)
+            {
+                material.endpoints = vec![address];
             }
             if material.endpoints.is_empty() || material.authorities.is_empty() {
                 return Err(ErrorCode::EnrolmentUnavailable.into());
             }
             Ok(Json(material).into_response())
         }
+        View::Placement(explanation) => Ok(Json(explanation).into_response()),
         View::EphemeralPlacement(explanation) => Ok(Json(explanation).into_response()),
         View::EphemeralPolicy(policy) => Ok(Json(policy).into_response()),
         View::EphemeralQueue(summary) => Ok(Json(summary).into_response()),
@@ -1066,6 +1333,13 @@ async fn grant_candidates<S: Store>(
         })
         .transpose()?;
     Ok(Json(json!({"items": page.items, "nextCursor": next})).into_response())
+}
+
+fn hostname_status(status: HostnameStatus) -> Response {
+    let generation = status.generation;
+    let mut response = Json(status).into_response();
+    set_etag(&mut response, generation);
+    response
 }
 
 #[cfg(test)]

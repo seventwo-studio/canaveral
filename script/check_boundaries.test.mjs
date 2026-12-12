@@ -114,6 +114,12 @@ test('core boundaries reject indirect internal crates and daemon HTTP clients', 
   metadata.resolve.nodes.push({ ...node('hyper'), features: ['client', 'server'] });
   metadata.resolve.nodes[0].deps.push(edge('hyper'));
   assert.deepEqual(coreDependencyViolations(metadata), []);
+  metadata.packages[0].dependencies.push(dependency('hyper-util', null, ['client-legacy']));
+  const transport = ['crates/canaverald/src/acme/transport.rs', 'use hyper_util::client::legacy::Client;'];
+  assert.deepEqual(coreDependencyViolations(metadata, [transport]), []);
+  assert.deepEqual(coreDependencyViolations(metadata, [transport, ['api.rs', transport[1]]]),
+    ['api.rs uses the ACME HTTP client outside its adapter']);
+  metadata.packages[0].dependencies.pop();
   metadata.packages[0].dependencies.push(dependency('reqwest'), dependency('hyper-util', null, ['client-legacy']), dependency('tokio-tungstenite'));
   metadata.resolve.nodes[0].deps.push(edge('canaveral-cli', 'build'), edge('canaveral-mcp'), edge('future-program'));
   metadata.resolve.nodes[3].deps.push(edge('canaveral-new-internal'));
@@ -170,8 +176,7 @@ test('daemon boundary rejects static asset serving and embedding', () => {
 });
 
 test('boundary runner reports when cargo is missing', () => {
-  const script = fileURLToPath(new URL('./check_boundaries.mjs', import.meta.url));
-  const result = spawnSync(process.execPath, [script], { env: { ...process.env, PATH: '' }, encoding: 'utf8' });
+  const result = spawnSync(process.execPath, [fileURLToPath(new URL('./check_boundaries.mjs', import.meta.url))], { env: { ...process.env, PATH: '' }, encoding: 'utf8' });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Cargo is required to check the core boundary. Add cargo to PATH/);
   assert.doesNotMatch(result.stderr, /ENOENT/);

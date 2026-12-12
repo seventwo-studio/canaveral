@@ -2,3 +2,12 @@
 canaveral/web/* linguist-generated=true
 # Minified library template strings can contain intentional trailing spaces.
 canaveral/web/app.js whitespace=-blank-at-eol
+
+# Keep dashboard assets and bundled notices byte-identical on Windows.
+dashboard/foundation/index.html text eol=lf
+dashboard/foundation/public/LICENSE text eol=lf
+dashboard/foundation/public/*.js text eol=lf
+dashboard/foundation/public/*.svg text eol=lf
+dashboard/foundation/notices/*.txt text eol=lf
+dashboard/foundation/src/components/ui/LICENSE.md text eol=lf
+sdk/typescript/LICENSE text eol=lf

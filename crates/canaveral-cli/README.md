@@ -2,6 +2,8 @@
 
 `canaveral` manages a running installation through the [public API](../../api/openapi.yaml).
 
+The CLI and MCP tools currently support Linux and macOS. Their private file handling requires Unix permissions.
+
 ## Run locally
 
 Build the client with `cargo build -p canaveral-cli --locked`. For a local

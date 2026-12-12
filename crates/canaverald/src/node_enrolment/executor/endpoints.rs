@@ -148,7 +148,12 @@ impl Evidence {
     pub(super) fn failed(&mut self, error: &Failure) {
         if !matches!(
             error,
-            Failure::Network | Failure::Api(ErrorCode::Unavailable | ErrorCode::RateLimited)
+            Failure::Network
+                | Failure::Api(
+                    ErrorCode::ControlLeaderRequired
+                        | ErrorCode::Unavailable
+                        | ErrorCode::RateLimited
+                )
         ) {
             self.withdraw();
         }

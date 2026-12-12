@@ -6,33 +6,45 @@ license = "MIT"
 publish = false
 
 [features]
-# Integration adds the optional canaveral-install path dependency.
-installer = []
-native-host-fixture = ["canaveral-container/native-fixture"]
+default = ["installer"]
+installer = ["dep:canaveral-install"]
+native-host-fixture = ["canaveral-container/native-fixture", "canaveral-network/native-fixture"]
 
 [dependencies]
+canaveral-install = { path = "../canaveral-install", optional = true }
+clap = { version = "4", features = ["derive", "env"] }
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
+canaveral-agent-protocol = { path = "../canaveral-agent-protocol" }
+canaveral-capability = { path = "../canaveral-capability" }
 canaveral-container = { path = "../canaveral-container" }
 canaveral-domain = { path = "../canaveral-domain" }
 canaveral-mesh = { path = "../canaveral-mesh" }
 canaveral-store = { path = "../canaveral-store" }
-canaveral-supervisor = { path = "../canaveral-supervisor" }
-clap = { version = "4", features = ["derive", "env"] }
 curve25519-dalek = { version = "5.1.0", default-features = false }
 futures-util = "0.3"
+canaveral-supervisor = { path = "../canaveral-supervisor" }
 getrandom = "0.4"
 libc = "0.2"
+httpdate = "1"
+instant-acme = { version = "0.8.6", default-features = false, features = ["ring"] }
+http-body-util = "0.1"
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "native-tokio"] }
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio"] }
 hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["service", "tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "service", "tokio"] }
 ring = "0.17"
+russh = { version = "=0.66.1", default-features = false, features = ["ring", "cipher-aes-gcm"] }
+russh-sftp = { version = "=4.0.0", features = ["raw-string"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem", "x509-parser"] }
 time = "0.3"
 x509-parser = "0.18"
 rustix = { version = "1", features = ["fs", "process"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
-serde_json.workspace = true
 serde_urlencoded = "0.7"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "io-util"] }
@@ -41,7 +53,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json"] }
 url = "2"
 uuid = { workspace = true, features = ["v4"] }
-zeroize = { version = "1.9", default-features = false }
+zeroize = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 canaveral-network = { path = "../canaveral-network" }
@@ -49,9 +61,10 @@ canaveral-vm = { path = "../canaveral-vm" }
 rustix = { version = "1", features = ["mount", "thread"] }
 socket2 = { version = "0.6", features = ["all"] }
 
-[dev-dependencies]
+[target.'cfg(unix)'.dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots"] }
 canaveral-domain = { path = "../canaveral-domain", features = ["testing"] }
+canaveral-install = { path = "../canaveral-install", features = ["testing"] }
 # The executor's portable fence-floor tests use the real resolver snapshot.
 canaveral-network = { path = "../canaveral-network" }
 canaveral-store = { path = "../canaveral-store", features = ["test-bootstrap-crash"] }

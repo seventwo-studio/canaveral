@@ -1,24 +1,24 @@
 use super::*;
 
-pub(super) type Installed = Arc<Mutex<BTreeSet<(NodeActor, canaveral_mesh::ProjectPrefix)>>>;
+pub(super) type Prefixes = BTreeSet<(NodeActor, canaveral_mesh::ProjectPrefix)>;
+pub(super) type Installed = Arc<threads::Fresh<Prefixes>>;
 
-/// How often the DNS thread re-reads the prefixes the mesh reports
-/// installed, on its own timer and never behind a cleanup sweep.
-pub(super) const PREFIX_REFRESH: Duration = Duration::from_millis(250);
-
-/// The refresh the DNS thread runs every [`PREFIX_REFRESH`] on a routed
-/// host. The status read re-checks the gate and kernel deadline against the
-/// live clock, so remote addresses stop being answered within that period
-/// of the mesh's gate or deadline lapsing.
-pub(super) fn prefix_refresh(host: &Host) -> Option<impl Fn() + Send + Sync + 'static> {
-    let runtime = host.settings.routed_network.as_ref()?.mesh_runtime.clone();
-    let (state, installed) = (host.state_dir.clone(), host.mesh_prefixes.clone());
-    Some(move || {
-        let current = mesh::installed_project_prefixes(&runtime, &state);
-        if let Ok(mut held) = installed.lock() {
-            *held = current;
-        }
-    })
+/// On a routed host, re-read the prefixes the mesh reports installed on a
+/// thread of its own, never behind DNS polling or a cleanup sweep. The read
+/// re-checks the report's freshness, gate and kernel deadline against the
+/// live clock; the daemon refreshes the report every half second.
+pub(super) fn prefix_refresh(host: &Host) -> Result<Option<threads::Polling>, Failure> {
+    let Some(settings) = host.settings.routed_network.as_ref() else {
+        return Ok(None);
+    };
+    let (runtime, state) = (settings.mesh_runtime.clone(), host.state_dir.clone());
+    threads::refreshing(
+        &threads::MESH_PREFIXES,
+        host.mesh_prefixes.clone(),
+        move || mesh::installed_project_prefixes(&runtime, &state),
+    )
+    .map(Some)
+    .map_err(engine_unavailable)
 }
 
 #[derive(Deserialize)]
@@ -26,8 +26,8 @@ pub(super) fn prefix_refresh(host: &Host) -> Option<impl Fn() + Send + Sync + 's
 pub(super) struct Settings {
     namespace: PathBuf,
     pub(super) interface: String,
-    mesh_runtime: PathBuf,
-    project_guard: PathBuf,
+    pub(super) mesh_runtime: PathBuf,
+    pub(super) project_guard: PathBuf,
 }
 
 impl Settings {
@@ -105,7 +105,7 @@ impl Sweep {
 }
 
 impl Host {
-    fn network_sync(
+    pub(super) fn network_sync(
         &self,
         change: Option<placement::NetworkChange>,
         work: Option<PermanentWork>,

@@ -4,12 +4,12 @@ import { createServer } from 'node:http';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { calledWorkflows, checkScopes } from './check-coverage.mjs';
 import { discoverInputs, repositoryInputs, undeclaredInputs } from './ci-discovery.mjs';
-import { gateErrors, proofJobs, readyOmissions, readyScoped, requiredCoreJobs, requiredJobs, shards } from './ci-gate.mjs';
+import { carryTitle, gateErrors, proofJobs, readyOmissions, readyScoped, requiredCoreJobs, requiredJobs, shards } from './ci-gate.mjs';
 import { carryJobs, chooseMode, fingerprintJobs } from './ci-history.mjs';
 import {
   activeEvent, classify, classifyCheckout, comparisonAncestry, condition, config, coreJobsInput, diffPaths, draftFeedback,
@@ -19,10 +19,6 @@ import {
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const workflow = file => parse(readFileSync(join(root, '.github/workflows', file + '.yaml'), 'utf8'));
 const workflows = { validate: workflow('validate'), core: workflow('core') };
-// A draft branch that forked before main added a core job lacks it and lists
-// it in optionalJobs. Tests about those jobs check the ones the checkout has.
-const present = id => id.startsWith('core/') ? Object.hasOwn(workflows.core.jobs, id.slice(5)) : Object.hasOwn(workflows.validate.jobs, id);
-const presentCore = ids => ids.filter(id => present('core/' + id));
 
 function repo(t) {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'canaveral-ci-git-')));
@@ -392,9 +388,13 @@ const fullResults = () => {
   results['remote-tls-acceptance'].result = 'skipped';
   return results;
 };
+// The gate writes its proof and checkpoint files to its working directory.
+const gateDirectory = realpathSync(mkdtempSync(join(tmpdir(), 'canaveral-ci-gate-')));
+after(() => rmSync(gateDirectory, { recursive: true, force: true }));
 function runGate(env) {
+  rmSync(join(gateDirectory, 'ci-required-proof.json'), { force: true });
   return new Promise((done, fail) => {
-    const child = spawn(process.execPath, ['script/core/ci-gate.mjs'], { cwd: root, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [join(root, 'script/core/ci-gate.mjs')], { cwd: gateDirectory, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
     child.stdout.on('data', data => { output += data; });
     child.stderr.on('data', data => { output += data; });
@@ -407,10 +407,11 @@ test('the actual gate re-reads the pull request base on ready pull requests', as
   const tested = { merge: '3'.repeat(40), base: '1'.repeat(40), head: '2'.repeat(40) };
   const live = { base: tested.base, head: tested.head, ref: 'main', status: 200 };
   const server = createServer((request, response) => {
-    const path = request.url.replace('/repos/owner/repo/', '');
+    const path = request.url.split('?')[0].replace('/repos/owner/repo/', '');
     const body = path === `commits/${tested.merge}` ? { parents: [{ sha: tested.base }, { sha: tested.head }] }
       : path === 'pulls/7' ? { base: { ref: live.ref }, head: { sha: live.head } }
-        : path === `git/ref/heads/${live.ref}` ? { object: { sha: live.base } } : undefined;
+        : path === `git/ref/heads/${live.ref}` ? { object: { sha: live.base } }
+          : path === 'rules/branches/main' ? live.rules ?? [] : undefined;
     response.writeHead(body ? live.status : 404, { 'content-type': 'application/json' });
     response.end(JSON.stringify(body ?? {}));
   });
@@ -420,7 +421,10 @@ test('the actual gate re-reads the pull request base on ready pull requests', as
     RESULTS: JSON.stringify(fullResults()), DRAFT_FEEDBACK: 'false', BASE_CHECK: 'true', PR_NUMBER: '7', GATE_TOKEN: 'fixture',
     GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`, GITHUB_REPOSITORY: 'owner/repo', GITHUB_SHA: tested.merge, GITHUB_BASE_REF: 'main',
   };
-  assert.equal((await runGate(env)).status, 0);
+  assert.equal((await runGate({ ...env, GITHUB_RUN_ID: '41', GITHUB_RUN_ATTEMPT: '2' })).status, 0);
+  // The ready gate records whose run this is for later carried runs.
+  assert.deepEqual(JSON.parse(readFileSync(join(gateDirectory, 'ci-required-proof.json'), 'utf8')), {
+    version: 1, repository: 'owner/repo', pr: 7, run: 41, attempt: 2, head: tested.head, baseRef: 'main', baseSha: tested.base, passed: true });
   // A ready run may omit a ready-scoped job only with a plan for this merge
   // commit. Push and merge group runs (no BASE_CHECK) omit nothing.
   const omitting = tree => {
@@ -438,8 +442,13 @@ test('the actual gate re-reads the pull request base on ready pull requests', as
   live.base = '9'.repeat(40);
   const moved = await runGate(env);
   assert.equal(moved.status, 1);
+  assert.equal(JSON.parse(readFileSync(join(gateDirectory, 'ci-required-proof.json'), 'utf8')).passed, false);
   assert.match(moved.output, /Base branch main moved/);
   assert.doesNotMatch(moved.output, /fixture|127\.0\.0\.1/);
+  live.rules = [{ type: 'merge_queue' }];
+  const queued = await runGate(env);
+  assert.equal(queued.status, 0);
+  assert.match(queued.output, /merge queue revalidates against the current base/);
   assert.equal((await runGate({ ...env, BASE_CHECK: 'false' })).status, 0);
   live.base = tested.base;
   live.status = 500;
@@ -472,7 +481,7 @@ function evaluate(source, context) {
     if (token === '!') { const operand = primary(); return () => !truthy(operand()); }
     if (token === '(') { const inner = or(); expect(')'); return inner; }
     if (token.startsWith("'")) return () => token.slice(1, -1).replace(/''/g, "'");
-    if (['true', 'false', 'null'].includes(token)) return () => JSON.parse(token);
+    if (['true', 'false', 'null'].includes(token) || /^\d+$/.test(token)) return () => JSON.parse(token);
     if (tokens[index] === '(') {
       assert.ok(['format', 'fromJSON', 'toJSON'].includes(token));
       index++;
@@ -512,7 +521,7 @@ const render = (text, context) => {
   return whole ? evaluate(whole[1], context) : text.replace(/\$\{\{([\s\S]*?)\}\}/g, (_, inner) => String(evaluate(inner, context)));
 };
 
-test('unchanged-input events neither cancel nor satisfy the full run', async () => {
+test('unchanged-input events neither cancel the full run nor leave the head without ci-required', async t => {
   const { validate } = workflows;
   // A ready run's plan selects every job; ready omissions are checked below.
   const plan = JSON.stringify({ validate: Object.fromEntries(requiredJobs.map(id => [id, true])) });
@@ -524,9 +533,9 @@ test('unchanged-input events neither cancel nor satisfy the full run', async () 
     ['ready push', pr(false, 'synchronize'), true, 'ci-required'],
     ['ready for review', pr(false, 'ready_for_review'), true, 'ci-required'],
     ['ready base change', pr(false, 'edited', { changes: { base: { ref: { from: 'old' } } } }), true, 'ci-required'],
-    ['ready title edit', pr(false, 'edited', { changes: { title: { from: 'old' } } }), false, 'ci-unchanged'],
-    ['ready body edit', pr(false, 'edited', { changes: { body: { from: 'old' } } }), false, 'ci-unchanged'],
-    ['ready label', pr(false, 'labeled', { label: { name: 'documentation' } }), false, 'ci-unchanged'],
+    ['ready title edit', pr(false, 'edited', { changes: { title: { from: 'old' } } }), false, 'ci-required'],
+    ['ready body edit', pr(false, 'edited', { changes: { body: { from: 'old' } } }), false, 'ci-required'],
+    ['ready label', pr(false, 'labeled', { label: { name: 'documentation' } }), false, 'ci-required'],
     ['ready full label', pr(false, 'labeled', { label: { name: 'ci:full' } }), true, 'ci-required'],
     ['draft label', pr(true, 'labeled', { label: { name: 'documentation' } }), true, 'ci-draft'],
     ['draft full label', pr(true, 'labeled', { label: { name: 'ci:full' } }), true, 'ci-draft'],
@@ -535,6 +544,8 @@ test('unchanged-input events neither cancel nor satisfy the full run', async () 
     assert.equal(!!evaluate(activeEvent, context), active, label);
     assert.equal(render(validate.jobs['ci-required'].name, context), gate, label);
     assert.equal(render(validate.jobs['ci-required'].steps[1].env.UNCHANGED_INPUT, context), !active, label);
+    assert.equal(render(validate['run-name'], context), active ? '' : carryTitle, label);
+    assert.equal(render(String(validate.jobs['ci-required']['timeout-minutes']), context), active ? 5 : 120, label);
     const group = render(validate.concurrency.group, context);
     assert.equal(group, context.github.event_name === 'pull_request' ? `validate-7-${active ? 'run' : 'unchanged'}` : 'validate-99', label);
     if (context.github.event.pull_request?.draft) continue;
@@ -543,12 +554,71 @@ test('unchanged-input events neither cancel nor satisfy the full run', async () 
       assert.equal(!!evaluate(job.if, context), active, `${label}: ${id}`);
     }
   }
+  // The carried run's gate reports the newest full run's ci-required for the
+  // same head. The fixture repeats PR #217: a synchronize run (10) and a body
+  // edit's run (11) one second apart, the edit's run carrying forward.
+  const head = '2'.repeat(40);
+  const live = { head, runs: [], jobs: {}, proofs: {} };
+  const server = createServer((request, response) => {
+    const url = new URL(request.url, 'http://fixture');
+    const path = url.pathname.replace('/repos/owner/repo/', '');
+    const job = /^actions\/runs\/(\d+)\/jobs$/.exec(path);
+    const artifacts = /^actions\/runs\/(\d+)\/artifacts$/.exec(path);
+    const download = /^actions\/artifacts\/(\d+)\/zip$/.exec(path);
+    if (download && live.proofs[download[1]]) {
+      const directory = mkdtempSync(join(tmpdir(), 'canaveral-proof-fixture-'));
+      writeFileSync(join(directory, 'ci-required-proof.json'), JSON.stringify(live.proofs[download[1]]));
+      execFileSync('zip', ['-q', 'proof.zip', 'ci-required-proof.json'], { cwd: directory });
+      response.writeHead(200, { 'content-type': 'application/zip' });
+      response.end(readFileSync(join(directory, 'proof.zip')));
+      rmSync(directory, { recursive: true, force: true });
+      return;
+    }
+    const body = path === 'actions/runs/11' ? { id: 11, head_sha: head, workflow_id: 5, head_repository: { id: 100 }, head_branch: 'feat/x' }
+      : path === 'pulls/7' ? { head: { sha: live.head }, base: { ref: 'main' } }
+        : path === 'actions/workflows/5/runs' && url.searchParams.get('head_sha') === head
+          && url.searchParams.get('event') === 'pull_request' ? { workflow_runs: live.runs }
+          : job && live.jobs[job[1]] ? { total_count: live.jobs[job[1]].length, jobs: live.jobs[job[1]] }
+            : artifacts ? { artifacts: live.proofs[artifacts[1]] ? [{ id: Number(artifacts[1]), name: 'ci-required-proof-1', expired: false, size_in_bytes: 200 }] : [] }
+              : undefined;
+    response.writeHead(body ? 200 : 404, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(body ?? {}));
+  });
+  await new Promise(ready => server.listen(0, '127.0.0.1', ready));
+  t.after(() => server.close());
   const results = Object.fromEntries(['detect', ...requiredJobs].map(id => [id, { result: 'skipped' }]));
   results.detect = { result: 'success', outputs: {} };
-  const unchanged = await runGate({ RESULTS: JSON.stringify(results), DRAFT_FEEDBACK: 'false', UNCHANGED_INPUT: 'true', BASE_CHECK: 'true' });
-  assert.equal(unchanged.status, 0);
-  assert.match(unchanged.output, /No validation input changed/);
-  assert.equal((await runGate({ RESULTS: JSON.stringify(results), DRAFT_FEEDBACK: 'false', UNCHANGED_INPUT: 'false' })).status, 1);
+  const env = { RESULTS: JSON.stringify(results), DRAFT_FEEDBACK: 'false', UNCHANGED_INPUT: 'true', BASE_CHECK: 'true',
+    PR_NUMBER: '7', GATE_TOKEN: 'fixture', GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`,
+    GITHUB_REPOSITORY: 'owner/repo', GITHUB_RUN_ID: '11' };
+  // GitHub lists every open pull request with this head on each run, so a
+  // stacked pull request's run lists #7 as well; only the proof tells them apart.
+  const run = (id, title, conclusion) => ({ id, run_attempt: 1, head_sha: head, event: 'pull_request', display_title: title, status: 'completed', conclusion,
+    head_repository: { id: 100 }, head_branch: 'feat/x', pull_requests: [{ number: 7, base: { ref: 'main' } }, { number: 8, base: { ref: 'release' } }] });
+  const proof = (id, pr, baseRef, passed) => ({ version: 1, repository: 'owner/repo', pr, run: id, attempt: 1, head, baseRef, baseSha: '1'.repeat(40), passed });
+  live.runs = [run(11, carryTitle, null), run(10, 'feat: example', 'success')];
+  live.jobs[10] = ['detect', 'validate', 'ci-required'].map(name => ({ name, status: 'completed', conclusion: 'success' }));
+  live.proofs[10] = proof(10, 7, 'main', true);
+  const carried = await runGate(env);
+  assert.equal(carried.status, 0, carried.output);
+  assert.match(carried.output, /Full run 10 for this head and base passed ci-required/);
+  live.jobs[10][2].conclusion = 'failure';
+  live.proofs[10] = proof(10, 7, 'main', false);
+  assert.match((await runGate(env)).output, /concluded failure/);
+  assert.equal((await runGate(env)).status, 1);
+  // A stacked pull request's passing run for the same commit is not carried.
+  live.runs = [run(11, carryTitle, null), run(12, 'feat: example', 'success'), run(10, 'feat: example', 'failure')];
+  live.jobs[12] = ['detect', 'validate', 'ci-required'].map(name => ({ name, status: 'completed', conclusion: 'success' }));
+  live.proofs[12] = proof(12, 8, 'release', true);
+  const stacked = await runGate(env);
+  assert.match(stacked.output, /full run 10 for this head concluded failure/);
+  assert.doesNotMatch(stacked.output, /fixture|127\.0\.0\.1/);
+  // Polling while no full run is listed is covered in ci-gate.test.mjs.
+  live.runs = [run(11, carryTitle, null), run(10, 'feat: example', 'success')];
+  live.head = '3'.repeat(40);
+  assert.match((await runGate(env)).output, /head is now 3{40}/);
+  assert.equal((await runGate({ ...env, GATE_TOKEN: '' })).status, 1);
+  assert.equal((await runGate({ ...env, UNCHANGED_INPUT: 'false' })).status, 1);
 });
 
 test('the workflow check rejects step skips, allowed failures and unproven reusable jobs', () => {
@@ -567,9 +637,7 @@ test('the workflow check rejects step skips, allowed failures and unproven reusa
     ['nested core step failure', (v, c) => { step(c.jobs.foundation, 'cargo test')['continue-on-error'] = '${{ true }}'; }, /allowed to fail/],
     ['job allowed to fail', v => { v.jobs.rust['continue-on-error'] = false; }, /Job rust is allowed to fail/],
     ['workspace formatting in a scoped job', v => { v.jobs.rust.steps.push({ run: 'cargo fmt --all --check' }); }, /Job rust runs workspace-wide `cargo fmt`/],
-    ...present('core/mesh-control')
-      ? [['workspace graph check outside its area', (v, c) => { c.jobs['mesh-control'].steps.push({ run: 'cargo deny --locked check' }); }, /Job core\/mesh-control runs cargo deny/]]
-      : [['workspace graph check outside its area', v => { v.jobs.rust.steps.push({ run: 'cargo deny --locked check' }); }, /Job rust runs cargo deny/]],
+    ['workspace graph check outside its area', (v, c) => { c.jobs['mesh-control'].steps.push({ run: 'cargo deny --locked check' }); }, /Job core\/mesh-control runs cargo deny/],
     ['reusable workflow command outside the area', (v, c, w) => { w[shard].jobs.test.steps.splice(1, 0, { run: 'cargo test -p canaveral-mesh' }); }, /Job typescript-parallel-1 runs `cargo test` on canaveral-mesh/],
     ['inner job condition', (v, c, w) => { w[browser].jobs.build.if = "github.event_name == 'push'"; }, /condition for job browser-vm-image\/build/],
     ['inner job failure', (v, c, w) => { w[shard].jobs.test['continue-on-error'] = true; }, /typescript-parallel-1\/test is allowed to fail/],
@@ -584,6 +652,12 @@ test('the workflow check rejects step skips, allowed failures and unproven reusa
     ['gate step allowed to fail', v => { v.jobs['ci-required'].steps[1]['continue-on-error'] = true; }, /ci-required must run the shared gate/],
     ['gate base check removed', v => { delete v.jobs['ci-required'].steps[1].env.BASE_CHECK; }, /ci-required must run the shared gate/],
     ['gate cannot read the pull request', v => { delete v.jobs['ci-required'].permissions; }, /ci-required must run the shared gate/],
+    ['gate cannot read earlier runs', v => { delete v.jobs['ci-required'].permissions.actions; }, /ci-required must run the shared gate/],
+    ['carried runs untitled', v => { delete v['run-name']; }, /ci-required must run the shared gate/],
+    ['full runs record no proof', v => { v.jobs['ci-required'].steps = v.jobs['ci-required'].steps.filter(step => step.with?.path !== 'ci-required-proof.json'); }, /ci-required must run the shared gate/],
+    ['proof upload skipped on failure', v => { v.jobs['ci-required'].steps.find(step => step.with?.path === 'ci-required-proof.json').if = 'success()'; }, /ci-required must run the shared gate|Unsanctioned step condition/],
+    ['carried run cannot wait for the full run', v => { v.jobs['ci-required']['timeout-minutes'] = 5; }, /ci-required must run the shared gate/],
+    ['unchanged events report another check', v => { v.jobs['ci-required'].name = v.jobs['ci-required'].name.replace("|| 'ci-required'", "|| 'ci-unchanged'"); }, /ci-required must run the shared gate/],
     ['gate unchanged mode widened', v => { v.jobs['ci-required'].steps[1].env.UNCHANGED_INPUT = 'true'; }, /ci-required must run the shared gate/],
     ['edits cancel full runs', v => { v.concurrency.group = "validate-${{ github.event.pull_request.number || github.run_id }}"; }, /cancel only superseded runs/],
     ['always-on job skipped', v => { delete v.jobs.validate.if; }, /Unsanctioned condition for job validate/],
@@ -646,11 +720,19 @@ test('every job in the checked-in workflows has inputs in the area map', () => {
   const fixed = ['detect', 'ci-required', 'core', 'validate', 'workflow-lint', 'remote-tls-acceptance'];
   for (const id of Object.keys(validate.jobs).filter(id => !fixed.includes(id))) assert.ok(Object.hasOwn(config.jobs, id), id);
   for (const id of Object.keys(core.jobs)) assert.ok(Object.hasOwn(config.jobs, 'core/' + id), 'core/' + id);
-  const examples = ['core/linux-mesh-wire', 'core/apple-helper', 'core/lease-proofs', 'core/lease-witnesses'].filter(present);
-  for (const id of examples.length ? examples : ['core/linux-capabilities']) {
+  for (const id of ['core/linux-mesh-wire', 'core/apple-helper', 'core/lease-proofs', 'core/lease-witnesses']) {
     const scopes = structuredClone(config);
     delete scopes.jobs[id];
     assert.ok(checkScopes(validate, core, scopes).includes(`Job ${id} has no inputs in script/core/ci-areas.json`), id);
+  }
+});
+
+test('Foundation builds the agent and client before running daemon tests', () => {
+  const job = workflows.core.jobs.foundation;
+  const tests = job.steps.findIndex(step => !step.if && step.run === 'cargo test -p canaverald -p canaveral-cli --locked');
+  for (const command of ['--bin canaveral-agent-unverified-test', 'cargo build -p canaveral-cli --locked']) {
+    const build = job.steps.findIndex(step => !step.if && step.run?.includes(command));
+    assert.ok(build >= 0 && build < tests, command);
   }
 });
 
@@ -667,35 +749,37 @@ test('core jobs from main run only when their own inputs change', () => {
     assert.equal(plan.full, false, paths.join());
     return Object.keys(plan.core).filter(id => plan.core[id]).sort();
   };
-  assert.deepEqual(selectedCore(['crates/canaveral-vm/src/lib.rs']), presentCore(['apple-helper', 'linux-capabilities', 'vm-driver', 'vm-firecracker', 'vm-linux']));
-  assert.deepEqual(selectedCore(['script/core/build-firecracker-fixture.sh']), presentCore(['apple-helper', 'linux-capabilities', 'vm-driver', 'vm-firecracker', 'vm-linux']));
-  assert.deepEqual(selectedCore(['crates/canaveral-capability/src/lib.rs']), presentCore(['capability-agent', 'capability-windows', 'linux-capabilities']));
-  assert.deepEqual(selectedCore(['crates/canaveral-mesh/src/relay.rs']), presentCore(['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']));
-  assert.deepEqual(selectedCore(['script/test_mesh_linux.sh']), presentCore(['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']));
-  assert.deepEqual(selectedCore(['script/core/linux-mesh-fixture.test.mjs']), presentCore(['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']));
-  assert.deepEqual(selectedCore(['crates/canaveral-supervisor/src/lib.rs']), presentCore(['host-supervisor', 'linux-capabilities']));
-  assert.deepEqual(selectedCore(['VirtualMachines/Sources/CanaveralVMHelper/Wire.swift']), presentCore(['apple-helper']));
-  assert.deepEqual(selectedCore(['models/lease/RaftLease.tla']), presentCore(['lease-mutations', 'lease-projection', 'lease-proofs', 'lease-protocol-model', 'lease-witnesses']));
-  assert.deepEqual(selectedCore(['dashboard/src/app.tsx']), presentCore([]));
+  assert.deepEqual(selectedCore(['crates/canaveral-vm/src/lib.rs']), ['apple-helper', 'linux-capabilities', 'vm-driver', 'vm-firecracker', 'vm-linux']);
+  assert.deepEqual(selectedCore(['script/core/build-firecracker-fixture.sh']), ['apple-helper', 'linux-capabilities', 'vm-driver', 'vm-firecracker', 'vm-linux']);
+  assert.deepEqual(selectedCore(['crates/canaveral-capability/src/lib.rs']), ['capability-agent', 'capability-windows', 'foundation', 'installer', 'linux-capabilities', 'mcp']);
+  assert.deepEqual(selectedCore(['crates/canaveral-mesh/src/relay.rs']), ['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']);
+  assert.deepEqual(selectedCore(['script/test_mesh_linux.sh']), ['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']);
+  assert.deepEqual(selectedCore(['script/core/linux-mesh-fixture.test.mjs']), ['linux-capabilities', 'linux-mesh-wire', 'macos-mesh-wire', 'mesh-control']);
+  assert.deepEqual(selectedCore(['crates/canaveral-supervisor/src/lib.rs']), ['host-supervisor', 'linux-capabilities']);
+  assert.deepEqual(selectedCore(['VirtualMachines/Sources/CanaveralVMHelper/Wire.swift']), ['apple-helper']);
+  assert.deepEqual(selectedCore(['models/lease/RaftLease.tla']), ['lease-mutations', 'lease-projection', 'lease-proofs', 'lease-witnesses']);
+  assert.deepEqual(selectedCore(['dashboard/src/app.tsx']), []);
+  const webJobs = ['foundation-browser', 'foundation-web', 'foundation-web-portable'];
+  assert.deepEqual(selectedCore(['sdk/typescript/src/client.ts']), webJobs);
+  assert.deepEqual(selectedCore(['dashboard/foundation/src/App.tsx']), webJobs);
   // Quarantine entries are read by every inventory, including the platform jobs.
   const quarantine = selectedCore(['script/core/quarantine.yaml']);
-  for (const id of presentCore(['foundation', 'vm-driver', 'vm-linux', 'mesh-control', 'linux-mesh-wire', 'apple-helper'])) assert.ok(quarantine.includes(id), id);
+  for (const id of ['foundation', 'vm-driver', 'vm-linux', 'mesh-control', 'linux-mesh-wire', 'apple-helper']) assert.ok(quarantine.includes(id), id);
   // The macOS mesh wire job runs for mesh changes.
-  assert.deepEqual(config.jobs['core/macos-mesh-wire'] ?? config.optionalJobs['core/macos-mesh-wire'], ['mesh']);
+  assert.deepEqual(config.jobs['core/macos-mesh-wire'], ['mesh']);
   const plan = planJobs(classify(['script/test_mesh_macos.sh'], cargo), validate, core);
-  assert.equal(plan.core['macos-mesh-wire'], present('core/macos-mesh-wire') ? true : undefined);
-  assert.equal(plan.core['vm-driver'], present('core/vm-driver') ? false : undefined);
+  assert.equal(plan.core['macos-mesh-wire'], true);
+  assert.equal(plan.core['vm-driver'], false);
 });
 
 test('a red core job from main stays selected on a later unrelated draft push', () => {
   const { validate, core } = workflows;
-  const red = present('core/linux-mesh-wire') ? 'linux-mesh-wire' : 'linux-capabilities';
   const later = planJobs(classify(['dashboard/src/app.tsx'], new Map()), validate, core);
-  assert.equal(later.core[red], false);
-  const carried = carryJobs(later, { pending: ['core/' + red], passed: {} });
-  assert.equal(carried.core[red], true);
+  assert.equal(later.core['linux-mesh-wire'], false);
+  const carried = carryJobs(later, { pending: ['core/linux-mesh-wire'], passed: {} });
+  assert.equal(carried.core['linux-mesh-wire'], true);
   assert.equal(carried.validate.core, true);
-  assert.deepEqual(carried.carried, ['core/' + red]);
+  assert.deepEqual(carried.carried, ['core/linux-mesh-wire']);
   const results = Object.fromEntries(Object.entries(carried.validate).map(([id, selected]) =>
     [id, { result: selected ? 'success' : 'skipped', outputs: { completed: 'true', 'core-coverage': 'true' } }]));
   // Unselected jobs carry an input proof, as planDraft records for unaffected jobs.
@@ -711,7 +795,7 @@ test('a red core job from main stays selected on a later unrelated draft push', 
   };
   assert.deepEqual(report({}), []);
   for (const result of ['failure', 'cancelled', 'skipped']) {
-    assert.deepEqual(report({ [red]: result }), [`core/${red} did not succeed (${result}).`], result);
+    assert.deepEqual(report({ 'linux-mesh-wire': result }), [`core/linux-mesh-wire did not succeed (${result}).`], result);
   }
 });
 
@@ -755,7 +839,7 @@ test('a ready pull request omits only ready-scoped jobs that its merge tree leav
   // Unrelated input: every ready-scoped job whose areas are untouched is omitted.
   const unrelated = ready({ 'dashboard/src/feature.txt': 'new' });
   assert.equal(unrelated.plan.full, false, unrelated.plan.reason);
-  assert.deepEqual(unrelated.plan.omitted.toSorted(), readyScoped.filter(id => id !== 'container-images' && present(id)).sort());
+  assert.deepEqual(unrelated.plan.omitted.toSorted(), readyScoped.filter(id => id !== 'container-images').sort());
   assert.deepEqual(omittedFlags(unrelated.plan), unrelated.plan.omitted.toSorted());
   assert.deepEqual(unrelated.plan.ready, { base, head: unrelated.head, tree: unrelated.tree });
   for (const key of ['reused', 'carried', 'fingerprints', 'checkpoint', 'unaffected']) assert.equal(Object.hasOwn(unrelated.plan, key), false, key);
@@ -773,7 +857,7 @@ test('a ready pull request omits only ready-scoped jobs that its merge tree leav
   // edit keeps the browser image.
   const lease = ready({ 'models/lease/Spec.tla': 'new' }).plan;
   assert.deepEqual(lease.omitted.toSorted(), ['browser-vm-image', 'container-images', 'native-compile']);
-  for (const id of presentCore(['lease-proofs', 'lease-projection', 'lease-mutations', 'lease-witnesses'])) assert.equal(lease.core[id], true, id);
+  for (const id of ['lease-proofs', 'lease-projection', 'lease-mutations', 'lease-witnesses']) assert.equal(lease.core[id], true, id);
   assert.equal(ready({ 'tools/browser-image/feature.txt': 'new' }).plan.validate['browser-vm-image'], true);
 
   // Fail closed: unknown inputs, workflow and CI policy changes, the full
@@ -810,11 +894,9 @@ test('a ready pull request omits only ready-scoped jobs that its merge tree leav
 
 test('the ready gate accepts only planned ready-scoped omissions for the tested merge commit', () => {
   const sha = 'a'.repeat(40);
-  // The merge commit reports the ready-scoped lease job even where this checkout lacks it.
-  const coreJobs = [...new Set([...requiredCoreJobs, 'lease-proofs'])];
   const plan = {
     validate: Object.fromEntries(requiredJobs.map(id => [id, !['native-compile', 'rust', 'remote-tls-acceptance'].includes(id)])),
-    core: Object.fromEntries(coreJobs.map(id => [id, !['lease-proofs', 'foundation'].includes(id)])),
+    core: Object.fromEntries(requiredCoreJobs.map(id => [id, !['lease-proofs', 'foundation'].includes(id)])),
     omitted: ['native-compile', 'rust', 'core/lease-proofs', 'core/foundation'],
     ready: { base: 'b'.repeat(40), head: 'c'.repeat(40), tree: sha },
   };
@@ -828,7 +910,7 @@ test('the ready gate accepts only planned ready-scoped omissions for the tested 
   const results = fullResults();
   results.detect.outputs.plan = JSON.stringify(plan);
   results['native-compile'] = { result: 'skipped', outputs: {} };
-  const core = jobs => { results.core.outputs.results = JSON.stringify(Object.fromEntries(coreJobs.map(id => [id, { result: jobs[id] ?? 'success' }]))); };
+  const core = jobs => { results.core.outputs.results = JSON.stringify(Object.fromEntries(requiredCoreJobs.map(id => [id, { result: jobs[id] ?? 'success' }]))); };
   core({ 'lease-proofs': 'skipped' });
   assert.deepEqual(gateErrors(results, false, { full: true, ready: { sha } }), []);
   // Push, merge group, nightly and release runs pass no ready commit: nothing may be omitted.
@@ -838,6 +920,8 @@ test('the ready gate accepts only planned ready-scoped omissions for the tested 
     ['native-compile did not succeed (skipped).', 'core/lease-proofs did not succeed (skipped).']);
   // A job outside the ready-scoped list, or one a draft proof claims, still has to run.
   core({ 'lease-proofs': 'skipped', foundation: 'skipped' });
+  assert.deepEqual(gateErrors(results, false, { full: true, ready: { sha } }), ['core/foundation did not succeed (skipped).']);
+  core({ 'lease-proofs': 'skipped', 'foundation': 'skipped' });
   assert.deepEqual(gateErrors(results, false, { full: true, ready: { sha } }), ['core/foundation did not succeed (skipped).']);
   core({ 'lease-proofs': 'skipped' });
   results.rust = { result: 'skipped', outputs: {} };
@@ -874,7 +958,7 @@ test('ready-scoped jobs follow the plan on pull requests and always run on full 
   assert.equal(render(coreJobsInput, context('push')), '');
   assert.equal(render(coreJobsInput, context('merge_group')), '');
   for (const draft of [false, true]) assert.deepEqual(JSON.parse(render(coreJobsInput, context('pull_request', draft))), plan.core);
-  for (const id of readyScoped.filter(id => id.startsWith('core/') && present(id))) {
+  for (const id of readyScoped.filter(id => id.startsWith('core/'))) {
     assert.equal(workflows.core.jobs[id.slice(5)].if, condition(id), id);
   }
 });
@@ -883,7 +967,7 @@ test('ready-scoped jobs read only inputs inside their areas', () => {
   const { validate, core } = workflows;
   const tracked = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean);
   const files = new Set(tracked);
-  for (const id of readyScoped.filter(present)) {
+  for (const id of readyScoped) {
     assert.ok(Object.hasOwn(config.jobs, id), id);
     assert.ok(id.startsWith('core/') ? core.jobs[id.slice(5)] : validate.jobs[id], id);
   }
@@ -902,7 +986,7 @@ test('ready-scoped jobs read only inputs inside their areas', () => {
   // Steps an operator requests on a dispatch never run on a pull request.
   const dispatchOnly = step => /workflow_dispatch|verify_guest/.test(String(step.if ?? ''));
   const called = calledWorkflows(validate);
-  for (const id of readyScoped.filter(present)) {
+  for (const id of readyScoped) {
     const job = id.startsWith('core/') ? core.jobs[id.slice(5)] : validate.jobs[id];
     const inner = job.uses ? Object.values(called[job.uses.split('/').at(-1)].jobs) : [job];
     const steps = inner.flatMap(item => item.steps ?? []).filter(step => typeof step.run === 'string' && !dispatchOnly(step));
@@ -938,15 +1022,21 @@ test('ready-scoped jobs read only inputs inside their areas', () => {
   assert.ok(copied.includes('qualification/promotions.json'));
   for (const path of ['Dockerfile', '.dockerignore', ...copied]) assert.ok(selects('container-images', path, { allowDocument: false }), `container-images reads ${path}`);
   // The lease suites run only check.sh, which works inside models/lease/ and
-  // checks the downloaded TLC release against a pinned checksum.
-  const lease = readyScoped.filter(id => id.startsWith('core/lease-') && present(id));
-  if (!lease.length) return;
+  // verifies the pinned upstream source archive before building TLC.
   const check = readFileSync(join(root, 'models/lease/check.sh'), 'utf8');
   assert.match(check, /^cd "\$\(dirname "\$0"\)"$/m);
   assert.doesNotMatch(check, /\.\.\//);
-  assert.match(check, /^sha=[0-9a-f]{64}$/m);
-  for (const id of lease) {
-    const runs = core.jobs[id.slice(5)].steps.filter(step => step.run).map(step => step.run);
-    assert.deepEqual(runs, [`models/lease/check.sh ${id.slice('core/lease-'.length)}`], id);
+  assert.match(check, /^revision=[0-9a-f]{40}$/m);
+  assert.match(check, /^source_sha=[0-9a-f]{64}$/m);
+  for (const id of readyScoped.filter(id => id.startsWith('core/lease-'))) {
+    const steps = core.jobs[id.slice(5)].steps;
+    const runs = steps.filter(step => step.run);
+    assert.equal(runs.length, 2, id);
+    assert.equal(runs[0].id, 'tlc', id);
+    assert.match(runs[0].run, /models\/lease\/check\.sh tlc-revision/, id);
+    assert.equal(runs[1].run, `models/lease/check.sh ${id.slice('core/lease-'.length)}`, id);
+    const cache = steps.find(step => step.uses?.startsWith('actions/cache@'));
+    assert.match(cache?.with.key, /steps\.tlc\.outputs\.revision/, id);
+    assert.match(cache?.with.key, /hashFiles\('models\/lease\/check\.sh'\)/, id);
   }
 });

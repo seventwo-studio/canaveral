@@ -14,7 +14,7 @@ use canaveral_store::{
     SqliteStore, StoreHealth,
 };
 use serde::Serialize;
-use std::{future::Future, pin::Pin, sync::Arc, time::Instant};
+use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Instant};
 use uuid::Uuid;
 
 type Probe<S, T> = for<'a> fn(&'a S) -> Pin<Box<dyn Future<Output = StorageResult<T>> + Send + 'a>>;
@@ -31,24 +31,39 @@ type Membership<S> = Arc<
 /// Local context supplied by the control process, separate from replicated state.
 pub struct Diagnostics<S> {
     pub node_id: Uuid,
+    pub incarnation: u64,
+    pub acme_directory: crate::acme::Directory,
+    pub hostname_resolver: Arc<dyn crate::HostnameTxtResolver>,
     pub started: Instant,
     pub host_enabled: bool,
     pub health: Probe<S, StoreHealth>,
     pub join_material: Option<Probe<S, JoinMaterial>>,
+    pub enrolment_address: Option<SocketAddr>,
     pub control_set: Option<Probe<S, ControlSetReport>>,
     pub membership: Option<Membership<S>>,
+    pub output: Option<Arc<crate::container_output::Relay>>,
 }
 
 impl Diagnostics<SqliteStore> {
-    pub fn sqlite(store: &SqliteStore, host_enabled: bool, started: Instant) -> Self {
+    pub fn sqlite(
+        store: &SqliteStore,
+        host_enabled: bool,
+        started: Instant,
+        incarnation: u64,
+    ) -> Self {
         Self {
             node_id: store.identity().node_id,
+            incarnation,
+            acme_directory: crate::acme::Directory::default(),
+            hostname_resolver: Arc::new(crate::api::hostname::SystemResolver),
             started,
             host_enabled,
             health: |store| Box::pin(store.health()),
             join_material: None,
+            enrolment_address: None,
             control_set: None,
             membership: None,
+            output: None,
         }
     }
 
@@ -119,7 +134,7 @@ async fn replicated_control_set(store: &SqliteStore) -> StorageResult<ControlSet
     {
         return Err(StoreError::Unavailable);
     }
-    let pending = view.pending.and_then(|pending| {
+    let pending = view.pending_intent.and_then(|pending| {
         if pending.position.index > snapshot.applied.index
             || pending.joint.unwrap_or(pending.intent.expected_revision) != snapshot.membership
         {
@@ -219,6 +234,8 @@ struct Report {
     uptime_seconds: u64,
     roles: Vec<&'static str>,
     store: Persistence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loss_retention: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -331,6 +348,19 @@ pub(crate) async fn get<S: Store>(state: &State<S>, actor: Actor) -> ApiResult<R
         daemon_version: env!("CARGO_PKG_VERSION"),
         uptime_seconds: config.started.elapsed().as_secs(),
         roles,
+        loss_retention: health.loss_retention.map(|held| {
+            serde_json::json!({
+                "condition": "loss_retention_held",
+                "oldestRetainedSlot": held.oldest_retained_slot,
+                "resolvingSlot": held.resolving_slot,
+                "entries": held.entries,
+                "bytes": held.bytes,
+                "warningBytes": held.limits.warning_bytes,
+                "maxBytes": held.limits.max_bytes,
+                "warning": held.warning,
+                "votersWithoutProof": held.voters_without_proof,
+            })
+        }),
         store: Persistence {
             schema_version: health.schema_version,
             size_bytes: health.size_bytes,

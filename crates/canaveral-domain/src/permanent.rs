@@ -429,6 +429,9 @@ pub struct PermanentResource {
     /// desired replica slot. Never stored: publishing clears it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replica_steps: Vec<ReplicaSteps>,
+    /// Derived publication state on single-resource reads only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ingress_routes: Vec<crate::IngressStatus>,
 }
 
 /// The public steps of one service replica slot.
@@ -475,13 +478,13 @@ pub enum PlacementBlockReason {
     HostDraining,
     HostNotEnrolled,
     MeshAdmissionMissing,
-    VolumeHostMismatch,
-    CapacityHeld,
     ProjectNetworkPoolExhausted,
     ProjectHostSlicesExhausted,
     ProjectHostAddressesExhausted,
     HostProjectNetworkLimit,
     ProjectNetworkCleanupPending,
+    VolumeHostMismatch,
+    CapacityHeld,
     ArchitectureMismatch,
     InsufficientBudget,
     ImageSourceNotAllowed,
@@ -501,13 +504,13 @@ impl PlacementBlockReason {
         Self::HostDraining,
         Self::HostNotEnrolled,
         Self::MeshAdmissionMissing,
-        Self::VolumeHostMismatch,
-        Self::CapacityHeld,
         Self::ProjectNetworkPoolExhausted,
         Self::ProjectHostSlicesExhausted,
         Self::ProjectHostAddressesExhausted,
         Self::HostProjectNetworkLimit,
         Self::ProjectNetworkCleanupPending,
+        Self::VolumeHostMismatch,
+        Self::CapacityHeld,
         Self::ArchitectureMismatch,
         Self::InsufficientBudget,
         Self::ImageSourceNotAllowed,
@@ -587,6 +590,25 @@ impl PermanentHold {
             Self::Destroy => "execution_destroy_indeterminate",
             Self::Observe => "execution_observation_indeterminate",
         }
+    }
+
+    /// A remote start hold whose host accepted the launch but never
+    /// confirmed a start.
+    pub const LAUNCH_UNCONFIRMED: &'static str = "execution_launch_unconfirmed";
+    /// A remote start hold whose host reported a start and then stopped
+    /// confirming that it still supervises the replica.
+    pub const SUPERVISION_LOST: &'static str = "execution_supervision_lost";
+
+    /// Whether a condition reason names a start hold. Remote start holds
+    /// stored before the two remote reasons existed carry the generic start
+    /// reason, which a local start hold still uses.
+    pub fn is_start_reason(reason: &str) -> bool {
+        [
+            Self::Start.reason(),
+            Self::LAUNCH_UNCONFIRMED,
+            Self::SUPERVISION_LOST,
+        ]
+        .contains(&reason)
     }
 }
 
@@ -670,18 +692,13 @@ pub struct PermanentExit {
     pub restart: bool,
 }
 
-impl PermanentExit {
-    pub fn restart_deadline(self) -> Option<Timestamp> {
-        self.restart
-            .then(|| crate::issuer_deadline(self.observed_at, 1 << self.count.min(6)))
-            .flatten()
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PermanentRestart {
     pub generation: Version,
+    /// Exit attempts accumulated across permits at this generation.
+    #[serde(default)]
+    pub attempts: u32,
     /// None means the policy suppresses another execution at this generation.
     pub retry_at: Option<Timestamp>,
 }
@@ -700,6 +717,17 @@ pub struct ReportPermit {
     pub reservation_revision: Option<Version>,
     pub protection: PermanentProtection,
     pub node: NodeActor,
+    pub generation: Version,
+}
+
+/// The permanent replica slot a placement is for. A permanent `Assign` names
+/// it so that apply can refuse a placement computed before the resource was
+/// edited, deleted or removed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermanentSlot {
+    pub object: Object,
+    pub replica: u16,
     pub generation: Version,
 }
 
@@ -953,9 +981,12 @@ impl PermanentSpec {
             PermanentConfig::Route(route) => {
                 let listener = match &route.listener {
                     RouteListener::Https { hostname } => {
-                        hostname.len() <= 253
-                            && hostname.contains('.')
-                            && hostname.split('.').all(label)
+                        match crate::canonical_hostname(hostname) {
+                            Err(ErrorCode::HostnameReserved) => {
+                                return Err(ErrorCode::HostnameReserved)
+                            }
+                            result => result.is_ok(),
+                        }
                     }
                     RouteListener::Tcp { port } => *port != 0,
                 };
@@ -982,16 +1013,24 @@ impl PermanentSpec {
 }
 
 /// Stable reservation identity for one project resource and replica slot.
-/// The reconciler reuses the slot across desired generations.
+/// The reconciler reuses the slot across desired generations. The ID is a
+/// version 8 UUID, so apply can recognise a slot identity and refuse an
+/// `Assign` that reserves one without naming its live slot.
 pub fn permanent_assignment(object: Object, replica: u16) -> Uuid {
     // All fields in Object and the slot are infallibly JSON serializable.
     let bytes = serde_json::to_vec(&("permanent-replica-v1", object, replica))
         .expect("reservation identity");
-    Uuid::from_bytes(
+    uuid::Builder::from_custom_bytes(
         Fingerprint::of(&bytes).bytes()[..16]
             .try_into()
             .expect("fixed length"),
     )
+    .into_uuid()
+}
+
+/// Whether `workload_id` has the shape of a permanent slot identity.
+pub(crate) fn is_permanent_slot(workload_id: Uuid) -> bool {
+    workload_id.get_version_num() == 8
 }
 
 fn attachments(volumes: &[VolumeRef], secrets: &[SecretRef]) -> bool {

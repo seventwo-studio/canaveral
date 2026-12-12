@@ -2,7 +2,8 @@ use crate::{
     local,
     local_cli::{Failure, Output},
     local_status::{self, Monitor},
-    node_enrolment, private_file,
+    node_enrolment::{self, HostEnrolmentFailure},
+    private_file,
 };
 use canaveral_domain::{
     Actor, Command, CommandV2, ErrorCode, Mutation, Query, QueryKind, Store, View,
@@ -30,6 +31,54 @@ fn ordinary_renewal(setting: Option<bool>, control: bool) -> Result<OrdinaryRene
         (true, true) => Ok(OrdinaryRenewal::FixedEpoch),
         (true, false) => Err(local("ordinary_renewal_requires_control")),
     }
+}
+
+async fn enrol_bootstrap_host<T>(
+    mut enrol: impl AsyncFnMut() -> Result<T, HostEnrolmentFailure>,
+) -> Result<T, Failure> {
+    use std::time::Duration;
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match enrol().await {
+            Ok(member) => return Ok(member),
+            Err(HostEnrolmentFailure::Stop(error)) => return Err(error),
+            Err(HostEnrolmentFailure::Retry(error)) => {
+                tracing::warn!(
+                    condition = "bootstrap_host_enrolment_retry", %error,
+                    retry_seconds = delay.as_secs(),
+                    "first voter host enrolment will retry",
+                );
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(15));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn bootstrap_host_enrolment_backs_off_until_success_or_terminal_failure() {
+    let started = tokio::time::Instant::now();
+    let mut schedule = [0, 1, 3, 7, 15, 30, 45].into_iter();
+    let recovered = enrol_bootstrap_host(async || {
+        assert_eq!(started.elapsed().as_secs(), schedule.next().unwrap());
+        if started.elapsed().as_secs() == 45 {
+            Ok(42)
+        } else {
+            Err(HostEnrolmentFailure::Retry(Failure::Network))
+        }
+    })
+    .await;
+    assert_eq!(recovered.unwrap(), 42);
+    let stopped = enrol_bootstrap_host(async || {
+        Err::<(), _>(HostEnrolmentFailure::Stop(local("invalid host fixture")))
+    })
+    .await;
+    assert!(matches!(
+        stopped,
+        Err(Failure::Local("invalid host fixture"))
+    ));
+    assert_eq!(started.elapsed().as_secs(), 45);
 }
 
 #[derive(Args, Default, Deserialize)]
@@ -60,6 +109,16 @@ pub struct Settings {
     pub mesh_interface: Option<String>,
     #[arg(long, env = "CANAVERAL_CORE_MESH_SOCKET")]
     pub mesh_socket: Option<PathBuf>,
+    /// ACME directory URL for managed ingress certificates.
+    #[arg(long, env = "CANAVERAL_CORE_ACME_DIRECTORY")]
+    pub acme_directory: Option<String>,
+    /// Enable managed certificate orders and accept the selected CA's terms.
+    #[arg(long, env = "CANAVERAL_CORE_ACME_ACCEPT_TERMS")]
+    pub acme_accept_terms: Option<bool>,
+    /// Operator-provisioned 32-byte wrapping key for managed certificates.
+    #[arg(long, env = "CANAVERAL_CORE_ACME_WRAPPING_KEY_FILE")]
+    pub acme_wrapping_key_file: Option<PathBuf>,
+
     #[arg(long, env = "CANAVERAL_CORE_REGISTRY_IMPORTS")]
     pub registry_imports: Option<PathBuf>,
     #[arg(long, env = "CANAVERAL_CORE_ORIGIN")]
@@ -102,6 +161,21 @@ pub struct Settings {
 }
 
 impl Settings {
+    fn acme_directory(&self, file: &Self) -> Result<canaverald::acme::Directory, Failure> {
+        self.acme_directory
+            .as_deref()
+            .or(file.acme_directory.as_deref())
+            .map_or(
+                Ok(canaverald::acme::Directory::default()),
+                canaverald::acme::Directory::from_url,
+            )
+            .map_err(|_| {
+                local(
+                    "acme_directory must select the Let's Encrypt production or staging directory",
+                )
+            })
+    }
+
     fn snapshot_limits(&self, file: &Self) -> SnapshotLimits {
         let defaults = SnapshotLimits::default();
         SnapshotLimits {
@@ -212,6 +286,11 @@ impl Serve {
         let file = read_settings(self.config, &paths.config)?;
         let flags = self.overrides;
         let snapshot_limits = flags.snapshot_limits(&file);
+        let acme_directory = flags.acme_directory(&file)?;
+        let acme_enabled = flags
+            .acme_accept_terms
+            .or(file.acme_accept_terms)
+            .unwrap_or(false);
         let control = flags.control.or(file.control).unwrap_or(true);
         let ordinary_renewal =
             ordinary_renewal(flags.ordinary_renewal.or(file.ordinary_renewal), control)?;
@@ -257,7 +336,11 @@ impl Serve {
         if !(15..=86_400).contains(&renewal) {
             return Err(local("invalid node certificate renewal interval"));
         }
-        let member = node_enrolment::MemberState::read(&state)?;
+        let member = if node_enrolment::BootstrapReplica::is_first_voter(&state)? {
+            None
+        } else {
+            node_enrolment::MemberState::read(&state)?
+        };
         let learner = if let Some(member) = member {
             if ordinary_renewal.enabled() {
                 return Err(local("ordinary_renewal_requires_single_voter"));
@@ -267,7 +350,7 @@ impl Serve {
             {
                 let monitor = Monitor::start(&state, &runtime)?;
                 return tokio::select! {
-                    result = node_enrolment::run_member(member, &state, &runtime, renewal, mesh, None, signals.wait()) => result,
+                    result = node_enrolment::run_member(member, &state, &runtime, renewal, mesh.member(), Default::default(), signals.wait()) => result,
                     _ = monitor.run_member() => Err(local("local status monitor stopped")),
                 };
             }
@@ -374,7 +457,15 @@ impl Serve {
             None => enrolment_address,
         };
         let mut enrolment = node_enrolment::Listener::new(enrolment_bind);
+        let acme_wrapping_key_file = flags
+            .acme_wrapping_key_file
+            .or(file.acme_wrapping_key_file)
+            .unwrap_or_else(|| state.join("hostname-wrapping-key"));
+        enrolment.set_wrapping_key_file(Some(acme_wrapping_key_file.clone()));
         enrolment.bind().await;
+        let local_enrolment_address = enrolment.bound_address().and_then(|bound| {
+            enrolment_advertise.or_else(|| (!bound.ip().is_unspecified()).then_some(bound))
+        });
         if ordinary_renewal.enabled() && enrolment.bound_address().is_none() {
             return Err(local("ordinary_renewal_requires_enrolment_listener"));
         }
@@ -445,7 +536,19 @@ impl Serve {
             if ordinary_renewal.enabled() {
                 enrolment.enable_ordinary_renewal(&store).await?;
             }
+            let first_host = replica.as_ref().filter(|replica| {
+                replica.is_bootstrap()
+                    && host
+                    && ordinary_renewal.enabled()
+                    && env::var_os("CANAVERAL_HOST_EXECUTOR_QUEUE").is_some()
+            });
+            let member_mesh = first_host.map(|_| {
+                let member_mesh = mesh.clone().member();
+                enrolment.set_local_placement_probe(member_mesh.probe.clone());
+                member_mesh
+            });
             let (stop_enrolment, stop_receiver) = tokio::sync::watch::channel(());
+            let output_relay = Arc::clone(&enrolment.output);
             let transport = node_enrolment::listen(enrolment, Arc::clone(&store), &state, control,
                 certificate_seconds, change_signal.clone(), stop_receiver);
             if !self.system && bootstrap.setup_credential.is_some() {
@@ -458,11 +561,11 @@ impl Serve {
             }
 
             let inventory = async {
-                if host {
+                if host && first_host.is_none() {
                     bootstrap.node.report(&*store, &state, change_signal.clone()).await;
-                } else {
-                    std::future::pending::<()>().await;
+                    return Err(local("host role stopped"));
                 }
+                std::future::pending::<Result<(), Failure>>().await
             };
             let control_plane = async {
                 if let Some(listener) = listener {
@@ -470,7 +573,10 @@ impl Serve {
                         .local_addr()
                         .map_err(|_| local("could not read listener address"))?;
                     tracing::info!(%address, "control role listening");
-                    let mut diagnostics = Diagnostics::sqlite(&store, host, started);
+                    let mut diagnostics = Diagnostics::sqlite(&store, host, started, bootstrap.node.actor().incarnation);
+                    diagnostics.enrolment_address = local_enrolment_address;
+                    diagnostics.output = Some(output_relay);
+                    diagnostics.acme_directory = acme_directory;
                     if replication.is_some() {
                         let directory = state.clone();
                         diagnostics = diagnostics.with_replication(Arc::new(move |store, id, request| {
@@ -496,6 +602,51 @@ impl Serve {
                 Ok(())
             };
             let run = async {
+                let mesh_and_host = async {
+                    let control_mesh = || node_enrolment::run_local_mesh(
+                        &store, &state, &runtime, mesh.clone(), replication.is_some(), change_signal.as_ref(),
+                    );
+                    if let Some((replica, member_mesh)) = first_host.zip(member_mesh) {
+                        let enrolling = enrol_bootstrap_host(async || replica.host_member(&state, &store).await);
+                        tokio::pin!(enrolling);
+                        let member = tokio::select! {
+                            result = &mut enrolling => result,
+                            () = control_mesh() => {
+                                tracing::error!(condition = "local_mesh_stopped", "local mesh supervision stopped");
+                                enrolling.await
+                            }
+                        };
+                        match member {
+                            Ok(member) => {
+                                let result = node_enrolment::run_member(
+                                    member, &state, &runtime, renewal, member_mesh, Default::default(),
+                                    std::future::pending(),
+                                ).await;
+                                tracing::error!(
+                                    condition = "bootstrap_host_role_stopped",
+                                    error = ?result.err(),
+                                    "first voter host role stopped",
+                                );
+                            }
+                            Err(error) => {
+                                tracing::error!(
+                                    condition = "bootstrap_host_enrolment_stopped", %error,
+                                    "first voter host enrolment stopped",
+                                );
+                                drop(member_mesh);
+                            }
+                        }
+                        if let Err(error) = node_enrolment::mesh::clear_status(&runtime) {
+                            tracing::warn!(%error, "could not clear the stopped mesh status");
+                        }
+                    }
+                    control_mesh().await;
+                    if first_host.is_none() {
+                        return Err(local("local mesh supervision stopped"));
+                    }
+                    tracing::error!(condition = "local_mesh_stopped", "local mesh supervision stopped");
+                    std::future::pending::<Result<(), Failure>>().await
+                };
                 let replica_transport = async {
                     if let (Some(transport), Some(replica)) = (&replication, &replica) {
                         transport.refresh(&store, replica, change_signal.as_ref()).await;
@@ -505,10 +656,13 @@ impl Serve {
                 let result = tokio::select! {
                     _ = monitor.run(&store, Some(path.as_path())) => Err(local("local status monitor stopped")),
                     result = control_plane => result,
-                    _ = inventory => Err(local("host role stopped")),
+                    result = inventory => result,
                     _ = replica_transport => Err(local("replication trust refresh stopped")),
                     _ = crate::remote_placement::run(&store, bootstrap.node.actor(), replication.is_some(), imports, change_signal.as_ref()), if control => Err(local("remote placement controller stopped")),
-                    _ = node_enrolment::run_local_mesh(&store, &state, &runtime, mesh, replication.is_some(), change_signal.as_ref()) => Err(local("local mesh supervision stopped")),
+                    result = mesh_and_host => result,
+                    () = canaverald::acme::run_hostname_orders(&store, acme_directory,
+                        || private_file::hostname_wrapping_key(&acme_wrapping_key_file)),
+                        if control && replication.is_some() && acme_enabled => Err(local("hostname order worker stopped")),
                     () = drive_clock(&store, replication.is_some(), change_signal.as_ref()), if control => Err(local("clock driver stopped")),
                 };
                 let _ = stop_enrolment.send(());
@@ -554,6 +708,7 @@ pub(crate) async fn drive_clock(
     signal: Option<&canaverald::ChangeSignal>,
 ) {
     let mut authority = clock_authority(store, replicated).await;
+    let mut last_ingress_issue = None;
     let mut previous = tokio::time::Instant::now();
     loop {
         tokio::time::sleep_until(previous + std::time::Duration::from_secs(1)).await;
@@ -594,6 +749,16 @@ pub(crate) async fn drive_clock(
             }
             ClockAuthority::Replicated(authority) => {
                 let _ = store.propose_leader_command(authority, command).await;
+            }
+        }
+        if let Ok(Some(position)) = store.ingress_fence_maintenance_issue().await {
+            if last_ingress_issue != Some(position) {
+                last_ingress_issue = Some(position);
+                tracing::warn!(
+                    condition = "ingress_fence_release_rejected",
+                    position,
+                    "committed clock skipped an ingress withdrawal without release proof"
+                );
             }
         }
         if let (Some(signal), Ok(Ok(after))) = (signal, store.read(query).await) {
@@ -751,6 +916,36 @@ impl Signals {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn acme_directory_accepts_staging_and_prioritises_the_flag() {
+        use canaverald::acme::Directory;
+        let defaults = super::Settings::default();
+        let staging = super::Settings {
+            acme_directory: Some(Directory::Staging.url().into()),
+            ..super::Settings::default()
+        };
+        let production = super::Settings {
+            acme_directory: Some(Directory::Production.url().into()),
+            ..super::Settings::default()
+        };
+        let invalid = super::Settings {
+            acme_directory: Some("https://example.com/directory".into()),
+            ..super::Settings::default()
+        };
+        assert_eq!(
+            defaults.acme_directory(&defaults).unwrap(),
+            Directory::Production
+        );
+        assert_eq!(
+            defaults.acme_directory(&staging).unwrap(),
+            Directory::Staging
+        );
+        assert_eq!(
+            production.acme_directory(&staging).unwrap(),
+            Directory::Production
+        );
+        assert!(invalid.acme_directory(&staging).is_err());
+    }
     use super::*;
 
     #[test]

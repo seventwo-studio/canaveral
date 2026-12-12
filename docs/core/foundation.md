@@ -47,6 +47,10 @@ rejections. At capacity, existing receipts still replay and a new operation
 gets 429 `receipt_quota_exceeded`. The quota response takes no receipt slot.
 After the window, an ID may be treated as new once its receipt is pruned.
 
+A successful lease-key claim is the sole replay that changes state. The
+same receipt lets its submitter replace the current verifier and receive
+a fresh key. Claim refusals replay unchanged. [Lease key claim](capabilities.md#lease-capability-routes)
+
 The HTTP adapter builds the fingerprint from canonical validated intent. Use
 canonical serialisation of typed input, including the requested version and
 client-supplied values that affect the outcome. Replace token material with its
@@ -297,10 +301,13 @@ expiry at apply using replicated time. Successful expiring responses include
 time for interpreting the items. The CLI uses the server default for
 setup lifetimes.
 Later writes and reads use committed time and ignore caller timestamps. Each
-tick can prune up to 32 entries in each queue. Ordinary receipts, sessions
-with their ID index, and setup verifier records become eligible 24 hours
-and ten seconds after insertion. Scheduler receipts become eligible after
-five minutes and ten seconds. A
+tick can prune up to 32 entries. Each receipt budget keeps its own queue,
+and the shared queue holds one visit per budget that holds receipts, plus
+session and setup entries. Ordinary receipts, sessions with their ID index,
+and setup verifier records become eligible 24 hours and ten seconds after insertion.
+Scheduler, observation and terminal receipts become eligible after five
+minutes and ten seconds. [Permanent resources](permanent.md#execution-and-receipt-invariants)
+states the budget rules and the storage bound. A
 session or setup credential stops authenticating at its expiry, revocation
 or redemption even while its row awaits cleanup. The permanent
 setup audit and resource tombstones are retained. The transaction's put

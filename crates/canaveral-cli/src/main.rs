@@ -12,7 +12,8 @@ async fn main() -> ExitCode {
     let args = Args::parse();
     let output = args.output;
     match cli::run(args).await {
-        Ok(value) => {
+        Ok(None) => ExitCode::SUCCESS,
+        Ok(Some(value)) => {
             match output {
                 Output::Json => println!("{value}"),
                 Output::Text => println!(

@@ -91,6 +91,7 @@ fn actors() -> Vec<Actor> {
         ("expired_setup", Principal::Setup { usable: false }),
         ("used_setup", Principal::Setup { usable: false }),
         ("node", Principal::Node),
+        ("lease_key", Principal::LeaseKey),
     ]
     .into_iter()
     .map(|(name, principal)| Actor { name, principal })
@@ -204,7 +205,7 @@ fn contract_lint() {
             }
             assert!(matches!(
                 method.as_str(),
-                "get" | "put" | "patch" | "delete"
+                "get" | "put" | "post" | "patch" | "delete"
             ));
             let route = routes
                 .remove(&(method.to_ascii_uppercase(), path.clone()))
@@ -244,6 +245,12 @@ fn contract_lint() {
                 assert!(!responses.contains_key("404"));
                 assert!(!responses.contains_key("410"));
                 &["400", "403", "426", "429", "500", "503"]
+            } else if matches!(
+                id,
+                "getCapabilities" | "invokeCapability" | "streamCapabilities"
+            ) {
+                assert!(!responses.contains_key("401"));
+                &["403", "404", "500", "503"]
             } else if route.binding.starts_with("NodeLocal::")
                 || matches!(
                     id,
@@ -290,14 +297,17 @@ fn contract_lint() {
                 .collect();
             assert_eq!(
                 params.contains(&"#/components/parameters/OperationId"),
-                method != "get",
+                method != "get" && id != "invokeCapability",
                 "{id}"
             );
             assert_eq!(
                 params.contains(&"#/components/parameters/IfMatch"),
                 method == "patch"
                     || (method == "delete" && id != "signOut")
-                    || matches!(id, "manageVm" | "manageService" | "manageRoute"),
+                    || matches!(
+                        id,
+                        "manageVm" | "manageService" | "manageRoute" | "verifyHostname"
+                    ),
                 "{id}"
             );
             let rules: Vec<Rule> =

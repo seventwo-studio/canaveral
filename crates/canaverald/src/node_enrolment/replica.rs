@@ -317,6 +317,48 @@ impl BootstrapReplica {
         present(&directory.join(BOOTSTRAP_FILE))
     }
 
+    pub(crate) fn is_first_voter(directory: &Path) -> Result<bool, Failure> {
+        Ok(load::<Provision>(&directory.join(BOOTSTRAP_FILE))?
+            .is_some_and(|provision| provision.admission.is_none()))
+    }
+
+    pub(crate) fn is_bootstrap(&self) -> bool {
+        self.provision.admission.is_none()
+    }
+
+    pub(crate) async fn host_member(
+        &self,
+        directory: &Path,
+        store: &SqliteStore,
+    ) -> Result<MemberState, HostEnrolmentFailure> {
+        let subject = SubjectId {
+            installation_id: self.authority.installation,
+            node_id: self.authority.node.node_id,
+            incarnation: self.authority.node.incarnation,
+        };
+        let checkpoint = control_proof::current(store)
+            .await
+            .map_err(|_| HostEnrolmentFailure::Retry(Failure::Api(ErrorCode::Unavailable)))?;
+        let key = key_from_base64(&self.provision.node_key)?;
+        self.check_host_checkpoint(&checkpoint, &key)?;
+        MemberState::bootstrap(directory, subject, &self.provision.node_key, checkpoint).await
+    }
+
+    fn check_host_checkpoint(&self, checkpoint: &Checkpoint, key: &KeyPair) -> Result<(), Failure> {
+        let node = self.authority.node.node_id;
+        if self.is_bootstrap()
+            && matches!(checkpoint.voter_sets.as_slice(), [sole] if sole.len() == 1 && sole.contains(&node))
+            && checkpoint.authorities.get(&node) == Some(&self.authority.certificate)
+            && checkpoint.leaf_pins.get(&node) == Some(&key.subject_public_key_info())
+        {
+            Ok(())
+        } else {
+            Err(local(
+                "first voter host identity does not match the checkpoint",
+            ))
+        }
+    }
+
     pub(crate) fn learner_request(
         directory: &Path,
         bind: SocketAddr,
@@ -497,7 +539,9 @@ impl BootstrapReplica {
         bind: Option<SocketAddr>,
     ) -> Result<Option<Self>, Failure> {
         let path = directory.join(BOOTSTRAP_FILE);
-        let provision = match load::<Provision>(&path)? {
+        let saved = load::<Provision>(&path)?;
+        let fresh = saved.is_none();
+        let provision = match saved {
             Some(provision) => provision,
             None if present(&directory.join("identity.json"))? || present(database)? => {
                 let marker = load::<serde_json::Value>(&directory.join("identity.json"))?;
@@ -508,39 +552,48 @@ impl BootstrapReplica {
                 {
                     return Err(local("replicated store provisioning is missing"));
                 }
-                // Older single-node databases retain their existing opener.
+                if bind.is_some() {
+                    return Err(local("a standalone store cannot set a replication address"));
+                }
+                // Existing standalone databases retain their existing opener.
                 return Ok(None);
             }
             None => {
                 if present(&directory.join(CA_FILE))? {
                     return Err(local("local control authority has no replica provisioning"));
                 }
-                let provision = Provision {
+                let Some(bind) = bind else {
+                    return Ok(None);
+                };
+                Provision {
                     marker: StoreMarker {
                         installation_id: Uuid::new_v4(),
                         node_id: Uuid::new_v4(),
                         epoch: EPOCH,
                     },
-                    bind: bind.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0))),
+                    bind,
                     node_key: STANDARD.encode(key()?.serialize_der()),
                     ready: false,
                     enrolment: None,
                     admission: None,
-                };
-                save(&path, &provision, false)?;
-                provision
+                }
             }
         };
-        if provision.marker.epoch != EPOCH
-            || bind.is_some_and(|address| {
-                address.ip() != provision.bind.ip()
-                    || (address.port() != 0 && address.port() != provision.bind.port())
-            })
-            || provision.bind.ip().is_unspecified()
-        {
+        if provision.marker.epoch != EPOCH {
+            return Err(local("replication epoch conflicts with local provisioning"));
+        }
+        if !fresh && bind.is_some_and(|address| address != provision.bind) {
             return Err(local(
-                "replication address or epoch conflicts with local provisioning",
+                "replication bind is fixed at creation; omit the setting or use the saved address",
             ));
+        }
+        if provision.bind.ip().is_unspecified() || (fresh && provision.bind.port() == 0) {
+            return Err(local(
+                "replication bind requires a specific IP address and a nonzero port",
+            ));
+        }
+        if fresh {
+            save(&path, &provision, false)?;
         }
 
         let actor = NodeActor {
@@ -662,6 +715,7 @@ impl BootstrapReplica {
                 leaf_pins: checkpoint.leaf_pins.clone(),
                 alternate_leaf_pins: checkpoint.alternate_leaf_pins.clone(),
                 endpoints: checkpoint.endpoints.clone(),
+                api_endpoints: checkpoint.api_endpoints.clone(),
             };
             transport
                 .pin_seed_issuers(&admission, &checkpoint.authorities)
@@ -827,14 +881,63 @@ mod tests {
     use super::*;
     use canaveral_store::replication::Transport;
 
+    fn test_replication_address() -> SocketAddr {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.local_addr().unwrap()
+    }
+
+    #[test]
+    fn first_voter_host_requires_its_own_stable_single_voter_checkpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let replica = BootstrapReplica::prepare(
+            path,
+            &path.join("store/state.sqlite3"),
+            Some(test_replication_address()),
+        )
+        .unwrap()
+        .unwrap();
+        let node = replica.authority.node.node_id;
+        let other = Uuid::new_v4();
+        let key = key_from_base64(&replica.provision.node_key).unwrap();
+        let mut checkpoint = Checkpoint {
+            installation_id: replica.authority.installation,
+            epoch: EPOCH,
+            position: Position {
+                term: 1,
+                index: 1,
+                leader: node,
+            },
+            predecessor: None,
+            voter_sets: vec![[node].into()],
+            authorities: [(node, replica.authority.certificate.clone())].into(),
+            api_endpoints: BTreeMap::new(),
+            endpoints: BTreeMap::new(),
+            peers: BTreeMap::new(),
+            leaf_pins: [(node, key.subject_public_key_info())].into(),
+            final_disposition: None,
+            alternate_leaf_pins: BTreeMap::new(),
+        };
+        assert!(replica.check_host_checkpoint(&checkpoint, &key).is_ok());
+        for sets in [
+            vec![[other].into()],
+            vec![[node, other].into()],
+            vec![[node].into(), [node].into()],
+        ] {
+            checkpoint.voter_sets = sets;
+            assert!(replica.check_host_checkpoint(&checkpoint, &key).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn ca_cleanup_waits_for_applied_trust_to_release_the_local_issuer() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
         let database = path.join("store/state.sqlite3");
-        let mut replica = BootstrapReplica::prepare(path, &database, None)
-            .unwrap()
-            .unwrap();
+        let mut replica =
+            BootstrapReplica::prepare(path, &database, Some(test_replication_address()))
+                .unwrap()
+                .unwrap();
         let (store, _) = replica
             .open(
                 path,
@@ -865,9 +968,13 @@ mod tests {
     async fn first_voter_refuses_a_missing_api_address_before_creating_store() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("store/state.sqlite3");
-        let mut replica = BootstrapReplica::prepare(directory.path(), &database, None)
-            .unwrap()
-            .unwrap();
+        let mut replica = BootstrapReplica::prepare(
+            directory.path(),
+            &database,
+            Some(test_replication_address()),
+        )
+        .unwrap()
+        .unwrap();
         let startup = replica
             .open(
                 directory.path(),
@@ -953,9 +1060,18 @@ mod tests {
                         (seed.node_id, seed_ca.certificate),
                         (learner.node_id, learner_ca.certificate.clone()),
                     ]),
+                    api_endpoints: BTreeMap::new(),
                     endpoints: BTreeMap::new(),
                     peers: BTreeMap::from([
-                        (seed.node_id, peer.clone()),
+                        // Only the explicit TLS probe below should dial the listener.
+                        // A background seed dial could consume its single accept.
+                        (
+                            seed.node_id,
+                            Peer {
+                                identity: peer.identity,
+                                addresses: Vec::new(),
+                            },
+                        ),
                         (
                             learner.node_id,
                             Peer {
@@ -980,6 +1096,7 @@ mod tests {
         };
         save(&path.join(BOOTSTRAP_FILE), &replica.provision, false).unwrap();
         save(&path.join(CA_FILE), &replica.authority, false).unwrap();
+        assert!(!BootstrapReplica::is_first_voter(path).unwrap());
         for _ in 0..2 {
             let (store, transport) = replica
                 .open(

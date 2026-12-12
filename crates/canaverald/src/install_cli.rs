@@ -22,62 +22,95 @@ pub(crate) struct Uninstall {
     purge_all_state_without_confirmation: bool,
 }
 
-#[cfg(feature = "installer")]
-pub(crate) fn install(
-    args: &Install,
-) -> Result<Option<serde_json::Value>, crate::local_cli::Failure> {
-    use canaveral_install::{install_current_with_options, InstallChange, InstallOptions};
-    let report = install_current_with_options(
-        env!("CARGO_PKG_VERSION"),
-        InstallOptions {
-            allow_state_format_change: args.allow_state_format_change,
-        },
-    )
-    .map_err(|error| crate::local_cli::Failure::Startup(error.to_string()))?;
-    let change = match report.change {
-        InstallChange::Installed => "installed",
-        InstallChange::Repaired => "repaired",
-        InstallChange::Upgraded => "upgraded",
-        InstallChange::Verified => "verified",
-    };
-    Ok(Some(serde_json::json!({
-        "change": change,
-        "setupCredentialFile": report.setup_credential_file,
-    })))
+/// The state formats compiled into this build. The installer compares them
+/// with the installed release without executing the candidate image. The
+/// store, and with it the state, exists only where a node can run.
+#[cfg(all(feature = "installer", unix))]
+pub(crate) fn state_format() -> canaveral_install::StateFormat {
+    canaveral_install::StateFormat {
+        schema: canaveral_store::STATE_FORMAT_VERSION,
+        raft: canaveral_store::RAFT_FORMAT_VERSION,
+        snapshot: canaveral_store::SNAPSHOT_FORMAT.into(),
+    }
+}
+
+#[derive(clap::Subcommand)]
+pub(crate) enum ServiceCommand {
+    Install(Install),
+    Uninstall(Uninstall),
 }
 
 #[cfg(feature = "installer")]
-pub(crate) fn uninstall(
-    args: &Uninstall,
-) -> Result<Option<serde_json::Value>, crate::local_cli::Failure> {
-    use canaveral_install::{uninstall_current, Removal};
-    let removal = match (args.purge, args.purge_all_state_without_confirmation) {
-        (true, false) => Removal::ConfirmName,
-        (false, true) => Removal::DeleteAllState,
-        _ => Removal::KeepState,
-    };
-    // ConfirmName delegates the terminal check and prompt to the installer,
-    // which verifies the current name again before removing state.
-    uninstall_current(removal)
-        .map_err(|error| crate::local_cli::Failure::Startup(error.to_string()))?;
-    Ok(None)
+impl ServiceCommand {
+    pub(crate) fn run(&self) -> canaveral_install::Result<Option<serde_json::Value>> {
+        self.run_with(
+            |version, options| {
+                #[cfg(unix)]
+                return canaveral_install::install_current_with_options(
+                    version,
+                    state_format(),
+                    options,
+                );
+                #[cfg(not(unix))]
+                {
+                    let _ = (version, options);
+                    Err(canaveral_install::Error::Unsupported)
+                }
+            },
+            canaveral_install::uninstall_current,
+        )
+    }
+
+    pub(crate) fn run_with(
+        &self,
+        install: impl FnOnce(
+            &str,
+            canaveral_install::InstallOptions,
+        ) -> canaveral_install::Result<canaveral_install::InstallReport>,
+        uninstall: impl FnOnce(canaveral_install::Removal) -> canaveral_install::Result<()>,
+    ) -> canaveral_install::Result<Option<serde_json::Value>> {
+        use canaveral_install::{InstallChange, InstallOptions, Removal};
+        match self {
+            Self::Install(args) => {
+                let report = install(
+                    env!("CARGO_PKG_VERSION"),
+                    InstallOptions {
+                        allow_state_format_change: args.allow_state_format_change,
+                    },
+                )?;
+                let change = match report.change {
+                    InstallChange::Installed => "installed",
+                    InstallChange::Repaired => "repaired",
+                    InstallChange::Upgraded => "upgraded",
+                    InstallChange::Verified => "verified",
+                };
+                Ok(Some(serde_json::json!({
+                    "change": change,
+                    "setupCredentialFile": report.setup_credential_file,
+                })))
+            }
+            Self::Uninstall(args) => {
+                let removal = match (args.purge, args.purge_all_state_without_confirmation) {
+                    (true, false) => Removal::ConfirmName,
+                    (false, true) => Removal::DeleteAllState,
+                    _ => Removal::KeepState,
+                };
+                uninstall(removal)?;
+                Ok(None)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::{Parser, Subcommand};
+    use clap::Parser;
 
     #[derive(Parser)]
     struct Grammar {
         #[command(subcommand)]
-        command: Command,
-    }
-
-    #[derive(Subcommand)]
-    enum Command {
-        Install(Install),
-        Uninstall(Uninstall),
+        command: ServiceCommand,
     }
 
     #[test]
@@ -90,7 +123,7 @@ mod tests {
             ),
         ] {
             let args = Grammar::try_parse_from(command).unwrap();
-            assert!(matches!(args.command, Command::Install(args)
+            assert!(matches!(args.command, ServiceCommand::Install(args)
                 if args.allow_state_format_change == expected));
         }
     }
@@ -106,12 +139,88 @@ mod tests {
             let args =
                 Grammar::try_parse_from(["canaverald", "uninstall"].into_iter().chain(option))
                     .unwrap();
-            assert!(matches!(args.command, Command::Uninstall(args)
+            assert!(matches!(args.command, ServiceCommand::Uninstall(args)
                 if args.purge == purge && args.purge_all_state_without_confirmation == force));
         }
         let error = Grammar::try_parse_from(["canaverald", "uninstall", "--purge", purge_all])
             .err()
             .unwrap();
         assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[cfg(feature = "installer")]
+    #[test]
+    fn dispatch_preserves_the_explicit_install_and_removal_choices() {
+        use canaveral_install::{Error, Removal};
+
+        for (flag, allow) in [(None, false), (Some("--allow-state-format-change"), true)] {
+            let args =
+                Grammar::try_parse_from(["canaverald", "install"].into_iter().chain(flag)).unwrap();
+            let result = args.command.run_with(
+                |version, options| {
+                    assert_eq!(version, env!("CARGO_PKG_VERSION"));
+                    assert_eq!(options.allow_state_format_change, allow);
+                    Err(Error::StateFormatChange)
+                },
+                |_| unreachable!("install dispatched to uninstall"),
+            );
+            assert!(matches!(result, Err(Error::StateFormatChange)));
+        }
+
+        for (flag, expected) in [
+            (None, Removal::KeepState),
+            (Some("--purge"), Removal::ConfirmName),
+            (
+                Some("--purge-all-state-without-confirmation"),
+                Removal::DeleteAllState,
+            ),
+        ] {
+            let args = Grammar::try_parse_from(["canaverald", "uninstall"].into_iter().chain(flag))
+                .unwrap();
+            let result = args.command.run_with(
+                |_, _| unreachable!("uninstall dispatched to install"),
+                |removal| {
+                    assert_eq!(removal, expected);
+                    Ok(())
+                },
+            );
+            assert!(result.unwrap().is_none());
+        }
+    }
+
+    #[cfg(feature = "installer")]
+    #[test]
+    fn reports_each_install_result_without_serializing_credential_contents() {
+        use canaveral_install::{InstallChange, InstallReport};
+
+        for (change, name, path) in [
+            (
+                InstallChange::Installed,
+                "installed",
+                Some("operator-setup.token"),
+            ),
+            (InstallChange::Repaired, "repaired", None),
+            (InstallChange::Upgraded, "upgraded", None),
+            (InstallChange::Verified, "verified", None),
+        ] {
+            let args = Grammar::try_parse_from(["canaverald", "install"]).unwrap();
+            let report = args
+                .command
+                .run_with(
+                    |_, _| {
+                        Ok(InstallReport {
+                            change,
+                            setup_credential_file: path.map(Into::into),
+                        })
+                    },
+                    |_| unreachable!("install dispatched to uninstall"),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                report,
+                serde_json::json!({"change": name, "setupCredentialFile": path})
+            );
+        }
     }
 }

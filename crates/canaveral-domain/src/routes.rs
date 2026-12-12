@@ -381,22 +381,6 @@ route!(
     [ReadInstallationDiagnostics]
 );
 route!(
-    GET_CONTROL_SET,
-    "GET",
-    "/installation/control-set",
-    "getControlSet",
-    "NodeLocal::ControlSetConfirmations",
-    [ReadInstallationDiagnostics]
-);
-route!(
-    CONTROL_MEMBERSHIP,
-    "PUT",
-    "/installation/control-membership",
-    "manageControlMembership",
-    "NodeLocal::ControlMembership",
-    [ManageCluster]
-);
-route!(
     LIST_EPHEMERAL,
     "GET",
     "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests",
@@ -443,6 +427,38 @@ route!(
     "releaseEphemeral",
     "Mutation::ReleaseEphemeral",
     [UseEphemeral]
+);
+route!(
+    ISSUE_LEASE_KEY,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/key",
+    "issueLeaseKey",
+    "Mutation::IssueLeaseKey",
+    [UseEphemeral]
+);
+route!(
+    GET_CAPABILITIES,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities",
+    "getCapabilities",
+    "QueryKind::LeaseTarget",
+    [InvokeCapability]
+);
+route!(
+    INVOKE_CAPABILITY,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities/{capabilityOperation}",
+    "invokeCapability",
+    "CapabilityHop::invoke",
+    [InvokeCapability]
+);
+route!(
+    STREAM_CAPABILITIES,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capability-stream",
+    "streamCapabilities",
+    "CapabilityHop::invoke",
+    [InvokeCapability]
 );
 route!(
     EXPLAIN_EPHEMERAL,
@@ -718,8 +734,177 @@ route!(
     [EditNode]
 );
 
-pub const HTTP_ROUTES: &[HttpRoute] = &[
+route!(
+    GET_CONTROL_SET,
+    "GET",
+    "/installation/control-set",
+    "getControlSet",
+    "NodeLocal::ControlSetConfirmations",
+    [ReadInstallationDiagnostics]
+);
+route!(
     CONTROL_MEMBERSHIP,
+    "PUT",
+    "/installation/control-membership",
+    "manageControlMembership",
+    "NodeLocal::ControlMembership",
+    [ManageCluster]
+);
+route!(
+    GET_INGRESS_LIMITS,
+    "GET",
+    "/installation/ingress-limits",
+    "getIngressLimits",
+    "QueryKind::Ingress(Limits)",
+    [ConfigureIngress]
+);
+route!(
+    SET_INGRESS_LIMITS,
+    "PUT",
+    "/installation/ingress-limits",
+    "setIngressLimits",
+    "Mutation::SetIngressLimits",
+    [ConfigureIngress]
+);
+route!(
+    GET_INGRESS_ADDRESSES,
+    "GET",
+    "/nodes/{nodeId}/ingress-addresses",
+    "getIngressAddresses",
+    "QueryKind::Ingress(Addresses)",
+    [ConfigureIngress]
+);
+route!(
+    SET_INGRESS_ADDRESSES,
+    "PUT",
+    "/nodes/{nodeId}/ingress-addresses",
+    "setIngressAddresses",
+    "Mutation::SetIngressAddresses",
+    [ConfigureIngress]
+);
+route!(
+    GET_INGRESS_DELEGATION,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/ingress-delegation",
+    "getIngressDelegation",
+    "QueryKind::Ingress(Delegation)",
+    [ConfigureIngress]
+);
+route!(
+    SET_INGRESS_DELEGATION,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/ingress-delegation",
+    "setIngressDelegation",
+    "Mutation::SetIngressDelegation",
+    [ConfigureIngress]
+);
+route!(GET_INGRESS_PERMISSION, "GET", "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}/ingress-permission", "getIngressPermission", "QueryKind::Ingress(Permission)", [ManageProjectMembers]);
+route!(SET_INGRESS_PERMISSION, "PUT", "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}/ingress-permission", "setIngressPermission", "Mutation::SetIngressPermission", [ManageProjectMembers]);
+route!(
+    GET_INGRESS_PUBLICATION,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/publication",
+    "getIngressPublication",
+    "QueryKind::Ingress(Publication)",
+    [ReadPermanent]
+);
+route!(
+    PUBLISH_INGRESS,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/publication",
+    "publishIngress",
+    "Mutation::PublishIngress",
+    [PublishIngress]
+);
+route!(
+    WITHDRAW_INGRESS,
+    "DELETE",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/publication",
+    "withdrawIngress",
+    "Mutation::WithdrawIngress",
+    [PublishIngress]
+);
+
+route!(
+    GET_HOSTNAME_LIMITS,
+    "GET",
+    "/installation/hostname-limits",
+    "getHostnameLimits",
+    "QueryKind::Hostname(Limits)",
+    [ConfigureIngress]
+);
+route!(
+    SET_HOSTNAME_LIMITS,
+    "PUT",
+    "/installation/hostname-limits",
+    "setHostnameLimits",
+    "Mutation::SetHostnameLimits",
+    [ConfigureIngress]
+);
+route!(
+    GET_SHARED_WEB_LISTENERS,
+    "GET",
+    "/nodes/{nodeId}/shared-web-listeners",
+    "getSharedWebListeners",
+    "QueryKind::Hostname(SharedListeners)",
+    [ConfigureIngress]
+);
+route!(
+    SET_SHARED_WEB_LISTENERS,
+    "PUT",
+    "/nodes/{nodeId}/shared-web-listeners",
+    "setSharedWebListeners",
+    "Mutation::SetSharedWebListeners",
+    [ConfigureIngress]
+);
+route!(
+    GET_HOSTNAME,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/hostname",
+    "getHostname",
+    "QueryKind::Hostname(Status)",
+    [ReadPermanent]
+);
+route!(
+    CLAIM_HOSTNAME,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/hostname",
+    "claimHostname",
+    "Mutation::ClaimHostname",
+    [PublishIngress]
+);
+route!(VERIFY_HOSTNAME, "POST", "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/hostname/verification", "verifyHostname", "Mutation::VerifyHostname", [PublishIngress]);
+route!(
+    WITHDRAW_HOSTNAME,
+    "DELETE",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/hostname",
+    "withdrawHostname",
+    "Mutation::WithdrawHostname",
+    [PublishIngress]
+);
+
+pub const HTTP_ROUTES: &[HttpRoute] = &[
+    GET_HOSTNAME_LIMITS,
+    SET_HOSTNAME_LIMITS,
+    GET_SHARED_WEB_LISTENERS,
+    SET_SHARED_WEB_LISTENERS,
+    GET_HOSTNAME,
+    CLAIM_HOSTNAME,
+    VERIFY_HOSTNAME,
+    WITHDRAW_HOSTNAME,
+    GET_INGRESS_LIMITS,
+    SET_INGRESS_LIMITS,
+    GET_INGRESS_ADDRESSES,
+    SET_INGRESS_ADDRESSES,
+    GET_INGRESS_DELEGATION,
+    SET_INGRESS_DELEGATION,
+    GET_INGRESS_PERMISSION,
+    SET_INGRESS_PERMISSION,
+    GET_INGRESS_PUBLICATION,
+    PUBLISH_INGRESS,
+    WITHDRAW_INGRESS,
+    CONTROL_MEMBERSHIP,
+    GET_CONTROL_SET,
     GET_VOLUME_RECOVERY,
     CLEAR_VOLUME_HOLD,
     DISCARD_VOLUME_COPY,
@@ -754,6 +939,10 @@ pub const HTTP_ROUTES: &[HttpRoute] = &[
     CANCEL_EPHEMERAL,
     RENEW_EPHEMERAL,
     RELEASE_EPHEMERAL,
+    ISSUE_LEASE_KEY,
+    GET_CAPABILITIES,
+    INVOKE_CAPABILITY,
+    STREAM_CAPABILITIES,
     EXPLAIN_EPHEMERAL,
     GET_ORG_EPHEMERAL_POLICY,
     SET_ORG_EPHEMERAL_POLICY,
@@ -770,7 +959,6 @@ pub const HTTP_ROUTES: &[HttpRoute] = &[
     REVOKE_JOIN_TOKEN,
     LIST_GRANT_CANDIDATES,
     GET_INSTALLATION_DIAGNOSTICS,
-    GET_CONTROL_SET,
     GET_INSTALLATION,
     EDIT_INSTALLATION,
     LIST_NODES,

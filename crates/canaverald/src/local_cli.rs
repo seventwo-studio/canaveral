@@ -47,9 +47,8 @@ enum Operation {
         enrolment_address: Vec<std::net::SocketAddr>,
     },
     #[cfg(feature = "installer")]
-    Install(crate::install_cli::Install),
-    #[cfg(feature = "installer")]
-    Uninstall(crate::install_cli::Uninstall),
+    #[command(flatten)]
+    Installer(crate::install_cli::ServiceCommand),
     #[command(about = "Read the pending operator setup credential from its private state file")]
     SetupCredential {
         #[arg(long, env = "CANAVERAL_CORE_STATE_DIR")]
@@ -61,6 +60,10 @@ enum Operation {
     MeshWorker(crate::node_enrolment::mesh::Worker),
     #[command(about = "Run the independent supervisor for dedicated Linux container executions")]
     HostExecutor(crate::node_enrolment::executor::Worker),
+    #[command(
+        about = "Remove the container namespace a previous executor journal left behind, with the executor stopped"
+    )]
+    HostExecutorClearNamespace(crate::node_enrolment::executor::ClearNamespace),
     #[command(about = "Replace this node's local mesh key while the daemon is stopped")]
     MeshRotateLocal {
         #[arg(long, env = "CANAVERAL_CORE_STATE_DIR")]
@@ -154,9 +157,9 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
             .map(Some)
         }
         #[cfg(feature = "installer")]
-        Operation::Install(options) => crate::install_cli::install(&options),
-        #[cfg(feature = "installer")]
-        Operation::Uninstall(options) => crate::install_cli::uninstall(&options),
+        Operation::Installer(command) => command
+            .run()
+            .map_err(|error| Failure::Startup(error.to_string())),
         Operation::Serve(serve) => {
             Box::pin(serve.run(args.output)).await?;
             Ok(None)
@@ -176,6 +179,7 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
             worker.run().await?;
             Ok(None)
         }
+        Operation::HostExecutorClearNamespace(clear) => clear.run().map(Some),
         Operation::HostExecutor(worker) => {
             worker.run().await?;
             Ok(None)
@@ -249,6 +253,7 @@ mod tests {
             "setup-credential",
             "mesh-worker",
             "host-executor",
+            "host-executor-clear-namespace",
             "mesh-rotate-local",
             "status",
         ];
@@ -272,7 +277,29 @@ mod tests {
 
     #[test]
     fn subcommand_inventory() {
-        let paths = command_paths(&super::Args::command());
+        let command = super::Args::command();
+        let paths = command_paths(&command);
+        let flags: Vec<_> = command
+            .get_arguments()
+            .filter_map(|arg| {
+                arg.get_long()
+                    .filter(|name| *name == "state-format-version")
+            })
+            .map(|name| format!("--{name}"))
+            .chain(
+                ["install", "uninstall"]
+                    .into_iter()
+                    .filter_map(|name| command.find_subcommand(name))
+                    .flat_map(|subcommand| {
+                        subcommand
+                            .get_arguments()
+                            .filter(|arg| !arg.is_global_set())
+                            .filter_map(|arg| arg.get_long())
+                            .map(|flag| format!("{} --{flag}", subcommand.get_name()))
+                    }),
+            )
+            .collect();
+        println!("CORE_INSTALLER_CLI_FLAGS={}", serde_json::json!(flags));
         println!("CORE_CLI_SUBCOMMANDS={}", serde_json::json!(paths));
     }
 }

@@ -100,7 +100,7 @@ impl<'a> Machine<'a> {
             InterfaceConfig {
                 scope,
                 node: subject.node_id,
-                private_key: [6; 32],
+                private_key: canaveral_mesh::PrivateKey::new([6; 32]),
                 overlay_addresses: [overlay_address(subject.installation_id, subject.node_id)]
                     .into(),
                 listen: "0.0.0.0:51820".parse().unwrap(),
@@ -144,7 +144,7 @@ impl<'a> Machine<'a> {
     pub(in crate::node_enrolment) fn receive(
         &mut self,
         plan: Plan,
-    ) -> Result<AppliedRevision, Failure> {
+    ) -> Result<AppliedRevision, Refusal> {
         self.running.receive(plan)
     }
 
@@ -252,7 +252,7 @@ fn plan_binding_replay_and_deadline_keep_the_gate_closed() {
 
 /// Runs `run` under a JSON subscriber and returns the level and condition of
 /// each event that names one.
-fn conditions<T>(run: impl FnOnce() -> T) -> (T, Vec<(String, String)>) {
+pub(crate) fn conditions<T>(run: impl FnOnce() -> T) -> (T, Vec<(String, String)>) {
     #[derive(Clone, Default)]
     struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -364,11 +364,14 @@ fn repair_retries_back_off_and_keep_the_challenge_for_a_newer_plan() {
 
     machine.data.drift_routes();
     machine.data.inject(Fault::Reject);
-    assert!(machine.running.reconcile());
+    let (changed, events) = conditions(|| machine.running.reconcile());
+    assert!(changed);
+    assert_eq!(events[1..], failed);
     // The authority's answer to this challenge arrives after more retries.
     let pending = machine.running.challenge();
 
-    // Each failure doubles the wait before the next attempt.
+    // Each failure doubles the wait before the next attempt. The episode
+    // was reported on its first failure, so retries report nothing.
     let mut at = Duration::from_secs(3);
     for wait in [REPAIR_RETRY_FIRST, REPAIR_RETRY_FIRST * 2] {
         time.set(at + wait - Duration::from_millis(1));
@@ -379,7 +382,7 @@ fn repair_retries_back_off_and_keep_the_challenge_for_a_newer_plan() {
         machine.data.inject(Fault::Reject);
         let (changed, events) = conditions(|| machine.running.reconcile());
         assert!(changed);
-        assert_eq!(events, failed);
+        assert!(events.is_empty(), "{events:?}");
     }
     assert!(!machine.packet(peer, [31; 32], 9));
 
@@ -396,6 +399,106 @@ fn repair_retries_back_off_and_keep_the_challenge_for_a_newer_plan() {
     let (changed, events) = conditions(|| machine.running.reconcile());
     assert!(changed);
     assert_eq!(events.len(), 2);
+}
+
+#[test]
+fn repair_failures_are_reported_once_per_episode_with_a_bounded_reminder() {
+    let temp = tempfile::tempdir().unwrap();
+    let time = Cell::new(Duration::from_secs(3));
+    let local = subject();
+    let mut machine = Machine::fresh(temp.path(), local, &time);
+    let first = plan(local, 10, machine.running.challenge());
+    machine.receive(first).unwrap();
+    let event = |condition: &str| ("WARN".to_owned(), condition.to_owned());
+    let failed = event("mesh_enforcement_repair_failed");
+
+    machine.data.drift_routes();
+    machine.data.inject(Fault::Reject);
+    let (_, events) = conditions(|| machine.running.reconcile());
+    assert_eq!(events, [event("mesh_enforcement_diverged"), failed.clone()]);
+    // Check every second for ten minutes while each attempt fails.
+    let mut reports = vec![time.get()];
+    let end = time.get() + Duration::from_secs(600);
+    while time.get() < end {
+        time.set(time.get() + Duration::from_secs(1));
+        machine.data.inject(Fault::Reject);
+        let (_, events) = conditions(|| machine.running.reconcile());
+        if !events.is_empty() {
+            assert_eq!(events, std::slice::from_ref(&failed));
+            reports.push(time.get());
+        }
+    }
+    // A reminder follows at least a reminder period after the last report
+    // and no later than the first attempt after it.
+    assert!(reports.len() >= 6, "{reports:?}");
+    for pair in reports.windows(2) {
+        let gap = pair[1] - pair[0];
+        assert!(
+            (REPAIR_REMINDER..=REPAIR_REMINDER + REPAIR_RETRY_MAX + Duration::from_secs(1))
+                .contains(&gap),
+            "{gap:?}"
+        );
+    }
+
+    // A successful repair ends the episode: the next failure reports at once.
+    time.set(time.get() + REPAIR_RETRY_MAX);
+    let (_, events) = conditions(|| machine.running.reconcile());
+    assert_eq!(events, [event("mesh_enforcement_repaired")]);
+    machine.data.drift_routes();
+    machine.data.inject(Fault::Reject);
+    let (_, events) = conditions(|| machine.running.reconcile());
+    assert_eq!(events, [event("mesh_enforcement_diverged"), failed]);
+}
+#[test]
+fn drift_needing_an_operator_is_reported_once_and_never_rewritten() {
+    let temp = tempfile::tempdir().unwrap();
+    let time = Cell::new(Duration::from_secs(3));
+    let local = subject();
+    let mut machine = Machine::fresh(temp.path(), local, &time);
+    let peer = Uuid::from_u128(3);
+    let first = plan(local, 10, machine.running.challenge());
+    machine.receive(first).unwrap();
+    let needs_operator = (
+        "WARN".to_owned(),
+        "mesh_enforcement_needs_operator".to_owned(),
+    );
+
+    for revision in [11, 12] {
+        let installs = machine.data.installs();
+        machine.data.drift_host(true);
+        let (changed, events) = conditions(|| machine.running.reconcile());
+        assert!(changed);
+        assert_eq!(
+            events,
+            [
+                ("WARN".to_owned(), "mesh_enforcement_diverged".to_owned()),
+                needs_operator.clone(),
+            ]
+        );
+        assert!(!machine.packet(peer, [31; 32], 9));
+        // Later checks, at once and past any backoff, report and rewrite
+        // nothing while the drift stays.
+        for step in [0, 1, 60] {
+            time.set(time.get() + Duration::from_secs(step));
+            let (_, events) = conditions(|| machine.running.reconcile());
+            assert!(events.is_empty(), "{events:?}");
+            assert_eq!(machine.data.installs(), installs);
+        }
+        assert!(!machine.packet(peer, [31; 32], 9));
+        // The next check after an operator restores the host repairs it,
+        // and a later drift is a new episode reported again.
+        machine.data.drift_host(false);
+        let (changed, events) = conditions(|| machine.running.reconcile());
+        assert!(changed);
+        assert_eq!(
+            events,
+            [("WARN".to_owned(), "mesh_enforcement_repaired".to_owned())]
+        );
+        assert_eq!(machine.data.installs(), installs + 1);
+        let renewal = plan(local, revision, machine.running.challenge());
+        machine.receive(renewal).unwrap();
+        assert!(machine.packet(peer, [31; 32], 9));
+    }
 }
 
 #[test]
@@ -713,4 +816,303 @@ fn project_prefix_projection_is_versioned_and_binds_the_exact_incarnation() {
     assert!(duplicate.for_request(subject, nonce).is_err());
     candidate.project_networks.routes[0].node.incarnation += 1;
     assert!(candidate.for_request(subject, nonce).is_err());
+}
+
+/// The resolver and the ingress grant use a report only while the daemon
+/// keeps refreshing it: a gate the worker closed reaches both within the
+/// report's freshness even though the kernel deadline it last reported is
+/// still ahead.
+#[test]
+fn installed_prefixes_need_a_fresh_report_with_an_open_gate() {
+    let runtime = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let time = Cell::new(Duration::from_secs(100));
+    let clock = Clock(&time);
+    let boot = clock.boot_id();
+    let prefix = canaveral_mesh::ProjectPrefix::try_from(
+        "10.128.0.64".parse::<std::net::Ipv4Addr>().unwrap(),
+    )
+    .unwrap();
+    let peer = |node: u128, direct: bool| PeerStatus {
+        node_id: Uuid::from_u128(node),
+        node_incarnation: 9,
+        overlay_address: overlay_address(Uuid::from_u128(1), Uuid::from_u128(node)),
+        revision_applied: 10,
+        last_handshake_age_ms: None,
+        direct_path_verified: direct,
+        project_prefixes: vec![prefix],
+        endpoint: None,
+        underlay_route_missing: false,
+    };
+    let write = |gate: GateState, fresh_until: Option<(Uuid, Duration)>| {
+        let report = StatusReport {
+            state_directory: state.path().canonicalize().unwrap(),
+            observed_at: now(),
+            fresh_until,
+            status: Status {
+                condition: Condition::MeshEnforced,
+                gate,
+                peers: vec![peer(3, true), peer(4, false)],
+                kernel_deadline: Some((boot, Duration::from_secs(120))),
+                needs_operator: None,
+            },
+        };
+        crate::private_file::write(
+            &runtime.path().join(STATUS_FILE),
+            &serde_json::to_vec(&report).unwrap(),
+            true,
+        )
+        .unwrap();
+    };
+    let read = || installed_project_prefixes_at(runtime.path(), state.path(), Some(clock));
+    let grant = |node: u128| {
+        runtime_grant_at(
+            runtime.path(),
+            state.path(),
+            subject(),
+            Uuid::from_u128(node),
+            &clock,
+        )
+    };
+    let fresh = Some((boot, time.get() + REPORT_FRESHNESS));
+    let expected = BTreeSet::from([(
+        NodeActor {
+            node_id: Uuid::from_u128(3),
+            incarnation: 9,
+        },
+        prefix,
+    )]);
+
+    write(GateState::Open, fresh);
+    assert_eq!(read(), expected, "only verified direct paths count");
+    assert_eq!(grant(2), Some(20_000), "a local controller has no peer");
+    assert_eq!(
+        grant(3),
+        Some(20_000),
+        "the kernel deadline bounds the grant"
+    );
+    assert_eq!(
+        grant(4),
+        None,
+        "the controller needs a verified direct path"
+    );
+    assert!(installed_project_prefixes_at(runtime.path(), state.path(), None::<Clock>).is_empty());
+    // A refresh that stops leaves the report stale before the grant ends.
+    time.set(Duration::from_secs(100) + REPORT_FRESHNESS);
+    assert!(read().is_empty());
+    assert_eq!(grant(3), None);
+    assert_eq!(grant(2), None);
+    let fresh = Some((boot, time.get() + REPORT_FRESHNESS));
+    write(GateState::Open, fresh);
+    assert_eq!(read(), expected);
+    // The next refresh after a repair reports the gate closed.
+    write(GateState::Closed, fresh);
+    assert!(read().is_empty());
+    assert_eq!(grant(3), None);
+    assert_eq!(grant(2), None);
+    // Reports from before the freshness bound, or another boot, never count.
+    write(GateState::Open, None);
+    assert!(read().is_empty());
+    assert_eq!(grant(3), None);
+    assert_eq!(grant(2), None);
+    write(
+        GateState::Open,
+        Some((Uuid::from_u128(5), time.get() + REPORT_FRESHNESS)),
+    );
+    assert!(read().is_empty());
+    assert_eq!(grant(3), None);
+    assert_eq!(grant(2), None);
+    // The kernel deadline still bounds a fresh report.
+    time.set(Duration::from_secs(120));
+    write(GateState::Open, Some((boot, time.get() + REPORT_FRESHNESS)));
+    assert!(read().is_empty());
+    // The kernel deadline is exclusive for both local and remote controllers.
+    assert_eq!(grant(3), None);
+    assert_eq!(grant(2), None);
+}
+
+/// A refused plan names its reason, including the adapter's own cause,
+/// instead of a generic unavailable error.
+#[test]
+fn refused_plans_name_their_reason() {
+    let temp = tempfile::tempdir().unwrap();
+    let time = Cell::new(Duration::from_secs(3));
+    let local = subject();
+    let mut machine = Machine::fresh(temp.path(), local, &time);
+    let reason = |result: Result<AppliedRevision, Refusal>| result.unwrap_err().to_string();
+
+    assert_eq!(
+        reason(machine.receive(plan(local, 10, Uuid::from_u128(8)))),
+        "no challenge is outstanding for this answer"
+    );
+    let mut foreign = plan(local, 10, machine.running.challenge());
+    foreign.recipient.node_id = Uuid::from_u128(8);
+    assert_eq!(
+        reason(machine.receive(foreign)),
+        "plan does not match this host's challenge, identity or scope"
+    );
+    let late = plan(local, 10, machine.running.challenge());
+    time.set(Duration::from_secs(3) + GRANT_DURATION);
+    assert_eq!(
+        reason(machine.receive(late)),
+        "answer arrived outside its grant window"
+    );
+    machine.data.inject(Fault::Reject);
+    let rejected = plan(local, 10, machine.running.challenge());
+    assert_eq!(
+        reason(machine.receive(rejected)),
+        "install and read back peer plan: mesh adapter failed: injected mesh apply failure"
+    );
+    let stale = plan(local, 10, machine.running.challenge());
+    assert_eq!(
+        reason(machine.receive(stale)),
+        "revision 10 is not above the durable floor 10"
+    );
+    let first = plan(local, 12, machine.running.challenge());
+    machine.receive(first).unwrap();
+    let older = plan(local, 11, machine.running.challenge());
+    assert_eq!(
+        reason(machine.receive(older)),
+        "revision 11 is older than observed revision 12"
+    );
+    machine.data.inject(Fault::CloseGate);
+    // A changed peer needs a fresh apply, which closes the gate first.
+    let mut closing = plan(local, 13, machine.running.challenge());
+    closing.peers[0].incarnation = 10;
+    assert!(reason(machine.receive(closing)).starts_with("close the gate before applying: "));
+}
+
+/// The provisioner's host routes to mesh endpoints can vanish without a
+/// route notification, for example when a network manager restart removes
+/// the uplink address. The daemon looks them up on each status refresh:
+/// a missing route marks the affected paths unverified and names a
+/// condition for the operator, once per episode with a reminder.
+#[test]
+fn a_missing_underlay_route_is_named_and_marks_its_paths_unverified() {
+    use std::{cell::RefCell, collections::BTreeMap, net::Ipv4Addr};
+    let local: SocketAddr = "198.18.124.2:51820".parse().unwrap();
+    let endpoint = |last: u8| SocketAddr::from((Ipv4Addr::new(198, 18, 124, last), 51820));
+    let peer = |node: u128, last: u8| PeerStatus {
+        node_id: Uuid::from_u128(node),
+        node_incarnation: 1,
+        overlay_address: overlay_address(Uuid::from_u128(1), Uuid::from_u128(node)),
+        revision_applied: 3,
+        last_handshake_age_ms: Some(10),
+        direct_path_verified: true,
+        project_prefixes: Vec::new(),
+        endpoint: Some(endpoint(last)),
+        underlay_route_missing: false,
+    };
+    let status = || Status {
+        condition: Condition::MeshEnforced,
+        gate: GateState::Open,
+        peers: vec![peer(3, 1), peer(4, 3)],
+        kernel_deadline: None,
+        needs_operator: None,
+    };
+    let owned = HostRoute {
+        prefix: 32,
+        protocol: OWNED_ROUTE_PROTOCOL,
+        unicast: true,
+    };
+    // The routes this namespace holds, by endpoint; absent means the
+    // lookup falls through to the default route.
+    let routes = RefCell::new(BTreeMap::<Ipv4Addr, Result<HostRoute, ()>>::new());
+    let lookup = |destination: Ipv4Addr| match routes.borrow().get(&destination) {
+        Some(Ok(route)) => Ok(Some(*route)),
+        Some(Err(())) => Err(io::Error::other("lookup failed")),
+        None => Ok(Some(HostRoute {
+            prefix: 0,
+            protocol: 16,
+            unicast: true,
+        })),
+    };
+    let start = std::time::Instant::now();
+    let mut underlay = Underlay::default();
+    let mut check = |at: Duration| {
+        let mut status = status();
+        let (_, events) = conditions(|| underlay.check(local, &mut status, lookup, start + at));
+        (status, events)
+    };
+    let flags = |status: &Status| {
+        status
+            .peers
+            .iter()
+            .map(|peer| (peer.direct_path_verified, peer.underlay_route_missing))
+            .collect::<Vec<_>>()
+    };
+    let missing = ("WARN".to_owned(), UNDERLAY_ROUTE_MISSING.to_owned());
+
+    // A namespace without the provisioned local endpoint route is not the
+    // provisioned host namespace: nothing is checked.
+    let (checked, events) = check(Duration::ZERO);
+    assert_eq!(flags(&checked), [(true, false), (true, false)]);
+    assert!(checked.needs_operator.is_none() && events.is_empty());
+
+    for last in [1, 2, 3] {
+        routes
+            .borrow_mut()
+            .insert(Ipv4Addr::new(198, 18, 124, last), Ok(owned));
+    }
+    let (checked, events) = check(Duration::from_secs(1));
+    assert_eq!(flags(&checked), [(true, false), (true, false)]);
+    assert!(checked.needs_operator.is_none() && events.is_empty());
+
+    // The uplink address flap removes one peer route.
+    routes.borrow_mut().remove(&Ipv4Addr::new(198, 18, 124, 1));
+    let (checked, events) = check(Duration::from_secs(2));
+    assert_eq!(flags(&checked), [(false, true), (true, false)]);
+    assert_eq!(
+        checked.needs_operator.as_deref(),
+        Some(UNDERLAY_ROUTE_MISSING)
+    );
+    assert_eq!(events, std::slice::from_ref(&missing));
+    let report = serde_json::to_value(&checked).unwrap();
+    assert_eq!(report["needsOperator"], UNDERLAY_ROUTE_MISSING);
+    assert_eq!(report["peers"][0]["underlayRouteMissing"], true);
+    assert!(report["peers"][1].get("underlayRouteMissing").is_none());
+    // Unchanged, it is reported again only after the reminder period.
+    let (_, events) = check(Duration::from_secs(2) + REPAIR_REMINDER - Duration::from_millis(1));
+    assert!(events.is_empty());
+    let (_, events) = check(Duration::from_secs(2) + REPAIR_REMINDER);
+    assert_eq!(events, std::slice::from_ref(&missing));
+    // Another /32 of a foreign protocol, or a failed lookup, is no
+    // provisioned route either; a changed set is reported at once.
+    routes.borrow_mut().insert(
+        Ipv4Addr::new(198, 18, 124, 1),
+        Ok(HostRoute {
+            protocol: 4,
+            ..owned
+        }),
+    );
+    routes
+        .borrow_mut()
+        .insert(Ipv4Addr::new(198, 18, 124, 3), Err(()));
+    let (checked, events) = check(Duration::from_secs(100));
+    assert_eq!(flags(&checked), [(false, true), (false, true)]);
+    assert_eq!(events, std::slice::from_ref(&missing));
+    // Losing the local endpoint route cuts every path.
+    for last in [1, 3] {
+        routes
+            .borrow_mut()
+            .insert(Ipv4Addr::new(198, 18, 124, last), Ok(owned));
+    }
+    routes.borrow_mut().remove(&Ipv4Addr::new(198, 18, 124, 2));
+    let (checked, events) = check(Duration::from_secs(101));
+    assert_eq!(flags(&checked), [(false, true), (false, true)]);
+    assert_eq!(events, std::slice::from_ref(&missing));
+
+    // Restoring the routes ends the episode.
+    routes
+        .borrow_mut()
+        .insert(Ipv4Addr::new(198, 18, 124, 2), Ok(owned));
+    let (checked, events) = check(Duration::from_secs(102));
+    assert_eq!(flags(&checked), [(true, false), (true, false)]);
+    assert!(checked.needs_operator.is_none());
+    assert_eq!(
+        events,
+        [("INFO".to_owned(), "mesh_underlay_route_restored".to_owned())]
+    );
+    let (_, events) = check(Duration::from_secs(103));
+    assert!(events.is_empty());
 }

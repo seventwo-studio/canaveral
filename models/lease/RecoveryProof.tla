@@ -49,6 +49,9 @@ MayRecover(phase) == phase = "stable" \/ TrustedJoint
 Physical ==
     (IF OldRuns THEN {Original} ELSE {}) \cup {s.started[c]: c \in {v \in Voters: s.started[v] # No}}
 Guarantee == Cardinality(Physical) <= 1 /\ (OldRuns => s.booted = {})
+(* Physical is a set of hosts, so it cannot count two groups or two starts
+   on one host. A voter takes part in at most one recovery of an epoch. *)
+SingleRecovery == Cardinality(s.booted) <= 1
 
 WellTyped ==
     s \in [phase: {"stable","joint"}, now: 0..Horizon, cut: NoAnchor..Horizon, lastOld: 0..Horizon,

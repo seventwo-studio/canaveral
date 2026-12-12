@@ -1,9 +1,9 @@
 use crate::{
     ControlCaIssuer, EphemeralAdmission, EphemeralPolicy, EphemeralPreemption, EphemeralRequest,
-    EphemeralScope, EphemeralSpec, Fingerprint, JoinToken, NodeActor, NodeBudgets, NodeCluster,
-    NodeDefaults, NodeRoles, NodeTenancy, PasswordHash, PermanentKind, PermanentManager,
-    PermanentResource, PermanentSpec, PlacementHold, PlacementRequest, PublicControlCa,
-    PublicNodeIdentity, ReplicaReport, Verifier,
+    EphemeralScope, EphemeralSpec, Fingerprint, JoinToken, LeaseScope, NodeActor, NodeBudgets,
+    NodeCluster, NodeDefaults, NodeRoles, NodeTenancy, PasswordHash, PermanentKind,
+    PermanentManager, PermanentResource, PermanentSpec, PlacementHold, PlacementRequest,
+    PublicControlCa, PublicNodeIdentity, ReplicaReport, Verifier,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -57,6 +57,7 @@ pub enum Collection {
         node_id: Uuid,
     },
     PermanentReconcile,
+    HostnameReconcile,
     PermanentRuns {
         node: NodeActor,
     },
@@ -492,6 +493,107 @@ pub struct SetupGrant {
     rename_all_fields = "camelCase"
 )]
 pub enum Mutation {
+    SetHostnameLimits {
+        limits: crate::HostnameLimits,
+    },
+    SetSharedWebListeners {
+        node_id: Uuid,
+        listeners: crate::SharedWebListeners,
+    },
+    ClaimHostname {
+        route: Object,
+        route_generation: Version,
+        nodes: Vec<Uuid>,
+    },
+    VerifyHostname {
+        route: Object,
+        verification: Option<crate::HostnameVerification>,
+        ownership_epoch: Version,
+    },
+    RefreshHostnameProof {
+        route: Object,
+        verification: crate::HostnameVerification,
+        ownership_epoch: Version,
+    },
+    WithdrawHostname {
+        route: Object,
+    },
+    AuthorizeHostnameServing {
+        route: Object,
+        generation: Version,
+        node: NodeActor,
+        deadline: Timestamp,
+    },
+    ObserveHostnameNode {
+        route: Object,
+        generation: Version,
+        node: NodeActor,
+        identity_revision: Option<Version>,
+        withdrawn: bool,
+    },
+    CheckHostnameWrappingKey {
+        check: crate::HostnameWrappingKeyCheck,
+    },
+    UpdateHostnameAcmeAccount {
+        environment: crate::AcmeEnvironment,
+        expected_revision: Version,
+        update: crate::HostnameAcmeAccountUpdate,
+    },
+    BeginHostnameOrder {
+        route: Object,
+        generation: Version,
+        attempt_id: Uuid,
+    },
+    UpdateHostnameOrder {
+        route: Object,
+        generation: Version,
+        attempt_id: Uuid,
+        expected_revision: Version,
+        update: crate::HostnameOrderUpdate,
+    },
+    FinishHostnameOrder {
+        route: Object,
+        generation: Version,
+        attempt_id: Uuid,
+    },
+    IssueIngressProjection {
+        node: NodeActor,
+        identity_revision: Version,
+        observations: crate::IngressObservations,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        challenge_ack: Option<Version>,
+    },
+    SetIngressLimits {
+        limits: crate::IngressLimits,
+    },
+    SetIngressAddresses {
+        node_id: Uuid,
+        addresses: Vec<std::net::IpAddr>,
+    },
+    SetIngressDelegation {
+        project: ProjectScope,
+        ranges: Vec<crate::IngressPortRange>,
+    },
+    SetIngressPermission {
+        member: Object,
+        allowed: bool,
+    },
+    PublishIngress {
+        route: Object,
+        binds: Vec<crate::IngressBind>,
+        route_generation: Version,
+    },
+    WithdrawIngress {
+        route: Object,
+    },
+    /// A node reports a durable retirement floor after closing the listener
+    /// and all its streams. Control may instead apply a confirmed fence.
+    ConfirmIngressWithdrawal {
+        route: Object,
+        node: NodeActor,
+        identity_revision: Option<Version>,
+        generation: Version,
+    },
     RemotePlacement {
         controller: NodeActor,
         time: crate::PlacementTime,
@@ -616,6 +718,12 @@ pub enum Mutation {
     RefreshOperatorSetup {
         setup: SetupGrant,
     },
+    ObserveHost {
+        node: NodeActor,
+        received_at: Timestamp,
+        previous_revision: Version,
+        inventory: NodeInventory,
+    },
     ReportInventory {
         node_id: Uuid,
         incarnation: u64,
@@ -693,6 +801,10 @@ pub enum Mutation {
         expected_revision: Version,
         workload_id: Uuid,
         request: PlacementRequest,
+        /// The permanent slot this placement is for. Required exactly when
+        /// `workload_id` is a permanent slot identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slot: Option<crate::PermanentSlot>,
     },
     SetPlacementHold {
         node: NodeActor,
@@ -795,16 +907,6 @@ pub enum Mutation {
         expires_at: Timestamp,
     },
     SignOut,
-    AdmitProtectedExecution {
-        admission: crate::LeaseAdmission,
-    },
-    RenewProtectedExecution {
-        renewal: crate::LeaseRenewal,
-        committing_term: u64,
-    },
-    RetireProtectedExecution {
-        execution_generation: Uuid,
-    },
     SetEphemeralCeiling {
         organisation_id: Uuid,
         policy: EphemeralPolicy,
@@ -821,6 +923,7 @@ pub enum Mutation {
     CancelEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
     },
     AdmitEphemeral {
         expected: EphemeralAdmission,
@@ -829,42 +932,74 @@ pub enum Mutation {
     ReadyEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         lease_id: Uuid,
     },
     RenewEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         deadline: Timestamp,
     },
     ReleaseEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
+    },
+    /// Claims the lease key of `scope`. Like the other client lifecycle
+    /// commands it names the request generation it acts on.
+    IssueLeaseKey {
+        scope: LeaseScope,
+        generation: u64,
+        previous: Option<Fingerprint>,
+        verifier: Verifier,
     },
     ExpireEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
     },
     NoticeEphemeralPreemption {
         trigger: EphemeralPreemption,
     },
+    /// Withdraws the failover hold `hold_id` on `node`. A hold that has
+    /// already gone leaves the node alone, even if a later hold for the same
+    /// workload stands there.
     CancelEphemeralPreemption {
         node: NodeActor,
         workload_id: Uuid,
+        hold_id: Uuid,
     },
+    /// Ends the lease under the notice that hold `hold_id` issued, and only
+    /// while that notice is still the current one.
     FinishEphemeralPreemption {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         lease_id: Uuid,
+        hold_id: Uuid,
     },
     FailEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         lease_id: Uuid,
     },
     DestroyEphemeral {
         project: ProjectScope,
         request_id: Uuid,
+        generation: u64,
         lease_id: Uuid,
+    },
+    AdmitProtectedExecution {
+        admission: crate::LeaseAdmission,
+    },
+    RenewProtectedExecution {
+        renewal: crate::LeaseRenewal,
+        committing_term: u64,
+    },
+    RetireProtectedExecution {
+        execution_generation: Uuid,
     },
 }
 
@@ -895,15 +1030,26 @@ pub enum Command {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Applied {
+    IngressProjection(Box<crate::IngressProjection>),
+    IngressStatus(crate::IngressStatus),
+    HostnameStatus(Box<crate::HostnameStatus>),
     Resource(Resource),
     Session(Session),
-    EphemeralNotices(Vec<crate::EphemeralNotice>),
+    /// The hold a preemption command took or found for its trigger, or none
+    /// when the trigger fits without one or no node can be freed for it.
+    EphemeralHold(Option<crate::EphemeralHoldGrant>),
     PermanentPermit(crate::ReportPermit),
     VolumeDispatch(crate::VolumeDispatch),
     PermanentReceipt {
         version: Version,
     },
     PermanentVersionConflict {
+        version: Version,
+    },
+    /// A terminal command's fixed-size outcome: the version of the resource
+    /// its write produced, or the current version when the fact was already
+    /// recorded.
+    Recorded {
         version: Version,
     },
     Timed {
@@ -915,7 +1061,7 @@ pub enum Applied {
         held: u32,
     },
     Empty,
-    Rejected(ErrorCode),
+    Rejected(#[serde(with = "applied_error")] ErrorCode),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -984,6 +1130,7 @@ errors! {
     StaleIncarnation => ("stale_incarnation", 409, "Node incarnation changed"),
     LastControlNode => ("last_control_node", 409, "At least one control node is required"),
     NodeHasReservations => ("node_has_reservations", 409, "Node still has reservations"),
+    NodeHasDirectReservations => ("node_has_direct_reservations", 409, "Node still runs containers outside an organisation VM"),
     NodeNotActive => ("node_not_active", 409, "Node is not active"),
     NoRole => ("no_role", 409, "Node lacks the requested role"),
     ArchitectureMismatch => ("architecture_mismatch", 409, "Node architecture does not match"),
@@ -1002,6 +1149,7 @@ errors! {
     PreemptionRequired => ("preemption_required", 409, "Placement requires preempting ephemeral reservations"),
     NodeDraining => ("node_draining", 409, "Node is draining"),
     InsufficientFailoverReserve => ("insufficient_failover_reserve", 409, "Insufficient failover reserve"),
+    FailoverReserveOccupied => ("failover_reserve_occupied", 409, "Non-preemptible usage would occupy the failover reserve"),
     BudgetCpuExceeded => ("budget_cpu_exceeded", 422, "Budget and headroom exceed node CPU"),
     BudgetMemoryExceeded => ("budget_memory_exceeded", 422, "Budget and headroom exceed node memory"),
     BudgetDiskExceeded => ("budget_disk_exceeded", 422, "Budget and headroom exceed node disk"),
@@ -1012,6 +1160,7 @@ errors! {
     PermanentManagementConflict => ("permanent_management_conflict", 409, "Resource management must be resolved first"),
     PermanentReportAuthority => ("permanent_report_authority", 409, "Node has no current observation authority"),
     PermanentReportStale => ("permanent_report_stale", 409, "Observation is outside the current generation or order"),
+    PermanentPlacementStale => ("permanent_placement_stale", 409, "Placement no longer matches the live slot, generation or spec"),
     ServiceClockUnavailable => ("service_clock_unavailable", 503, "Service clock unavailable"),
     EphemeralIntentConflict => ("ephemeral_intent_conflict", 409, "Request ID already has a different intent"),
     EphemeralTransition => ("ephemeral_transition", 409, "Request or lease transition is invalid"),
@@ -1020,12 +1169,103 @@ errors! {
     EphemeralPolicyDenied => ("ephemeral_policy_denied", 409, "Request is outside ephemeral policy"),
     EphemeralUnsatisfiable => ("ephemeral_unsatisfiable", 409, "No configured node can fit an empty placement"),
     EphemeralAdmissionChanged => ("ephemeral_admission_changed", 409, "Fair admission candidate or revision changed"),
+    LeaseKeyClaimRaced => ("lease_key_claim_raced", 503, "Lease key claim raced with another proposal"),
+    LeaseKeyAlreadyIssued => ("lease_key_already_issued", 409, "Lease key already issued"),
+    CapabilityNotFound => ("capability_not_found", 404, "Capability resource not found"),
+    CapabilityUnsupported => ("capability_unsupported", 422, "Capability operation unsupported"),
+    CapabilityUnavailable => ("capability_unavailable", 503, "Target capability session unavailable"),
+    CapabilityRemote => ("capability_remote", 503, "Target is on another node"),
+    CapabilityBusy => ("capability_busy", 429, "Target capability session at capacity"),
+    CapabilityLeaseEnded => ("capability_lease_ended", 410, "Capability lease ended"),
+    CapabilityChannelLost => ("capability_channel_lost", 503, "Target capability channel lost"),
+    CapabilityPublishUncertain => ("capability_publish_uncertain", 503, "Capability upload publication is uncertain"),
+    CapabilityInvalidPath => ("invalid_path", 400, "Invalid capability path"),
+    CapabilityPermissionDenied => ("permission_denied", 403, "Capability permission denied"),
+    CapabilityConflict => ("conflict", 409, "Capability state conflict"),
+    CapabilityLimitExceeded => ("limit_exceeded", 422, "Capability limit exceeded"),
+    CapabilityDisplaySizeExceeded => ("display_size_exceeded", 422, "Display dimensions exceed the view limit"),
+    CapabilityIntegrityMismatch => ("integrity_mismatch", 422, "Capability transfer integrity mismatch"),
+    CapabilityCancelled => ("cancelled", 409, "Capability operation cancelled"),
+    CapabilityDeadlineExceeded => ("deadline_exceeded", 504, "Capability deadline exceeded"),
+    CapabilityIo => ("io", 502, "Target capability I/O failed"),
+    CapabilitySshHostKeyChanged => ("ssh_host_key_changed", 502, "SSH host key changed"),
+    IngressRefreshRateTooLow => ("ingress_refresh_rate_too_low", 400, "Ingress requires at least four refreshes per node per five seconds"),
+    IngressAlreadyPublished => ("ingress_already_published", 409, "The route already has a TCP publication"),
+    IngressInvalid => ("ingress_invalid", 400, "Invalid TCP publication"),
+    IngressWildcardAddress => ("ingress_wildcard_address", 400, "A wildcard cannot be a listener address"),
+    IngressLoopbackAddress => ("ingress_loopback_address", 400, "A loopback address cannot be a listener address"),
+    IngressMeshAddress => ("ingress_mesh_address", 400, "A mesh address cannot be a listener address"),
+    IngressProjectAddress => ("ingress_project_address", 400, "A project address cannot be a listener address"),
+    IngressAddressDenied => ("ingress_address_denied", 400, "Listener address is not allowed"),
+    IngressPortNotDelegated => ("ingress_port_not_delegated", 403, "Port is outside the project delegation"),
+    IngressPortTaken => ("ingress_port_taken", 409, "Port is already reserved"),
+    IngressRouteLimit => ("ingress_route_limit", 409, "Project publication limit reached"),
+    IngressListenerLimit => ("ingress_listener_limit", 409, "Ingress node listener limit reached"),
+    HostProjectNetworkLimit => ("host_project_network_limit", 409, "The node has reached its project slice limit"),
+    ProjectHostAddressesExhausted => ("project_host_addresses_exhausted", 409, "The project slice has no free addresses"),
+    ProjectHostSlicesExhausted => ("project_host_slices_exhausted", 409, "The project has no free host slices"),
+    ProjectNetworkPoolExhausted => ("project_network_pool_exhausted", 409, "The installation has no free project networks"),
+    ProjectNetworkCleanupPending => ("project_network_cleanup_pending", 409, "Project network cleanup is still pending"),
+    IngressAttachmentUnavailable => ("ingress_attachment_unavailable", 409, "Ingress attachment could not be reserved"),
+    IngressPlatformUnavailable => ("ingress_platform_unavailable", 409, "The ingress node has no live forwarding platform"),
+    IngressNodeUnavailable => ("ingress_node_unavailable", 409, "Ingress node is unavailable"),
+    IngressWithdrawalPending => ("ingress_withdrawal_pending", 409, "Listener withdrawal has not been proved"),
+    HostnameInvalid => ("hostname_invalid", 400, "Invalid ingress hostname or web listener configuration"),
+    HostnameReserved => ("hostname_reserved", 400, "The hostname belongs to a reserved DNS zone"),
+    HostnameVerificationLimited => ("hostname_verification_limited", 429, "Hostname verification is temporarily rate limited"),
+    HostnameAlreadyClaimed => ("hostname_already_claimed", 409, "The route or project already has a claim for this hostname"),
+    HostnameUnavailable => ("hostname_unavailable", 409, "The hostname is unavailable"),
+    HostnameProofStale => ("hostname_proof_stale", 409, "Fresh DNS proof for this hostname generation is required"),
+    HostnameLimit => ("hostname_limit", 409, "Project hostname limit reached"),
+    HostnameConnectionLimit => ("hostname_connection_limit", 409, "Hostname connection limit exceeds the project or node connection limit"),
+    HostnameProjectOrderLimit => ("hostname_project_order_limit", 409, "Project hostname order limit reached"),
+    HostnameInstallationOrderLimit => ("hostname_installation_order_limit", 409, "Installation hostname order limit reached"),
+    HostnameOrderNotDue => ("hostname_order_not_due", 409, "Hostname certificate order is not due"),
+    HostnameOrderTransition => ("hostname_order_transition", 409, "Hostname certificate order cannot apply this transition"),
+    HostnameOrderPending => ("hostname_order_pending", 409, "A hostname order attempt is unresolved"),
+    HostnameWrappingKeyUnavailable => ("hostname_wrapping_key_unavailable", 503, "Hostname wrapping key is unavailable"),
+    SharedWebListenerRequired => ("shared_web_listener_required", 409, "The node needs a shared HTTPS listener reservation"),
+    SharedWebListenerInUse => ("shared_web_listener_in_use", 409, "The shared web listener reservation is in use"),
+    IngressClaimStale => ("ingress_claim_stale", 409, "Publication generation changed"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
+    VoterRequired => ("voter_required", 503, "Send the request to a control voter"),
+    LossRetentionFull => ("loss_retention_full", 503, "Loss retention limit reached"),
     ControlQuorumUnavailable => ("control_quorum_unavailable", 503, "Control quorum unavailable"),
     ControlLeaderRequired => ("control_leader_required", 503, "Retry on the control leader"),
     ControlLeaderAddressUnavailable => ("control_leader_address_unavailable", 503, "Control leader address unavailable"),
     EnrolmentUnavailable => ("enrolment_unavailable", 503, "No advertised enrolment endpoint"),
+}
+
+// Admission errors raised before append are API responses, not Raft outcomes.
+mod applied_error {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::ErrorCode;
+
+    pub(super) fn serialize<S: Serializer>(
+        code: &ErrorCode,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if *code == ErrorCode::LossRetentionFull {
+            return Err(serde::ser::Error::custom(
+                "loss retention refusal is not an applied outcome",
+            ));
+        }
+        code.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ErrorCode, D::Error> {
+        let code = ErrorCode::deserialize(deserializer)?;
+        if code == ErrorCode::LossRetentionFull {
+            return Err(serde::de::Error::custom(
+                "loss retention refusal is not an applied outcome",
+            ));
+        }
+        Ok(code)
+    }
 }
 
 /// Safe RFC 9457 body. Adapters return the same representation for all 404s.

@@ -20,6 +20,10 @@ use std::collections::BTreeSet;
 const SEED: u64 = 9077;
 const HELD_FRAME: Duration = Duration::from_secs(31);
 
+// Each fixture runs three real stores with wall-clock election and request
+// deadlines. Avoid competing with two more clusters on the same runner.
+static CLUSTER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Default)]
 struct FollowerDelay {
     entered: tokio::sync::Notify,
@@ -63,13 +67,12 @@ struct TestVoter {
 }
 
 impl TestVoter {
-    async fn new(id: u128) -> Self {
+    async fn new(id: u128, directory: tempfile::TempDir) -> Self {
         let subject = SubjectId {
             installation_id: Uuid::from_u128(77),
             node_id: Uuid::from_u128(id),
             incarnation: 1,
         };
-        let directory = tempfile::tempdir().unwrap();
         std::fs::create_dir(directory.path().join("store")).unwrap();
         let ca = Authority::generate(subject.actor(), subject.installation_id).unwrap();
         let leaf_key = key().unwrap();
@@ -121,6 +124,7 @@ impl TestVoter {
                     socket,
                     replicated: true,
                     renewal,
+                    test_renewal_lane: Some(Arc::new(renewal::Lane::for_integration_test(renewal))),
                     ..Listener::new(None)
                 },
                 store,
@@ -331,12 +335,13 @@ async fn three_fixed_voters() -> (
     Heartbeat,
 ) {
     let (voters, stores, network, heartbeat, _) =
-        three_fixed_voters_with_clock(Arc::new(TokioClock)).await;
+        three_fixed_voters_with_clock(Arc::new(TokioClock), tempfile::tempdir).await;
     (voters, stores, network, heartbeat)
 }
 
 async fn three_fixed_voters_with_clock(
     clock: Arc<dyn Clock>,
+    directory: impl Fn() -> std::io::Result<tempfile::TempDir>,
 ) -> (
     Vec<TestVoter>,
     Vec<Arc<SqliteStore>>,
@@ -345,9 +350,9 @@ async fn three_fixed_voters_with_clock(
     Actor,
 ) {
     let voters = vec![
-        TestVoter::new(78).await,
-        TestVoter::new(79).await,
-        TestVoter::new(80).await,
+        TestVoter::new(78, directory().unwrap()).await,
+        TestVoter::new(79, directory().unwrap()).await,
+        TestVoter::new(80, directory().unwrap()).await,
     ];
     eprintln!("renewal Raft transport seed {SEED}");
     let network = MemoryNetwork::new(SEED, clock);
@@ -610,6 +615,7 @@ async fn assert_follower_refuses(
 
 #[tokio::test]
 async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
+    let _cluster = CLUSTER.lock().await;
     let (mut voters, stores, network, heartbeat) = three_fixed_voters().await;
     let old = elected(&voters, &stores, None).await;
     let checkpoint = control_proof::current(&stores[old]).await.unwrap();
@@ -771,6 +777,7 @@ async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
 
 #[tokio::test]
 async fn disabled_voter_applies_renewal_and_refuses_heartbeat_authority() {
+    let _cluster = CLUSTER.lock().await;
     let (mut voters, mut stores, network, heartbeat) = three_fixed_voters().await;
     let leader = elected(&voters, &stores, None).await;
     let disabled = (leader + 1) % voters.len();
@@ -845,9 +852,20 @@ async fn disabled_voter_applies_renewal_and_refuses_heartbeat_authority() {
 #[tokio::test]
 async fn delayed_quorum_does_not_drop_mtls_renewals_or_release_the_active_writer() {
     const HOST_BUDGET: Duration = Duration::from_millis(1583);
+    let _cluster = CLUSTER.lock().await;
     let delay = Arc::new(FollowerDelay::default());
+    // Measure the injected quorum delay independently of shared runner disk
+    // latency. Keep real SQLite files, Raft replication and mTLS. The other
+    // voter tests (including restart and replay) use the default filesystem.
     let (mut voters, stores, network, _, operator) =
-        three_fixed_voters_with_clock(delay.clone()).await;
+        three_fixed_voters_with_clock(delay.clone(), || {
+            #[cfg(target_os = "linux")]
+            if let Ok(directory) = tempfile::tempdir_in("/dev/shm") {
+                return Ok(directory);
+            }
+            tempfile::tempdir()
+        })
+        .await;
     let leader = elected(&voters, &stores, None).await;
     let leader_id = voters[leader].subject.node_id;
     let follower = voters[(leader + 1) % voters.len()].subject.node_id;
@@ -972,7 +990,14 @@ async fn delayed_quorum_does_not_drop_mtls_renewals_or_release_the_active_writer
     }
     assert_eq!(answered, 16);
     let mut next = connect_heartbeat(endpoint, certificate, (&next_key, &next_issued)).await;
+    let started = tokio::time::Instant::now();
+    let mut drained = None;
     let granted = tokio::time::timeout(HOST_BUDGET, async {
+        // A refusal can reach its caller while the store still owns the
+        // writer. Observe its release inside the same recovery deadline.
+        lane.drain().await;
+        drained = Some(started.elapsed());
+        assert_eq!(lane.available(), 64, "seed 9077: renewal slots still held");
         send_heartbeat(
             &mut next,
             next_request,
@@ -986,7 +1011,12 @@ async fn delayed_quorum_does_not_drop_mtls_renewals_or_release_the_active_writer
         read_frame::<Reply>(&mut next, REPLY_LIMIT).await.unwrap()
     })
     .await
-    .expect("seed 9077: renewal did not resume after the delayed writer");
+    .unwrap_or_else(|_| panic!("seed {SEED}: renewal timed out, writer drained at {drained:?}"));
+    if let Reply::RenewalRefused { reason, .. } = &granted {
+        let elapsed = started.elapsed();
+        let current = store.leader_command_authority().await.map(|a| a.term);
+        panic!("seed {SEED}: {reason:?} after {elapsed:?}, sent term {term}, now {current:?}");
+    }
     assert_eq!(verified_grant(granted, &checkpoint).heartbeat, next_request);
     stop.send(()).unwrap();
     server.await.unwrap();

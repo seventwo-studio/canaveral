@@ -1,3 +1,4 @@
+use crate::file_lock::FileLock;
 use crate::{
     EnforcedPeer, NodeId, PeerIdentity, PublicKey, Scope, Tick, MAX_ADDRESSES, MAX_PEERS,
     MAX_PROJECT_PREFIXES,
@@ -103,7 +104,7 @@ pub struct FileRevisionStore {
     directory: PathBuf,
     #[cfg(windows)]
     journal: File,
-    _lock: File,
+    _lock: FileLock,
 }
 
 impl FileRevisionStore {
@@ -131,7 +132,7 @@ impl FileRevisionStore {
             .write(true)
             .create_new(true)
             .open(directory.join(LOCK))?;
-        lock.try_lock().map_err(io::Error::from)?;
+        let lock = FileLock::try_lock(lock)?;
         let mut store = Self {
             #[cfg(not(windows))]
             directory: directory.to_owned(),
@@ -152,7 +153,7 @@ impl FileRevisionStore {
             .read(true)
             .write(true)
             .open(directory.join(LOCK))?;
-        lock.try_lock().map_err(io::Error::from)?;
+        let lock = FileLock::try_lock(lock)?;
         let mut store = Self {
             #[cfg(not(windows))]
             directory: directory.to_owned(),
@@ -260,6 +261,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dropping_the_store_releases_an_inherited_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let scope = Scope {
+            installation: Uuid::from_u128(9),
+            epoch: 1,
+        };
+        let store =
+            FileRevisionStore::initialize(directory.path(), scope, Uuid::from_u128(2)).unwrap();
+        assert!(FileRevisionStore::open(directory.path()).is_err());
+        // Like a spawn before exec, a duplicate keeps the same open file
+        // description alive after the store's descriptor is closed.
+        let inherited = store._lock.inherited();
+        drop(store);
+        FileRevisionStore::open(directory.path()).unwrap();
+        drop(inherited);
+    }
+
+    #[test]
     fn checksums_cover_each_bit_of_every_field() {
         let node = Uuid::from_u128(2);
         let mut state = RevisionState::empty(
@@ -301,7 +320,6 @@ mod tests {
     /// The projection reserved with a floor is what repair reinstalls, so it
     /// can never change under the same floor, and a repair intent is only
     /// valid for a confirmed floor.
-    #[cfg(not(windows))]
     #[test]
     fn projection_is_fixed_per_floor_and_repair_needs_a_confirmed_floor() {
         let directory = tempfile::tempdir().unwrap();

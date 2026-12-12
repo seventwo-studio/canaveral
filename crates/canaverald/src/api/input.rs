@@ -73,7 +73,11 @@ input!(ProjectMemberPut {
     organisation_member_id: Uuid,
     role: ProjectRole
 });
-input!(EphemeralRenew { ttl_seconds: u32 });
+input!(EphemeralRenew {
+    ttl_seconds: u32,
+    generation: u64
+});
+input!(EphemeralGeneration { generation: u64 });
 input!(EphemeralSubmit {
     kind: EphemeralKind,
     image: String,
@@ -198,6 +202,7 @@ pub(super) fn fingerprint(
         Mutation::RedeemSetup { display_name, .. } => {
             serde_json::to_vec(&(version, actor, display_name))
         }
+        Mutation::VerifyHostname { route, .. } => serde_json::to_vec(&(version, route)),
         _ => serde_json::to_vec(&(version, mutation)),
     }
     .map_err(|_| ErrorCode::Internal)?;
@@ -218,6 +223,38 @@ pub(crate) fn timed(seconds: Option<u32>, mutation: Mutation) -> Mutation {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IngressAddressInput {
+    addresses: Vec<std::net::IpAddr>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IngressDelegationInput {
+    ranges: Vec<IngressPortRange>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IngressPermissionInput {
+    allowed: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct IngressPublishInput {
+    binds: Vec<IngressBind>,
+    route_generation: Version,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HostnameClaimInput {
+    route_generation: Version,
+    nodes: Vec<Uuid>,
+}
+
 pub(super) async fn mutation(
     endpoint: Endpoint,
     method: &Method,
@@ -235,6 +272,71 @@ pub(super) async fn mutation(
             .ok_or(ErrorCode::Internal)
     };
     Ok(match (endpoint, method) {
+        (HostnameLimits, &Method::PUT) => Mutation::SetHostnameLimits {
+            limits: body(request).await?,
+        },
+        (SharedWebListeners, &Method::PUT) => {
+            let mut listeners: canaveral_domain::SharedWebListeners = body(request).await?;
+            listeners.addresses.sort_unstable();
+            listeners.ports.sort_unstable();
+            Mutation::SetSharedWebListeners {
+                node_id: required(ids.node_id)?,
+                listeners,
+            }
+        }
+        (Hostname, &Method::PUT) => {
+            let mut input: HostnameClaimInput = body(request).await?;
+            input.nodes.sort_unstable();
+            Mutation::ClaimHostname {
+                route: Endpoint::PermanentItem(PermanentKind::Route).object(&ids)?,
+                route_generation: input.route_generation,
+                nodes: input.nodes,
+            }
+        }
+        (Hostname, &Method::DELETE) => Mutation::WithdrawHostname {
+            route: Endpoint::PermanentItem(PermanentKind::Route).object(&ids)?,
+        },
+        (IngressLimits, &Method::PUT) => Mutation::SetIngressLimits {
+            limits: body(request).await?,
+        },
+        (IngressAddresses, &Method::PUT) => {
+            let mut input: IngressAddressInput = body(request).await?;
+            input.addresses.sort_unstable();
+            Mutation::SetIngressAddresses {
+                node_id: required(ids.node_id)?,
+                addresses: input.addresses,
+            }
+        }
+        (IngressDelegation, &Method::PUT) => {
+            let mut input: IngressDelegationInput = body(request).await?;
+            input.ranges.sort_unstable();
+            Mutation::SetIngressDelegation {
+                project: ids.project()?,
+                ranges: input.ranges,
+            }
+        }
+        (IngressPermission, &Method::PUT) => {
+            let input: IngressPermissionInput = body(request).await?;
+            Mutation::SetIngressPermission {
+                member: Endpoint::ProjectMember.object(&ids)?,
+                allowed: input.allowed,
+            }
+        }
+        (IngressPublication, &Method::PUT) => {
+            let mut input: IngressPublishInput = body(request).await?;
+            input.binds.sort_by_key(|bind| bind.node_id);
+            for bind in &mut input.binds {
+                bind.addresses.sort_unstable();
+            }
+            Mutation::PublishIngress {
+                route: Endpoint::PermanentItem(PermanentKind::Route).object(&ids)?,
+                binds: input.binds,
+                route_generation: input.route_generation,
+            }
+        }
+        (IngressPublication, &Method::DELETE) => Mutation::WithdrawIngress {
+            route: Endpoint::PermanentItem(PermanentKind::Route).object(&ids)?,
+        },
         (ClearVolumeHold, &Method::PUT) | (DiscardVolumeCopy, &Method::PUT) => {
             let input: VolumeRecoveryInput = body(request).await?;
             let object = endpoint.object(&ids)?;
@@ -313,18 +415,24 @@ pub(super) async fn mutation(
         (CancelEphemeral, &Method::PUT) => Mutation::CancelEphemeral {
             project: ids.project()?,
             request_id: required(ids.request_id)?,
+            generation: body::<EphemeralGeneration>(request).await?.generation,
         },
-        (RenewEphemeral, &Method::PUT) => timed(
-            Some(body::<EphemeralRenew>(request).await?.ttl_seconds),
-            Mutation::RenewEphemeral {
-                project: ids.project()?,
-                request_id: required(ids.request_id)?,
-                deadline: 0,
-            },
-        ),
+        (RenewEphemeral, &Method::PUT) => {
+            let input: EphemeralRenew = body(request).await?;
+            timed(
+                Some(input.ttl_seconds),
+                Mutation::RenewEphemeral {
+                    project: ids.project()?,
+                    request_id: required(ids.request_id)?,
+                    generation: input.generation,
+                    deadline: 0,
+                },
+            )
+        }
         (ReleaseEphemeral, &Method::PUT) => Mutation::ReleaseEphemeral {
             project: ids.project()?,
             request_id: required(ids.request_id)?,
+            generation: body::<EphemeralGeneration>(request).await?.generation,
         },
         (OrganisationEphemeralCeiling, &Method::PUT) => Mutation::SetEphemeralCeiling {
             organisation_id: ids.organisation()?,
@@ -363,21 +471,21 @@ pub(super) async fn mutation(
         (Node, &Method::PATCH) => {
             let patch: NodePatch = body(request).await?;
             let node = node_actor()?;
-            let name = patch.name.map(name).transpose()?;
-            match (name, patch.roles, patch.budgets, patch.tenancy) {
-                (Some(name), None, None, None) => Mutation::EditNode {
+            let new_name = patch.name.map(name).transpose()?;
+            if patch.roles.is_none() && patch.budgets.is_none() && patch.tenancy.is_none() {
+                Mutation::EditNode {
                     node_id: node.node_id,
                     incarnation: node.incarnation,
-                    name,
-                },
-                (None, None, None, None) => return Err(ErrorCode::InvalidRequest.into()),
-                (name, roles, budgets, tenancy) => Mutation::ConfigureNode {
+                    name: new_name.ok_or(ErrorCode::InvalidRequest)?,
+                }
+            } else {
+                Mutation::ConfigureNode {
                     node,
-                    name,
-                    roles,
-                    budgets,
-                    tenancy,
-                },
+                    name: new_name,
+                    roles: patch.roles,
+                    budgets: patch.budgets,
+                    tenancy: patch.tenancy,
+                }
             }
         }
         (NodeDefaults, &Method::PATCH) => {

@@ -23,8 +23,10 @@ use uuid::Uuid;
 mod control;
 pub(crate) mod executor;
 mod first_placement;
+mod ingress;
 mod member;
 pub(crate) mod mesh;
+mod output;
 pub(crate) mod placement;
 mod renewal;
 pub(crate) use control::replica::BootstrapReplica;
@@ -32,6 +34,18 @@ pub(crate) use control::{listen, run_local_mesh, Listener};
 #[cfg(test)]
 use member::recover_fixture;
 pub(crate) use member::{join, lock_state, run_member, Join, MemberState};
+
+#[derive(Debug)]
+pub(crate) enum HostEnrolmentFailure {
+    Retry(Failure),
+    Stop(Failure),
+}
+
+impl From<Failure> for HostEnrolmentFailure {
+    fn from(error: Failure) -> Self {
+        Self::Stop(error)
+    }
+}
 
 const FILE: &str = "node-enrolment.json";
 const SERVER_NAME: &str = "canaveral-enrolment";
@@ -214,8 +228,14 @@ enum Request {
     MeshV1 {
         request: mesh::Request,
     },
+    IngressV1 {
+        request: ingress::Request,
+    },
     PlacementV1 {
         request: placement::Request,
+    },
+    OutputPollV1 {
+        retained: Vec<canaverald::container_output::Slot>,
     },
 }
 
@@ -227,7 +247,9 @@ impl Request {
             | Self::Checkpoint { .. }
             | Self::Heartbeat { .. }
             | Self::MeshV1 { .. }
-            | Self::PlacementV1 { .. } => Err(crypto_error()),
+            | Self::IngressV1 { .. }
+            | Self::PlacementV1 { .. }
+            | Self::OutputPollV1 { .. } => Err(crypto_error()),
         }
     }
 
@@ -284,8 +306,15 @@ enum Reply {
     MeshV1 {
         plan: mesh::Plan,
     },
+    IngressV1 {
+        reply: ingress::Reply,
+    },
     PlacementV1 {
         reply: placement::Reply,
+    },
+    OutputOfferV1 {
+        reads: Vec<canaverald::container_output::Read>,
+        expired: Vec<canaverald::container_output::Slot>,
     },
 }
 
@@ -456,16 +485,39 @@ async fn read_frame<T: DeserializeOwned>(
     stream: &mut (impl AsyncRead + Unpin),
     limit: usize,
 ) -> Result<T, Failure> {
-    let length = stream.read_u32().await.map_err(|_| Failure::Network)? as usize;
+    read_frame_detailed(stream, limit)
+        .await
+        .map_err(|error| match error {
+            FrameReadError::Length | FrameReadError::Payload => Failure::Network,
+            FrameReadError::Size => local("invalid node protocol message size"),
+            FrameReadError::Decode => local("invalid node protocol message"),
+        })
+}
+
+enum FrameReadError {
+    Length,
+    Size,
+    Payload,
+    Decode,
+}
+
+async fn read_frame_detailed<T: DeserializeOwned>(
+    stream: &mut (impl AsyncRead + Unpin),
+    limit: usize,
+) -> Result<T, FrameReadError> {
+    let length = stream
+        .read_u32()
+        .await
+        .map_err(|_| FrameReadError::Length)? as usize;
     if length == 0 || length > limit {
-        return Err(local("invalid node protocol message size"));
+        return Err(FrameReadError::Size);
     }
-    let mut bytes = vec![0; length];
+    let mut bytes = zeroize::Zeroizing::new(vec![0; length]);
     stream
         .read_exact(&mut bytes)
         .await
-        .map_err(|_| Failure::Network)?;
-    serde_json::from_slice(&bytes).map_err(|_| local("invalid node protocol message"))
+        .map_err(|_| FrameReadError::Payload)?;
+    serde_json::from_slice(&bytes).map_err(|_| FrameReadError::Decode)
 }
 
 async fn write_frame<T: Serialize>(
@@ -473,8 +525,9 @@ async fn write_frame<T: Serialize>(
     message: &T,
     limit: usize,
 ) -> Result<(), Failure> {
-    let bytes =
-        serde_json::to_vec(message).map_err(|_| local("could not encode node protocol message"))?;
+    let bytes = zeroize::Zeroizing::new(
+        serde_json::to_vec(message).map_err(|_| local("could not encode node protocol message"))?,
+    );
     if bytes.len() > limit {
         return Err(local("invalid node protocol message size"));
     }

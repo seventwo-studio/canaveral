@@ -305,15 +305,21 @@ mod tests {
             .unwrap()
             .remove("token")
             .unwrap();
-        let mut offer = Offer {
+        let offer = Offer {
             material: serde_json::from_value(fixture.offer).unwrap(),
             token: serde_json::from_value(token).unwrap(),
         };
         assert_eq!(offer.encode().unwrap(), fixture.encoded);
         for endpoint in fixture.invalid_endpoints {
-            offer.material.endpoints = vec![endpoint.parse().unwrap()];
+            let mut material = serde_json::to_value(&offer.material).unwrap();
+            material["endpoints"] = json!([endpoint]);
             assert!(
-                offer.encode().is_err(),
+                serde_json::from_value::<JoinMaterial>(material).map_or(true, |material| Offer {
+                    material,
+                    token: offer.token.clone()
+                }
+                .encode()
+                .is_err()),
                 "accepted invalid endpoint {endpoint:?}"
             );
         }
