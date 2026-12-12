@@ -1,7 +1,8 @@
 use super::*;
+mod liveness;
 mod tls_processes;
 use crate::{
-    tests::{bootstrap, edit, leader_test_command, read_installation},
+    tests::{bootstrap, edit, leader_test_command, read_installation, sign_in_command},
     CompactionOptions, OpenOptions, SqliteStore, StartupOptions,
 };
 use canaveral_domain::{StorageResult, Store};
@@ -21,6 +22,7 @@ struct Group {
     nodes: Vec<Option<SqliteStore>>,
     gates: Vec<Arc<TestGate>>,
     gate_mode: GateMode,
+    vouch_disabled: Vec<Arc<AtomicBool>>,
     managed: bool,
     policy: Arc<TestMembershipPolicy>,
 }
@@ -156,12 +158,17 @@ impl ConsensusGate for ObserveAllow {}
 
 #[derive(Default)]
 struct TestGate {
+    postpone_uniform: AtomicBool,
+    postpone_joint: AtomicBool,
     postpone_campaign: AtomicBool,
     refuse_votes: AtomicBool,
     refuse_appends: AtomicBool,
+    /// Refuses appends whose leader commit reaches this index; 0 is off.
+    withhold_commit: std::sync::atomic::AtomicU64,
+    saw_command: AtomicBool,
+    empty_appends: std::sync::atomic::AtomicUsize,
     refuse_membership_appends: AtomicBool,
     defer_commit_after: StateLock<Option<u64>>,
-    saw_command: AtomicBool,
     loss_subject: StateLock<Option<LossSubject>>,
     loss_admission: StateLock<Vec<(AssignedConfiguration, LeaderCommandPhase)>>,
     record_loss_evidence: AtomicBool,
@@ -193,7 +200,11 @@ impl ConsensusGate for TestGate {
         actor: canaveral_domain::NodeActor,
         _: &Command,
     ) -> bool {
-        *self.relay_node.lock().unwrap() == Some((sender, actor))
+        // Unset, the gate adds nothing to forwarded-command admission.
+        self.relay_node
+            .lock()
+            .unwrap()
+            .is_none_or(|relay| relay == (sender, actor))
     }
 
     fn requires_single_voter(&self, command: &Command) -> bool {
@@ -439,6 +450,13 @@ impl ConsensusGate for TestGate {
             ..
         } = request
         {
+            let withheld = self.withhold_commit.load(Ordering::Acquire);
+            if withheld != 0 && committed_index.is_some_and(|index| index >= withheld) {
+                return GateDecision::Refuse;
+            }
+            if entries.is_empty() {
+                self.empty_appends.fetch_add(1, Ordering::Relaxed);
+            }
             if entries.iter().any(|entry| entry.command.is_some()) {
                 self.saw_command.store(true, Ordering::Release);
             }
@@ -451,6 +469,20 @@ impl ConsensusGate for TestGate {
                     .is_some_and(|(after, committed)| committed > after)
                 || (self.refuse_membership_appends.load(Ordering::Acquire)
                     && entries.iter().any(|entry| entry.voter_sets.is_some()))
+            {
+                return GateDecision::Refuse;
+            }
+            if self.postpone_uniform.load(Ordering::Acquire)
+                && entries
+                    .iter()
+                    .any(|entry| entry.voter_sets.is_some_and(|sets| sets.len() == 1))
+            {
+                return GateDecision::Refuse;
+            }
+            if self.postpone_joint.load(Ordering::Acquire)
+                && entries
+                    .iter()
+                    .any(|entry| entry.voter_sets.is_some_and(|sets| sets.len() == 2))
             {
                 return GateDecision::Refuse;
             }
@@ -570,12 +602,27 @@ impl Group {
     }
 
     async fn start_with_gate(seed: u64, count: usize, gate_mode: GateMode) -> Self {
-        Self::start_group(seed, count, gate_mode, false).await
+        Self::start_members(seed, count, count, gate_mode).await
     }
 
     async fn start_group(seed: u64, count: usize, gate_mode: GateMode, managed: bool) -> Self {
+        Self::start_config(seed, count, count, gate_mode, managed).await
+    }
+
+    /// Nodes `voters..count` stay learners.
+    async fn start_members(seed: u64, count: usize, voters: usize, gate_mode: GateMode) -> Self {
+        Self::start_config(seed, count, voters, gate_mode, false).await
+    }
+
+    async fn start_config(
+        seed: u64,
+        count: usize,
+        voters: usize,
+        gate_mode: GateMode,
+        managed: bool,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        Self::start_group_in(seed, count, gate_mode, managed, directory).await
+        Self::start_config_in(seed, count, voters, gate_mode, managed, directory).await
     }
 
     fn empty(
@@ -604,6 +651,7 @@ impl Group {
             nodes: (0..count).map(|_| None).collect(),
             gates: (0..count).map(|_| Arc::new(TestGate::default())).collect(),
             gate_mode,
+            vouch_disabled: (0..count).map(|_| Arc::default()).collect(),
             managed,
             policy: Arc::new(TestMembershipPolicy::default()),
         }
@@ -612,6 +660,17 @@ impl Group {
     async fn start_group_in(
         seed: u64,
         count: usize,
+        gate_mode: GateMode,
+        managed: bool,
+        directory: tempfile::TempDir,
+    ) -> Self {
+        Self::start_config_in(seed, count, count, gate_mode, managed, directory).await
+    }
+
+    async fn start_config_in(
+        seed: u64,
+        count: usize,
+        voters: usize,
         gate_mode: GateMode,
         managed: bool,
         directory: tempfile::TempDir,
@@ -648,6 +707,12 @@ impl Group {
             )
             .await
             .unwrap_or_else(|error| panic!("seed {seed}: start learner {index}: {error}"));
+            // An empty learner holds no membership to report.
+            assert_eq!(
+                learner.view().await,
+                Err(MembershipError::Unavailable),
+                "seed {seed}"
+            );
             let rev = group
                 .node(0)
                 .view()
@@ -707,6 +772,7 @@ impl Group {
         let target = group
             .identities
             .iter()
+            .take(voters)
             .map(|identity| identity.node_id)
             .collect::<BTreeSet<_>>();
         let final_index = if managed && count > 1 {
@@ -800,6 +866,7 @@ impl Group {
     ) -> ReplicationOptions {
         let mut options = ReplicationOptions::new(transport);
         options.timing_seed = self.seed;
+        options.vouch_disabled = self.vouch_disabled[index].clone();
         options.membership_policy = self.policy.clone();
         if self.managed && index == 0 {
             options.bootstrap_ca = Some(control_ca(0));
@@ -846,16 +913,21 @@ impl Group {
     ) {
         let transport = {
             let seed = self.seed;
+            // A task of the stopped store can hold its transport in a timed
+            // wait for some milliseconds after shutdown returns. Poll with a
+            // sleep, not a yield: a yield loop keeps the runtime busy, so
+            // paused time never advances, that task never wakes and neither
+            // does this timeout.
             tokio::time::timeout(TEST_TIMEOUT, async {
                 loop {
                     if let Ok(transport) = self.network.attach(self.identities[index]) {
                         break transport;
                     }
-                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
-            .unwrap_or_else(|_| panic!("seed {seed}: transport did not close"))
+            .unwrap_or_else(|_| panic!("seed {seed}: transport of {index} did not close"))
         };
         let mut options = self.options_for_transport(index, transport);
         options.membership_domain_effect = effect;
@@ -944,6 +1016,99 @@ impl Group {
                 canonical = Some(bytes);
             }
         }
+    }
+
+    fn ids(&self, indexes: &[usize]) -> BTreeSet<Uuid> {
+        indexes.iter().map(|&index| self.id(index)).collect()
+    }
+
+    async fn revision(&self, index: usize) -> membership::Revision {
+        self.node(index)
+            .view()
+            .await
+            .ok()
+            .and_then(|view| view.committed.revision)
+            .unwrap_or_else(|| panic!("seed {}: no revision at {index}", self.seed))
+    }
+
+    /// Polls the public membership view of `index` until `done` holds.
+    async fn await_view(
+        &self,
+        index: usize,
+        done: impl Fn(&MembershipView) -> bool,
+    ) -> MembershipView {
+        let seed = self.seed;
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                if let Ok(view) = self.node(index).view().await {
+                    if done(&view) {
+                        return view;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("seed {seed}: membership view at {index}"))
+    }
+
+    /// Waits until `index` has committed exactly `target` with nothing pending.
+    async fn await_configuration(&self, index: usize, target: &BTreeSet<Uuid>) {
+        self.await_view(index, |view| {
+            view.committed.voter_sets == [target.clone()]
+                && view.effective.voter_sets == [target.clone()]
+                && view.pending.is_none()
+        })
+        .await;
+    }
+
+    /// Finishes the transition to `target` from the joint revision through
+    /// the public `transition` call, trying each live node until the Raft
+    /// leader takes it. The leader may finish it on its own first; the view
+    /// then shows the target. Returns whether a caller finished it.
+    async fn resume(&self, target: &BTreeSet<Uuid>, joint: membership::Revision) -> bool {
+        let seed = self.seed;
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                for store in self.nodes.iter().flatten() {
+                    match store.transition(vec![target.clone()], joint).await {
+                        Ok(_) => return true,
+                        Err(MembershipError::StaleRevision) => {
+                            if store.view().await.is_ok_and(|view| {
+                                view.committed.voter_sets == [target.clone()]
+                                    && view.pending.is_none()
+                            }) {
+                                return false;
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("seed {seed}: resume transition"))
+    }
+
+    /// Waits until a client write succeeds through one of `members`.
+    async fn serves_clients(&self, members: &[usize]) {
+        let seed = self.seed;
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                for &index in members {
+                    if matches!(
+                        self.node(index).propose(edit(1)).await,
+                        Ok(Outcome::V1(canaveral_domain::Applied::Resource(_)))
+                    ) {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("seed {seed}: client service did not resume"))
     }
 
     async fn close(mut self) {
@@ -1258,32 +1423,27 @@ async fn resume_joint_configuration_after_leader_restart() {
         .effective
         .revision
         .unwrap();
-    group
-        .node(0)
-        .update_gate_state(|state| state.put("hold-uniform", b"yes"))
-        .await
-        .unwrap();
-    assert_eq!(
-        group.node(0).transition(vec![voters.clone()], rev).await,
-        Err(MembershipError::Unavailable),
-        "seed {seed}: uniform entry should defer"
-    );
+    group.gates[0]
+        .postpone_uniform
+        .store(true, Ordering::Release);
+    let Err(MembershipError::Interrupted(revision)) =
+        group.node(0).transition(vec![voters.clone()], rev).await
+    else {
+        panic!("seed {seed}: uniform entry should defer");
+    };
     let joint = group.node(0).view().await.unwrap().committed;
     assert_eq!(joint.voter_sets.len(), 2, "seed {seed}");
-    let revision = joint.revision.unwrap();
+    assert_eq!(joint.revision, Some(revision), "seed {seed}");
     group.applied(1, revision.index).await;
     group.applied(2, revision.index).await;
     group.gates[2]
         .postpone_campaign
         .store(true, Ordering::Release);
     group.stop(0).await;
+    group.gates[0]
+        .postpone_uniform
+        .store(false, Ordering::Release);
     group.restart(0).await;
-    assert!(!group.node(0).gate_faulted());
-    group
-        .node(0)
-        .update_gate_state(|state| state.remove("hold-uniform"))
-        .await
-        .unwrap();
     let leader = group.leader(2).await;
     let completed = group
         .node(leader)
@@ -1315,6 +1475,1353 @@ async fn resume_joint_configuration_after_leader_restart() {
     group.close().await;
 }
 
+/// Interrupts `transition` after its joint configuration commits: the gate
+/// of node 0, the leader, defers the final configuration. Public API only.
+async fn interrupt(group: &Group, target: &BTreeSet<Uuid>) -> membership::Revision {
+    let seed = group.seed;
+    let revision = group.revision(0).await;
+    group.gates[0]
+        .postpone_uniform
+        .store(true, Ordering::Release);
+    let Err(MembershipError::Interrupted(joint)) = group
+        .node(0)
+        .transition(vec![target.clone()], revision)
+        .await
+    else {
+        panic!("seed {seed}: the final configuration should defer");
+    };
+    // Only the leader, node 0, knows which joining voters store the joint
+    // entry: all of them, since it appended the final configuration.
+    let pending = |index: usize| {
+        Some(PendingTransition {
+            revision: joint,
+            target: target.clone(),
+            joint_committed: true,
+            lagging: (index == 0).then(BTreeSet::new),
+        })
+    };
+    // Every member reports the pending change, voter or learner, whatever
+    // its authority.
+    for index in 0..group.nodes.len() {
+        if group.nodes[index].is_some() {
+            group
+                .await_view(index, |view| view.pending == pending(index))
+                .await;
+        }
+    }
+    assert_eq!(
+        group.node(0).health().await.unwrap().pending_transition,
+        pending(0),
+        "seed {seed}"
+    );
+    joint
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_transition_resumes_on_the_old_leader() {
+    let seed = 211;
+    let group = Group::start_members(seed, 4, 3, GateMode::Test).await;
+    // Node 3 replaces node 2. The leader is in both sets, so it keeps
+    // serving clients while the change is joint.
+    let target = group.ids(&[0, 1, 3]);
+    let joint = interrupt(&group, &target).await;
+    group.serves_clients(&[0]).await;
+    group.gates[0]
+        .postpone_uniform
+        .store(false, Ordering::Release);
+    let finished = group
+        .node(0)
+        .transition(vec![target.clone()], joint)
+        .await
+        .unwrap_or_else(|error| panic!("seed {seed}: resume {error:?}"));
+    for index in [0, 1, 3] {
+        group.await_configuration(index, &target).await;
+    }
+    assert_eq!(
+        group.node(0).view().await.unwrap().committed.revision,
+        Some(finished)
+    );
+    assert_eq!(
+        group.node(0).health().await.unwrap().pending_transition,
+        None
+    );
+    group.serves_clients(&[0, 1, 3]).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_transition_resumes_after_a_leader_change() {
+    let seed = 212;
+    let mut group = Group::start_members(seed, 4, 3, GateMode::Test).await;
+    // Node 3 joins; nodes 1 to 3 hold a majority of both sets without node 0.
+    let target = group.ids(&[0, 1, 2, 3]);
+    let joint = interrupt(&group, &target).await;
+    group.stop(0).await;
+    // The new leader has not seen node 0, a target voter, store the joint
+    // entry, so the final configuration waits for it.
+    let leader = group.leader(0).await;
+    stays_pending(&group, leader, joint, &group.ids(&[0])).await;
+    // Node 0 returns and the change finishes; or an operator would re-target
+    // it to nodes 1 to 3.
+    group.restart(0).await;
+    group.gates[0]
+        .postpone_uniform
+        .store(false, Ordering::Release);
+    group.resume(&target, joint).await;
+    for index in 0..4 {
+        group.await_configuration(index, &target).await;
+    }
+    group.serves_clients(&[1, 2, 3]).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_leader_removal_resumes_and_service_returns() {
+    use canaveral_domain::{Applied, ErrorCode, StoreError};
+    let seed = 213;
+    let group = Group::start(seed, 3).await;
+    let target = group.ids(&[1, 2]);
+    let joint = interrupt(&group, &target).await;
+    // The leader is in only the old set, so no node serves clients.
+    assert_eq!(
+        group.node(0).propose(edit(1)).await,
+        Ok(Applied::Rejected(ErrorCode::VoterRequired).into()),
+        "seed {seed}"
+    );
+    for index in [1, 2] {
+        assert_eq!(
+            group.node(index).propose(edit(1)).await,
+            Err(StoreError::Unavailable),
+            "seed {seed}: node {index}"
+        );
+    }
+    group.gates[0]
+        .postpone_uniform
+        .store(false, Ordering::Release);
+    group
+        .node(0)
+        .transition(vec![target.clone()], joint)
+        .await
+        .unwrap_or_else(|error| panic!("seed {seed}: resume {error:?}"));
+    for index in [1, 2] {
+        group.await_configuration(index, &target).await;
+    }
+    group.serves_clients(&[1, 2]).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn leader_finishes_an_interrupted_transition_by_itself() {
+    let seed = 214;
+    let group = Group::start(seed, 3).await;
+    let target = group.ids(&[1, 2]);
+    interrupt(&group, &target).await;
+    let released = tokio::time::Instant::now();
+    group.gates[0]
+        .postpone_uniform
+        .store(false, Ordering::Release);
+    // Nobody calls `transition` again.
+    for index in [1, 2] {
+        group.await_configuration(index, &target).await;
+    }
+    group.serves_clients(&[1, 2]).await;
+    assert!(
+        released.elapsed()
+            <= membership::RESUME_BACKOFF_MAX + membership::RESUME_POLL + RPC_TIMEOUT,
+        "seed {seed}: took {:?}",
+        released.elapsed()
+    );
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn disjoint_transition_resumes_after_an_interruption_at_each_step() {
+    use canaveral_domain::{Applied, ErrorCode};
+    let seed = 215;
+    let group = Group::start_members(seed, 6, 3, GateMode::Test).await;
+    let old = group.ids(&[0, 1, 2]);
+    let target = group.ids(&[3, 4, 5]);
+    let revision = group.revision(0).await;
+
+    // Before the joint configuration is in the log: nothing is pending and
+    // the same call can be repeated.
+    group.gates[0].postpone_joint.store(true, Ordering::Release);
+    assert_eq!(
+        group
+            .node(0)
+            .transition(vec![target.clone()], revision)
+            .await,
+        Err(MembershipError::Unavailable),
+        "seed {seed}"
+    );
+    let view = group.node(0).view().await.unwrap();
+    assert_eq!(view.pending, None, "seed {seed}");
+    assert_eq!(view.committed.revision, Some(revision), "seed {seed}");
+    assert_eq!(view.committed.voter_sets, vec![old], "seed {seed}");
+    group.gates[0]
+        .postpone_joint
+        .store(false, Ordering::Release);
+
+    // After the joint configuration commits: no node has voter authority,
+    // so none serves clients, and every node still reports the change.
+    let joint = interrupt(&group, &target).await;
+    for index in 0..6 {
+        assert_eq!(
+            group.node(index).propose(edit(1)).await,
+            Ok(Applied::Rejected(ErrorCode::VoterRequired).into()),
+            "seed {seed}: node {index}"
+        );
+    }
+
+    // After the final configuration is appended and before it commits: the
+    // new voters defer it, the call is interrupted again, and resuming
+    // reports that the final configuration is in progress.
+    for index in 3..6 {
+        group.gates[index]
+            .postpone_uniform
+            .store(true, Ordering::Release);
+    }
+    group.gates[0]
+        .postpone_uniform
+        .store(false, Ordering::Release);
+    assert_eq!(
+        group.node(0).transition(vec![target.clone()], joint).await,
+        Err(MembershipError::Interrupted(joint)),
+        "seed {seed}"
+    );
+    let view = group.node(0).view().await.unwrap();
+    assert_eq!(
+        view.effective.voter_sets,
+        vec![target.clone()],
+        "seed {seed}"
+    );
+    assert_eq!(view.committed.revision, Some(joint), "seed {seed}");
+    assert_eq!(
+        view.pending,
+        Some(PendingTransition {
+            revision: joint,
+            target: target.clone(),
+            joint_committed: true,
+            lagging: Some(BTreeSet::new()),
+        }),
+        "seed {seed}"
+    );
+    assert_eq!(
+        group.node(0).transition(vec![target.clone()], joint).await,
+        Err(MembershipError::InProgress),
+        "seed {seed}"
+    );
+    // The old leader is outside its own uncommitted final configuration but
+    // still a voter of the committed joint one, so it keeps leading and
+    // commits the entry once the new voters accept it. Had another leader
+    // been elected first, it could have discarded that entry, and the change
+    // would be pending at the joint revision again.
+    let leading = || {
+        let metrics = group.node(0).raft.metrics().borrow_watched().clone();
+        (metrics.state == ServerState::Leader).then_some(metrics.current_term)
+    };
+    let term = leading();
+    assert!(term.is_some(), "seed {seed}");
+    tokio::time::sleep(ELECTION_MIN * 4).await;
+    assert_eq!(
+        leading(),
+        term,
+        "seed {seed}: heartbeats keep the old leader"
+    );
+    for index in 3..6 {
+        group.gates[index]
+            .postpone_uniform
+            .store(false, Ordering::Release);
+    }
+    group.resume(&target, joint).await;
+    for index in 3..6 {
+        group.await_configuration(index, &target).await;
+    }
+    assert_eq!(
+        group.node(3).transition(vec![target.clone()], joint).await,
+        Err(MembershipError::StaleRevision),
+        "seed {seed}: the change is finished"
+    );
+    group.serves_clients(&[3, 4, 5]).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn disjoint_transition_resumes_after_a_leader_change() {
+    let seed = 216;
+    let mut group = Group::start_members(seed, 6, 3, GateMode::Test).await;
+    let target = group.ids(&[3, 4, 5]);
+    let joint = interrupt(&group, &target).await;
+    group.stop(0).await;
+    group.resume(&target, joint).await;
+    for index in 3..6 {
+        group.await_configuration(index, &target).await;
+    }
+    group.serves_clients(&[3, 4, 5]).await;
+    group.close().await;
+}
+
+/// Commits the joint configuration of a change to `target` on node 0, the
+/// leader, while every follower refuses the appends that would tell it so,
+/// then stops node 0. Every follower stores the joint configuration as its
+/// effective one and keeps the previous one as its committed one, where the
+/// joining voters are still learners.
+async fn commit_joint_and_stop_the_leader(
+    group: &mut Group,
+    target: &BTreeSet<Uuid>,
+) -> membership::Revision {
+    let seed = group.seed;
+    let revision = group.revision(0).await;
+    let next = group
+        .node(0)
+        .raft
+        .with_raft_state(|state| state.log_ids.last().map(|id| id.index))
+        .await
+        .unwrap()
+        .unwrap()
+        + 1;
+    let followers = 1..group.nodes.len();
+    for index in followers.clone() {
+        group.gates[index]
+            .withhold_commit
+            .store(next, Ordering::Release);
+        // Followers that hear no committing heartbeat would otherwise elect
+        // a leader while node 0 still runs.
+        group.gates[index]
+            .postpone_campaign
+            .store(true, Ordering::Release);
+        // Append replies are lost until every follower holds the joint
+        // entry, so none can miss it after it commits.
+        for _ in 0..64 {
+            group
+                .network
+                .fault_next(group.id(index), group.id(0), FaultAction::DropAppendReply)
+                .unwrap();
+        }
+    }
+    group.gates[0]
+        .postpone_uniform
+        .store(true, Ordering::Release);
+    let stored = async {
+        for index in followers.clone() {
+            group
+                .await_view(index, |view| {
+                    view.effective.revision.map(|revision| revision.index) == Some(next)
+                })
+                .await;
+        }
+        for index in followers.clone() {
+            group.network.clear_faults(group.id(index), group.id(0));
+        }
+    };
+    let (result, ()) = tokio::join!(
+        group.node(0).transition(vec![target.clone()], revision),
+        stored
+    );
+    let joint = group
+        .await_view(0, |view| {
+            view.committed.revision.map(|revision| revision.index) == Some(next)
+        })
+        .await
+        .committed
+        .revision
+        .unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(MembershipError::Interrupted(interrupted)) if interrupted == joint
+        ),
+        "seed {seed}: {result:?}"
+    );
+    for index in followers.clone() {
+        let view = group.node(index).view().await.unwrap();
+        assert_eq!(view.effective.revision, Some(joint), "seed {seed}");
+        assert_eq!(
+            view.committed.revision,
+            Some(revision),
+            "seed {seed}: node {index} must not learn the joint commit"
+        );
+        assert_eq!(
+            view.pending,
+            Some(PendingTransition {
+                revision: joint,
+                target: target.clone(),
+                joint_committed: false,
+                lagging: None,
+            }),
+            "seed {seed}: node {index}"
+        );
+    }
+    group.stop(0).await;
+    for index in followers {
+        group.gates[index]
+            .withhold_commit
+            .store(0, Ordering::Release);
+        group.gates[index]
+            .postpone_campaign
+            .store(false, Ordering::Release);
+    }
+    joint
+}
+
+#[tokio::test(start_paused = true)]
+async fn disjoint_transition_finishes_when_the_leader_stops_before_followers_learn_the_joint_commit(
+) {
+    let seed = 217;
+    let mut group = Group::start_members(seed, 6, 3, GateMode::Test).await;
+    let target = group.ids(&[3, 4, 5]);
+    commit_joint_and_stop_the_leader(&mut group, &target).await;
+    // Electing a leader of the joint configuration needs votes from the
+    // joining voters, whose committed configuration still lists them as
+    // learners. The new leader finishes the change by itself.
+    for index in 3..6 {
+        group.await_configuration(index, &target).await;
+    }
+    group.serves_clients(&[3, 4, 5]).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn manual_retry_finishes_a_disjoint_transition_after_the_leader_stops_before_followers_learn_the_joint_commit(
+) {
+    let seed = 218;
+    let mut group = Group::start_members(seed, 6, 3, GateMode::Test).await;
+    for store in group.nodes.iter().flatten() {
+        store
+            .replication
+            .as_ref()
+            .unwrap()
+            .resume_disabled
+            .store(true, Ordering::Release);
+    }
+    let target = group.ids(&[3, 4, 5]);
+    let joint = commit_joint_and_stop_the_leader(&mut group, &target).await;
+    assert!(
+        group.resume(&target, joint).await,
+        "seed {seed}: with the leader worker off, the caller finishes the change"
+    );
+    for index in 3..6 {
+        group.await_configuration(index, &target).await;
+    }
+    group.serves_clients(&[3, 4, 5]).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restarted_leader_removed_by_its_uncommitted_final_configuration_commits_it() {
+    let seed = 219;
+    let mut group = Group::start_members(seed, 6, 3, GateMode::Test).await;
+    let target = group.ids(&[3, 4, 5]);
+    let revision = group.revision(0).await;
+    // The joining voters defer the final configuration. Openraft sends it
+    // to its own members only, so node 0 alone stores it: its effective
+    // configuration removes it, and its committed joint configuration
+    // still lists it as a voter.
+    for index in 3..6 {
+        group.gates[index]
+            .postpone_uniform
+            .store(true, Ordering::Release);
+    }
+    // No other node may lead before node 0 restarts.
+    for index in 1..6 {
+        group.gates[index]
+            .postpone_campaign
+            .store(true, Ordering::Release);
+    }
+    let Err(MembershipError::Interrupted(joint)) = group
+        .node(0)
+        .transition(vec![target.clone()], revision)
+        .await
+    else {
+        panic!("seed {seed}: the final configuration should not commit");
+    };
+    let view = group.node(0).view().await.unwrap();
+    assert_eq!(
+        view.effective.voter_sets,
+        std::slice::from_ref(&target),
+        "seed {seed}"
+    );
+    assert_eq!(view.committed.revision, Some(joint), "seed {seed}");
+    // Node 2 is down, so a majority of the old voters needs node 0. Its log
+    // is the longest, so it refuses every other candidate: it must campaign
+    // under its final configuration, commit it and leave.
+    group.stop(2).await;
+    group.stop(0).await;
+    group.restart(0).await;
+    for index in 3..6 {
+        group.gates[index]
+            .postpone_uniform
+            .store(false, Ordering::Release);
+    }
+    for index in [1, 3, 4, 5] {
+        group.gates[index]
+            .postpone_campaign
+            .store(false, Ordering::Release);
+    }
+    for index in 3..6 {
+        group.await_configuration(index, &target).await;
+    }
+    group.serves_clients(&[3, 4, 5]).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn joint_leader_replicates_to_a_voter_whose_uncommitted_final_configuration_removes_the_leader(
+) {
+    let seed = 220;
+    let mut group = Group::start_members(seed, 6, 3, GateMode::Test).await;
+    for store in group.nodes.iter().flatten() {
+        store
+            .replication
+            .as_ref()
+            .unwrap()
+            .resume_disabled
+            .store(true, Ordering::Release);
+    }
+    let target = group.ids(&[3, 4, 5]);
+    let revision = group.revision(0).await;
+    for index in 3..6 {
+        group.gates[index]
+            .postpone_uniform
+            .store(true, Ordering::Release);
+    }
+    // Node 1, a voter of the old set only, leads next.
+    for index in 2..6 {
+        group.gates[index]
+            .postpone_campaign
+            .store(true, Ordering::Release);
+    }
+    let Err(MembershipError::Interrupted(joint)) = group
+        .node(0)
+        .transition(vec![target.clone()], revision)
+        .await
+    else {
+        panic!("seed {seed}: the final configuration should not commit");
+    };
+    group.stop(0).await;
+    assert_eq!(group.leader(0).await, 1, "seed {seed}");
+    // Node 0 returns holding its final configuration, which removes node 1.
+    // With node 2 down, node 1 commits nothing without node 0, so node 0
+    // must admit the joint configuration's leader and drop that entry.
+    group.stop(2).await;
+    group.restart(0).await;
+    let view = group.node(0).view().await.unwrap();
+    assert_eq!(
+        view.effective.voter_sets,
+        std::slice::from_ref(&target),
+        "seed {seed}"
+    );
+    group
+        .await_view(0, |view| view.effective.revision == Some(joint))
+        .await;
+    for index in 3..6 {
+        group.gates[index]
+            .postpone_uniform
+            .store(false, Ordering::Release);
+    }
+    assert!(
+        group.resume(&target, joint).await,
+        "seed {seed}: with the leader worker off, the caller finishes the change"
+    );
+    for index in 3..6 {
+        group.await_configuration(index, &target).await;
+    }
+    group.close().await;
+}
+
+/// Starts the disjoint change from nodes 0 to 2 to nodes 3 to 5 on node 0,
+/// the leader. Node 3 passes the learner progress check and then misses the
+/// joint entry: its gate refuses it, as if it disconnected. The joint
+/// configuration commits with the old voters and nodes 4 and 5, and the
+/// final one must wait for node 3. Returns the joint revision.
+async fn strand_a_joining_voter(group: &Group) -> membership::Revision {
+    let seed = group.seed;
+    let old = group.ids(&[0, 1, 2]);
+    let target = group.ids(&[3, 4, 5]);
+    let revision = group.revision(0).await;
+    group.gates[3].postpone_joint.store(true, Ordering::Release);
+    assert_eq!(
+        group
+            .node(0)
+            .transition(vec![target.clone()], revision)
+            .await,
+        Err(MembershipError::InProgress),
+        "seed {seed}: the final configuration must wait for node 3"
+    );
+    let view = group.node(0).view().await.unwrap();
+    let joint = view.committed.revision.unwrap();
+    assert_eq!(view.committed.voter_sets, vec![old, target.clone()]);
+    assert_eq!(view.effective.revision, Some(joint), "seed {seed}");
+    let pending = Some(PendingTransition {
+        revision: joint,
+        target,
+        joint_committed: true,
+        lagging: Some(group.ids(&[3])),
+    });
+    assert_eq!(view.pending, pending, "seed {seed}");
+    assert_eq!(
+        group.node(0).health().await.unwrap().pending_transition,
+        pending,
+        "seed {seed}"
+    );
+    // Node 3 still holds the previous configuration.
+    assert_eq!(
+        group.node(3).view().await.unwrap().effective.revision,
+        Some(revision),
+        "seed {seed}"
+    );
+    joint
+}
+
+/// Waits through several attempts of the leader worker on `leader` and
+/// checks that the change is still pending at `joint`, naming `lagging`.
+async fn stays_pending(
+    group: &Group,
+    leader: usize,
+    joint: membership::Revision,
+    lagging: &BTreeSet<Uuid>,
+) {
+    let seed = group.seed;
+    tokio::time::sleep(membership::RESUME_BACKOFF_MAX * 2).await;
+    let view = group
+        .node(leader)
+        .view()
+        .await
+        .unwrap_or_else(|error| panic!("seed {seed}: node {leader} left early: {error:?}"));
+    assert_eq!(view.effective.revision, Some(joint), "seed {seed}");
+    let pending = view.pending.unwrap();
+    assert_eq!(pending.revision, joint, "seed {seed}");
+    assert_eq!(pending.lagging.as_ref(), Some(lagging), "seed {seed}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_configuration_waits_for_a_joining_voter_that_missed_the_joint_entry() {
+    let seed = 221;
+    let mut group = Group::start_members(seed, 6, 3, GateMode::Test).await;
+    let target = group.ids(&[3, 4, 5]);
+    let joint = strand_a_joining_voter(&group).await;
+    stays_pending(&group, 0, joint, &group.ids(&[3])).await;
+    // Node 3 returns. The leader, an old voter it admits, brings it up to
+    // date and finishes the change by itself.
+    group.gates[3]
+        .postpone_joint
+        .store(false, Ordering::Release);
+    for index in 3..6 {
+        group.await_configuration(index, &target).await;
+    }
+    // The old voters leave and node 4 fails. Nodes 3 and 5 hold a majority
+    // of the final configuration, and node 3 admits node 5's traffic.
+    for index in [0, 1, 2, 4] {
+        group.stop(index).await;
+    }
+    group.serves_clients(&[3, 5]).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_leader_confirms_every_joining_voter_before_the_final_configuration() {
+    let seed = 222;
+    let mut group = Group::start_members(seed, 6, 3, GateMode::Test).await;
+    let target = group.ids(&[3, 4, 5]);
+    let joint = strand_a_joining_voter(&group).await;
+    // Node 1, an old voter, leads next. Its replication progress starts
+    // empty, so it must see node 3 store the joint entry itself.
+    for index in 2..6 {
+        group.gates[index]
+            .postpone_campaign
+            .store(true, Ordering::Release);
+    }
+    group.stop(0).await;
+    assert_eq!(group.leader(0).await, 1, "seed {seed}");
+    stays_pending(&group, 1, joint, &group.ids(&[3])).await;
+    assert_eq!(
+        group.node(1).transition(vec![target.clone()], joint).await,
+        Err(MembershipError::InProgress),
+        "seed {seed}"
+    );
+    group.gates[3]
+        .postpone_joint
+        .store(false, Ordering::Release);
+    for index in 3..6 {
+        group.gates[index]
+            .postpone_campaign
+            .store(false, Ordering::Release);
+    }
+    for index in 3..6 {
+        group.await_configuration(index, &target).await;
+    }
+    group.serves_clients(&[3, 4, 5]).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_operator_retargets_a_joint_configuration_without_a_stranded_voter() {
+    let seed = 223;
+    // Node 6 stays a learner outside the change.
+    let mut group = Group::start_members(seed, 7, 3, GateMode::Test).await;
+    let joint = strand_a_joining_voter(&group).await;
+    // Node 3 never arrives. Node 4, a joining voter, leads next.
+    group.stop(3).await;
+    for index in [1, 2, 5, 6] {
+        group.gates[index]
+            .postpone_campaign
+            .store(true, Ordering::Release);
+    }
+    group.stop(0).await;
+    assert_eq!(group.leader(0).await, 4, "seed {seed}");
+    stays_pending(&group, 4, joint, &group.ids(&[3])).await;
+
+    // A re-target adds no voter from outside the joint configuration.
+    for outsider in [group.ids(&[1, 4, 6]), group.ids(&[6])] {
+        assert_eq!(
+            group.node(4).transition(vec![outsider], joint).await,
+            Err(MembershipError::InvalidConfiguration),
+            "seed {seed}"
+        );
+    }
+    // The way out: from the joint revision, a target without node 3. The
+    // new joint configuration keeps the old set; node 5 defers it, so the
+    // same rule holds its final configuration back.
+    group.gates[5].postpone_joint.store(true, Ordering::Release);
+    let escape = group.ids(&[1, 4, 5]);
+    let retargeted = tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            let result = group.node(4).transition(vec![escape.clone()], joint).await;
+            assert!(
+                result.is_err(),
+                "seed {seed}: node 5 lacks the new joint entry"
+            );
+            let pending = group.node(4).view().await.unwrap().pending;
+            if let Some(pending) = pending.filter(|p| p.target == escape && p.joint_committed) {
+                break pending;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("seed {seed}: re-target"));
+    assert_ne!(retargeted.revision, joint, "seed {seed}");
+    assert_eq!(
+        group.node(4).view().await.unwrap().committed.voter_sets,
+        vec![group.ids(&[0, 1, 2]), escape.clone()],
+        "seed {seed}"
+    );
+    stays_pending(&group, 4, retargeted.revision, &group.ids(&[5])).await;
+    assert_eq!(
+        group
+            .node(4)
+            .transition(vec![escape.clone()], retargeted.revision)
+            .await,
+        Err(MembershipError::InProgress),
+        "seed {seed}"
+    );
+    group.gates[5]
+        .postpone_joint
+        .store(false, Ordering::Release);
+    for index in [1, 2, 5, 6] {
+        group.gates[index]
+            .postpone_campaign
+            .store(false, Ordering::Release);
+    }
+    for index in [1, 4, 5, 6] {
+        group.await_configuration(index, &escape).await;
+    }
+    group.serves_clients(&[1, 4, 5]).await;
+    // Node 3 returns still holding the configuration before the change, in
+    // which nodes 4 and 5 are learners. Node 1, a voter it lists, vouches
+    // for them, and it follows to its place as a learner.
+    group.gates[3]
+        .postpone_joint
+        .store(false, Ordering::Release);
+    group.restart(3).await;
+    let view = group
+        .await_view(3, |view| view.committed.voter_sets == [escape.clone()])
+        .await;
+    assert!(
+        view.committed.learners.contains_key(&group.id(3)),
+        "seed {seed}"
+    );
+    group.close().await;
+}
+
+/// Checks for `window` that no write succeeds through any of `members`.
+async fn no_client_service(group: &Group, members: &[usize], window: Duration) {
+    let seed = group.seed;
+    let served = tokio::time::timeout(window, async {
+        loop {
+            for &index in members {
+                if matches!(
+                    group.node(index).propose(edit(1)).await,
+                    Ok(Outcome::V1(canaveral_domain::Applied::Resource(_)))
+                ) {
+                    return index;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    if let Ok(index) = served {
+        panic!("seed {seed}: expected no client service, served by {index}");
+    }
+}
+
+/// Reported sequence 1. Nodes 0 to 2 move to nodes 3 to 5; node 3 misses
+/// the joint entry, which commits with nodes 4 and 5. Then nodes 0 and 5
+/// fail. Nodes 1 and 2 hold a majority of the old set and nodes 3 and 4 of
+/// the target. Node 3 still lists itself as a learner, and must vote anyway:
+/// whether its vote counts is the candidate's decision.
+#[tokio::test(start_paused = true)]
+async fn a_member_that_missed_the_joint_entry_votes_for_the_next_leader() {
+    let seed = 224;
+    let mut group = Group::start_members(seed, 6, 3, GateMode::Test).await;
+    let joint = strand_a_joining_voter(&group).await;
+    group.stop(0).await;
+    group.stop(5).await;
+    // Only node 1 campaigns. It needs node 3's vote for the target majority,
+    // while node 3 still refuses the joint entry.
+    for index in [2, 3, 4] {
+        group.gates[index]
+            .postpone_campaign
+            .store(true, Ordering::Release);
+    }
+    // Node 1 wins with node 3's vote. Nothing commits in its term yet,
+    // since node 3 still refuses the joint entry.
+    group
+        .node(1)
+        .raft
+        .wait(Some(TEST_TIMEOUT))
+        .state(ServerState::Leader, "node 1 leads")
+        .await
+        .unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+    assert_ne!(
+        group.node(3).view().await.unwrap().effective.revision,
+        Some(joint),
+        "seed {seed}: node 3 votes while it lacks the joint entry"
+    );
+    group.gates[3]
+        .postpone_joint
+        .store(false, Ordering::Release);
+    for index in [2, 3, 4] {
+        group.gates[index]
+            .postpone_campaign
+            .store(false, Ordering::Release);
+    }
+    // Node 5, a target voter, is gone, so the final configuration waits;
+    // the operator re-targets to the target voters that remain.
+    let leader = group.leader(0).await;
+    stays_pending(&group, leader, joint, &group.ids(&[5])).await;
+    let escape = group.ids(&[3, 4]);
+    let retargeted = group.resume(&escape, joint).await;
+    assert!(retargeted, "seed {seed}: a caller re-targets the change");
+    for index in [3, 4] {
+        group.await_configuration(index, &escape).await;
+    }
+    group.serves_clients(&[3, 4]).await;
+    group.close().await;
+}
+
+/// Reported sequence 2. Nodes 0 to 2 move to nodes 0, 3, 4 and 5; the joint
+/// configuration commits without node 5, and node 3 learns of the commit,
+/// then goes offline. A re-target to caught-up learners 6 to 8 would leave
+/// node 3, which lists itself a voter, refusing every later leader. The
+/// re-target may only use voters of the joint configuration.
+#[tokio::test(start_paused = true)]
+async fn a_retarget_keeps_every_member_that_stored_the_joint_entry_able_to_follow() {
+    let seed = 225;
+    let mut group = Group::start_members(seed, 9, 3, GateMode::Test).await;
+    let revision = group.revision(0).await;
+    let target = group.ids(&[0, 3, 4, 5]);
+    group.gates[5].postpone_joint.store(true, Ordering::Release);
+    assert_eq!(
+        group
+            .node(0)
+            .transition(vec![target.clone()], revision)
+            .await,
+        Err(MembershipError::InProgress),
+        "seed {seed}"
+    );
+    let joint = group
+        .node(0)
+        .view()
+        .await
+        .unwrap()
+        .committed
+        .revision
+        .unwrap();
+    group
+        .await_view(3, |view| view.committed.revision == Some(joint))
+        .await;
+    group.stop(3).await;
+    for outsider in [group.ids(&[6, 7, 8]), group.ids(&[0, 4, 6])] {
+        assert_eq!(
+            group.node(0).transition(vec![outsider], joint).await,
+            Err(MembershipError::InvalidConfiguration),
+            "seed {seed}"
+        );
+    }
+    // Leave out node 5, which never stored the joint entry, and node 3,
+    // which is offline.
+    let escape = group.ids(&[0, 4]);
+    group.resume(&escape, joint).await;
+    for index in [0, 4] {
+        group.await_configuration(index, &escape).await;
+    }
+    // Nodes 1 and 2 left with the final configuration and retire. Node 3
+    // returns listing itself a voter of the joint configuration; it admits
+    // nodes 0 and 4, voters of that configuration, and follows to its place.
+    group.stop(1).await;
+    group.stop(2).await;
+    group.restart(3).await;
+    let view = group
+        .await_view(3, |view| {
+            view.committed.voter_sets == [escape.clone()] && view.pending.is_none()
+        })
+        .await;
+    assert!(
+        view.committed.learners.contains_key(&group.id(3)),
+        "seed {seed}"
+    );
+    group.serves_clients(&[0, 4]).await;
+    group.close().await;
+}
+
+/// Node 3 replaces node 2 while node 1, a voter that stays, misses the joint
+/// entry. With `confirmed`, the final configuration waits for node 1;
+/// without, it commits with nodes 0 and 3. Then node 0 fails and node 2
+/// retires. Nodes 1 and 3 hold a majority of the target set.
+async fn continuing_voter_missed_the_joint_entry(confirmed: bool) {
+    let seed = if confirmed { 226 } else { 227 };
+    let mut group = Group::start_members(seed, 4, 3, GateMode::Test).await;
+    let revision = group.revision(0).await;
+    let target = group.ids(&[0, 1, 3]);
+    group.gates[1].postpone_joint.store(true, Ordering::Release);
+    group
+        .node(0)
+        .replication
+        .as_ref()
+        .unwrap()
+        .confirmation_disabled
+        .store(!confirmed, Ordering::Release);
+    let result = group
+        .node(0)
+        .transition(vec![target.clone()], revision)
+        .await;
+    if confirmed {
+        assert_eq!(result, Err(MembershipError::InProgress), "seed {seed}");
+        let joint = group
+            .node(0)
+            .view()
+            .await
+            .unwrap()
+            .committed
+            .revision
+            .unwrap();
+        stays_pending(&group, 0, joint, &group.ids(&[1])).await;
+        group.gates[1]
+            .postpone_joint
+            .store(false, Ordering::Release);
+        group.await_configuration(1, &target).await;
+    } else {
+        assert!(result.is_ok(), "seed {seed}: {result:?}");
+        group.await_configuration(3, &target).await;
+    }
+    group.stop(0).await;
+    group.stop(2).await;
+    if confirmed {
+        group.serves_clients(&[1, 3]).await;
+    } else {
+        // Node 1 lists node 3 as a learner and no voter it lists remains
+        // to vouch for it; node 3 holds the longer log and refuses node 1's
+        // campaign. Neither can lead: the confirmation is what prevents this.
+        group.gates[1]
+            .postpone_joint
+            .store(false, Ordering::Release);
+        no_client_service(&group, &[1, 3], TEST_TIMEOUT).await;
+    }
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_configuration_waits_for_a_continuing_voter_that_missed_the_joint_entry() {
+    continuing_voter_missed_the_joint_entry(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_the_confirmation_a_continuing_voter_can_deadlock_the_target() {
+    continuing_voter_missed_the_joint_entry(false).await;
+}
+
+/// Node 3 replaces node 2, which is down. The joint configuration commits
+/// with nodes 0, 1 and 3. Node 0 then appends an entry that reaches only node
+/// 3 and stops, and node 2 returns. Nodes 1 and 2 are a majority of the old
+/// set, nodes 1 and 3 of the target, and node 3 holds the longest log, so
+/// only node 3 can lead; node 2 never stored the joint entry and lists node 3
+/// as a learner. With `vouching`, node 1 vouches for node 3 to node 2.
+async fn replaced_voter_returns(vouching: bool) {
+    let seed = if vouching { 228 } else { 229 };
+    let mut group = Group::start_members(seed, 4, 3, GateMode::Test).await;
+    let target = group.ids(&[0, 1, 3]);
+    group.stop(2).await;
+    let joint = interrupt_without(&group, &target, 2).await;
+    group.network.cut(group.id(0), group.id(1), true);
+    let tail = |index: usize| {
+        let store = group.node(index);
+        async move {
+            store
+                .raft
+                .with_raft_state(|state| state.log_ids.last().map(|id| id.index))
+                .await
+                .unwrap()
+                .unwrap_or(0)
+        }
+    };
+    let before = tail(1).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), group.node(0).propose(edit(7))).await;
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while tail(3).await <= before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("seed {seed}: node 3 did not take the entry"));
+    group.stop(0).await;
+    group.vouch_disabled[2].store(!vouching, Ordering::Release);
+    group.restart(2).await;
+    if !vouching {
+        no_client_service(&group, &[1, 2, 3], TEST_TIMEOUT).await;
+        group.close().await;
+        return;
+    }
+    assert_eq!(group.leader(0).await, 3, "seed {seed}");
+    // Node 0, a target voter, is gone: re-target to nodes 1 and 3.
+    let escape = group.ids(&[1, 3]);
+    group.resume(&escape, joint).await;
+    for index in [1, 3] {
+        group.await_configuration(index, &escape).await;
+    }
+    group.serves_clients(&[1, 3]).await;
+    group.close().await;
+}
+
+/// Like `interrupt`, while node `down` is stopped.
+async fn interrupt_without(
+    group: &Group,
+    target: &BTreeSet<Uuid>,
+    down: usize,
+) -> membership::Revision {
+    let seed = group.seed;
+    let revision = group.revision(0).await;
+    group.gates[0]
+        .postpone_uniform
+        .store(true, Ordering::Release);
+    let Err(MembershipError::Interrupted(joint)) = group
+        .node(0)
+        .transition(vec![target.clone()], revision)
+        .await
+    else {
+        panic!("seed {seed}: the final configuration should defer");
+    };
+    for index in (0..group.nodes.len()).filter(|index| *index != down) {
+        group
+            .await_view(index, |view| view.committed.revision == Some(joint))
+            .await;
+    }
+    joint
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replaced_voter_that_returns_admits_the_new_leader_through_a_voter_it_lists() {
+    replaced_voter_returns(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_vouching_a_replaced_voter_that_returns_can_block_every_leader() {
+    replaced_voter_returns(false).await;
+}
+
+/// Only a voter the asker lists can vouch, and only for voters.
+#[tokio::test(start_paused = true)]
+async fn only_a_listed_voter_vouches_and_only_for_voters() {
+    let seed = 230;
+    let group = Group::start_members(seed, 4, 3, GateMode::Test).await;
+    let lane = group.node(0).replication.as_ref().unwrap();
+    let learner = group.peer(3);
+    // The reply of a learner is refused, whatever it says.
+    let refused = lane.rpc(&learner, Request::Voters, RPC_TIMEOUT).await;
+    assert_eq!(
+        refused.err().map(|error| error.kind()),
+        Some(io::ErrorKind::PermissionDenied),
+        "seed {seed}"
+    );
+    let Ok(Response::Voters { basis, voters }) =
+        lane.rpc(&group.peer(1), Request::Voters, RPC_TIMEOUT).await
+    else {
+        panic!("seed {seed}: a voter answers");
+    };
+    assert_eq!(
+        basis.map(membership::Revision::from_log_id),
+        Some(group.revision(0).await)
+    );
+    assert_eq!(
+        voters
+            .iter()
+            .map(|peer| peer.identity.node_id)
+            .collect::<BTreeSet<_>>(),
+        group.ids(&[0, 1, 2]),
+        "seed {seed}"
+    );
+
+    // What is learned lasts only under the configuration it was learned in,
+    // a later answer replaces an earlier one, and a malformed answer counts
+    // for nothing.
+    let local = group.identities[0];
+    let leader = Vote::new_committed(1, group.id(0))
+        .leader_id()
+        .to_committed();
+    let config = |index: u64| Some(crate::raft::LogId::new(leader, index));
+    let outsider = PeerIdentity {
+        node_id: Uuid::from_u128(999),
+        ..group.identities[3]
+    };
+    let mut vouched = Vouched::default();
+    vouched.merge(
+        local,
+        config(5),
+        config(9),
+        vec![Peer {
+            identity: outsider,
+            addresses: Vec::new(),
+        }],
+    );
+    assert!(vouched.admits(config(5), outsider));
+    assert!(!vouched.admits(config(6), outsider));
+    assert!(!vouched.admits(
+        config(5),
+        PeerIdentity {
+            incarnation: 2,
+            ..outsider
+        }
+    ));
+    vouched.merge(local, config(5), config(7), vec![group.peer(3)]);
+    assert!(
+        !vouched.admits(config(5), group.identities[3]),
+        "an older answer"
+    );
+    vouched.merge(local, config(5), config(10), vec![group.peer(3)]);
+    assert!(vouched.admits(config(5), group.identities[3]));
+    assert!(
+        !vouched.admits(config(5), outsider),
+        "a later answer replaces"
+    );
+    let foreign = Peer {
+        identity: PeerIdentity {
+            epoch: 2,
+            ..outsider
+        },
+        addresses: Vec::new(),
+    };
+    vouched.merge(local, config(5), config(11), vec![group.peer(1), foreign]);
+    assert!(
+        vouched.admits(config(5), group.identities[3]),
+        "a malformed answer"
+    );
+    vouched.merge(local, config(6), config(11), vec![group.peer(1)]);
+    assert!(!vouched.admits(config(6), group.identities[3]));
+    assert!(vouched.admits(config(6), group.identities[1]));
+    group.close().await;
+}
+
+/// A promotion that never commits vouches for nothing. Node 0 leads nodes 0
+/// to 2 and appends a joint entry that promotes learner node 3, which no
+/// other member stores, so it never commits. Node 1 asks node 0, the only
+/// member holding the proposal: the answer names only the committed voters.
+/// The proposal is then abandoned: node 0 stops, node 1 or 2 leads, and node
+/// 0 returns and drops the entry. Node 1's own configuration never changed,
+/// so a vouch learned from the proposal would have outlasted it; node 1
+/// refuses node 3 as a Raft sender throughout.
+#[tokio::test(start_paused = true)]
+async fn an_abandoned_promotion_never_vouches_for_its_voter() {
+    let seed = 231;
+    let mut group = Group::start_members(seed, 4, 3, GateMode::Test).await;
+    group.converge(0).await;
+    let committed = group.revision(0).await;
+    let promoted = group.identities[3];
+    // Nodes 1 and 2 refuse the joint entry and, while it stands, do not
+    // campaign: node 0 keeps leading with the proposal in its log.
+    for index in 1..4 {
+        group.gates[index]
+            .postpone_joint
+            .store(true, Ordering::Release);
+    }
+    for index in [1, 2] {
+        group.gates[index]
+            .postpone_campaign
+            .store(true, Ordering::Release);
+    }
+    let result = group
+        .node(0)
+        .transition(vec![group.ids(&[0, 1, 2, 3])], committed)
+        .await;
+    assert!(result.is_err(), "seed {seed}: {result:?}");
+    let (held, proposed) = configurations(group.node(0)).await;
+    assert_eq!(held.map(membership::Revision::from_log_id), Some(committed));
+    assert!(proposed > held, "seed {seed}: node 0 holds the proposal");
+    assert_eq!(configurations(group.node(1)).await, (held, held));
+
+    let lane = group.node(1).replication.as_ref().unwrap().clone();
+    let Ok(Response::Voters { basis, voters }) =
+        lane.rpc(&group.peer(0), Request::Voters, RPC_TIMEOUT).await
+    else {
+        panic!("seed {seed}: node 0 answers");
+    };
+    assert_eq!(basis, held, "seed {seed}: the committed configuration");
+    assert_eq!(
+        voters
+            .iter()
+            .map(|peer| peer.identity.node_id)
+            .collect::<BTreeSet<_>>(),
+        group.ids(&[0, 1, 2]),
+        "seed {seed}: an uncommitted voter is never reported"
+    );
+    let refuses = |lane: Arc<Replication>| async move {
+        lane.vouch_once().await;
+        lane.authorize_role(promoted, PeerRole::Consensus)
+            .await
+            .is_err()
+    };
+    assert!(refuses(lane.clone()).await, "seed {seed}: while proposed");
+
+    // The proposal is abandoned: a new leader of the old voters overwrites
+    // it on node 0.
+    group.stop(0).await;
+    for index in [1, 2] {
+        group.gates[index]
+            .postpone_campaign
+            .store(false, Ordering::Release);
+    }
+    let next = group.leader(0).await;
+    assert!([1, 2].contains(&next), "seed {seed}");
+    group.restart(0).await;
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while configurations(group.node(0)).await != (held, held) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("seed {seed}: node 0 kept the proposal"));
+    group.converge(next).await;
+    assert_eq!(configurations(group.node(1)).await, (held, held));
+    assert!(refuses(lane.clone()).await, "seed {seed}: after rollback");
+    drop(lane);
+    group.serves_clients(&[0, 1, 2]).await;
+    group.close().await;
+}
+
+/// The committed and effective configurations' log IDs on `store`.
+async fn configurations(
+    store: &SqliteStore,
+) -> (Option<crate::raft::LogId>, Option<crate::raft::LogId>) {
+    store
+        .raft
+        .with_raft_state(|state| {
+            let (committed, effective) = memberships(state);
+            (*committed.log_id(), *effective.log_id())
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_joint_append_whose_reply_outlasts_the_deadline_reports_interrupted() {
+    let seed = 224;
+    let group = Group::start(seed, 3).await;
+    let target = group.ids(&[0, 1]);
+    let revision = group.revision(0).await;
+    // The joint entry commits at once; its apply reply comes after the
+    // call's deadline.
+    group
+        .node(0)
+        .database
+        .delay_membership_replies(RPC_TIMEOUT * 2);
+    let result = group
+        .node(0)
+        .transition(vec![target.clone()], revision)
+        .await;
+    let view = group.node(0).view().await.unwrap();
+    let joint = view.committed.revision.unwrap();
+    assert_eq!(view.committed.voter_sets.len(), 2, "seed {seed}");
+    assert_eq!(
+        result,
+        Err(MembershipError::Interrupted(joint)),
+        "seed {seed}"
+    );
+    group
+        .node(0)
+        .database
+        .delay_membership_replies(Duration::ZERO);
+    for index in [0, 1] {
+        group.await_configuration(index, &target).await;
+    }
+    group.close().await;
+}
+
+#[test]
+fn a_failed_joint_append_reports_a_committed_joint_configuration() {
+    use openraft::vote::RaftLeaderId;
+    let id = |n: u128| Uuid::from_u128(n);
+    let nodes = |ids: &[u128]| {
+        ids.iter()
+            .map(|&n| {
+                let peer = Peer {
+                    identity: PeerIdentity {
+                        installation_id: id(1),
+                        node_id: id(n),
+                        epoch: 1,
+                        incarnation: 1,
+                    },
+                    addresses: Vec::new(),
+                };
+                (id(n), crate::raft::Member::from_peer(&peer))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let old = BTreeSet::from([id(10), id(11)]);
+    let target = BTreeSet::from([id(12), id(13)]);
+    let all = nodes(&[10, 11, 12, 13]);
+    let at = |index: u64, voters: Vec<BTreeSet<Uuid>>| {
+        let leader = Vote::new_committed(3, id(10)).leader_id().to_committed();
+        crate::raft::Membership::new(
+            Some(crate::raft::LogId::new(leader, index)),
+            openraft::Membership::new(voters, all.clone()).unwrap(),
+        )
+    };
+    let observed = at(7, vec![old.clone()]);
+    let voters = vec![old.clone(), target.clone()];
+    let joint = at(9, voters.clone());
+    assert_eq!(
+        membership::committed_joint(&observed, &joint, &voters),
+        Some(membership::Revision {
+            term: 3,
+            leader: id(10),
+            index: 9,
+        })
+    );
+    // Not committed here yet, or another change.
+    assert_eq!(
+        membership::committed_joint(&observed, &observed, &voters),
+        None
+    );
+    assert_eq!(
+        membership::committed_joint(&observed, &at(9, vec![old.clone(), old.clone()]), &voters),
+        None
+    );
+    assert_eq!(
+        membership::committed_joint(&observed, &at(11, vec![target.clone()]), &voters),
+        None
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn frame_and_membership_identity_are_checked_before_dispatch() {
     let seed = 23;
@@ -1336,6 +2843,14 @@ async fn frame_and_membership_identity_are_checked_before_dispatch() {
             ..sender
         },
     ];
+    let keepalive = wire::Envelope::keepalive(sender, lane.local);
+    let envelope = wire::Envelope::parse(&keepalive).unwrap();
+    assert!(envelope.is_keepalive());
+    envelope.check(sender, lane.local).unwrap();
+    assert!(envelope.check(lane.local, sender).is_err());
+    let mut malformed = keepalive;
+    malformed.push(0);
+    assert!(wire::Envelope::parse(&malformed).is_err());
     let wrong_destinations = [
         PeerIdentity {
             incarnation: 2,
@@ -1436,6 +2951,946 @@ async fn frame_and_membership_identity_are_checked_before_dispatch() {
     group.close().await;
 }
 
+fn report(actor: canaveral_domain::Actor, node: canaveral_domain::NodeActor, at: u64) -> Command {
+    use canaveral_domain::{CommandV2, HostPlatform, Mutation, NodeInventory};
+    Command::V2(CommandV2 {
+        actor,
+        at: 10,
+        operation: None,
+        if_match: None,
+        mutation: Mutation::ReportInventory {
+            node_id: node.node_id,
+            incarnation: node.incarnation,
+            inventory: NodeInventory {
+                platform: HostPlatform::Linux,
+                architecture: "aarch64".into(),
+                logical_cpus: 1,
+                memory_bytes: 4096,
+                gpu_memory_bytes: None,
+                reported_at: at,
+                disk: None,
+                os_name: None,
+                os_version: None,
+                virtualisation: None,
+                health: None,
+            },
+        },
+    })
+}
+
+/// The golden command of `kind`, acting as and naming `node`.
+fn golden_for(kind: &str, node: canaveral_domain::NodeActor) -> Command {
+    use canaveral_domain::Mutation;
+    let golden: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../canaveral-domain/tests/command_v2.json"
+    ))
+    .unwrap();
+    let value = golden["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|value| value["command"]["mutation"]["kind"] == kind)
+        .unwrap();
+    let Command::V2(mut command) = serde_json::from_value(value.clone()).unwrap();
+    command.actor = canaveral_domain::Actor::Node(node);
+    match &mut command.mutation {
+        Mutation::Assign { node: named, .. }
+        | Mutation::SetPlacementHold { node: named, .. }
+        | Mutation::Unassign { node: named, .. } => {
+            *named = node;
+        }
+        _ => panic!("{kind} names no node"),
+    }
+    Command::V2(command)
+}
+
+/// A sign-in at `at` for a session that lasts 100 seconds from then.
+fn sign_in_at(seq: u64, at: u64) -> Command {
+    let Command::V2(mut command) = sign_in_command(seq);
+    command.at = at;
+    if let canaveral_domain::Mutation::SignIn { expires_at, .. } = &mut command.mutation {
+        *expires_at = at + 100;
+    }
+    Command::V2(command)
+}
+
+/// `command` at time `at`.
+fn at(command: Command, at: u64) -> Command {
+    let Command::V2(mut command) = command;
+    command.at = at;
+    Command::V2(command)
+}
+
+/// The domain's durable clock on `store`.
+async fn durable_clock(store: &SqliteStore) -> canaveral_domain::Maintenance {
+    use canaveral_domain::{Maintenance, Reader, Record, RecordKey};
+    store
+        .database
+        .snapshot(|rows| {
+            Ok(match rows.get(&RecordKey::Maintenance)? {
+                Some(Record::Maintenance(state)) => state,
+                _ => Maintenance::default(),
+            })
+        })
+        .await
+        .unwrap()
+}
+
+fn rejected(result: io::Result<Response>) -> Option<canaveral_domain::ErrorCode> {
+    match result {
+        Ok(Response::Outcome(Outcome::V1(canaveral_domain::Applied::Rejected(code)))) => Some(code),
+        _ => None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn forwarded_control_authority_needs_a_committed_voter() {
+    use canaveral_domain::{Actor, Applied, ErrorCode, NodeActor};
+    let seed = 32;
+    let mut group = Group::start(seed, 3).await;
+    group.converge(0).await;
+    let leader = group.node(0);
+    let lane = leader.replication.as_ref().unwrap();
+    let voter = group.identities[1];
+    // A learner the leader knows from the membership; it never runs.
+    let learner = PeerIdentity {
+        node_id: Uuid::from_u128(990),
+        ..voter
+    };
+    let revision = leader.view().await.unwrap().effective.revision.unwrap();
+    leader
+        .add_learner(
+            Peer {
+                identity: learner,
+                addresses: Vec::new(),
+            },
+            revision,
+        )
+        .await
+        .unwrap();
+    let worker = NodeActor {
+        node_id: Uuid::from_u128(77),
+        incarnation: 1,
+    };
+    let own = NodeActor {
+        node_id: learner.node_id,
+        incarnation: learner.incarnation,
+    };
+
+    // The leader refuses a learner's sign-in and its relayed report before
+    // proposing them, and still admits what the learner holds itself.
+    for (label, command) in [
+        ("sign-in", sign_in_command(40)),
+        ("relayed report", report(Actor::Node(worker), worker, 7_100)),
+        ("session credential", edit(1)),
+    ] {
+        let result = lane
+            .dispatch(learner, Request::Propose(command), &mut None)
+            .await;
+        assert_eq!(
+            result.err().map(|error| error.to_string()).as_deref(),
+            Some(REFUSED),
+            "seed {seed}: {label} from a learner"
+        );
+    }
+    let report_own = lane
+        .dispatch(
+            learner,
+            Request::Propose(report(Actor::Node(own), own, 7_101)),
+            &mut None,
+        )
+        .await;
+    assert!(
+        rejected(report_own).is_some_and(|code| code != ErrorCode::Forbidden),
+        "seed {seed}: a learner's own report reaches the domain"
+    );
+    // A voter signs in an account whose password it verified.
+    assert!(
+        matches!(
+            lane.dispatch(voter, Request::Propose(sign_in_command(41)), &mut None)
+                .await,
+            Ok(Response::Outcome(Outcome::V1(Applied::Session(_))))
+        ),
+        "seed {seed}: a voter's sign-in"
+    );
+
+    // Every replica checks the rule again at apply, against the membership
+    // committed before the entry. An entry that passed admission and lost
+    // its authority on the way applies nothing.
+    let forwarded = |command, forwarded_by| Prepared::Command {
+        command: Box::new(command),
+        forwarded_by: Some(forwarded_by),
+    };
+    assert_eq!(
+        lane.write(forwarded(sign_in_command(42), learner))
+            .await
+            .unwrap(),
+        Applied::Rejected(ErrorCode::Forbidden).into(),
+        "seed {seed}: a learner's sign-in at apply"
+    );
+    // Nor a client credential, which every replica could copy from its
+    // verifiers; and its time moves nothing.
+    let clock = durable_clock(leader).await;
+    assert_eq!(
+        leader
+            .raft
+            .client_write(forwarded(at(edit(1), u64::MAX / 2), learner))
+            .await
+            .unwrap()
+            .data
+            .unwrap(),
+        Applied::Rejected(ErrorCode::Forbidden).into(),
+        "seed {seed}: a learner's session credential at apply"
+    );
+    assert_eq!(
+        durable_clock(leader).await,
+        clock,
+        "seed {seed}: a refused entry moved the durable clock"
+    );
+    let relayed = report(Actor::Node(worker), worker, 7_102);
+    let before = lane.write(forwarded(relayed.clone(), voter)).await.unwrap();
+    assert!(
+        matches!(&before, Outcome::V1(Applied::Rejected(code)) if *code != ErrorCode::Forbidden),
+        "seed {seed}: a voter's relayed report reaches the domain: {before:?}"
+    );
+    // The relayed node joins the replication membership after admission.
+    let revision = leader.view().await.unwrap().effective.revision.unwrap();
+    leader
+        .add_learner(
+            Peer {
+                identity: PeerIdentity {
+                    node_id: worker.node_id,
+                    ..voter
+                },
+                addresses: Vec::new(),
+            },
+            revision,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        lane.write(forwarded(relayed, voter)).await.unwrap(),
+        Applied::Rejected(ErrorCode::Forbidden).into(),
+        "seed {seed}: a report relayed for a node that joined"
+    );
+    // A voter removed after admission no longer qualifies.
+    let removed = group.identities[2];
+    let revision = leader.view().await.unwrap().effective.revision.unwrap();
+    let completed = leader
+        .transition(vec![BTreeSet::from([group.id(0), group.id(1)])], revision)
+        .await
+        .unwrap_or_else(|error| panic!("seed {seed}: remove a voter: {error:?}"));
+    group.applied(1, completed.index).await;
+    assert_eq!(
+        lane.write(forwarded(sign_in_command(43), removed))
+            .await
+            .unwrap(),
+        Applied::Rejected(ErrorCode::Forbidden).into(),
+        "seed {seed}: a removed voter's sign-in at apply"
+    );
+    // The followers applied the same refusals.
+    let last = leader.health().await.unwrap().last_applied.unwrap();
+    group.applied(1, last).await;
+    group.stop(2).await;
+    group.converge(0).await;
+    group.close().await;
+}
+
+/// An internal clock tick that expects the committed clock at `expected_at`.
+fn tick(expected_at: u64, elapsed_seconds: u8) -> Command {
+    Command::V2(canaveral_domain::CommandV2 {
+        actor: canaveral_domain::Actor::Internal,
+        at: 0,
+        if_match: None,
+        operation: None,
+        mutation: canaveral_domain::Mutation::AdvanceClock {
+            expected_at,
+            elapsed_seconds,
+        },
+    })
+}
+
+/// One second of the daemon's clock driver on every running member: each
+/// member that may drive the clock reads committed time and proposes one
+/// tick from it. Returns the members that proposed.
+async fn drive_clock_once(group: &Group) -> Vec<usize> {
+    use canaveral_domain::{Actor, Query, QueryKind, View};
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut proposed = Vec::new();
+    for index in 0..group.nodes.len() {
+        let Some(store) = group.nodes[index].as_ref() else {
+            continue;
+        };
+        if !matches!(store.ephemeral_clock_available().await, Ok(true)) {
+            continue;
+        }
+        let Ok(Ok(reply)) = store
+            .read(Query {
+                actor: Actor::Internal,
+                at: 0,
+                kind: QueryKind::Clock,
+            })
+            .await
+        else {
+            continue;
+        };
+        let View::Clock(expected_at) = reply.value else {
+            panic!("seed {}: clock query", group.seed);
+        };
+        proposed.push(index);
+        let _ = store.propose(tick(expected_at, 1)).await;
+    }
+    proposed
+}
+
+/// Replicated clock ticks stay closed until #198 brings durable same-term
+/// evidence and a baseline reset after a leader change. No member drives
+/// the clock or proposes a tick, no peer forwards one, a bare tick that
+/// reaches a replicated log moves nothing, and neither wall time nor a
+/// command's own time moves committed time.
+#[tokio::test(start_paused = true)]
+async fn replicated_clock_ticks_stay_closed_until_term_evidence_exists() {
+    use canaveral_domain::{Applied, ErrorCode};
+    let seed = 35;
+    let mut group = Group::start(seed, 3).await;
+    let leader = group.leader(usize::MAX).await;
+    group.converge(leader).await;
+    for index in 0..3 {
+        assert!(
+            !group.node(index).ephemeral_clock_available().await.unwrap(),
+            "seed {seed}: replica {index} must not drive the clock"
+        );
+    }
+    let clock = durable_clock(group.node(leader)).await;
+    let base = clock.at;
+
+    // Denied tick: every member, the leader included, refuses one before
+    // Raft, so nothing is appended.
+    let before = group.node(leader).health().await.unwrap().last_applied;
+    for index in 0..3 {
+        assert_eq!(
+            group.node(index).propose(tick(base, 1)).await,
+            Ok(Applied::Rejected(ErrorCode::InvalidRequest).into()),
+            "seed {seed}: replica {index}'s tick"
+        );
+    }
+    // No rule lets a peer forward one.
+    let follower = (leader + 1) % 3;
+    let lane = group.node(leader).replication.as_ref().unwrap();
+    assert!(
+        lane.dispatch(
+            group.identities[follower],
+            Request::Propose(tick(base, 1)),
+            &mut None
+        )
+        .await
+        .is_err(),
+        "seed {seed}: a forwarded tick"
+    );
+    assert_eq!(
+        group.node(leader).health().await.unwrap().last_applied,
+        before,
+        "seed {seed}: a refused tick appends nothing"
+    );
+    // The daemon's driver finds no member that may tick, second after
+    // second, while wall time passes.
+    for second in 1..=3 {
+        assert!(
+            drive_clock_once(&group).await.is_empty(),
+            "seed {seed}: second {second}"
+        );
+    }
+    assert_eq!(durable_clock(group.node(leader)).await, clock);
+
+    // A bare tick inherited in the replicated log, such as one an earlier
+    // build appended, commits as a refusal and moves nothing on any replica.
+    let inherited = lane.write_local(tick(base, 1)).await;
+    assert_eq!(
+        inherited.unwrap(),
+        Applied::Rejected(ErrorCode::Forbidden).into(),
+        "seed {seed}: an inherited tick"
+    );
+    group.converge(leader).await;
+    for index in 0..3 {
+        assert_eq!(
+            durable_clock(group.node(index)).await,
+            clock,
+            "seed {seed}: replica {index} after an inherited tick"
+        );
+    }
+
+    // A command's own time moves nothing, however far ahead it is.
+    group
+        .node(follower)
+        .propose(sign_in_at(60, base + 1_000_000))
+        .await
+        .expect("seed {seed}: a far-future sign-in");
+    assert_eq!(durable_clock(group.node(leader)).await.at, base);
+
+    // After a leader change the new leader drives nothing either, and the
+    // committed time survives unchanged.
+    group.stop(leader).await;
+    let next = group.leader(leader).await;
+    assert!(!group.node(next).ephemeral_clock_available().await.unwrap());
+    assert!(drive_clock_once(&group).await.is_empty(), "seed {seed}");
+    assert_eq!(
+        group.node(next).propose(tick(base, 1)).await,
+        Ok(Applied::Rejected(ErrorCode::InvalidRequest).into())
+    );
+    assert_eq!(durable_clock(group.node(next)).await.at, base);
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn learner_refuses_what_needs_a_voter_before_forwarding() {
+    use canaveral_domain::{Actor, Applied, ErrorCode, NodeActor};
+    let seed = 36;
+    let group = Group::start_members(seed, 3, 2, GateMode::Test).await;
+    group.converge(0).await;
+    let index = 2;
+    let learner = group.node(index);
+    let before = group.node(0).health().await.unwrap().last_applied;
+    // Every replica holds the verifiers, so a learner never forwards a
+    // client credential or control authority; it names the remedy.
+    for (label, command) in [("session", edit(1)), ("sign-in", sign_in_command(44))] {
+        assert_eq!(
+            learner.propose(command).await,
+            Ok(Applied::Rejected(ErrorCode::VoterRequired).into()),
+            "seed {seed}: {label} from a learner"
+        );
+    }
+    assert_eq!(
+        group.node(0).health().await.unwrap().last_applied,
+        before,
+        "seed {seed}: a learner forwarded a refused write"
+    );
+    // It still forwards what its own node does, which the domain decides.
+    let own = NodeActor {
+        node_id: group.id(index),
+        incarnation: 1,
+    };
+    let outcome = learner
+        .propose(report(Actor::Node(own), own, 7_200))
+        .await
+        .unwrap();
+    assert_ne!(
+        outcome,
+        Applied::Rejected(ErrorCode::VoterRequired).into(),
+        "seed {seed}: own report"
+    );
+    assert_ne!(group.node(0).health().await.unwrap().last_applied, before);
+    // A voter forwards the same session command.
+    assert!(
+        matches!(
+            group.node(1).propose(edit(1)).await,
+            Ok(Outcome::V1(Applied::Resource(_)))
+        ),
+        "seed {seed}: a voter's session command"
+    );
+    group.converge(0).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn learner_transport_admits_only_its_own_proposals() {
+    use canaveral_domain::{Cursor, Scope, StoreError, WatchGrant, WatchScope};
+    let group = Group::start_members(38, 3, 2, GateMode::Test).await;
+    let leader = group.node(0);
+    let learner = group.node(2);
+    let lane = leader.replication.as_ref().unwrap();
+    let from = group.identities[2];
+    let vote = Vote::new_committed(900, from.node_id);
+    let snapshot = snapshot::build(&leader.database).await.unwrap();
+    let size = snapshot.snapshot.metadata().unwrap().len();
+    let before = leader.health().await.unwrap().last_applied;
+    for (name, request) in [
+        (
+            "pre-vote",
+            Request::Vote {
+                request: VoteRequest {
+                    vote: Vote::new(900, from.node_id),
+                    last_log_id: snapshot.meta.last_log_id,
+                    leadership_transfer_from: None,
+                },
+                pre_vote: true,
+            },
+        ),
+        (
+            "vote",
+            Request::Vote {
+                request: VoteRequest {
+                    vote: Vote::new(900, from.node_id),
+                    last_log_id: snapshot.meta.last_log_id,
+                    leadership_transfer_from: None,
+                },
+                pre_vote: false,
+            },
+        ),
+        (
+            "append",
+            Request::Append(
+                AppendEntriesRequest {
+                    vote,
+                    prev_log_id: snapshot.meta.last_log_id,
+                    entries: Vec::new(),
+                    leader_commit: snapshot.meta.last_log_id,
+                },
+                false,
+            ),
+        ),
+        ("barrier", Request::Barrier),
+        ("progress", Request::Progress),
+        (
+            "snapshot begin",
+            Request::SnapshotBegin {
+                vote,
+                meta: snapshot.meta,
+                size,
+                admit_learner: false,
+            },
+        ),
+        (
+            "snapshot chunk",
+            Request::SnapshotChunk {
+                offset: 0,
+                bytes: vec![0],
+            },
+        ),
+        ("snapshot finish", Request::SnapshotFinish),
+    ] {
+        let result = lane.dispatch(from, request, &mut None).await;
+        assert!(
+            matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied),
+            "{name}"
+        );
+    }
+    assert_eq!(leader.health().await.unwrap().last_applied, before);
+    let query = canaveral_domain::Query {
+        actor: canaveral_domain::Actor::Anonymous,
+        at: 10,
+        kind: canaveral_domain::QueryKind::Get(canaveral_domain::Subject::Installation),
+    };
+    assert!(matches!(
+        learner.read(query.clone()).await,
+        Err(StoreError::Unavailable)
+    ));
+    assert!(matches!(
+        learner
+            .changes(
+                Scope {
+                    actor: query.actor,
+                    at: 10,
+                    watch: WatchScope::Installation,
+                    limit: 1,
+                    grant: WatchGrant {
+                        membership_revision: Cursor(0),
+                        scope_revision: Cursor(0),
+                        organisation_revision: Cursor(0)
+                    },
+                },
+                Cursor(0)
+            )
+            .await,
+        Err(StoreError::Unavailable)
+    ));
+    assert_eq!(learner.barrier().await, Err(StoreError::Unavailable));
+    // A learner reports its replica's membership, but changes none.
+    let revision = leader.view().await.unwrap().committed.revision.unwrap();
+    let leader_view = leader.view().await.unwrap();
+    let learner_view = learner.view().await.unwrap();
+    assert_eq!(learner_view.epoch, leader_view.epoch);
+    assert_eq!(learner_view.committed, leader_view.committed);
+    assert_eq!(learner_view.effective, leader_view.effective);
+    assert_eq!(learner_view.pending, leader_view.pending);
+    assert_eq!(learner_view.pending_intent, leader_view.pending_intent);
+    assert!(learner_view.progress.contains_key(&from.node_id));
+    let extra = Peer {
+        identity: PeerIdentity {
+            node_id: Uuid::from_u128(909),
+            ..from
+        },
+        addresses: vec![],
+    };
+    assert_eq!(
+        learner.add_learner(extra, revision).await,
+        Err(MembershipError::Unavailable)
+    );
+    let voters = BTreeSet::from([group.id(0), group.id(1)]);
+    assert_eq!(
+        learner.transition(vec![voters], revision).await,
+        Err(MembershipError::Unavailable)
+    );
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn joint_leader_in_only_one_set_cannot_serve_clients() {
+    use canaveral_domain::{Applied, ErrorCode, StoreError};
+    let mut group = Group::start(39, 3).await;
+    let leader = group.node(0);
+    let lane = leader.replication.as_ref().unwrap();
+    let revision = leader.view().await.unwrap().committed.revision.unwrap();
+    let target = BTreeSet::from([group.id(1), group.id(2)]);
+    group.gates[0]
+        .postpone_uniform
+        .store(true, Ordering::Release);
+    let Err(MembershipError::Interrupted(joint)) =
+        leader.transition(vec![target.clone()], revision).await
+    else {
+        panic!("the final configuration should defer");
+    };
+
+    let (committed, effective) = lane
+        .node()
+        .unwrap()
+        .with_raft_state(|state| {
+            let (committed, effective) = memberships(state);
+            assert!(state.server_state.is_leader());
+            assert_eq!(committed.get_joint_config().len(), 2);
+            (*committed.log_id(), *effective.log_id())
+        })
+        .await
+        .unwrap();
+    assert_eq!(committed, effective);
+    assert_eq!(
+        committed.map(membership::Revision::from_log_id),
+        Some(joint)
+    );
+    group.applied(1, joint.index).await;
+
+    assert_eq!(
+        leader.propose(edit(1)).await,
+        Ok(Applied::Rejected(ErrorCode::VoterRequired).into())
+    );
+    assert_eq!(leader.barrier().await, Err(StoreError::Unavailable));
+    assert!(lane
+        .dispatch(group.identities[1], Request::Barrier, &mut None)
+        .await
+        .is_err());
+    let other = group.node(1).replication.as_ref().unwrap();
+    assert!(matches!(
+        other.dispatch(group.identities[0], Request::Barrier, &mut None).await,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+    ));
+    // The write path itself refuses a leader without voter authority before
+    // the gate or the write queue sees the command, whether the command is
+    // local or forwarded by a voter of both sets.
+    group.gates[0].saw_command.store(false, Ordering::Release);
+    for (label, result) in [
+        ("local", lane.write_local(edit(1)).await.map(drop)),
+        (
+            "forwarded",
+            lane.dispatch(group.identities[1], Request::Propose(edit(1)), &mut None)
+                .await
+                .map(drop),
+        ),
+    ] {
+        assert_eq!(
+            result.err().map(|error| error.to_string()).as_deref(),
+            Some(REFUSED),
+            "{label}"
+        );
+    }
+    assert!(!group.gates[0].saw_command.load(Ordering::Acquire));
+
+    group.gates[0]
+        .postpone_uniform
+        .store(false, Ordering::Release);
+    let rev = leader.transition(vec![target], joint).await.unwrap();
+    group.applied(1, rev.index).await;
+    group.applied(2, rev.index).await;
+    group.stop(0).await;
+    let leader = group.leader(0).await;
+    assert!(matches!(
+        group.node(leader).propose(edit(1)).await,
+        Ok(Outcome::V1(Applied::Resource(_)))
+    ));
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_learner_receives_only_paced_heartbeats() {
+    let group = Group::start_members(37, 3, 2, GateMode::Test).await;
+    group.converge(0).await;
+    let gate = &group.gates[2];
+    // Let the membership/commit traffic settle before sampling the idle link.
+    tokio::time::sleep(HEARTBEAT * 3).await;
+    let before = gate.empty_appends.load(Ordering::Acquire);
+    let start = tokio::time::Instant::now();
+    tokio::time::sleep(HEARTBEAT * 10).await;
+    let count = gate.empty_appends.load(Ordering::Acquire) - before;
+    let elapsed = start.elapsed();
+    let budget = elapsed.as_millis() / HEARTBEAT.as_millis() + 1;
+    eprintln!("{count} learner heartbeats in {elapsed:?}");
+    assert!(
+        count > 0 && count as u128 <= budget,
+        "{count} heartbeats exceeds {budget}"
+    );
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn learner_has_own_node_operations() {
+    let group = Group::start_members(40, 3, 2, GateMode::Test).await;
+    let learner = group.node(2);
+    let leader = group.node(0);
+    let marker = group.marker(2);
+    assert_eq!(learner.marker(), marker);
+    assert_eq!(learner.identity().node_id, marker.node_id);
+    assert_eq!(learner.identity().installation_id, marker.installation_id);
+    let limits = SnapshotLimits {
+        total_bytes: 4096,
+        frame_bytes: 2048,
+    };
+    learner.set_snapshot_limits(limits);
+    assert_eq!(learner.snapshot_limits(), limits);
+    assert_ne!(leader.snapshot_limits(), limits);
+    assert_eq!(
+        learner.health().await.unwrap().snapshot_install_limit_bytes,
+        4096
+    );
+    assert!(!learner.gate_faulted());
+    learner
+        .update_gate_state(|state| state.put("learner", b"local"))
+        .await
+        .unwrap();
+    assert_eq!(
+        leader
+            .update_gate_state(|state| state.get("learner"))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        learner
+            .update_gate_state(|state| state.get("learner"))
+            .await
+            .unwrap(),
+        Some(b"local".to_vec())
+    );
+
+    let lane = leader.replication.as_ref().unwrap();
+    let vote = lane
+        .node()
+        .unwrap()
+        .with_raft_state(|state| *state.vote_ref())
+        .await
+        .unwrap();
+    assert!(lane
+        .admits_learner(group.identities[2], vote)
+        .await
+        .unwrap());
+    assert!(!lane
+        .admits_learner(
+            PeerIdentity {
+                incarnation: 2,
+                ..group.identities[2]
+            },
+            vote
+        )
+        .await
+        .unwrap());
+    assert!(!lane
+        .admits_learner(group.identities[2], Vote::new_committed(900, group.id(0)))
+        .await
+        .unwrap());
+    let revision = leader.view().await.unwrap().committed.revision.unwrap();
+    let promoted = leader
+        .transition(
+            vec![BTreeSet::from([group.id(0), group.id(1), group.id(2)])],
+            revision,
+        )
+        .await
+        .unwrap();
+    group.applied(2, promoted.index).await;
+    assert!(!lane
+        .admits_learner(group.identities[2], vote)
+        .await
+        .unwrap());
+    assert!(learner.view().await.is_ok());
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn replicated_start_checks_provisioning() {
+    let mut group = Group::start(41, 3).await;
+    let marker = group.marker(0);
+    let path = group.path(0);
+    group.stop(0).await;
+    let new_network = MemoryNetwork::new(1, Arc::new(TokioClock));
+    let mismatched = new_network
+        .attach(PeerIdentity {
+            node_id: Uuid::from_u128(900),
+            ..group.identities[0]
+        })
+        .unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    let staged = fresh.path().join("store.db");
+    assert!(matches!(
+        SqliteStore::create_replicated(
+            &staged,
+            OpenOptions {
+                installation_id: Some(marker.installation_id),
+                node_id: Some(marker.node_id),
+            },
+            ReplicationOptions::new(mismatched.clone())
+        )
+        .await,
+        Err(crate::OpenError::RaftStartup)
+    ));
+    assert!(matches!(
+        SqliteStore::open_replicated(&path, marker, ReplicationOptions::new(mismatched)).await,
+        Err(crate::OpenError::RaftStartup)
+    ));
+    let wrong = new_network
+        .attach(PeerIdentity {
+            incarnation: 2,
+            ..group.identities[0]
+        })
+        .unwrap();
+    assert!(matches!(
+        SqliteStore::open_replicated(&path, marker, ReplicationOptions::new(wrong.clone())).await,
+        Err(crate::OpenError::RaftStartup)
+    ));
+    assert!(matches!(
+        SqliteStore::create_replicated_learner(&staged, marker, ReplicationOptions::new(wrong))
+            .await,
+        Err(crate::OpenError::RaftStartup)
+    ));
+    group.close().await;
+}
+
+#[test]
+fn local_entries_keep_the_bare_command_encoding() {
+    let command = edit(1);
+    let local = serde_json::to_value(Prepared::local(command.clone())).unwrap();
+    assert_eq!(local, serde_json::to_value(&command).unwrap());
+    let decoded: Prepared = serde_json::from_value(local).unwrap();
+    assert!(
+        matches!(decoded, Prepared::Command { command: decoded, forwarded_by } if *decoded == command && forwarded_by.is_none())
+    );
+    let peer = PeerIdentity {
+        installation_id: Uuid::from_u128(1),
+        node_id: Uuid::from_u128(2),
+        incarnation: 3,
+        epoch: 1,
+    };
+    let forwarded = serde_json::to_vec(&Prepared::Command {
+        command: Box::new(command.clone()),
+        forwarded_by: Some(peer),
+    })
+    .unwrap();
+    let decoded: Prepared = serde_json::from_slice(&forwarded).unwrap();
+    assert!(
+        matches!(decoded, Prepared::Command { command: decoded, forwarded_by } if *decoded == command && forwarded_by == Some(peer))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn peer_cannot_propose_node_authority_for_another_node() {
+    use canaveral_domain::{Actor, Applied, NodeActor};
+    let seed = 30;
+    let group = Group::start(seed, 3).await;
+    group.converge(0).await;
+    let leader = group.node(0);
+    let lane = leader.replication.as_ref().unwrap();
+    // Initialise created the leader's node record; the members have none.
+    let owner = NodeActor {
+        node_id: group.id(0),
+        incarnation: 1,
+    };
+    let member = NodeActor {
+        node_id: group.id(1),
+        incarnation: 1,
+    };
+    let sender = group.identities[1];
+    let before = leader.health().await.unwrap().last_applied;
+    // The domain accepts the forged report for another replication member;
+    // the peer check must refuse it, and internal authority for another
+    // node, before it is proposed.
+    let initialise = crate::tests::initialise(leader.identity());
+    // A previous incarnation of the sender's own node is not the sender.
+    let stale = NodeActor {
+        incarnation: 2,
+        ..member
+    };
+    for (label, command) in [
+        ("node actor", report(Actor::Node(owner), owner, 7_000)),
+        ("internal actor", report(Actor::Internal, owner, 7_001)),
+        ("initialise", initialise),
+        (
+            "other incarnation",
+            report(Actor::Node(stale), stale, 7_005),
+        ),
+        ("assign as other incarnation", golden_for("assign", stale)),
+        (
+            "unassign as other incarnation",
+            golden_for("unassign", stale),
+        ),
+        (
+            "placement hold as other incarnation",
+            golden_for("set_placement_hold", stale),
+        ),
+    ] {
+        let result = lane
+            .dispatch(sender, Request::Propose(command), &mut None)
+            .await;
+        assert_eq!(
+            result.err().map(|error| error.to_string()).as_deref(),
+            Some(REFUSED),
+            "seed {seed}: {label}"
+        );
+    }
+    assert_eq!(
+        leader.health().await.unwrap().last_applied,
+        before,
+        "seed {seed}: a refused proposal reached the log"
+    );
+    // The member's own report is admitted and the domain decides it.
+    let own = lane
+        .dispatch(
+            sender,
+            Request::Propose(report(Actor::Node(member), member, 7_002)),
+            &mut None,
+        )
+        .await;
+    assert!(
+        matches!(
+            own,
+            Ok(Response::Outcome(Outcome::V1(Applied::Rejected(_))))
+        ),
+        "seed {seed}: own report"
+    );
+    // So is a report relayed for a node outside the replication membership,
+    // which a control node authenticates over mutual TLS.
+    let worker = NodeActor {
+        node_id: Uuid::from_u128(77),
+        incarnation: 1,
+    };
+    let relayed = lane
+        .dispatch(
+            sender,
+            Request::Propose(report(Actor::Node(worker), worker, 7_004)),
+            &mut None,
+        )
+        .await;
+    assert!(
+        matches!(
+            relayed,
+            Ok(Response::Outcome(Outcome::V1(Applied::Rejected(_))))
+        ),
+        "seed {seed}: relayed member report"
+    );
+    // The leader's daemon may still report for itself.
+    assert!(matches!(
+        leader
+            .propose(report(Actor::Node(owner), owner, 7_003))
+            .await,
+        Ok(Outcome::V1(Applied::Resource(_)))
+    ));
+    group.close().await;
+}
+
 #[tokio::test]
 async fn replication_bounds_frames_appends_commands_and_peers() {
     let network = MemoryNetwork::new(197, Arc::new(TokioClock));
@@ -1466,7 +3921,7 @@ async fn replication_bounds_frames_appends_commands_and_peers() {
     assert!(!bounded_command(&command));
     let mut entry = crate::raft::Entry {
         log_id: crate::raft::LogId::new(vote.leader_id().to_committed(), 0),
-        payload: crate::raft::Payload::Normal(Prepared::Command(Box::new(command))),
+        payload: crate::raft::Payload::Normal(Prepared::local(command)),
     };
     let encode_append = |entry: crate::raft::Entry, n| {
         wire::Envelope::encode_request(
@@ -1500,22 +3955,25 @@ async fn write_inventory(
     seed: u64,
 ) {
     use canaveral_domain::{
-        Actor, Applied, CommandV2, HostPlatform, Mutation, NodeInventory, Resource,
+        Actor, Applied, CommandV2, HostPlatform, Mutation, NodeActor, NodeInventory, Resource,
+    };
+    // Initialise creates the first node at incarnation 1, and a node may
+    // report only its own inventory.
+    let node = NodeActor {
+        node_id,
+        incarnation: 1,
     };
     let label = (size > 0).then(|| "x".repeat(size));
     for seq in 1..=count {
         let reported_at = base + seq;
         let command = Command::V2(CommandV2 {
-            actor: Actor::Node(canaveral_domain::NodeActor {
-                node_id,
-                incarnation: 1,
-            }),
+            actor: Actor::Node(node),
             at: 10,
             operation: None,
             if_match: None,
             mutation: Mutation::ReportInventory {
                 node_id,
-                incarnation: 1,
+                incarnation: node.incarnation,
                 inventory: NodeInventory {
                     platform: HostPlatform::Linux,
                     architecture: "aarch64".into(),
@@ -1623,7 +4081,7 @@ async fn authenticated_leader_is_gated_and_failed_preflight_cannot_change_vote()
         prev_log_id: Some(previous),
         entries: vec![crate::raft::Entry {
             log_id: crate::raft::LogId::new(vote.leader_id().to_committed(), previous.index + 1),
-            payload: crate::raft::Payload::Normal(Prepared::Command(Box::new(edit(2)))),
+            payload: crate::raft::Payload::Normal(Prepared::local(edit(2))),
         }],
         leader_commit: None,
     };
@@ -2115,6 +4573,18 @@ async fn local_campaign_can_defer_bootstrap() {
     };
     assert_eq!(
         SqliteStore::open(&db, marker).await.err(),
+        Some(crate::OpenError::StoreModeMismatch),
+        "seed {seed}: pending replica accepted standalone startup"
+    );
+    assert_eq!(
+        SqliteStore::create(&db, OpenOptions::default()).await.err(),
+        Some(crate::OpenError::StoreModeMismatch),
+        "seed {seed}: pending replica accepted standalone bootstrap"
+    );
+    assert_eq!(
+        SqliteStore::open_replicated(&db, marker, ReplicationOptions::new(transport.clone()))
+            .await
+            .err(),
         Some(crate::OpenError::BootstrapPending),
         "seed {seed}: denied candidacy still initialized membership"
     );
@@ -2356,13 +4826,20 @@ async fn durable_gate_records_self_vote_and_holds_through_apply() {
 
 #[test]
 fn replication_has_no_clock_lease_authority() {
+    // Three metrics readers are known: `running` reads the server state, and
+    // `unmatched` and `await_matched` read the matched log ids of the
+    // leader's acknowledged replication. None of them is a lease.
+    let raft = include_str!("../raft.rs");
+    assert_eq!(raft.matches("let metrics = raft.metrics();").count(), 2);
+    assert_eq!(raft.matches("let mut changes = raft.metrics();").count(), 1);
     let source = [
         include_str!("mod.rs").to_owned(),
         include_str!("membership.rs").to_owned(),
         include_str!("control.rs").to_owned(),
         include_str!("diagnostics.rs").replace("let metrics = node.metrics();", ""),
         include_str!("../lib.rs").to_owned(),
-        include_str!("../raft.rs").replace("let metrics = raft.metrics();", ""),
+        raft.replace("let metrics = raft.metrics();", "")
+            .replace("let mut changes = raft.metrics();", ""),
     ];
     for text in source {
         for forbidden in [
@@ -2783,6 +5260,37 @@ async fn reopen_cleans_only_reserved_snapshot_receive_files() {
     store.shutdown().await.unwrap();
 }
 
+#[test]
+fn readme_classifies_every_store_entry_point() {
+    let readme = include_str!("../../README.md");
+    for (source, implementation) in [
+        (include_str!("../lib.rs"), "impl SqliteStore {"),
+        (include_str!("../lib.rs"), "impl Store for SqliteStore {"),
+        (include_str!("membership.rs"), "impl SqliteStore {"),
+        (include_str!("persistence.rs"), "impl crate::SqliteStore {"),
+    ] {
+        let (_, body) = source.split_once(implementation).unwrap();
+        let (body, _) = body.split_once("\n}").unwrap();
+        for line in body.lines().map(str::trim_start) {
+            let signature = line
+                .strip_prefix("pub async fn ")
+                .or_else(|| line.strip_prefix("pub fn "))
+                .or_else(|| {
+                    (implementation == "impl Store for SqliteStore {")
+                        .then(|| line.strip_prefix("async fn "))
+                        .flatten()
+                });
+            if let Some(signature) = signature {
+                let name = signature.split(['(', '<']).next().unwrap();
+                assert!(
+                    readme.contains(&format!("| `{name}` |")),
+                    "missing admission for {name}"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn control_membership_resumes_and_preserves_exact_evidence() {
     managed_joint_snapshot_round(238).await;
@@ -2897,13 +5405,13 @@ async fn managed_joint_snapshot_round(seed: u64) {
         .unwrap();
     assert_eq!(joint_evidence.predecessor, Some(initial.configuration));
     assert_eq!(joint_evidence.configuration.voter_sets.len(), 2);
-    let pending = group.node(0).view().await.unwrap().pending.unwrap();
+    let pending = group.node(0).view().await.unwrap().pending_intent.unwrap();
     assert_eq!(pending.intent, intent);
     assert_eq!(pending.joint, Some(joint));
     assert_eq!(
         group
             .node(0)
-            .withdraw_membership(intent.operation_id, prepared)
+            .abort_membership(intent.operation_id, prepared)
             .await,
         Err(MembershipError::InProgress)
     );
@@ -2951,7 +5459,14 @@ async fn managed_joint_snapshot_round(seed: u64) {
         Some(joint.index)
     );
     assert_eq!(
-        group.node(2).view().await.unwrap().pending.unwrap().joint,
+        group
+            .node(2)
+            .view()
+            .await
+            .unwrap()
+            .pending_intent
+            .unwrap()
+            .joint,
         Some(joint)
     );
     group
@@ -3068,7 +5583,21 @@ async fn managed_joint_snapshot_round(seed: u64) {
             .await,
         Err(MembershipError::EvidenceUnavailable),
     );
-    let snapshot = snapshot::current(&store.database).await.unwrap().unwrap();
+    let next = MembershipIntent {
+        operation_id: Uuid::from_u128(201),
+        expected_revision: store.view().await.unwrap().committed.revision.unwrap(),
+        change: MembershipChange::Transition {
+            voters: BTreeSet::from([group.id(leader)]),
+            departing: store.view().await.unwrap().committed.voter_sets[0]
+                .iter()
+                .filter(|id| **id != group.id(leader))
+                .map(|id| (*id, DepartingVoter::Remove))
+                .collect(),
+        },
+    };
+    let next_position = store.prepare_membership(next.clone()).await.unwrap();
+    let before = store.read_control_state().await.unwrap();
+    let snapshot = snapshot::build(&store.database).await.unwrap();
     let marker = StoreMarker {
         node_id: Uuid::from_u128(333),
         ..store.marker()
@@ -3088,6 +5617,20 @@ async fn managed_joint_snapshot_round(seed: u64) {
             .unwrap(),
         trust
     );
+    let after = receiver.read_control_state().await.unwrap();
+    assert_eq!(
+        after.pending,
+        Some(PendingMembership {
+            intent: next,
+            position: next_position,
+            joint: None,
+        })
+    );
+    assert_eq!(after.receipts, before.receipts);
+    assert!(after
+        .receipts
+        .values()
+        .any(|(_, _, saved)| *saved == receipt));
     let restored = receiver
         .committed_trust_evidence(receipt.position)
         .await
@@ -3097,6 +5640,159 @@ async fn managed_joint_snapshot_round(seed: u64) {
         canonical
     );
     receiver.shutdown().await.unwrap();
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_before_joint_is_replay_safe_and_survives_snapshot() {
+    let group = Group::start_group(247, 3, GateMode::Test, true).await;
+    let store = group.node(0);
+    let revision = store.view().await.unwrap().committed.revision.unwrap();
+    let intent = MembershipIntent {
+        operation_id: Uuid::from_u128(400),
+        expected_revision: revision,
+        change: MembershipChange::Transition {
+            voters: group.ids(&[0, 1]),
+            departing: BTreeMap::from([(group.id(2), DepartingVoter::Remove)]),
+        },
+    };
+    let position = store.prepare_membership(intent.clone()).await.unwrap();
+    *group.policy.0.lock().unwrap() = Some(MembershipStep::Joint);
+    assert_eq!(
+        store.apply_membership(intent.operation_id, revision).await,
+        Err(MembershipError::PolicyRefused)
+    );
+    let wrong = LogPosition {
+        term: position.term + 1,
+        ..position
+    };
+    assert_eq!(
+        store.abort_membership(intent.operation_id, wrong).await,
+        Err(MembershipError::IntentConflict)
+    );
+    let receipt = store
+        .abort_membership(intent.operation_id, position)
+        .await
+        .unwrap();
+    assert!(receipt.aborted);
+    assert_eq!(
+        store.abort_membership(intent.operation_id, position).await,
+        Ok(receipt)
+    );
+    assert_eq!(
+        store.apply_membership(intent.operation_id, revision).await,
+        Ok(receipt)
+    );
+    assert_eq!(store.prepare_membership(intent.clone()).await, Ok(position));
+    assert_eq!(
+        store.view().await.unwrap().committed.revision,
+        Some(revision)
+    );
+
+    let next = MembershipIntent {
+        operation_id: Uuid::from_u128(401),
+        change: MembershipChange::Transition {
+            voters: group.ids(&[0, 2]),
+            departing: BTreeMap::from([(group.id(1), DepartingVoter::Remove)]),
+        },
+        ..intent.clone()
+    };
+    let next_position = store.prepare_membership(next.clone()).await.unwrap();
+    // A duplicate committed abort must leave the later intent intact.
+    store
+        .raft
+        .client_write(Prepared::MembershipAbort {
+            operation_id: intent.operation_id,
+            intent_position: position,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .view()
+            .await
+            .unwrap()
+            .pending_intent
+            .as_ref()
+            .map(|pending| pending.position),
+        Some(next_position)
+    );
+
+    let image = snapshot::build(&store.database).await.unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let receiver = SqliteStore::create_empty_member(
+        directory.path().join("abort.db"),
+        StoreMarker {
+            node_id: Uuid::from_u128(999),
+            ..store.marker()
+        },
+    )
+    .await
+    .unwrap();
+    snapshot::install(&receiver.database, image.meta, image.snapshot)
+        .await
+        .unwrap();
+    let restored = receiver.read_control_state().await.unwrap();
+    assert_eq!(restored.pending.unwrap().intent, next);
+    assert_eq!(
+        restored.receipts.get(&receipt.position.index),
+        Some(&(intent, position, receipt))
+    );
+    receiver.shutdown().await.unwrap();
+
+    *group.policy.0.lock().unwrap() = None;
+    let completed = apply_test_membership(store, next.operation_id, revision)
+        .await
+        .unwrap();
+    assert!(!completed.aborted);
+    assert_eq!(
+        store.view().await.unwrap().committed.voter_sets,
+        vec![group.ids(&[0, 2])]
+    );
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn control_proposal_is_refused_on_inbound_append() {
+    let group = Group::start(248, 2).await;
+    let follower = group.node(1);
+    let lane = follower.replication.as_ref().unwrap();
+    let revision = follower.view().await.unwrap().committed.revision.unwrap();
+    let previous = follower
+        .raft
+        .metrics()
+        .borrow_watched()
+        .last_applied
+        .unwrap();
+    let payload = crate::raft::Payload::ControlProposal(MembershipEffect {
+        operation_id: Uuid::from_u128(402),
+        intent_position: log_position(revision),
+        previous: revision,
+        step: MembershipStep::Joint,
+        domain_effect: None,
+    });
+    let from = group.identities[0];
+    let request = Request::Append(
+        AppendEntriesRequest {
+            vote: Vote::new_committed(revision.term, from.node_id),
+            prev_log_id: Some(previous),
+            entries: vec![crate::raft::Entry {
+                log_id: crate::raft::LogId::new(
+                    *previous.committed_leader_id(),
+                    previous.index + 1,
+                ),
+                payload,
+            }],
+            leader_commit: Some(previous),
+        },
+        false,
+    );
+    assert!(matches!(lane.dispatch(from, request, &mut None).await,
+        Err(error) if error.kind() == io::ErrorKind::InvalidData));
+    assert_eq!(
+        follower.raft.metrics().borrow_watched().last_log_index,
+        Some(previous.index)
+    );
     group.close().await;
 }
 
@@ -3276,7 +5972,7 @@ async fn membership_admission_rechecks_tail_and_survives_cancellation() {
         // engine-driven work between preflight and enqueue.
         leader
             .raft
-            .client_write(Prepared::Command(Box::new(edit(1))))
+            .client_write(Prepared::local(edit(1)))
             .await
             .unwrap();
         pause.resume.notify_one();
@@ -3400,7 +6096,7 @@ async fn uncommitted_membership_fork_never_yields_trust_evidence() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn withdrawal_releases_a_stalled_membership_intent() {
+async fn abort_releases_a_stalled_membership_intent() {
     let group = Group::start_group(246, 1, GateMode::Test, true).await;
     let leader = group.node(0);
     let revision = leader.view().await.unwrap().committed.revision.unwrap();
@@ -3442,22 +6138,22 @@ async fn withdrawal_releases_a_stalled_membership_intent() {
             .await,
         Err(MembershipError::LearnerBehind)
     );
-    *group.policy.0.lock().unwrap() = Some(MembershipStep::Withdraw);
+    *group.policy.0.lock().unwrap() = Some(MembershipStep::Abort);
     assert_eq!(
         leader
-            .withdraw_membership(promotion.operation_id, prepared)
+            .abort_membership(promotion.operation_id, prepared)
             .await,
         Err(MembershipError::PolicyRefused)
     );
     *group.policy.0.lock().unwrap() = None;
     let receipt = leader
-        .withdraw_membership(promotion.operation_id, prepared)
+        .abort_membership(promotion.operation_id, prepared)
         .await
         .unwrap();
-    assert!(receipt.withdrawn);
+    assert!(receipt.aborted);
     assert_eq!(
         leader
-            .withdraw_membership(promotion.operation_id, prepared)
+            .abort_membership(promotion.operation_id, prepared)
             .await
             .unwrap(),
         receipt
@@ -3466,7 +6162,7 @@ async fn withdrawal_releases_a_stalled_membership_intent() {
         leader
             .apply_membership(promotion.operation_id, revision)
             .await,
-        Err(MembershipError::IntentConflict)
+        Ok(receipt)
     );
     let removal = MembershipIntent {
         operation_id: Uuid::from_u128(602),
@@ -3679,8 +6375,10 @@ async fn committed_endpoint_update_supplies_the_leader_api_address() {
     let view = leader.view().await.unwrap();
     assert_eq!(view.committed, evidence.configuration);
     assert_eq!(view.effective, evidence.configuration);
-    let applied = leader.read_control_snapshot().await.unwrap().unwrap();
-    assert_eq!(applied.peers, evidence.configuration.peers);
+    assert_eq!(
+        leader.applied_trust().borrow().endpoints[&group.id(0)],
+        targets
+    );
     let barrier = leader.leader_barrier().await.unwrap();
     assert_eq!(barrier.leader, group.identities[0]);
     assert_eq!(barrier.api_address, targets.api);
@@ -3696,6 +6394,7 @@ impl Group {
             ..self.identities[leader]
         });
         self.gates.push(Arc::new(TestGate::default()));
+        self.vouch_disabled.push(Arc::default());
         let peer = self.peer(index);
         let mut options = self.options(index);
         options.seed_peers = vec![self.peer(leader)];
@@ -3967,7 +6666,7 @@ async fn leaf_rotation_waits_for_offline_learner_to_apply_overlap() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn withdrawn_receipt_and_endpoint_survive_new_leader_and_snapshot() {
+async fn aborted_receipt_and_endpoint_survive_new_leader_and_snapshot() {
     let seed = 264;
     let mut group = Group::start_group(seed, 3, GateMode::Test, true).await;
     let store = group.node(0);
@@ -4000,12 +6699,12 @@ async fn withdrawn_receipt_and_endpoint_survive_new_leader_and_snapshot() {
         },
     };
     let prepared = store.prepare_membership(change.clone()).await.unwrap();
-    let withdrawn = store
-        .withdraw_membership(change.operation_id, prepared)
+    let aborted = store
+        .abort_membership(change.operation_id, prepared)
         .await
         .unwrap();
-    group.applied(1, withdrawn.position.index).await;
-    group.applied(2, withdrawn.position.index).await;
+    group.applied(1, aborted.position.index).await;
+    group.applied(2, aborted.position.index).await;
     group.gates[2]
         .postpone_campaign
         .store(true, Ordering::Release);
@@ -4017,10 +6716,10 @@ async fn withdrawn_receipt_and_endpoint_survive_new_leader_and_snapshot() {
     assert_eq!(barrier.api_address, Some(address));
     assert_eq!(
         leader
-            .withdraw_membership(change.operation_id, prepared)
+            .abort_membership(change.operation_id, prepared)
             .await
             .unwrap(),
-        withdrawn
+        aborted
     );
 
     let image = snapshot::build(&leader.database).await.unwrap();
@@ -4047,10 +6746,10 @@ async fn withdrawn_receipt_and_endpoint_survive_new_leader_and_snapshot() {
         .unwrap();
     assert_eq!(
         restored
-            .withdraw_membership(change.operation_id, prepared)
+            .abort_membership(change.operation_id, prepared)
             .await
             .unwrap(),
-        withdrawn
+        aborted
     );
     restored.shutdown().await.unwrap();
     group.close().await;
@@ -4762,43 +7461,57 @@ async fn forwarded_node_actors_require_self_or_an_explicit_committed_voter_relay
         node_id: from.node_id,
         incarnation: from.incarnation,
     };
-    let foreign = NodeActor {
+    let member = NodeActor {
         node_id: group.id(0),
         incarnation: 1,
     };
-    let proposal = |actor| {
-        let Command::V2(mut command) = edit(4_810);
-        command.actor = Actor::Node(actor);
-        Request::Propose(Command::V2(command))
+    // A node outside the replication membership, which a voter may relay.
+    let worker = NodeActor {
+        node_id: Uuid::from_u128(77),
+        incarnation: 1,
     };
-    assert!(lane.dispatch(from, proposal(own), &mut None).await.is_ok());
+    let proposal = |actor, at| Request::Propose(report(Actor::Node(actor), actor, at));
     assert!(lane
-        .dispatch(from, proposal(foreign), &mut None)
+        .dispatch(from, proposal(own, 4_810), &mut None)
+        .await
+        .is_ok());
+    assert!(lane
+        .dispatch(from, proposal(member, 4_811), &mut None)
         .await
         .is_err());
     assert!(lane
         .dispatch(
             from,
-            proposal(NodeActor {
-                incarnation: own.incarnation + 1,
-                ..own
-            }),
+            proposal(
+                NodeActor {
+                    incarnation: own.incarnation + 1,
+                    ..own
+                },
+                4_812
+            ),
             &mut None
         )
         .await
         .is_err());
-    *group.gates[0].relay_node.lock().unwrap() = Some((learner_identity, foreign));
+    // Without a gate rule, admission alone allows a voter's relay.
     assert!(lane
-        .dispatch(learner_identity, proposal(foreign), &mut None)
+        .dispatch(from, proposal(worker, 4_813), &mut None)
+        .await
+        .is_ok());
+    // A gate rule for another sender narrows the voter's relay, and a
+    // learner cannot relay even when the gate names it.
+    *group.gates[0].relay_node.lock().unwrap() = Some((learner_identity, worker));
+    assert!(lane
+        .dispatch(from, proposal(worker, 4_814), &mut None)
         .await
         .is_err());
     assert!(lane
-        .dispatch(learner_identity, Request::Propose(edit(4_812)), &mut None)
+        .dispatch(learner_identity, proposal(worker, 4_815), &mut None)
         .await
         .is_err());
-    *group.gates[0].relay_node.lock().unwrap() = Some((from, foreign));
+    *group.gates[0].relay_node.lock().unwrap() = Some((from, worker));
     assert!(lane
-        .dispatch(from, proposal(foreign), &mut None)
+        .dispatch(from, proposal(worker, 4_816), &mut None)
         .await
         .is_ok());
     group.close().await;
@@ -5298,6 +8011,7 @@ async fn renewal_roster_refusal_survives_suffix_overwrite_and_reopen() {
     let db = Database::open(
         group.path(0),
         crate::database::OpenMode::Existing(group.marker(0).into()),
+        true,
     )
     .unwrap();
     crate::raft::Backend(db.clone())
@@ -5776,7 +8490,7 @@ async fn bare_classified_command_is_refused_by_apply_on_every_replica() {
         unreachable!();
     };
     let (mut responses, first) = lane
-        .submit_batch(vec![Prepared::Command(Box::new(command))])
+        .submit_batch(vec![Prepared::local(command)])
         .await
         .unwrap();
     let response = match first {
@@ -7834,14 +10548,23 @@ async fn loss_operation_replays_through_raft_compaction_and_snapshot_install() {
     assert_eq!(restored_record, initial_record);
     let installed = restored.health().await.unwrap().snapshot_last_index;
     assert!(installed > learner_snapshot && installed >= Some(end));
-    assert_eq!(
-        restored.lookup_loss_outcome(command).await.unwrap(),
-        Some(original.outcome)
-    );
-    assert_eq!(
-        restored.lookup_loss_outcome(changed).await.unwrap(),
-        Some(refusal.outcome)
-    );
+    // A learner serves no linearizable read, so it refuses the lookup; its
+    // installed snapshot still answers both commands through the gate.
+    assert!(matches!(
+        restored.lookup_loss_outcome(command.clone()).await,
+        Err(crate::StoreError::Unavailable)
+    ));
+    for (command, outcome) in [(command, original.outcome), (changed, refusal.outcome)] {
+        let gate = group.gates[learner].clone();
+        assert_eq!(
+            restored
+                .database
+                .snapshot(move |rows| gate.lookup_loss_outcome(&command, rows))
+                .await
+                .unwrap(),
+            Some(outcome)
+        );
+    }
     group.close().await;
 }
 
@@ -8210,6 +10933,7 @@ async fn loss_commit_frontier_survives_sigkill_before_local_apply() {
             let db = Database::open(
                 directory.join(replica.to_string()).join("state.db"),
                 crate::database::OpenMode::Existing(marker.into()),
+                true,
             )
             .unwrap();
             let (pin, applied, committed, outcome) = db
@@ -8648,7 +11372,7 @@ async fn loss_history_retires_only_committed_slot_and_rolls_back_on_apply_error(
     follower
         .database
         .run(move |handle| {
-            let digest = additional.assigned.entry.digest.into_bytes();
+            let digest = additional.assigned.entry.digest.bytes();
             handle
                 .connection
                 .execute(
@@ -9012,7 +11736,12 @@ async fn loss_history_survives_sigkill_on_either_side_of_durable_boundaries() {
         .unwrap();
         child.start_kill().unwrap();
         assert_eq!(child.wait().await.unwrap().signal(), Some(9));
-        let db = Database::open(path, crate::database::OpenMode::Existing(marker.into())).unwrap();
+        let db = Database::open(
+            path,
+            crate::database::OpenMode::Existing(marker.into()),
+            true,
+        )
+        .unwrap();
         let (pinned, neighbor, applied, tail) = db
             .run(move |handle| {
                 let tx = &handle.connection;

@@ -380,7 +380,18 @@ async fn serve_watch<S: Store>(
     } = access?;
     let remain = async {
         if let Some(expires_at) = viewer.expires_at {
-            tokio::time::sleep(Duration::from_secs(expires_at.saturating_sub(now()))).await;
+            loop {
+                let Ok(clock) = state.read(Actor::Internal, QueryKind::Clock).await else {
+                    break;
+                };
+                let View::Clock(at) = clock.value else {
+                    break;
+                };
+                if at >= expires_at {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(expires_at - at)).await;
+            }
         } else {
             std::future::pending::<()>().await;
         }

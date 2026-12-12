@@ -3,6 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { EventEmitter, once } from "node:events";
 import { LiveSegmenter, MAX_LIVE_INIT_BYTES, MAX_LIVE_SEGMENT_BYTES, liveSegmentValid, startsWithKeyFrame } from "../../src/mobile-live.ts";
 import type { LiveItem } from "../../src/mobile-live.ts";
 import { LiveCaptureHub, LiveCaptureRefused } from "../../src/live-capture.ts";
@@ -173,16 +174,17 @@ function hubFixture(options: HubOptions = {}) {
 }
 const JOB = { id: "0b0b0b0b-0000-4000-8000-000000000001", generation: "0b0b0b0b-0000-4000-8000-000000000002", machineId: "0b0b0b0b-0000-4000-8000-000000000003" };
 const OTHER = { id: "0b0b0b0b-0000-4000-8000-000000000011", generation: "0b0b0b0b-0000-4000-8000-000000000012", machineId: "0b0b0b0b-0000-4000-8000-000000000013" };
-async function take(subscription: { next(ms: number): Promise<LiveViewItem | null> }, count: number, ms = 5000): Promise<LiveViewItem[]> {
+async function take(subscription: { next(ms: number): Promise<LiveViewItem | null> }, count: number, ms = 5000, wanted = (_item: LiveViewItem) => true): Promise<LiveViewItem[]> {
   const items: LiveViewItem[] = [], deadline = Date.now() + ms;
-  while (items.length < count && Date.now() < deadline) { const item = await subscription.next(100); if (item) items.push(item); }
+  while (items.length < count && Date.now() < deadline) { const item = await subscription.next(100); if (item && wanted(item)) items.push(item); }
   assert.equal(items.length, count, "live items in time"); return items;
 }
 async function receipt(f: ReturnType<typeof hubFixture>, ms = 5000): Promise<void> { for (const deadline = Date.now() + ms; Date.now() < deadline && !f.receipts.length;) await sleep(50); }
 const timers = () => process.getActiveResourcesInfo().filter(name => name === "Timeout").length;
 
-test("the hub captures only while an authorized viewer is subscribed, journals before native dispatch and reports cleanup once", async () => {
+test("the hub captures only while an authorized viewer is subscribed, journals before native dispatch and reports cleanup once", { timeout: 15000 }, async t => {
   const f = hubFixture(), handle = f.hub.acquire(JOB, f.source);
+  t.after(() => f.hub.close());
   // Acquired but unwatched: journaled, nothing native.
   await sleep(400);
   assert.equal(f.stats.sources, 0); assert.equal(f.journal.get(JOB.id)!.state, "attaching");
@@ -200,10 +202,20 @@ test("the hub captures only while an authorized viewer is subscribed, journals b
   const after = await take(late, 6);
   assert.ok(after.every(item => item.type === "segment")); assert.equal(f.stats.sources, 1); assert.equal(f.stats.open, 1);
   // Losing authority is leaving: with no authorized viewer the capture stops, and resumes for one.
+  // Wait for the hub to settle the whole epoch, including the encoder, before restoring authority.
+  const { captures } = f.hub as unknown as { captures: Map<string, { wait(): Promise<void> }> };
+  const capture = captures.get(JOB.machineId)!;
+  const events = new EventEmitter(), wait = capture.wait.bind(capture);
+  t.mock.method(capture, "wait", () => { const pending = wait(); events.emit("idle"); return pending; });
+  const stopped = once(events, "idle", { signal: t.signal });
   late.close(); other.release();
-  await sleep(1200); assert.equal(f.stats.open, 0, "the capture stopped with its last authorized viewer");
+  await stopped;
+  assert.equal(f.stats.open, 0, "the capture stopped with its last authorized viewer");
   authorized = true;
-  await sleep(600); assert.equal(f.stats.sources, 2, "an authorized viewer still subscribed gets a new run");
+  const previous = items[0]!;
+  assert.equal(previous.type, "init");
+  await take(first, 1, 5000, item => item.type === "init" && item.epoch > previous.epoch);
+  assert.equal(f.stats.sources, 2, "an authorized viewer still subscribed gets a new run");
   first.close(); handle.release();
   await receipt(f);
   assert.deepEqual(f.receipts, [{ cleaned: true }]);
@@ -361,13 +373,12 @@ test("a stopping or journal-less hub refuses captures without a journal, and sto
   // Nothing captured: closing is immediate and arms no timer, so the process can exit at once.
   const idle = hubFixture(), before = timers();
   idle.hub.reserveRecording(JOB.machineId)();
-  let began = Date.now(); await idle.hub.close();
-  assert.ok(Date.now() - began < 100); assert.equal(timers(), before);
+  await idle.hub.close();
+  assert.equal(timers(), before);
   // Stopping with a capture: its stop is proven first, and no timer outlives the close.
   const f = hubFixture(), handle = f.hub.acquire(JOB, f.source), viewer = handle.subscribe(() => true);
   await take(viewer, 3);
-  began = Date.now(); await f.hub.close();
-  assert.ok(Date.now() - began < 5000);
+  await f.hub.close();
   assert.deepEqual(f.receipts, [{ cleaned: true }]); assert.equal(f.stats.open, 0);
   viewer.close(); handle.release();
   await sleep(400); assert.ok(timers() <= before, "no additional timer of the hub is left armed");

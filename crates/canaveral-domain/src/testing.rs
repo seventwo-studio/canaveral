@@ -47,6 +47,64 @@ async fn propose(store: &impl Store, command: Command) -> Applied {
     result
 }
 
+/// Advance a prepared fixture transaction by one maintenance batch.
+pub fn advance_fixture_clock(tx: &mut impl Transaction, at: Timestamp) -> StorageResult<()> {
+    crate::apply::advance_fixture_clock(tx, at)
+}
+
+/// Panics if `rows`, a store's complete committed record set, breaks a
+/// state invariant. Durable stores call this in their tests after every
+/// command they apply, as the memory store does.
+pub fn assert_ephemeral_invariants(
+    rows: impl IntoIterator<Item = (RecordKey, Record)>,
+    after: &dyn std::fmt::Debug,
+) {
+    crate::apply::assert_invariants(&crate::store::MemoryTransaction::from_rows(rows), after);
+}
+
+/// Advance a prepared memory fixture by one maintenance batch.
+pub fn advance_memory_fixture_clock(store: &MemoryStore, at: Timestamp) {
+    store.advance_fixture_clock(at).expect("advance test clock");
+}
+
+/// Drive the replicated clock in fixtures without sleeping.
+pub async fn tick_to(store: &impl Store, target: Timestamp) {
+    let View::Clock(mut at) = store
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::Clock,
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("clock view")
+    };
+    while at < target {
+        let elapsed_seconds = (target - at).min(5) as u8;
+        assert_eq!(
+            propose(
+                store,
+                command(
+                    0,
+                    Actor::Internal,
+                    0,
+                    None,
+                    Mutation::AdvanceClock {
+                        expected_at: at,
+                        elapsed_seconds
+                    }
+                )
+            )
+            .await,
+            Applied::Empty
+        );
+        at += u64::from(elapsed_seconds);
+    }
+}
+
 async fn send(
     store: &impl Store,
     at: Timestamp,
@@ -83,7 +141,6 @@ async fn sign_in(store: &impl Store, at: Timestamp, setup: &SetupGrant, seq: u12
     let setup_actor = Actor::Setup(setup.verifier);
     for (timestamp, actor) in [
         (at, Actor::Setup(verifier(CredentialKind::Setup))),
-        (setup.expires_at, setup_actor),
         (at, Actor::Anonymous),
     ] {
         assert_eq!(
@@ -210,6 +267,16 @@ pub async fn store_conformance(store: &impl Store) {
 
 /// Run the suite with an explicit initial Unix timestamp.
 pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
+    store_conformance_at_with_clock(store, at, async |store, at| tick_to(store, at).await).await;
+}
+
+/// Run conformance with a backend fixture hook for the 24-hour pruning jump.
+/// Short expiry checks still use replicated ticks through the Store.
+pub async fn store_conformance_at_with_clock<S: Store>(
+    store: &S,
+    at: Timestamp,
+    expire_receipts: impl AsyncFn(&S, Timestamp),
+) {
     let bootstrap = setup(at, 1);
     let initialise = Mutation::Initialise {
         installation_id: id(1),
@@ -284,7 +351,7 @@ pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
     };
     for (timestamp, verifier, active) in [
         (at, bootstrap.verifier, true),
-        (bootstrap.expires_at, bootstrap.verifier, false),
+        (bootstrap.expires_at, bootstrap.verifier, true),
         (at, verifier(CredentialKind::Setup), false),
     ] {
         let reply = read(store, timestamp, Actor::Internal, status(verifier))
@@ -774,7 +841,11 @@ pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
         active_org.cursor
     );
 
-    verify_cluster(store, at, operator, owner_a, owner_b).await;
+    // These fixtures each carry many prepared mutations across awaits.
+    // Keep their futures out of the parent conformance test's stack frame.
+    Box::pin(verify_cluster(store, at, operator, owner_a, owner_b)).await;
+    let at = at + 60;
+    Box::pin(verify_volume_limits(store, at, operator)).await;
     verify_member_names(store, at, operator, owner_a, owner_b, b_project).await;
     assert_eq!(
         send(store, at, owner_b, 112, None, Mutation::SignOut).await,
@@ -802,7 +873,7 @@ pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
     );
     verify_retention(store, at, operator).await;
     verify_first_owner_setup(store, at, operator, peer).await;
-    verify_scoped_memberships(store, at, operator, a, owner_a, peer).await;
+    verify_scoped_memberships(store, at, operator, a, owner_a, peer, expire_receipts).await;
 }
 
 async fn verify_first_owner_setup(
@@ -1064,13 +1135,14 @@ async fn verify_member_names(
     assert_eq!(propose(store, edit).await, recorded);
 }
 
-async fn verify_scoped_memberships(
-    store: &impl Store,
+async fn verify_scoped_memberships<S: Store>(
+    store: &S,
     at: Timestamp,
     operator: Actor,
     org: Uuid,
     owner: Actor,
     peer: Actor,
+    expire_receipts: impl AsyncFn(&S, Timestamp),
 ) {
     let second = id(8000);
     assert!(matches!(
@@ -1418,6 +1490,7 @@ async fn verify_scoped_memberships(
         after_valid
     );
 
+    tick_to(store, at + 100).await;
     assert_eq!(
         send(
             store,
@@ -1431,10 +1504,6 @@ async fn verify_scoped_memberships(
         )
         .await,
         Applied::Rejected(ErrorCode::InvalidCredentials)
-    );
-    assert_eq!(
-        read(store, at + 200, operator, QueryKind::Me).await,
-        Err(ErrorCode::Unauthenticated)
     );
 
     // A fresh account starts with zero account-scoped receipts.
@@ -1485,61 +1554,36 @@ async fn verify_scoped_memberships(
         send(store, at + 100, quota_actor, 10_000, Some(1), rejected).await,
         Applied::Rejected(ErrorCode::InvalidRequest)
     );
-    // Advance committed command time beyond the replay window. Repeating a
-    // quiet internal command drains the queue in bounded maintenance batches.
+    // The test backend may fast-forward the 24-hour interval directly.
+    // Replicated ticks then drain any remaining eligible pruning batches.
     let later = at + 100 + RECEIPT_REPLAY_WINDOW;
-    let View::Resource(Resource::Node(node)) = read(
-        store,
-        at,
-        Actor::Internal,
-        QueryKind::LocalNode { node_id: id(1) },
-    )
-    .await
-    .unwrap()
-    .value
-    else {
-        panic!("expected local node")
-    };
-    for _ in 0..64 {
-        assert_eq!(
-            send(
-                store,
-                later,
-                Actor::Node(NodeActor {
-                    node_id: id(1),
-                    incarnation: 1
-                }),
-                1,
-                None,
-                Mutation::ReportInventory {
-                    node_id: node.id,
-                    incarnation: 1,
-                    inventory: node.inventory.clone(),
-                }
-            )
-            .await,
-            Applied::Empty
-        );
-    }
+    expire_receipts(store, later).await;
+    tick_to(store, later + 320).await;
+    let later = later + 320;
+    assert_eq!(
+        read(store, later, operator, QueryKind::Me).await,
+        Err(ErrorCode::Unauthenticated)
+    );
     let fresh_verifier = verifier(CredentialKind::Session);
-    assert!(matches!(
-        send(
-            store,
-            later,
-            Actor::Internal,
-            8202,
-            None,
-            Mutation::SignIn {
-                account_id: quota_setup.verifier.setup_account_id(),
-                checked_version: 1,
-                session_id: id(8202),
-                verifier: fresh_verifier,
-                expires_at: later + 100,
-            }
-        )
-        .await,
-        Applied::Session(_)
-    ));
+    let signed = send(
+        store,
+        later,
+        Actor::Internal,
+        8202,
+        None,
+        Mutation::SignIn {
+            account_id: quota_setup.verifier.setup_account_id(),
+            checked_version: 1,
+            session_id: id(8202),
+            verifier: fresh_verifier,
+            expires_at: later + 100,
+        },
+    )
+    .await;
+    assert!(
+        matches!(signed, Applied::Session(_)),
+        "sign-in after pruning: {signed:?}"
+    );
     assert!(matches!(
         send(
             store,
@@ -1694,7 +1738,6 @@ async fn verify_cluster(
         Mutation::PublishControlCa {
             node: control,
             ca: ca.clone(),
-            enrolment_public_key: None,
         },
     )
     .await
@@ -1716,6 +1759,7 @@ async fn verify_cluster(
         host: [HostRole::Vm].into_iter().collect(),
     };
     let budgets = NodeBudgets {
+        volume_bytes: 0,
         permanent: Resources {
             cpu_millicores: 500,
             ..Resources::default()
@@ -1956,6 +2000,7 @@ async fn verify_cluster(
                 expected_revision: 1,
                 workload_id: id(30_007),
                 request: request.clone(),
+                slot: None,
             }
         )
         .await,
@@ -2033,6 +2078,7 @@ async fn verify_cluster(
                 expected_revision: node.cluster.ledger_revision,
                 workload_id: id(30_017),
                 request,
+                slot: None,
             }
         )
         .await,
@@ -2067,7 +2113,7 @@ async fn verify_cluster(
             }
         )
         .await,
-        Applied::Resource(Resource::Node(_))
+        Applied::Recorded { .. }
     ));
     assert_eq!(
         send(
@@ -2189,6 +2235,7 @@ async fn verify_cluster(
         .await,
         Applied::Resource(Resource::JoinToken(_))
     ));
+    tick_to(store, at + 60).await;
     let View::Page(expired) = read(
         store,
         at + 60,
@@ -2304,6 +2351,195 @@ async fn verify_cluster_tenant_roles(store: &impl Store, at: Timestamp, operator
     );
 }
 
+async fn verify_volume_limits(store: &impl Store, at: Timestamp, operator: Actor) {
+    let (organisation_id, owner) = create_org(store, at, operator, 89_000).await;
+    let project = ProjectScope {
+        organisation_id,
+        project_id: id(90_000),
+    };
+    assert!(matches!(
+        send(
+            store,
+            at,
+            owner,
+            90_000,
+            None,
+            Mutation::CreateProject {
+                project,
+                name: "Volume limits".into(),
+                first_owner_id: id(1),
+            }
+        )
+        .await,
+        Applied::Resource(Resource::Project(_))
+    ));
+    let volume = |number| volume_object(project, id(number));
+    let create = |number, size_bytes| Mutation::CreateVolume {
+        object: volume(number),
+        spec: VolumeSpec {
+            size_bytes,
+            placement: VolumePlacement::Scheduled,
+        },
+    };
+    let grow = |number, size_bytes| Mutation::GrowVolume {
+        object: volume(number),
+        size_bytes,
+    };
+    let delete = |number| Mutation::DeleteVolume {
+        object: volume(number),
+    };
+    assert_eq!(
+        send(store, at, owner, 90_000, None, create(90_000, 4095)).await,
+        Applied::Rejected(ErrorCode::VolumeSizeInvalid)
+    );
+    for index in 90_001..=90_005 {
+        let bytes = match index {
+            90_004 => MAX_VOLUME_BYTES - 4096,
+            90_005 => 4096,
+            _ => MAX_VOLUME_BYTES,
+        };
+        assert!(matches!(
+            send(store, at, owner, index, None, create(index, bytes)).await,
+            Applied::Resource(Resource::Volume(_))
+        ));
+    }
+    assert_eq!(
+        send(store, at, owner, 90_006, None, create(90_006, 4096)).await,
+        Applied::Rejected(ErrorCode::VolumeQuota)
+    );
+    assert_eq!(
+        send(store, at, owner, 90_007, Some(1), grow(90_005, 8192)).await,
+        Applied::Rejected(ErrorCode::VolumeQuota)
+    );
+    assert_eq!(
+        send(store, at, owner, 90_008, Some(1), delete(90_001)).await,
+        Applied::Empty
+    );
+    assert!(matches!(
+        send(store, at, owner, 90_009, Some(1), grow(90_005, 8192)).await,
+        Applied::Resource(Resource::Volume(_))
+    ));
+
+    let View::Resource(Resource::Node(local)) = read(
+        store,
+        at,
+        Actor::Internal,
+        QueryKind::LocalNode { node_id: id(1) },
+    )
+    .await
+    .unwrap()
+    .value
+    else {
+        panic!("missing local node");
+    };
+    let node = NodeActor {
+        node_id: local.id,
+        incarnation: local.cluster.incarnation,
+    };
+    let host = Actor::Node(node);
+    let mut roles = local.cluster.roles.clone();
+    roles.host.insert(HostRole::Volume);
+    let Applied::Resource(Resource::Node(local)) = send(
+        store,
+        at,
+        host,
+        90_010,
+        None,
+        Mutation::ReportInventory {
+            node_id: node.node_id,
+            incarnation: node.incarnation,
+            inventory: NodeInventory {
+                reported_at: local.inventory.reported_at + 1,
+                disk: Some(DiskInventory {
+                    total_bytes: 1 << 30,
+                    available_bytes: 1 << 30,
+                }),
+                ..local.inventory
+            },
+        },
+    )
+    .await
+    else {
+        panic!("failed to advertise volume capacity");
+    };
+    let Applied::Resource(Resource::Node(local)) = send(
+        store,
+        at,
+        operator,
+        90_011,
+        Some(local.version),
+        Mutation::ConfigureNode {
+            node,
+            name: None,
+            roles: Some(roles),
+            budgets: Some(NodeBudgets {
+                volume_bytes: 4096,
+                ..local.cluster.budgets
+            }),
+            tenancy: Some(NodeTenancy::Dedicated {
+                organisation_id: project.organisation_id,
+            }),
+        },
+    )
+    .await
+    else {
+        panic!("failed to configure volume capacity");
+    };
+    for number in [90_012, 90_013] {
+        assert!(matches!(
+            send(store, at, owner, number, None, create(number, 4096)).await,
+            Applied::Resource(Resource::Volume(_))
+        ));
+    }
+    let allocate = |number, expected_ledger| Mutation::AllocateVolume {
+        object: volume(number),
+        copy_id: id(number + 100),
+        node,
+        expected_ledger,
+    };
+    let revision = local.cluster.ledger_revision;
+    assert!(matches!(
+        send(store, at, host, 90_014, Some(1), allocate(90_012, revision)).await,
+        Applied::Resource(Resource::Volume(_))
+    ));
+    assert_eq!(
+        send(
+            store,
+            at,
+            host,
+            90_015,
+            Some(1),
+            allocate(90_013, revision + 1)
+        )
+        .await,
+        Applied::Rejected(ErrorCode::VolumeContribution)
+    );
+    assert_eq!(
+        send(store, at, owner, 90_016, Some(2), grow(90_012, 8192)).await,
+        Applied::Rejected(ErrorCode::VolumeContribution)
+    );
+    assert_eq!(
+        send(store, at, owner, 90_017, Some(2), delete(90_012)).await,
+        Applied::Empty
+    );
+    assert!(matches!(
+        send(
+            store,
+            at,
+            host,
+            90_018,
+            Some(1),
+            allocate(90_013, revision + 2)
+        )
+        .await,
+        Applied::Resource(Resource::Volume(_))
+    ));
+    assert_eq!(
+        send(store, at, owner, 90_019, Some(2), delete(90_013)).await,
+        Applied::Empty
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2336,6 +2572,12 @@ mod tests {
 
     #[test]
     fn memory_store_conforms() {
-        block_on(store_conformance(&MemoryStore::default()));
+        block_on(store_conformance_at_with_clock(
+            &MemoryStore::default(),
+            AT,
+            async |store, at| {
+                advance_memory_fixture_clock(store, at);
+            },
+        ));
     }
 }

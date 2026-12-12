@@ -5,14 +5,1940 @@ info:
   description: |
     Canaveral's versioned phase 0 API. Requests and successful responses use JSON
     except for empty results and the WebSocket upgrade. Errors use RFC 9457
-    problem details. Use Operation-Id on every mutation and preserve it across
-    retries of the same intent. Browser cookie mutations require the configured
+    problem details. Use Operation-Id on control plane mutations and preserve it
+    across retries. Target mutations use their capability request number. Browser cookie mutations require the configured
     Origin. A foreign object and a missing object have the same problem body.
     Resource ETags are quoted versions. For lists, nextCursor resumes the same
     collection. watchCursor is the page's change checkpoint where applicable.
+    Deadlines and expiry use the installation clock, anchored at bootstrap
+    and advanced by committed elapsed time. It can lag wall time when control
+    is unavailable. Clients supply relative lifetimes. Expiring resources and
+    credentials include Canaveral-Logical-Time, Canaveral-Expires-At and
+    Canaveral-Remaining-Seconds response headers. A list reports the clock
+    in Canaveral-Logical-Time for interpreting the items' logical deadlines.
+    Ephemeral submission, renewal and placement explanation return
+    ephemeral_clock_unavailable (503) when the installation cannot advance its clock.
 servers:
   - url: /api/v1
 paths:
+  /organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/key:
+    put:
+      operationId: issueLeaseKey
+      x-domain-binding: Mutation::IssueLeaseKey
+      summary: Claim the lease key
+      description: |
+        The body names the request generation, as for cancel, renew and release. A claim
+        naming another generation of this request ID returns ephemeral_transition and changes
+        nothing.
+        Only the submitter can claim the key. After issuance, a claim with the same or a
+        different Operation-Id returns lease_key_already_issued. The server cannot recover
+        the raw key if the 201 response was lost. A timed-out claim may have committed.
+        Each handler pins its previous verifier
+        digest at admission and may propose up to three times while that digest is unchanged.
+        If another handler supersedes that digest, or all attempts race, the response is
+        lease_key_claim_raced with Retry-After. Retry with the same Operation-Id. If
+        that returns lease_key_already_issued and the client has no working key, it must
+        release the lease and request a new one to get a key. A refusal recorded in a
+        claim receipt keeps that outcome.
+        A receipt with a conflicting fingerprint returns operation_conflict.
+      x-authorization:
+        - action: use_ephemeral
+          actors: [project_owner, member, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: leaseId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EphemeralGeneration'}
+      responses:
+        "201":
+          description: The current key must be kept private. A successful retry returns a newly generated key.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IssuedLeaseKey'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities:
+    get:
+      operationId: getCapabilities
+      x-domain-binding: QueryKind::LeaseTarget
+      summary: Discover a lease's target capabilities
+      description: |
+        The returned channel identifies the host's session and must accompany every operation.
+        Two advertisement requests per lease may run concurrently. Excess requests return
+        capability_busy with Retry-After.
+      x-authorization:
+        - action: invoke_capability
+          actors: [lease_key]
+          scope: project
+      security:
+        - leaseKey: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: leaseId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      responses:
+        "200":
+          description: Agent contract version, supported operations and limits.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TargetCapabilities'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities/{capabilityOperation}:
+    put:
+      operationId: invokeCapability
+      x-domain-binding: CapabilityHop::invoke
+      summary: Invoke a target operation
+      description: |
+        Use the capability contract's typed arguments and ordered mutation number. A retry uses
+        the original channel and mutation. A missing target file or handle returns capability_not_found.
+        Lease authority failures use concealed not_found. Use the capability WebSocket for files.upload,
+        files.download, commands.inspect, terminal.attach, terminal.reconnect and terminal.write.
+        Use the Network WebSocket for network.tunnel and network.forward.
+        Directory creation uses files.write as its path and files.mkdir as its request operation.
+        Lifecycle start, stop and restart require Operation-Id and empty arguments.
+        Omit the ordered mutation number for Lifecycle. After the channel changes,
+        rediscover it and resend the same operation and Operation-Id to recover its receipt.
+        If the effect is uncertain, the host holds further Lifecycle effects while it observes
+        the same execution. Snapshot and restore are reserved and return capability_unsupported.
+      x-authorization:
+        - action: invoke_capability
+          actors: [lease_key]
+          scope: project
+      security:
+        - leaseKey: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: leaseId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - in: path
+          name: capabilityOperation
+          required: true
+          schema:
+            type: string
+            enum: [files.list, files.stat, files.read, files.write, files.upload, files.download, files.delete, terminal.open, terminal.attach, terminal.resize, terminal.write, terminal.reconnect, terminal.close, commands.run, commands.inspect, commands.cancel, display.open, display.frames, display.close, input.pointer, input.keys, input.text, input.gestures, accessibility.tree, accessibility.query, accessibility.act, apps.install, apps.launch, apps.terminate, apps.list, network.tunnel, network.forward, lifecycle.start, lifecycle.stop, lifecycle.restart, lifecycle.snapshot, lifecycle.restore]
+        - in: header
+          name: Operation-Id
+          required: false
+          description: Required for Lifecycle start, stop and restart.
+          schema: {$ref: '#/components/schemas/Id'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CapabilityCall'}
+      responses:
+        "200":
+          description: The contract-specific JSON result.
+          content:
+            application/json:
+              schema: {}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "422": {$ref: '#/components/responses/Problem422'}
+        "426": {$ref: '#/components/responses/Problem426'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "502": {$ref: '#/components/responses/Problem502'}
+        "503": {$ref: '#/components/responses/Problem503'}
+        "504": {$ref: '#/components/responses/Problem504'}
+  /organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capability-stream:
+    get:
+      operationId: streamCapabilities
+      x-domain-binding: CapabilityHop::invoke
+      summary: Exchange capability requests and results over WebSocket
+      description: |
+        Negotiate canaveral.capability.v1. Send one CapabilityCall JSON text frame at a time
+        and wait for its CapabilityFrame response before sending another. Use the last
+        acknowledged cursor when reconnecting on the same channel. A disconnected in-flight
+        mutation may have completed. Retry it with its original channel and mutation number.
+        Only text requests refresh the five-minute idle deadline. The daemon accepts at most
+        four sockets per lease and 32 in total. Remote targets are refused before upgrading.
+        Server-initiated ends send a problem frame and then Close. Code 4400 means correct the
+        request or framing. Code 4408 means reconnect after idle timeout. Code 4410 means stop
+        using the ended or revoked credential. Code 4412 means rediscover the channel before
+        sending new work. Code 1013 means retry with backoff.
+        For TCP negotiate canaveral.network.v1 and send one NetworkOpen frame within five
+        seconds. network.tunnel dials a guest port and network.forward opens a guest listener.
+        Both are pinned to 127.0.0.1. Open a new WebSocket with accept and its opaque ticket to
+        attach an incoming connection. The listener can reject the ticket. An open event
+        confirms readiness. Binary frames contain between 1 and 32768 bytes and must fit
+        within available send credit. A half_close event ends only its sender's direction.
+        A clean close follows delivery to both local sockets. Close on a listener invalidates
+        its tickets and waits for the guest to close the listener and its connections.
+        Close on a data stream cancels it. Problem frames precede abnormal closes, including
+        cancellation and channel loss. Tickets are single use and scoped to their live lease and channel.
+        Network shares the same socket admission and live lease checks. Network streams
+        have no Operation-Id, resume cursor, or replay.
+        For Display negotiate canaveral.display.v1 and send one DisplaySubscribe frame
+        within five seconds. Wait for open and grant 4194304 bytes to receive one current
+        image. Buffer the binary chunks after frame and present the PNG only after frame_end
+        and successful verification of the bytes and SHA-256 manifest. Resize precedes
+        the first image with new dimensions. Send close to end the subscription. Send
+        display.close on the capability PUT route to release the view.
+      x-authorization:
+        - action: invoke_capability
+          actors: [lease_key]
+          scope: project
+      security:
+        - leaseKey: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: leaseId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      x-websocket-request: {$ref: '#/components/schemas/CapabilityCall'}
+      x-websocket-response: {$ref: '#/components/schemas/CapabilityFrame'}
+      x-websocket-subprotocols:
+        canaveral.capability.v1:
+          request: {$ref: '#/components/schemas/CapabilityCall'}
+          response: {$ref: '#/components/schemas/CapabilityFrame'}
+        canaveral.network.v1:
+          firstRequest: {$ref: '#/components/schemas/NetworkOpen'}
+          control: {$ref: '#/components/schemas/NetworkControl'}
+          event: {$ref: '#/components/schemas/NetworkEvent'}
+          problem: {$ref: '#/components/schemas/CapabilityFrame'}
+          binary: true
+        canaveral.display.v1:
+          firstRequest: {$ref: "#/components/schemas/DisplaySubscribe"}
+          control: {$ref: "#/components/schemas/DisplayControl"}
+          event: {$ref: "#/components/schemas/DisplayEvent"}
+          problem: {$ref: "#/components/schemas/CapabilityFrame"}
+          binary: true
+      x-websocket-refusals:
+        "4400": [invalid_request, limit_exceeded, display_size_exceeded]
+        "4404": [not_found, capability_not_found]
+        "4408": deadline_exceeded
+        "4410": capability_lease_ended
+        "4412": capability_channel_lost
+        "1013": [ephemeral_clock_unavailable, unavailable]
+      responses:
+        "101":
+          description: WebSocket upgrade accepted.
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "426": {$ref: '#/components/responses/Problem426'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/projects/{projectId}/volumes:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    get:
+      operationId: listVolumes
+      x-domain-binding: "QueryKind::List(Volumes)"
+      summary: List volumes
+      x-authorization:
+        - action: read_volume
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/ListCursor"}
+        - {$ref: "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/VolumePage"}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    get:
+      operationId: getVolume
+      x-domain-binding: "QueryKind::Get(Volumes)"
+      summary: Read volume
+      x-authorization:
+        - action: read_volume
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/VolumeResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    put:
+      operationId: createVolume
+      x-domain-binding: "Mutation::CreateVolume"
+      summary: Create volume
+      x-authorization:
+        - action: write_volume
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/VolumeSpec"}
+      responses:
+        "201":
+          description: Success
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/VolumeResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    patch:
+      operationId: growVolume
+      x-domain-binding: "Mutation::GrowVolume"
+      summary: Grow a volume
+      description: Returns volume_writer_busy while the copy is attached or a dispatch is in flight.
+      x-authorization:
+        - action: write_volume
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/VolumeGrow"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/VolumeResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "422": {$ref: "#/components/responses/Problem422"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    delete:
+      operationId: deleteVolume
+      x-domain-binding: "Mutation::DeleteVolume"
+      summary: Mark for deletion volume
+      x-authorization:
+        - action: write_volume
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      responses:
+        "204":
+          description: The volume had no provisioned copy or outstanding engine operation and was deleted.
+        "200":
+          description: Deletion recorded. The resource remains visible until removal is confirmed.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/VolumeResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/recovery:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    get:
+      operationId: getVolumeRecovery
+      x-domain-binding: "QueryKind::VolumeRecovery"
+      summary: Read recovery status for a volume copy
+      x-authorization:
+        - action: edit_node
+          actors: [operator]
+          scope: visible
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      responses:
+        "200":
+          description: Recovery status
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/VolumeRecovery"}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/clear-hold:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    put:
+      operationId: clearVolumeHold
+      x-domain-binding: "Mutation::ClearVolumeHold"
+      summary: Record an operator clear of a volume hold
+      description: Uses the current copy ID and epoch. Preserves writer ownership and detach proof requirements.
+      x-authorization:
+        - action: edit_node
+          actors: [operator]
+          scope: visible
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/VolumeRecoveryInput"}
+      responses:
+        "204":
+          description: Recovery action recorded
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/discard-copy:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    put:
+      operationId: discardVolumeCopy
+      x-domain-binding: "Mutation::DiscardVolumeCopy"
+      summary: Record operator discard of a stale volume copy
+      description: Releases the charge for the stale copy. The project keeps its logical quota charge until the volume is deleted.
+      x-authorization:
+        - action: edit_node
+          actors: [operator]
+          scope: visible
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/VolumeRecoveryInput"}
+      responses:
+        "204":
+          description: Recovery action recorded
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+
+  /organisations/{organisationId}/projects/{projectId}/vms:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    get:
+      operationId: listVms
+      x-domain-binding: "QueryKind::List(Permanent)"
+      summary: List VM resources
+      x-authorization:
+        - action: read_permanent
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/ListCursor"}
+        - {$ref: "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/VmPage"}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/vms/{resourceId}:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    get:
+      operationId: getVm
+      x-domain-binding: "QueryKind::Get(Permanent)"
+      summary: Read VM resource
+      x-authorization:
+        - action: read_permanent
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/VmResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    put:
+      operationId: createVm
+      x-domain-binding: "Mutation::CreatePermanent"
+      summary: Create VM resource
+      description: Writes normally come from the direct manager. A stack assertion requires a project owner.
+      x-authorization:
+        - action: write_permanent
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/VmWrite"}
+      responses:
+        "201":
+          description: Success
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/VmResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    patch:
+      operationId: editVm
+      x-domain-binding: "Mutation::EditPermanent"
+      summary: Edit desired state for VM resource
+      description: Writes normally come from the direct manager. A stack assertion requires a project owner.
+      x-authorization:
+        - action: write_permanent
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PermanentPatch"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/VmResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    delete:
+      operationId: deleteVm
+      x-domain-binding: "Mutation::DeletePermanent"
+      summary: Mark for deletion VM resource
+      x-authorization:
+        - action: write_permanent
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      responses:
+        "200":
+          description: Deletion recorded. The resource remains visible until removal is confirmed.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/VmResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/vms/{resourceId}/management:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    put:
+      operationId: manageVm
+      x-domain-binding: "Mutation::ManagePermanent"
+      summary: Set management for VM resource
+      x-authorization:
+        - action: manage_permanent
+          actors: [project_owner]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PermanentManagement"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/VmResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/services:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    get:
+      operationId: listServices
+      x-domain-binding: "QueryKind::List(Permanent)"
+      summary: List service resources
+      x-authorization:
+        - action: read_permanent
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/ListCursor"}
+        - {$ref: "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ServicePage"}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/services/{resourceId}:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    get:
+      operationId: getService
+      x-domain-binding: "QueryKind::Get(Permanent)"
+      summary: Read service resource
+      x-authorization:
+        - action: read_permanent
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ServiceResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    put:
+      operationId: createService
+      x-domain-binding: "Mutation::CreatePermanent"
+      summary: Create service resource
+      description: Writes normally come from the direct manager. A stack assertion requires a project owner.
+      x-authorization:
+        - action: write_permanent
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ServiceWrite"}
+      responses:
+        "201":
+          description: Success
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/ServiceResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    patch:
+      operationId: editService
+      x-domain-binding: "Mutation::EditPermanent"
+      summary: Edit desired state for service resource
+      description: Writes normally come from the direct manager. A stack assertion requires a project owner.
+      x-authorization:
+        - action: write_permanent
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PermanentPatch"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/ServiceResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    delete:
+      operationId: deleteService
+      x-domain-binding: "Mutation::DeletePermanent"
+      summary: Mark for deletion service resource
+      x-authorization:
+        - action: write_permanent
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      responses:
+        "200":
+          description: Deletion recorded. The resource remains visible until removal is confirmed.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/ServiceResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/services/{resourceId}/management:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    put:
+      operationId: manageService
+      x-domain-binding: "Mutation::ManagePermanent"
+      summary: Set management for service resource
+      x-authorization:
+        - action: manage_permanent
+          actors: [project_owner]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PermanentManagement"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ServiceResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/routes:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    get:
+      operationId: listRoutes
+      x-domain-binding: "QueryKind::List(Permanent)"
+      summary: List route resources
+      x-authorization:
+        - action: read_permanent
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/ListCursor"}
+        - {$ref: "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RoutePage"}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/routes/{resourceId}:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    get:
+      operationId: getRoute
+      x-domain-binding: "QueryKind::Get(Permanent)"
+      summary: Read route resource
+      x-authorization:
+        - action: read_permanent
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RouteResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    put:
+      operationId: createRoute
+      x-domain-binding: "Mutation::CreatePermanent"
+      summary: Create route resource
+      description: Writes normally come from the direct manager. A stack assertion requires a project owner.
+      x-authorization:
+        - action: write_permanent
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/RouteWrite"}
+      responses:
+        "201":
+          description: Success
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/RouteResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    patch:
+      operationId: editRoute
+      x-domain-binding: "Mutation::EditPermanent"
+      summary: Edit desired state for route resource
+      description: Writes normally come from the direct manager. A stack assertion requires a project owner.
+      x-authorization:
+        - action: write_permanent
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PermanentPatch"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/RouteResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+    delete:
+      operationId: deleteRoute
+      x-domain-binding: "Mutation::DeletePermanent"
+      summary: Mark for deletion route resource
+      x-authorization:
+        - action: write_permanent
+          actors: [project_owner, member, permanent_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      responses:
+        "200":
+          description: Deletion recorded. The resource remains visible until removal is confirmed.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/RouteResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/management:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    put:
+      operationId: manageRoute
+      x-domain-binding: "Mutation::ManagePermanent"
+      summary: Set management for route resource
+      x-authorization:
+        - action: manage_permanent
+          actors: [project_owner]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PermanentManagement"}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RouteResource"}
+          headers:
+            ETag:
+              schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "428": {$ref: "#/components/responses/Problem428"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/ephemeral-requests:
+    get:
+      operationId: listEphemeral
+      x-domain-binding: QueryKind::List(Ephemeral)
+      summary: List ephemeral requests
+      x-authorization:
+        - action: read_ephemeral
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {$ref: '#/components/parameters/ListCursor'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EphemeralPage'}
+          headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}:
+    get:
+      operationId: getEphemeral
+      x-domain-binding: QueryKind::Get(Ephemeral)
+      summary: Read an ephemeral request
+      x-authorization:
+        - action: read_ephemeral
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EphemeralRequest'}
+          headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
+            ETag:
+              description: Strong, quoted resource version.
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+    put:
+      operationId: submitEphemeral
+      x-domain-binding: Mutation::SubmitEphemeral
+      summary: Submit an ephemeral request
+      description: After 128 refused submissions in one logical minute, a project receives rate_limited with Retry-After for additional refusals. Retry the same intent with the same operation ID.
+      x-authorization:
+        - action: use_ephemeral
+          actors: [project_owner, member, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EphemeralSubmit'}
+      responses:
+        "201":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EphemeralRequest'}
+          headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
+            ETag:
+              description: Strong, quoted resource version.
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/cancel:
+    put:
+      operationId: cancelEphemeral
+      x-domain-binding: Mutation::CancelEphemeral
+      summary: Cancel a waiting ephemeral request
+      description: Before the queue deadline the request becomes cancelled. At or after the deadline, compared with the committed logical clock at apply, it becomes deadline_passed instead. Either way it stops charging waiting quota.
+      x-authorization:
+        - action: use_ephemeral
+          actors: [project_owner, member, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EphemeralGeneration'}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EphemeralRequest'}
+          headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
+            ETag:
+              description: Strong, quoted resource version.
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/renew:
+    put:
+      operationId: renewEphemeral
+      x-domain-binding: Mutation::RenewEphemeral
+      summary: Renew an ephemeral lease
+      description: ttlSeconds is the remaining time from the committed logical clock at apply. A lease whose deadline has been reached cannot be renewed.
+      x-authorization:
+        - action: use_ephemeral
+          actors: [project_owner, member, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EphemeralRenew'}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EphemeralRequest'}
+          headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
+            ETag:
+              description: Strong, quoted resource version.
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/release:
+    put:
+      operationId: releaseEphemeral
+      x-domain-binding: Mutation::ReleaseEphemeral
+      summary: Release an ephemeral lease
+      description: Before the lease deadline the lease becomes released. At or after the deadline, compared with the committed logical clock at apply, it becomes expired instead. Quota and capacity return when the host confirms destruction.
+      x-authorization:
+        - action: use_ephemeral
+          actors: [project_owner, member, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EphemeralGeneration'}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EphemeralRequest'}
+          headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
+            ETag:
+              description: Strong, quoted resource version.
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/placement:
+    get:
+      operationId: explainEphemeral
+      x-domain-binding: QueryKind::ExplainEphemeral
+      summary: Explain placement for an ephemeral request
+      x-authorization:
+        - action: read_ephemeral
+          actors: [project_owner, member, viewer, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EphemeralPlacement'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/ephemeral-policy:
+    get:
+      operationId: getOrganisationEphemeralPolicy
+      x-domain-binding: QueryKind::EphemeralPolicy
+      summary: Get organisation ephemeral policy
+      x-authorization:
+        - action: manage_organisation_ephemeral
+          actors: [organisation_owner]
+          scope: organisation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EphemeralPolicy'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+    put:
+      operationId: setOrganisationEphemeralPolicy
+      x-domain-binding: Mutation::SetEphemeralPolicy
+      summary: Set organisation ephemeral policy
+      x-authorization:
+        - action: manage_organisation_ephemeral
+          actors: [organisation_owner]
+          scope: organisation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EphemeralPolicy'}
+      responses:
+        "200":
+          description: Policy stored. Counts report over-limit waiting requests and held slots. Held slots include permanent resources.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EphemeralPolicyImpact'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/projects/{projectId}/ephemeral-policy:
+    get:
+      operationId: getProjectEphemeralPolicy
+      x-domain-binding: QueryKind::EphemeralPolicy
+      summary: Get project ephemeral policy
+      x-authorization:
+        - action: manage_project_ephemeral
+          actors: [project_owner]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EphemeralPolicy'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+    put:
+      operationId: setProjectEphemeralPolicy
+      x-domain-binding: Mutation::SetEphemeralPolicy
+      summary: Set project ephemeral policy
+      x-authorization:
+        - action: manage_project_ephemeral
+          actors: [project_owner]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EphemeralPolicy'}
+      responses:
+        "200":
+          description: Policy stored. Counts report over-limit waiting requests and held slots. Held slots include permanent resources.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EphemeralPolicyImpact'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/ephemeral-ceiling:
+    get:
+      operationId: getOrganisationEphemeralCeiling
+      x-domain-binding: QueryKind::EphemeralCeiling
+      summary: Get organisation ephemeral ceiling
+      x-authorization:
+        - action: edit_organisation
+          actors: [operator]
+          scope: organisation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EphemeralPolicy'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+    put:
+      operationId: setOrganisationEphemeralCeiling
+      x-domain-binding: Mutation::SetEphemeralCeiling
+      summary: Set organisation ephemeral ceiling
+      x-authorization:
+        - action: edit_organisation
+          actors: [operator]
+          scope: organisation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EphemeralPolicy'}
+      responses:
+        "200":
+          description: Policy stored. Counts report over-limit waiting requests and held slots. Held slots include permanent resources.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EphemeralPolicyImpact'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /ephemeral-queue:
+    get:
+      operationId: getEphemeralQueue
+      x-domain-binding: QueryKind::EphemeralQueue
+      summary: Get ephemeral queue
+      x-authorization:
+        - action: read_node
+          actors: [operator]
+          scope: installation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EphemeralQueue'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
   /installation:
     get:
       operationId: getInstallation
@@ -117,31 +2043,6 @@ paths:
         "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: "#/components/responses/Problem500"}
         "503": {$ref: "#/components/responses/Problem503"}
-  /installation/control-set:
-    get:
-      operationId: getControlSet
-      x-domain-binding: "NodeLocal::ControlSetConfirmations"
-      summary: Read the committed control set and member confirmations
-      description: A linearizable read. Members whose last persisted confirmation differs from the current set are listed with the last position and voter sets they confirmed.
-      x-authorization:
-        - action: read_installation_diagnostics
-          actors: [operator]
-          scope: installation
-      security:
-        - sessionCookie: []
-        - sessionBearer: []
-      responses:
-        "200":
-          description: The current control set and any host members awaiting confirmation.
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/ControlSetReport"}
-        "400": {$ref: "#/components/responses/Problem400"}
-        "404": {$ref: "#/components/responses/Problem404"}
-        "405": {$ref: "#/components/responses/Problem405"}
-        "408": {$ref: "#/components/responses/Problem408"}
-        "500": {$ref: "#/components/responses/Problem500"}
-        "503": {$ref: "#/components/responses/Problem503"}
   /placement:
     get:
       operationId: explainPlacement
@@ -164,7 +2065,7 @@ paths:
         - {in: query, name: diskBytes, required: true, schema: {type: integer, minimum: 0, maximum: 9007199254740991}}
         - {in: query, name: gpuMemoryBytes, required: true, schema: {type: integer, minimum: 0, maximum: 9007199254740991}}
         - {in: query, name: organisationId, schema: {$ref: "#/components/schemas/Id"}}
-        - {in: query, name: workloadKind, schema: {enum: [general, macos_guest, ios_simulator], default: general}}
+        - {in: query, name: workloadKind, schema: {enum: [general, macos_guest, ios_simulator, windows_guest, isolated_service], default: general}}
         - {in: query, name: preemptible, schema: {type: boolean, default: false}}
         - {in: query, name: failover, schema: {type: boolean, default: false}, description: Simulate an eligible permanent failover.}
         - {in: query, name: requiredNode, schema: {$ref: '#/components/schemas/Id'}}
@@ -272,7 +2173,7 @@ paths:
         "405": {$ref: '#/components/responses/Problem405'}
         "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: '#/components/responses/Problem500'}
-        "503": {$ref: '#/components/responses/JoinMaterialUnavailable'}
+        "503": {$ref: '#/components/responses/Problem503'}
   /nodes/{nodeId}:
     parameters:
       - {$ref: '#/components/parameters/nodeId'}
@@ -479,6 +2380,9 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Organisation'}
           headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime', description: Current committed installation time. Present when setup was issued.}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry', description: Absolute logical expiry or deadline. Present when setup was issued.}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds', description: Seconds until expiry, floored at zero. Present when setup was issued.}
             ETag:
               description: Strong, quoted resource version.
               schema:
@@ -637,6 +2541,9 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/OrganisationMember'}
           headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
             ETag:
               description: Strong, quoted resource version.
               schema:
@@ -754,6 +2661,8 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/SetupAuditPage'}
+          headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
         "400": {$ref: '#/components/responses/Problem400'}
         "401": {$ref: '#/components/responses/Problem401'}
         "403": {$ref: '#/components/responses/Problem403'}
@@ -786,6 +2695,9 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/SetupAudit'}
           headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
             ETag:
               description: Strong, quoted resource version.
               schema:
@@ -822,6 +2734,10 @@ paths:
       responses:
         "204":
           description: Operation completed
+          headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
         "400": {$ref: '#/components/responses/Problem400'}
         "401": {$ref: '#/components/responses/Problem401'}
         "403": {$ref: '#/components/responses/Problem403'}
@@ -860,6 +2776,10 @@ paths:
       responses:
         "204":
           description: Operation completed
+          headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
         "400": {$ref: '#/components/responses/Problem400'}
         "401": {$ref: '#/components/responses/Problem401'}
         "403": {$ref: '#/components/responses/Problem403'}
@@ -1605,6 +3525,9 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/SessionCreated'}
           headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
             Set-Cookie:
               description: Cookie delivery only. Sets cnv_session with HttpOnly, SameSite=Strict, Path=/api/v1 and Secure under TLS.
               schema:
@@ -1851,6 +3774,8 @@ paths:
           description: "Success"
           content:
             application/json: {"schema":{"$ref":"#/components/schemas/JoinTokenPage"}}
+          headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
         "400": {"$ref":"#/components/responses/Problem400"}
         "404": {"$ref":"#/components/responses/Problem404"}
         "405": {"$ref":"#/components/responses/Problem405"}
@@ -1878,6 +3803,9 @@ paths:
           content:
             application/json: {"schema":{"$ref":"#/components/schemas/JoinToken"}}
           headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
             ETag: {"schema":{"type":"string","pattern":"^\"[1-9][0-9]*\"$"}}
         "400": {"$ref":"#/components/responses/Problem400"}
         "403": {"$ref":"#/components/responses/Problem403"}
@@ -1914,6 +3842,16 @@ paths:
         "500": {"$ref":"#/components/responses/Problem500"}
         "503": {"$ref":"#/components/responses/Problem503"}
 components:
+  headers:
+    LogicalTime:
+      description: Current committed installation time.
+      schema: {type: integer, minimum: 0}
+    LogicalExpiry:
+      description: Absolute logical expiry or deadline.
+      schema: {type: integer, minimum: 0}
+    RemainingSeconds:
+      description: Seconds until expiry, floored at zero.
+      schema: {type: integer, minimum: 0}
   securitySchemes:
     sessionCookie:
       type: apiKey
@@ -1928,6 +3866,11 @@ components:
       in: header
       name: Authorization
       description: Use ProjectKey followed by one space and the cnv_key_ token.
+    leaseKey:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: Use LeaseKey followed by one space and the cnv_lease_ token.
   parameters:
     nodeId:
       name: nodeId
@@ -2008,7 +3951,7 @@ components:
                   status:
                     const: 400
                   code:
-                    enum: [invalid_request]
+                    enum: [volume_size_invalid, invalid_request, invalid_path]
     Problem401:
       description: Authentication required or credentials invalid
       content:
@@ -2032,7 +3975,7 @@ components:
                   status:
                     const: 403
                   code:
-                    enum: [forbidden, origin_rejected, certificate_change_forbidden]
+                    enum: [volume_report_authority, forbidden, origin_rejected, certificate_change_forbidden, permission_denied]
     Problem404:
       description: Resource not found
       content:
@@ -2044,7 +3987,7 @@ components:
                   status:
                     const: 404
                   code:
-                    enum: [not_found]
+                    enum: [not_found, capability_not_found]
     Problem405:
       description: Method not allowed
       content:
@@ -2080,7 +4023,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, control_membership_required, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active]
+                    enum: [volume_shrink, volume_topology_unsupported, volume_quota, volume_contribution, volume_referenced, volume_not_ready, volume_writer_busy, volume_detach_held, volume_report_stale, permanent_quota, permanent_busy, permanent_management_conflict, permanent_report_authority, permanent_report_stale, permanent_placement_stale, ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, control_membership_required, node_has_reservations, node_has_direct_reservations, node_identity_in_use, role_has_reservations, node_not_active, failover_reserve_occupied, lease_key_already_issued, conflict, cancelled]
     Problem410:
       description: Cursor expired
       content:
@@ -2092,8 +4035,12 @@ components:
                   status:
                     const: 410
                   code:
-                    enum: [cursor_expired]
+                    enum: [cursor_expired, capability_lease_ended]
     Problem412:
+      headers:
+        ETag:
+          description: Current resource version on authorized permanent and volume mutations.
+          schema: {type: string}
       description: Resource version changed
       content:
         application/problem+json:
@@ -2130,16 +4077,21 @@ components:
                   code:
                     enum: [unsupported_media_type]
     Problem422:
-      description: Invalid node budget. The field pointer identifies the offending budget.
+      description: Invalid node budget or target capability refusal.
       content:
         application/problem+json:
           schema:
             allOf:
               - {$ref: '#/components/schemas/Problem'}
-              - required: [field]
-                properties:
+              - properties:
                   status: {const: 422}
-                  code: {enum: [budget_cpu_exceeded, budget_memory_exceeded, budget_disk_exceeded, budget_gpu_memory_exceeded, invalid_failover_reserve]}
+                  code: {enum: [budget_cpu_exceeded, budget_memory_exceeded, budget_disk_exceeded, budget_gpu_memory_exceeded, invalid_failover_reserve, capability_unsupported, limit_exceeded, display_size_exceeded, integrity_mismatch]}
+                anyOf:
+                  - required: [field]
+                    properties:
+                      code: {enum: [budget_cpu_exceeded, budget_memory_exceeded, budget_disk_exceeded, budget_gpu_memory_exceeded, invalid_failover_reserve]}
+                  - properties:
+                      code: {enum: [capability_unsupported, limit_exceeded, display_size_exceeded, integrity_mismatch]}
     Problem426:
       description: WebSocket upgrade required
       content:
@@ -2175,7 +4127,7 @@ components:
                   status:
                     const: 429
                   code:
-                    enum: [receipt_quota_exceeded, rate_limited]
+                    enum: [receipt_quota_exceeded, rate_limited, capability_busy]
       headers:
         Retry-After:
           schema:
@@ -2196,7 +4148,16 @@ components:
                   code:
                     enum: [internal]
     Problem503:
-      description: Store unavailable
+      description: >-
+        The store, ephemeral clock, or capability session is unavailable, a
+        lease claim should be retried, or the node holds no voter's authority
+        for the write (`voter_required`). Retry with backoff; for
+        `voter_required`, send the request to a control voter.
+      headers:
+        Retry-After:
+          description: For lease_key_claim_raced, wait this many seconds and retry using the same Operation-Id.
+          required: false
+          schema: {type: integer, minimum: 1}
       content:
         application/problem+json:
           schema:
@@ -2206,18 +4167,944 @@ components:
                   status:
                     const: 503
                   code:
-                    enum: [unavailable]
-    JoinMaterialUnavailable:
-      description: Store unavailable or no enrolment endpoint is advertised.
+                    enum: [unavailable, ephemeral_clock_unavailable, capability_unavailable, capability_remote, capability_channel_lost, capability_publish_uncertain, lease_key_claim_raced, voter_required]
+    Problem502:
+      description: Target capability I/O failed
       content:
         application/problem+json:
           schema:
             allOf:
               - {$ref: '#/components/schemas/Problem'}
               - properties:
-                  status: {const: 503}
-                  code: {enum: [unavailable, enrolment_unavailable]}
+                  status: {const: 502}
+                  code: {enum: [io, ssh_host_key_changed]}
+    Problem504:
+      description: Capability deadline exceeded
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - {$ref: '#/components/schemas/Problem'}
+              - properties:
+                  status: {const: 504}
+                  code: {enum: [deadline_exceeded]}
   schemas:
+    IssuedLeaseKey:
+      type: object
+      additionalProperties: false
+      required: [leaseKey]
+      properties:
+        leaseKey: {type: string, pattern: '^cnv_lease_[A-Za-z0-9_-]{43}$'}
+    CapabilityOperation:
+      type: string
+      enum: [files.list, files.stat, files.read, files.write, files.upload, files.download, files.delete, files.mkdir, terminal.open, terminal.attach, terminal.resize, terminal.write, terminal.reconnect, terminal.close, commands.run, commands.inspect, commands.cancel, display.open, display.frames, display.close, input.pointer, input.keys, input.text, input.gestures, accessibility.tree, accessibility.query, accessibility.act, apps.install, apps.launch, apps.terminate, apps.list, network.tunnel, network.forward, lifecycle.start, lifecycle.stop, lifecycle.restart, lifecycle.snapshot, lifecycle.restore]
+    CapabilityCall:
+      type: object
+      additionalProperties: false
+      required: [channel, request]
+      properties:
+        channel: {$ref: '#/components/schemas/Id'}
+        request:
+          type: object
+          additionalProperties: false
+          required: [version, operation, arguments]
+          properties:
+            version: {const: 1}
+            operation: {$ref: '#/components/schemas/CapabilityOperation'}
+            mutation: {type: integer, minimum: 1, maximum: 18446744073709551615}
+            arguments: {type: object, description: Operation-specific arguments from the capability contract.}
+    CapabilityFrame:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type, value]
+          properties:
+            type: {const: result}
+            value: {}
+        - type: object
+          additionalProperties: false
+          required: [type, problem]
+          properties:
+            type: {const: problem}
+            problem: {$ref: '#/components/schemas/Problem'}
+    TargetCapabilities:
+      type: object
+      additionalProperties: false
+      required: [channel, advertisement]
+      properties:
+        channel: {$ref: '#/components/schemas/Id'}
+        fileTransferRoute:
+          type: string
+          enum: [managed_agent, ssh]
+          description: Selected file transfer transport when a provider is available. Managed-agent bulk data is reserved for a later protocol version.
+        advertisement:
+          type: object
+          additionalProperties: false
+          required: [version, operations, limits]
+          properties:
+            version: {const: 1}
+            operations:
+              type: array
+              uniqueItems: true
+              items: {$ref: '#/components/schemas/CapabilityOperation'}
+            limits:
+              type: object
+              description: Readers may ignore additional advertised limit fields.
+              additionalProperties: true
+              properties:
+                list_entries: {type: integer, minimum: 0}
+                list_bytes: {type: integer, minimum: 0}
+                directory_scan_entries: {type: integer, minimum: 0}
+                file_bytes: {type: integer, minimum: 0}
+                transfer_bytes: {type: integer, minimum: 0}
+                chunk_bytes: {type: integer, minimum: 0}
+                concurrent_transfers: {type: integer, minimum: 0}
+                concurrent_commands: {type: integer, minimum: 0}
+                concurrent_terminals: {type: integer, minimum: 0}
+                process_output_bytes: {type: integer, minimum: 0}
+                terminal_replay_bytes: {type: integer, minimum: 0}
+                timeout_ms: {type: integer, minimum: 0}
+                idle_ms: {type: integer, minimum: 0}
+                absolute_ms: {type: integer, minimum: 0}
+                env_entries: {type: integer, minimum: 0}
+                env_bytes: {type: integer, minimum: 0}
+                stdin_bytes: {type: integer, minimum: 0}
+                reconnect_ms: {type: integer, minimum: 0}
+                receipts: {type: integer, minimum: 0}
+                network: {$ref: '#/components/schemas/NetworkLimits'}
+              required: [list_entries, list_bytes, directory_scan_entries, file_bytes, transfer_bytes, chunk_bytes, concurrent_transfers, concurrent_commands, concurrent_terminals, process_output_bytes, terminal_replay_bytes, timeout_ms, idle_ms, absolute_ms, env_entries, env_bytes, stdin_bytes, reconnect_ms, receipts]
+    NetworkLimits:
+      type: object
+      description: Listener count cannot exceed stream count. Connect, accept and idle deadlines cannot exceed the absolute lifetime.
+      additionalProperties: false
+      required: [endpoint, listeners, streams, window_bytes, connect_ms, accept_ms, idle_ms, lifetime_ms]
+      properties:
+        endpoint: {const: ipv4_loopback}
+        listeners: {type: integer, minimum: 1, maximum: 4}
+        streams: {type: integer, minimum: 1, maximum: 16}
+        window_bytes: {type: integer, minimum: 1, maximum: 32768}
+        connect_ms: {type: integer, minimum: 1, maximum: 5000}
+        accept_ms: {type: integer, minimum: 1, maximum: 10000}
+        idle_ms: {type: integer, minimum: 1, maximum: 900000}
+        lifetime_ms: {type: integer, minimum: 1, maximum: 3600000}
+    DisplaySubscribe:
+      type: object
+      additionalProperties: false
+      required: [channel, request]
+      properties:
+        channel: {$ref: '#/components/schemas/Id'}
+        request:
+          type: object
+          additionalProperties: false
+          required: [version, operation, arguments]
+          properties:
+            version: {const: 1}
+            operation: {const: display.frames}
+            arguments:
+              type: object
+              additionalProperties: false
+              required: [view, cursor, control]
+              properties:
+                view: {type: integer, minimum: 1, maximum: 18446744073709551615}
+                cursor: {type: integer, minimum: 0, maximum: 18446744073709551615}
+                control: {type: integer, minimum: 1, maximum: 18446744073709551615}
+    DisplayControl:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: {const: close}
+        - type: object
+          additionalProperties: false
+          required: [type, bytes]
+          properties:
+            type: {const: credit}
+            bytes: {const: 4194304}
+    DisplayEvent:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: {const: open}
+        - type: object
+          additionalProperties: false
+          required: [type, sequence]
+          properties:
+            type: {const: frame_end}
+            sequence: {type: integer, minimum: 1, maximum: 18446744073709551615}
+        - type: object
+          additionalProperties: false
+          required: [type, width, height]
+          properties:
+            type: {const: resize}
+            width: {type: integer, minimum: 1, maximum: 1280}
+            height: {type: integer, minimum: 1, maximum: 1024}
+        - type: object
+          additionalProperties: false
+          required: [type, frame]
+          properties:
+            type: {const: frame}
+            frame:
+              type: object
+              additionalProperties: false
+              required: [sequence, width, height, mime, manifest]
+              properties:
+                sequence: {type: integer, minimum: 1, maximum: 18446744073709551615}
+                width: {type: integer, minimum: 1, maximum: 1280}
+                height: {type: integer, minimum: 1, maximum: 1024}
+                mime: {const: image/png}
+                manifest:
+                  type: object
+                  additionalProperties: false
+                  required: [bytes, sha256]
+                  properties:
+                    bytes: {type: integer, minimum: 1, maximum: 4194304}
+                    sha256: {type: string, pattern: '^[a-f0-9]{64}$'}
+    NetworkOpen:
+      type: object
+      additionalProperties: false
+      required: [channel, request]
+      properties:
+        channel: {$ref: '#/components/schemas/Id'}
+        request:
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [operation, port]
+              properties:
+                operation: {enum: [network.tunnel, network.forward]}
+                port: {type: integer, minimum: 1, maximum: 65535}
+            - type: object
+              additionalProperties: false
+              required: [operation, ticket]
+              properties:
+                operation: {const: accept}
+                ticket: {$ref: '#/components/schemas/Id'}
+    NetworkControl:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: {enum: [half_close, close]}
+        - type: object
+          additionalProperties: false
+          required: [type, ticket]
+          properties:
+            type: {const: reject}
+            ticket: {$ref: '#/components/schemas/Id'}
+    NetworkEvent:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: {enum: [open, half_close, close]}
+        - type: object
+          additionalProperties: false
+          required: [type, bytes]
+          properties:
+            type: {const: credit}
+            bytes: {type: integer, minimum: 1, maximum: 32768}
+        - type: object
+          additionalProperties: false
+          required: [type, ticket]
+          properties:
+            type: {const: incoming}
+            ticket: {$ref: '#/components/schemas/Id'}
+    ImageRef:
+      type: object
+      required: [ id ]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+    VolumeRef:
+      type: object
+      required: [ id ]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+    SecretRef:
+      type: object
+      required: [ id ]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+    PermanentManager:
+      oneOf:
+        - type: object
+          required: [ kind ]
+          properties:
+            kind: { const: direct }
+        - type: object
+          required: [ kind, id ]
+          properties:
+            kind: { const: stack }
+            id: { $ref: "#/components/schemas/Id" }
+        - type: object
+          required: [ kind, id ]
+          properties:
+            kind: { const: gitops }
+            id: { $ref: "#/components/schemas/Id" }
+        - type: object
+          required: [ kind, id ]
+          properties:
+            kind: { const: terraform }
+            id: { $ref: "#/components/schemas/Id" }
+    PermanentWriteManager:
+      oneOf:
+        - type: object
+          required: [ kind ]
+          properties:
+            kind: { const: direct }
+        - type: object
+          required: [ kind, id ]
+          properties:
+            kind: { const: stack }
+            id: { $ref: "#/components/schemas/Id" }
+    PermanentVmBoot:
+      oneOf:
+        - type: object
+          required: [ platform, image ]
+          properties:
+            platform: { const: linux }
+            image: { $ref: "#/components/schemas/ImageRef" }
+        - type: object
+          required: [ platform, image ]
+          properties:
+            platform: { const: macos }
+            image: { $ref: "#/components/schemas/ImageRef" }
+        - type: object
+          required: [ platform, installMedia, uefi, vtpm ]
+          properties:
+            platform: { const: windows }
+            installMedia: { $ref: "#/components/schemas/ImageRef" }
+            uefi: { const: true }
+            vtpm: { const: true }
+    PermanentVmConfig:
+      type: object
+      required: [ architecture, resources, boot, volumes, secrets ]
+      properties:
+        architecture:
+          enum: [ aarch64, x86_64 ]
+        resources: { $ref: "#/components/schemas/PermanentResourceAmounts" }
+        boot: { $ref: "#/components/schemas/PermanentVmBoot" }
+        volumes:
+          type: array
+          items: { $ref: "#/components/schemas/VolumeRef" }
+          minItems: 0
+          maxItems: 8
+        secrets:
+          type: array
+          items: { $ref: "#/components/schemas/SecretRef" }
+          minItems: 0
+          maxItems: 8
+    PermanentRestartPolicy:
+      enum: [ always, on_failure, never ]
+    PermanentHealthCheck:
+      type: object
+      required: [ port, intervalSeconds, timeoutSeconds, failureThreshold ]
+      properties:
+        port: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
+        intervalSeconds: { type: integer, minimum: 1, maximum: 3600 }
+        timeoutSeconds: { type: integer, minimum: 1, maximum: 3600 }
+        failureThreshold: { type: integer, minimum: 1, maximum: 20 }
+    PermanentServicePort:
+      type: object
+      required: [ name, port ]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
+        port: { type: integer, minimum: 1, maximum: 65535 }
+    PermanentContainer:
+      type: object
+      required: [ name, image, resources, ports, restartPolicy, volumes, secrets ]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
+        image: { $ref: "#/components/schemas/ImageRef" }
+        resources: { $ref: "#/components/schemas/PermanentResourceAmounts" }
+        ports:
+          type: array
+          items: { $ref: "#/components/schemas/PermanentServicePort" }
+          minItems: 0
+          maxItems: 8
+        healthCheck:
+          anyOf:
+            - { $ref: "#/components/schemas/PermanentHealthCheck" }
+            - { type: "null" }
+        restartPolicy: { $ref: "#/components/schemas/PermanentRestartPolicy" }
+        volumes:
+          type: array
+          items: { $ref: "#/components/schemas/VolumeRef" }
+          minItems: 0
+          maxItems: 8
+        secrets:
+          type: array
+          items: { $ref: "#/components/schemas/SecretRef" }
+          minItems: 0
+          maxItems: 8
+    PermanentServiceConfig:
+      description: Tenant quota counts declared resources. Isolated placements provisionally add 100 millicores and 128 MiB per replica to the node ledger.
+      type: object
+      required: [ architecture, containers, replicas ]
+      properties:
+        architecture:
+          enum: [ aarch64, x86_64 ]
+        containers:
+          type: array
+          items: { $ref: "#/components/schemas/PermanentContainer" }
+          minItems: 1
+          maxItems: 8
+        replicas: { type: integer, minimum: 1, maximum: 32 }
+    PermanentRouteConfig:
+      type: object
+      required: [ listener, backend, audience ]
+      properties:
+        listener:
+          oneOf:
+            - type: object
+              required: [ kind, hostname ]
+              properties:
+                kind: { const: https }
+                hostname: { type: string, minLength: 3, maxLength: 253 }
+            - type: object
+              required: [ kind, port ]
+              properties:
+                kind: { const: tcp }
+                port: { type: integer, minimum: 1, maximum: 65535 }
+        backend:
+          oneOf:
+            - type: object
+              required: [ kind, serviceId, port ]
+              properties:
+                kind: { const: service }
+                serviceId: { $ref: "#/components/schemas/Id" }
+                port: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
+            - type: object
+              required: [ kind, requestId, port ]
+              properties:
+                kind: { const: environment }
+                requestId: { $ref: "#/components/schemas/Id" }
+                port: { type: integer, minimum: 1, maximum: 65535 }
+        audience:
+          enum: [ public, project_members, mesh_only ]
+    PermanentState:
+      enum: [ desired, deleting ]
+    PermanentReplicaState:
+      enum: [ starting, ready, not_ready, stopped, uncertain ]
+    VolumeBytes:
+      type: integer
+      minimum: 4096
+      maximum: 1099511627776
+      multipleOf: 4096
+    VolumePlacement:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [kind, nodeId]
+          properties:
+            kind: {const: local}
+            nodeId: {$ref: '#/components/schemas/Id'}
+        - type: object
+          additionalProperties: false
+          required: [kind]
+          properties:
+            kind: {const: scheduled}
+        - type: object
+          description: Reserved placement class, currently refused with volume_topology_unsupported.
+          additionalProperties: false
+          required: [kind, copies]
+          properties:
+            kind: {const: replicated}
+            copies: {type: integer, minimum: 0, maximum: 65535}
+    VolumeSpec:
+      type: object
+      additionalProperties: false
+      required: [sizeBytes, placement]
+      properties:
+        sizeBytes: {$ref: '#/components/schemas/VolumeBytes'}
+        placement: {$ref: '#/components/schemas/VolumePlacement'}
+    VolumeGrow:
+      type: object
+      additionalProperties: false
+      required: [sizeBytes]
+      properties:
+        sizeBytes: {$ref: '#/components/schemas/VolumeBytes'}
+    VolumeRecoveryInput:
+      type: object
+      additionalProperties: false
+      required: [copyId, epoch]
+      properties:
+        copyId: {$ref: '#/components/schemas/Id'}
+        epoch: {$ref: '#/components/schemas/Version'}
+    VolumeRecovery:
+      type: object
+      additionalProperties: false
+      required: [copyId, epoch, stale, held]
+      properties:
+        copyId: {$ref: '#/components/schemas/Id'}
+        epoch: {$ref: '#/components/schemas/Version'}
+        stale: {type: boolean}
+        held: {type: boolean}
+    VolumeState:
+      type: string
+      enum: [desired, deleting]
+    VolumeCondition:
+      type: string
+      description: Allocation pending waits for the storage host allocator to plan and commit a copy. Engine refused and stale copy are recovery conditions.
+      enum: [allocation_pending, provision_pending, growth_pending, deletion_pending, attachment_pending, detach_unconfirmed, unavailable, engine_refused, stale_copy]
+    VolumeObservation:
+      type: object
+      additionalProperties: false
+      required: [copyId, sizeBytes, attached]
+      properties:
+        copyId: {$ref: '#/components/schemas/Id'}
+        sizeBytes:
+          anyOf:
+            - {$ref: '#/components/schemas/VolumeBytes'}
+            - type: "null"
+        attached: {type: boolean}
+    VolumeResource:
+      type: object
+      additionalProperties: false
+      required: [id, project, version, generation, spec, state, observed, conditions]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        project: {$ref: '#/components/schemas/ProjectScope'}
+        version: {$ref: '#/components/schemas/Version'}
+        generation: {$ref: '#/components/schemas/Version'}
+        spec: {$ref: '#/components/schemas/VolumeSpec'}
+        state: {$ref: '#/components/schemas/VolumeState'}
+        observed:
+          anyOf:
+            - {$ref: '#/components/schemas/VolumeObservation'}
+            - type: "null"
+        conditions:
+          type: array
+          items: {$ref: '#/components/schemas/VolumeCondition'}
+    VolumePage:
+      type: object
+      additionalProperties: false
+      required: [items, nextCursor, watchCursor]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/VolumeResource'}
+        nextCursor:
+          anyOf:
+            - {$ref: '#/components/schemas/Cursor'}
+            - type: "null"
+        watchCursor:
+          anyOf:
+            - {$ref: '#/components/schemas/Cursor'}
+            - type: "null"
+    PermanentConditionType:
+      enum:
+        [
+          reference_unresolved,
+          volume_not_ready,
+          volume_writer_busy,
+          volume_detach_held,
+          publication_pending,
+          readiness_pending,
+          not_ready,
+          host_uncertain,
+          management_drift,
+          deletion_pending
+        ]
+    PermanentCondition:
+      type: object
+      required: [type, reason]
+      properties:
+        type: {$ref: '#/components/schemas/PermanentConditionType'}
+        reason: {type: string}
+        message: {type: string}
+        choices: {type: array, items: {type: string}}
+    PermanentWriteReceipt:
+      type: object
+      additionalProperties: false
+      required: [version]
+      properties:
+        version: {$ref: '#/components/schemas/Version'}
+    PermanentPatch:
+      type: object
+      additionalProperties: false
+      required: [spec]
+      properties:
+        spec:
+          type: object
+          description: RFC 7396 merge patch on the stored spec. Omitted keys are preserved, null removes an optional key and arrays are replaced in full.
+        manager: {$ref: '#/components/schemas/PermanentWriteManager'}
+    PermanentReplicaReport:
+      type: object
+      required: [ permitId, replica, generation, sequence, state, exits, restarts, stopEvidence ]
+      properties:
+        permitId: {$ref: "#/components/schemas/Version"}
+        replica: { type: integer, minimum: 0, maximum: 31 }
+        generation: { $ref: "#/components/schemas/Version" }
+        sequence: { $ref: "#/components/schemas/Version" }
+        state: { $ref: "#/components/schemas/PermanentReplicaState" }
+        exits: { type: integer, minimum: 0, maximum: 4294967295 }
+        restarts: { type: integer, minimum: 0, maximum: 4294967295 }
+        stopEvidence:
+          anyOf:
+            - enum: [ exit_confirmed, absence_confirmed ]
+            - { type: "null" }
+    PermanentManagement:
+      type: object
+      required: [ manager ]
+      properties:
+        manager: { $ref: "#/components/schemas/PermanentWriteManager" }
+    VmSpec:
+      type: object
+      required: [ schemaVersion, name, workload ]
+      properties:
+        schemaVersion: { const: 1 }
+        name: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
+        workload:
+          type: object
+          required: [ kind, config ]
+          properties:
+            kind: { const: vm }
+            config: { $ref: "#/components/schemas/PermanentVmConfig" }
+    VmWrite:
+      type: object
+      additionalProperties: false
+      required: [ spec ]
+      properties:
+        spec: { $ref: "#/components/schemas/VmSpec" }
+        manager: { $ref: "#/components/schemas/PermanentWriteManager" }
+    VmResource:
+      type: object
+      required: [ id, project, spec, version, generation, state, managedBy, drift, observed, conditions ]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        project: { $ref: "#/components/schemas/PermanentProjectScope" }
+        spec: { $ref: "#/components/schemas/VmSpec" }
+        version: { $ref: "#/components/schemas/Version" }
+        generation: { $ref: "#/components/schemas/Version" }
+        state: { $ref: "#/components/schemas/PermanentState" }
+        managedBy: { $ref: "#/components/schemas/PermanentManager" }
+        drift:
+          anyOf:
+            - { $ref: "#/components/schemas/PermanentManager" }
+            - { type: "null" }
+        observed:
+          type: array
+          items: { $ref: "#/components/schemas/PermanentReplicaReport" }
+          minItems: 0
+          maxItems: 32
+        conditions:
+          type: array
+          items: { $ref: "#/components/schemas/PermanentCondition" }
+          minItems: 0
+          maxItems: 7
+          uniqueItems: true
+    VmPage:
+      type: object
+      required: [ items, nextCursor, watchCursor ]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/VmResource" }
+          minItems: 0
+          maxItems: 200
+        nextCursor:
+          anyOf:
+            - { $ref: "#/components/schemas/Cursor" }
+            - { type: "null" }
+        watchCursor: { $ref: "#/components/schemas/Cursor" }
+    ServiceSpec:
+      type: object
+      required: [ schemaVersion, name, workload ]
+      properties:
+        schemaVersion: { const: 1 }
+        name: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
+        workload:
+          type: object
+          required: [ kind, config ]
+          properties:
+            kind: { const: service }
+            config: { $ref: "#/components/schemas/PermanentServiceConfig" }
+    ServiceWrite:
+      type: object
+      additionalProperties: false
+      required: [ spec ]
+      properties:
+        spec: { $ref: "#/components/schemas/ServiceSpec" }
+        manager: { $ref: "#/components/schemas/PermanentWriteManager" }
+    ServiceResource:
+      type: object
+      required: [ id, project, spec, version, generation, state, managedBy, drift, observed, conditions ]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        project: { $ref: "#/components/schemas/PermanentProjectScope" }
+        spec: { $ref: "#/components/schemas/ServiceSpec" }
+        version: { $ref: "#/components/schemas/Version" }
+        generation: { $ref: "#/components/schemas/Version" }
+        state: { $ref: "#/components/schemas/PermanentState" }
+        managedBy: { $ref: "#/components/schemas/PermanentManager" }
+        drift:
+          anyOf:
+            - { $ref: "#/components/schemas/PermanentManager" }
+            - { type: "null" }
+        observed:
+          type: array
+          items: { $ref: "#/components/schemas/PermanentReplicaReport" }
+          minItems: 0
+          maxItems: 32
+        conditions:
+          type: array
+          items: { $ref: "#/components/schemas/PermanentCondition" }
+          minItems: 0
+          maxItems: 7
+          uniqueItems: true
+    ServicePage:
+      type: object
+      required: [ items, nextCursor, watchCursor ]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/ServiceResource" }
+          minItems: 0
+          maxItems: 200
+        nextCursor:
+          anyOf:
+            - { $ref: "#/components/schemas/Cursor" }
+            - { type: "null" }
+        watchCursor: { $ref: "#/components/schemas/Cursor" }
+    RouteSpec:
+      type: object
+      required: [ schemaVersion, name, workload ]
+      properties:
+        schemaVersion: { const: 1 }
+        name: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
+        workload:
+          type: object
+          required: [ kind, config ]
+          properties:
+            kind: { const: route }
+            config: { $ref: "#/components/schemas/PermanentRouteConfig" }
+    RouteWrite:
+      type: object
+      additionalProperties: false
+      required: [ spec ]
+      properties:
+        spec: { $ref: "#/components/schemas/RouteSpec" }
+        manager: { $ref: "#/components/schemas/PermanentWriteManager" }
+    RouteResource:
+      type: object
+      required: [ id, project, spec, version, generation, state, managedBy, drift, observed, conditions ]
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        project: { $ref: "#/components/schemas/PermanentProjectScope" }
+        spec: { $ref: "#/components/schemas/RouteSpec" }
+        version: { $ref: "#/components/schemas/Version" }
+        generation: { $ref: "#/components/schemas/Version" }
+        state: { $ref: "#/components/schemas/PermanentState" }
+        managedBy: { $ref: "#/components/schemas/PermanentManager" }
+        drift:
+          anyOf:
+            - { $ref: "#/components/schemas/PermanentManager" }
+            - { type: "null" }
+        observed:
+          type: array
+          items: { $ref: "#/components/schemas/PermanentReplicaReport" }
+          minItems: 0
+          maxItems: 32
+        conditions:
+          type: array
+          items: { $ref: "#/components/schemas/PermanentCondition" }
+          minItems: 0
+          maxItems: 7
+          uniqueItems: true
+    RoutePage:
+      type: object
+      required: [ items, nextCursor, watchCursor ]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/RouteResource" }
+          minItems: 0
+          maxItems: 200
+        nextCursor:
+          anyOf:
+            - { $ref: "#/components/schemas/Cursor" }
+            - { type: "null" }
+        watchCursor: { $ref: "#/components/schemas/Cursor" }
+    PermanentResourceAmounts:
+      type: "object"
+      required: ["cpuMillicores","memoryBytes","diskBytes","gpuMemoryBytes"]
+      properties:
+        cpuMillicores:
+          type: "integer"
+          minimum: 0
+          maximum: 9007199254740991
+        memoryBytes:
+          type: "integer"
+          minimum: 0
+          maximum: 9007199254740991
+        diskBytes:
+          type: "integer"
+          minimum: 0
+          maximum: 9007199254740991
+        gpuMemoryBytes:
+          type: "integer"
+          minimum: 0
+          maximum: 9007199254740991
+    PermanentProjectScope:
+      type: object
+      required:
+        - organisationId
+        - projectId
+      properties:
+        organisationId: {$ref: '#/components/schemas/Id'}
+        projectId: {$ref: '#/components/schemas/Id'}
+    EphemeralKind:
+      enum: [linux_sandbox, desktop, mobile_device, browser_session]
+    EphemeralState:
+      enum: [waiting, admitted, ready, released, expired, preemption_notice, preempted, destroyed, cancelled, deadline_passed, refused]
+    EphemeralSpec:
+      type: object
+      additionalProperties: false
+      required: [kind, image, imageSource, architecture, workloadKind, resources, durationSeconds, access, priority, preemptible, queueDeadline]
+      properties:
+        kind: {$ref: '#/components/schemas/EphemeralKind'}
+        image: {type: string, minLength: 1, maxLength: 512}
+        imageSource: {$ref: '#/components/schemas/EphemeralImageSource'}
+        architecture: {type: string, minLength: 1, maxLength: 64}
+        workloadKind: {enum: [general, macos_guest, ios_simulator]}
+        resources: {$ref: '#/components/schemas/ResourceAmounts'}
+        durationSeconds: {type: integer, minimum: 1, maximum: 4294967295}
+        access: {$ref: '#/components/schemas/EphemeralNetworkAccess'}
+        priority: {type: integer, minimum: 0, maximum: 7}
+        preemptible: {type: boolean}
+        queueDeadline: {$ref: '#/components/schemas/Timestamp'}
+    EphemeralSubmit:
+      type: object
+      additionalProperties: false
+      required: [kind, image, imageSource, architecture, workloadKind, resources, durationSeconds, access, priority, preemptible]
+      properties:
+        kind: {$ref: '#/components/schemas/EphemeralKind'}
+        image: {type: string, minLength: 1, maxLength: 512}
+        imageSource: {$ref: '#/components/schemas/EphemeralImageSource'}
+        architecture: {type: string, minLength: 1, maxLength: 64}
+        workloadKind: {enum: [general, macos_guest, ios_simulator]}
+        resources: {$ref: '#/components/schemas/ResourceAmounts'}
+        durationSeconds: {type: integer, minimum: 1, maximum: 4294967295}
+        access: {$ref: '#/components/schemas/EphemeralNetworkAccess'}
+        priority: {type: integer, minimum: 0, maximum: 7}
+        preemptible: {type: boolean}
+        queueTtlSeconds: {type: integer, minimum: 1, maximum: 86400, description: Defaults to the effective queue lifetime limit.}
+    EphemeralImageSource:
+      enum: [installation, registry]
+    EphemeralNetworkAccess:
+      type: array
+      uniqueItems: true
+      items: {enum: [internet, project_services, tunnel]}
+    EphemeralCapacity:
+      type: object
+      additionalProperties: false
+      required: [count, resources]
+      properties:
+        count: {type: integer, minimum: 0, maximum: 100000}
+        resources: {$ref: '#/components/schemas/ResourceAmounts'}
+    EphemeralPolicy:
+      type: object
+      additionalProperties: false
+      required: [waiting, held, maxSize, maxLifetimeSeconds, maxQueueSeconds, imageSources, networkAccess]
+      properties:
+        waiting: {$ref: '#/components/schemas/EphemeralCapacity'}
+        held: {$ref: '#/components/schemas/EphemeralCapacity'}
+        maxSize: {$ref: '#/components/schemas/ResourceAmounts'}
+        maxLifetimeSeconds: {type: integer, minimum: 1, maximum: 86400}
+        maxQueueSeconds: {type: integer, minimum: 1, maximum: 86400}
+        imageSources:
+          type: array
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/EphemeralImageSource'}
+        networkAccess: {$ref: '#/components/schemas/EphemeralNetworkAccess'}
+    EphemeralPolicyImpact:
+      type: object
+      additionalProperties: false
+      required: [waitingOverLimit, heldOverLimit]
+      properties:
+        waitingOverLimit: {type: integer, minimum: 0}
+        heldOverLimit: {type: integer, minimum: 0, description: Permanent slots and admitted ephemeral leases when combined held usage exceeds policy.}
+    EphemeralRequest:
+      description: Durable request. A refused submission returns this resource with a refusal reason.
+      type: object
+      additionalProperties: false
+      required: [id, generation, project, spec, createdAt, version, state, refusal, lease]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        generation: {$ref: '#/components/schemas/EphemeralGenerationNumber'}
+        project: {$ref: '#/components/schemas/ProjectScope'}
+        spec: {$ref: '#/components/schemas/EphemeralSpec'}
+        createdAt: {$ref: '#/components/schemas/Timestamp'}
+        version: {$ref: '#/components/schemas/Version'}
+        state: {$ref: '#/components/schemas/EphemeralState'}
+        refusal:
+          enum: [ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, null]
+        lease:
+          anyOf: [{$ref: '#/components/schemas/EphemeralLease'}, {type: "null"}]
+    EphemeralLease:
+      type: object
+      additionalProperties: false
+      required: [id, admittedAt, deadline, maxDeadline, noticeDeadline, endedAs, fenced]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        admittedAt: {$ref: '#/components/schemas/Timestamp'}
+        deadline: {$ref: '#/components/schemas/Timestamp'}
+        maxDeadline: {$ref: '#/components/schemas/Timestamp'}
+        noticeDeadline:
+          anyOf: [{$ref: '#/components/schemas/Timestamp'}, {type: "null"}]
+        endedAs: {enum: [released, expired, preempted, failed, null]}
+        fenced: {type: boolean}
+    EphemeralRenew:
+      type: object
+      additionalProperties: false
+      required: [ttlSeconds, generation]
+      properties:
+        ttlSeconds: {type: integer, minimum: 1, maximum: 86400, description: New remaining lease duration at apply time. Must extend the deadline within its lifetime limit.}
+        generation: {$ref: '#/components/schemas/EphemeralGenerationNumber'}
+    EphemeralGeneration:
+      description: Names the request generation the command acts on.
+      type: object
+      additionalProperties: false
+      required: [generation]
+      properties:
+        generation: {$ref: '#/components/schemas/EphemeralGenerationNumber'}
+    EphemeralGenerationNumber:
+      description: >-
+        Identifies one request among all the project has submitted under any request ID.
+        Generations start at 1 and are never reused. A cancel, renew or release naming another
+        generation than the request's current one returns ephemeral_transition and changes nothing.
+      type: integer
+      minimum: 1
+      maximum: 9007199254740991
+    EphemeralPage:
+      type: object
+      additionalProperties: false
+      required: [items, nextCursor, watchCursor]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/EphemeralRequest'}
+        nextCursor:
+          anyOf: [{$ref: '#/components/schemas/Cursor'}, {type: "null"}]
+        watchCursor: {type: "null"}
+    EphemeralPlacement:
+      type: object
+      additionalProperties: false
+      required: [fits, reason]
+      properties:
+        fits: {type: boolean}
+        reason: {enum: [ephemeral_transition, ephemeral_quota, unavailable, null]}
+    EphemeralQueue:
+      type: object
+      additionalProperties: false
+      required: [waiting]
+      properties:
+        waiting: {type: integer, minimum: 0, maximum: 9007199254740991}
     ResourceAmounts:
       type: "object"
       additionalProperties: false
@@ -2295,6 +5182,11 @@ components:
         permanent: {"$ref":"#/components/schemas/ResourceAmounts"}
         ephemeral: {"$ref":"#/components/schemas/ResourceAmounts"}
         headroom: {"$ref":"#/components/schemas/ResourceAmounts"}
+        volumeBytes:
+          description: Maximum logical bytes contributed to volume copies. Omission disables contribution.
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
         failoverReserve:
           anyOf: [{"$ref":"#/components/schemas/ResourceAmounts"},{"type":"null"}]
     PublicNodeIdentity:
@@ -2369,67 +5261,6 @@ components:
     NodeState:
       type: string
       enum: ["joining","active","removed"]
-    ControlSetConfirmation:
-      type: object
-      additionalProperties: false
-      required: [epoch, term, index, leader, voterSets]
-      properties:
-        epoch: {$ref: "#/components/schemas/Version"}
-        term: {type: integer, minimum: 0}
-        index: {type: integer, minimum: 0}
-        leader: {$ref: "#/components/schemas/Id"}
-        voterSets:
-          type: array
-          minItems: 1
-          maxItems: 2
-          items:
-            type: array
-            minItems: 1
-            maxItems: 32
-            uniqueItems: true
-            items: {$ref: "#/components/schemas/Id"}
-    ControlSetReport:
-      type: object
-      additionalProperties: false
-      required: [current, awaitingConfirmation, pending]
-      properties:
-        current: {$ref: "#/components/schemas/ControlSetConfirmation"}
-        awaitingConfirmation:
-          type: array
-          items:
-            type: object
-            additionalProperties: false
-            required: [nodeId, lastConfirmed]
-            properties:
-              nodeId: {$ref: "#/components/schemas/Id"}
-              lastConfirmed:
-                anyOf: [{$ref: "#/components/schemas/ControlSetConfirmation"}, {type: "null"}]
-        pending:
-          anyOf:
-            - type: "null"
-            - type: object
-              additionalProperties: false
-              required: [operationId, intentPosition, expectedRevision, jointRevision, kind, nodes]
-              properties:
-                operationId: {$ref: "#/components/schemas/Id"}
-                intentPosition: {$ref: "#/components/schemas/ControlLogPosition"}
-                expectedRevision: {$ref: "#/components/schemas/ControlLogPosition"}
-                jointRevision:
-                  anyOf: [{$ref: "#/components/schemas/ControlLogPosition"}, {type: "null"}]
-                checkpointRequired: {$ref: "#/components/schemas/ControlLogPosition"}
-                kind: {enum: [add_learner, remove_learner, transition_voters, update_endpoints, retire_leaf_pin]}
-                nodes:
-                  type: array
-                  maxItems: 32
-                  items: {$ref: "#/components/schemas/Id"}
-    ControlLogPosition:
-      type: object
-      additionalProperties: false
-      required: [term, index, leader]
-      properties:
-        term: {type: integer, minimum: 0}
-        index: {type: integer, minimum: 0}
-        leader: {$ref: "#/components/schemas/Id"}
     NodeCluster:
       type: "object"
       additionalProperties: false
@@ -2444,7 +5275,6 @@ components:
           readOnly: true
           description: This node's trust-bundle entry. Null until published and after removal or loss of the control role.
           anyOf: [{$ref: '#/components/schemas/PublicControlCa'}, {type: "null"}]
-        controlSetConfirmation: {$ref: "#/components/schemas/ControlSetConfirmation", readOnly: true}
         joinedAt: {"$ref":"#/components/schemas/Timestamp"}
         updatedAt: {"$ref":"#/components/schemas/Timestamp"}
         ledgerRevision: {"$ref":"#/components/schemas/Version"}
@@ -2461,7 +5291,7 @@ components:
           type: integer
           const: 1024
           readOnly: true
-          description: Maximum number of simultaneous reservations on this node.
+          description: Maximum number of simultaneous ordinary reservations on this node, which is every reservation except failover claims. Failover claims do not count toward it and are never refused by it; they remain subject to capacity, the failover reserve and the other admission checks.
         tenancy: {$ref: "#/components/schemas/NodeTenancy"}
     NodeTenancy:
       oneOf:
@@ -2484,7 +5314,9 @@ components:
         name: {"$ref":"#/components/schemas/Name"}
         roles: {"$ref":"#/components/schemas/NodeRoles"}
         budgets: {"$ref":"#/components/schemas/NodeBudgets"}
-        tenancy: {$ref: "#/components/schemas/NodeTenancy"}
+        tenancy:
+          description: A node dedicated to one organisation runs that organisation's containers directly. It can become shared only once no such direct reservation remains, otherwise the change returns node_has_direct_reservations; drain the node first. It cannot be dedicated to another organisation while any reservation of a different organisation remains (node_has_reservations).
+          $ref: "#/components/schemas/NodeTenancy"
       minProperties: 1
     NodeDefaults:
       type: "object"
@@ -2558,7 +5390,7 @@ components:
       type: integer
       minimum: 0
       maximum: 9007199254740991
-      description: UTC Unix seconds.
+      description: Unix seconds. Expiry and lease timestamps use the installation clock anchored to UTC at bootstrap.
     Version:
       type: integer
       minimum: 1
@@ -2576,6 +5408,37 @@ components:
     ErrorCode:
       type: string
       enum:
+        - volume_size_invalid
+        - volume_shrink
+        - volume_topology_unsupported
+        - volume_quota
+        - volume_contribution
+        - volume_referenced
+        - volume_not_ready
+        - volume_writer_busy
+        - volume_detach_held
+        - volume_report_stale
+        - volume_report_authority
+        - lease_key_already_issued
+        - lease_key_claim_raced
+        - capability_not_found
+        - capability_unsupported
+        - capability_unavailable
+        - capability_remote
+        - capability_busy
+        - capability_lease_ended
+        - capability_channel_lost
+        - capability_publish_uncertain
+        - ssh_host_key_changed
+        - invalid_path
+        - permission_denied
+        - conflict
+        - limit_exceeded
+        - display_size_exceeded
+        - integrity_mismatch
+        - cancelled
+        - deadline_exceeded
+        - io
         - invalid_request
         - unauthenticated
         - invalid_credentials
@@ -2608,6 +5471,7 @@ components:
         - last_control_node
         - control_membership_required
         - node_has_reservations
+        - node_has_direct_reservations
         - node_not_active
         - no_eligible_node
         - node_affinity_mismatch
@@ -2626,14 +5490,28 @@ components:
         - insufficient_disk
         - insufficient_gpu_memory
         - insufficient_failover_reserve
+        - failover_reserve_occupied
         - budget_cpu_exceeded
         - budget_memory_exceeded
         - budget_disk_exceeded
         - budget_gpu_memory_exceeded
         - invalid_failover_reserve
+        - permanent_quota
+        - permanent_busy
+        - permanent_management_conflict
+        - permanent_report_authority
+        - permanent_report_stale
+        - permanent_placement_stale
+        - ephemeral_intent_conflict
+        - ephemeral_transition
+        - ephemeral_quota
+        - ephemeral_clock_unavailable
+        - ephemeral_policy_denied
+        - ephemeral_unsatisfiable
+        - ephemeral_admission_changed
         - internal
         - unavailable
-        - enrolment_unavailable
+        - voter_required
     EnrolmentProblem:
       description: Internal refusal when an issuing control node or CA fingerprint does not match the trust bundle.
       allOf:
@@ -2746,6 +5624,8 @@ components:
       type: string
       enum:
         - project:read
+        - ephemeral:use
+        - permanent:write
     Installation:
       type: object
       additionalProperties: false
@@ -2827,6 +5707,8 @@ components:
             kvm: {type: boolean}
             appleVirtualization: {type: boolean}
             nested: {type: boolean}
+            windowsUefi: {type: boolean}
+            windowsVtpm: {type: boolean}
         health:
           type: object
           additionalProperties: false
@@ -2989,7 +5871,7 @@ components:
         actions:
           type: array
           uniqueItems: true
-          maxItems: 1
+          maxItems: 3
           items: {$ref: '#/components/schemas/KeyAction'}
     SetupAudit:
       type: object
@@ -3084,11 +5966,10 @@ components:
       required:
         - id
         - token
-        - expiresAt
       properties:
         id: {$ref: '#/components/schemas/Id'}
         token: {$ref: '#/components/schemas/SetupToken'}
-        expiresAt: {$ref: '#/components/schemas/Timestamp', description: Must be in the future and at most 24 hours after issuance.}
+        ttlSeconds: {type: integer, minimum: 1, maximum: 86400, default: 86400}
     NamePatch:
       type: object
       additionalProperties: false
@@ -3170,7 +6051,7 @@ components:
         actions:
           type: array
           uniqueItems: true
-          maxItems: 1
+          maxItems: 3
           items: {$ref: '#/components/schemas/KeyAction'}
         token: {$ref: '#/components/schemas/ProjectKeyToken'}
     SetupIssuePut:
@@ -3179,11 +6060,10 @@ components:
       required:
         - memberId
         - token
-        - expiresAt
       properties:
         memberId: {$ref: '#/components/schemas/Id'}
         token: {$ref: '#/components/schemas/SetupToken'}
-        expiresAt: {$ref: '#/components/schemas/Timestamp', description: Must be in the future and at most 24 hours after issuance.}
+        ttlSeconds: {type: integer, minimum: 1, maximum: 86400, default: 86400}
         note:
           description: Optional issuer label visible in the organisation's setup audit. Canaveral credential prefixes are reserved.
           anyOf:
@@ -3192,11 +6072,11 @@ components:
     FirstOwnerSetupPut:
       type: object
       additionalProperties: false
-      required: [id, token, expiresAt]
+      required: [id, token]
       properties:
         id: {$ref: '#/components/schemas/Id', description: Client-chosen ID for the new setup audit record.}
         token: {$ref: '#/components/schemas/SetupToken'}
-        expiresAt: {$ref: '#/components/schemas/Timestamp', description: Must be in the future and at most 24 hours after issuance.}
+        ttlSeconds: {type: integer, minimum: 1, maximum: 86400, default: 86400}
         note:
           description: Optional issuer label visible in the organisation's setup audit. Canaveral credential prefixes are reserved.
           anyOf:
@@ -3296,6 +6176,11 @@ components:
             - project_member
             - project_key
             - setup_audit
+            - ephemeral
+            - vm
+            - service
+            - route
+            - volume
         id: {$ref: '#/components/schemas/Id'}
         organisationId: {$ref: '#/components/schemas/Id'}
         projectId: {$ref: '#/components/schemas/Id'}
@@ -3479,6 +6364,11 @@ components:
             - {$ref: '#/components/schemas/ProjectMember'}
             - {$ref: '#/components/schemas/ProjectKey'}
             - {$ref: '#/components/schemas/SetupAudit'}
+            - {$ref: '#/components/schemas/EphemeralRequest'}
+            - {$ref: '#/components/schemas/VmResource'}
+            - {$ref: '#/components/schemas/ServiceResource'}
+            - {$ref: '#/components/schemas/RouteResource'}
+            - {$ref: '#/components/schemas/VolumeResource'}
         resourceVersion:
           $ref: '#/components/schemas/Version'
     WatchDelete:

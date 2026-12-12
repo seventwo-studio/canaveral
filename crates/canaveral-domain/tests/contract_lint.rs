@@ -54,6 +54,8 @@ fn actors() -> Vec<Actor> {
             Principal::ProjectKey {
                 in_project: true,
                 project_read: true,
+                ephemeral_use: true,
+                permanent_write: false,
             },
         ),
         (
@@ -61,6 +63,8 @@ fn actors() -> Vec<Actor> {
             Principal::ProjectKey {
                 in_project: false,
                 project_read: true,
+                ephemeral_use: true,
+                permanent_write: false,
             },
         ),
         (
@@ -68,6 +72,17 @@ fn actors() -> Vec<Actor> {
             Principal::ProjectKey {
                 in_project: true,
                 project_read: false,
+                ephemeral_use: false,
+                permanent_write: false,
+            },
+        ),
+        (
+            "permanent_key",
+            Principal::ProjectKey {
+                in_project: true,
+                project_read: false,
+                ephemeral_use: false,
+                permanent_write: true,
             },
         ),
         ("unauthenticated", Principal::Anonymous),
@@ -76,6 +91,7 @@ fn actors() -> Vec<Actor> {
         ("expired_setup", Principal::Setup { usable: false }),
         ("used_setup", Principal::Setup { usable: false }),
         ("node", Principal::Node),
+        ("lease_key", Principal::LeaseKey),
     ]
     .into_iter()
     .map(|(name, principal)| Actor { name, principal })
@@ -152,7 +168,7 @@ fn contract_lint() {
         ErrorCode::ALL.iter().map(|code| code.code()).collect()
     );
     for code in ErrorCode::ALL {
-        if internal_problem(*code).is_some() || *code == ErrorCode::EnrolmentUnavailable {
+        if internal_problem(*code).is_some() {
             continue;
         }
         let schema = &contract["components"]["responses"][format!("Problem{}", code.status())]
@@ -167,8 +183,7 @@ fn contract_lint() {
             ErrorCode::ALL
                 .iter()
                 .filter(|candidate| candidate.status() == code.status()
-                    && internal_problem(**candidate).is_none()
-                    && **candidate != ErrorCode::EnrolmentUnavailable)
+                    && internal_problem(**candidate).is_none())
                 .map(|candidate| candidate.code())
                 .collect()
         );
@@ -229,6 +244,12 @@ fn contract_lint() {
                 assert!(!responses.contains_key("404"));
                 assert!(!responses.contains_key("410"));
                 &["400", "403", "426", "429", "500", "503"]
+            } else if matches!(
+                id,
+                "getCapabilities" | "invokeCapability" | "streamCapabilities"
+            ) {
+                assert!(!responses.contains_key("401"));
+                &["403", "404", "500", "503"]
             } else if route.binding.starts_with("NodeLocal::")
                 || matches!(
                     id,
@@ -254,14 +275,9 @@ fn contract_lint() {
             }
             for (status, response) in responses {
                 if status.starts_with(['4', '5']) {
-                    let component = if id == "getJoinMaterial" && status == "503" {
-                        "JoinMaterialUnavailable".to_owned()
-                    } else {
-                        format!("Problem{status}")
-                    };
                     assert_eq!(
                         response["$ref"],
-                        format!("#/components/responses/{component}")
+                        format!("#/components/responses/Problem{status}")
                     );
                     covered_statuses.insert(status.parse::<u16>().unwrap());
                 }
@@ -275,12 +291,14 @@ fn contract_lint() {
                 .collect();
             assert_eq!(
                 params.contains(&"#/components/parameters/OperationId"),
-                method != "get",
+                method != "get" && id != "invokeCapability",
                 "{id}"
             );
             assert_eq!(
                 params.contains(&"#/components/parameters/IfMatch"),
-                method == "patch" || (method == "delete" && id != "signOut"),
+                method == "patch"
+                    || (method == "delete" && id != "signOut")
+                    || matches!(id, "manageVm" | "manageService" | "manageRoute"),
                 "{id}"
             );
             let rules: Vec<Rule> =
@@ -455,6 +473,9 @@ fn conforms(root: &Value, schema: &Value, value: &Value) -> bool {
             "maxLength" => value
                 .as_str()
                 .is_some_and(|s| s.chars().count() <= constraint.as_u64().unwrap() as usize),
+            "minItems" => value
+                .as_array()
+                .is_some_and(|a| a.len() >= constraint.as_u64().unwrap() as usize),
             "maxItems" => value
                 .as_array()
                 .is_some_and(|a| a.len() <= constraint.as_u64().unwrap() as usize),
@@ -488,8 +509,19 @@ fn conforms(root: &Value, schema: &Value, value: &Value) -> bool {
                     .is_some_and(|s| {
                         !s.is_empty() && s.bytes().all(|ch| ch.is_ascii_lowercase() || ch == b'_')
                     }),
+                "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" => value.as_str().is_some_and(|s| {
+                    !s.is_empty()
+                        && !s.starts_with('-')
+                        && !s.ends_with('-')
+                        && s.bytes()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+                }),
                 pattern => panic!("unsupported pattern {pattern}"),
             },
+            "multipleOf" => value
+                .as_u64()
+                .zip(constraint.as_u64())
+                .is_some_and(|(value, divisor)| divisor != 0 && value.is_multiple_of(divisor)),
             "description" | "readOnly" | "contentEncoding" | "contentMediaType" => true,
             other => panic!("unsupported schema keyword {other}"),
         };
@@ -503,8 +535,8 @@ fn conforms(root: &Value, schema: &Value, value: &Value) -> bool {
 #[test]
 fn resource_event_and_problem_samples_match_the_contract() {
     use canaveral_domain::{
-        Applied, Change, ChangeRecord, Collection, Cursor, Me, Object, Outcome, Problem, Resource,
-        Subject, WatchMessage, WatchRefusal,
+        Applied, Change, ChangeRecord, Collection, Cursor, Me, Object, Outcome, PermanentKind,
+        Problem, Resource, Subject, WatchMessage, WatchRefusal,
     };
     let root: Value = serde_yaml_ng::from_str(CONTRACT).unwrap();
     let golden: Value = serde_json::from_str(include_str!("command_v2.json")).unwrap();
@@ -588,6 +620,29 @@ fn resource_event_and_problem_samples_match_the_contract() {
                     value.id,
                 ),
             ),
+            Resource::Permanent(value) => (
+                match value.spec.kind() {
+                    PermanentKind::Vm => "VmResource",
+                    PermanentKind::Service => "ServiceResource",
+                    PermanentKind::Route => "RouteResource",
+                },
+                object(
+                    Collection::Permanent {
+                        project: value.project,
+                        resource_kind: value.spec.kind(),
+                    },
+                    value.id,
+                ),
+            ),
+            Resource::Ephemeral(value) => (
+                "EphemeralRequest",
+                object(
+                    Collection::Ephemeral {
+                        project: value.project,
+                    },
+                    value.id,
+                ),
+            ),
             Resource::SetupAudit(value) => (
                 "SetupAudit",
                 object(
@@ -596,6 +651,10 @@ fn resource_event_and_problem_samples_match_the_contract() {
                     },
                     value.id,
                 ),
+            ),
+            Resource::Volume(value) => (
+                "VolumeResource",
+                Subject::Object(canaveral_domain::volume_object(value.project, value.id)),
             ),
             Resource::Account(value) => {
                 let me = Me {
@@ -658,6 +717,11 @@ fn resource_event_and_problem_samples_match_the_contract() {
     assert_eq!(
         seen,
         BTreeSet::from([
+            "EphemeralRequest",
+            "VmResource",
+            "VolumeResource",
+            "ServiceResource",
+            "RouteResource",
             "Installation",
             "Node",
             "NodeDefaults",
@@ -697,9 +761,6 @@ fn resource_event_and_problem_samples_match_the_contract() {
         let value = serde_json::to_value(Problem::from(*code)).unwrap();
         let response = if let Some(schema) = internal_problem(*code) {
             &schemas[schema]
-        } else if *code == ErrorCode::EnrolmentUnavailable {
-            &root["components"]["responses"]["JoinMaterialUnavailable"]["content"]
-                ["application/problem+json"]["schema"]
         } else {
             &root["components"]["responses"][format!("Problem{}", code.status())]["content"]
                 ["application/problem+json"]["schema"]
@@ -729,4 +790,50 @@ fn resource_event_and_problem_samples_match_the_contract() {
     };
     let body = serde_json::json!({"items": [candidate], "nextCursor": null});
     assert!(conforms(&root, &schemas["GrantCandidatePage"], &body));
+}
+
+#[test]
+fn permanent_additive_responses_and_architecture_principle() {
+    let root: Value = serde_yaml_ng::from_str(CONTRACT).unwrap();
+    let golden: Value = serde_json::from_str(include_str!("command_v2.json")).unwrap();
+    let mut vm = golden["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|value| {
+            let outcome: canaveral_domain::Outcome = serde_json::from_value(value.clone()).ok()?;
+            let canaveral_domain::Outcome::V1(canaveral_domain::Applied::Resource(
+                resource @ canaveral_domain::Resource::Permanent(_),
+            )) = outcome
+            else {
+                return None;
+            };
+            let body = resource.api_body().ok()?;
+            (body["spec"]["workload"]["kind"] == "vm").then_some(body)
+        })
+        .unwrap();
+    for pointer in [
+        "",
+        "/spec",
+        "/spec/workload",
+        "/spec/workload/config",
+        "/spec/workload/config/boot",
+        "/observed/0",
+        "/conditions/0",
+    ] {
+        vm.pointer_mut(pointer)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("futureField".into(), Value::Bool(true));
+    }
+    let schema = &root["components"]["schemas"]["VmResource"];
+    assert!(conforms(&root, schema, &vm));
+    vm["spec"]["schemaVersion"] = Value::String("1".into());
+    assert!(!conforms(&root, schema, &vm));
+
+    let architecture = include_str!("../../../docs/architecture.md");
+    assert!(architecture.contains("6. **Declared, then reconciled.** Every permanent resource"));
+    assert!(architecture.contains("| D36 | Service replica"));
+    assert!(architecture.contains("| D37 | Failing health checks"));
 }

@@ -234,7 +234,8 @@ pub(crate) fn retention_refusal(
 #[test]
 fn active_renewal_retention_refuses_new_keys_at_bound() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute_batch(include_str!("../schema_v22.sql")).unwrap();
+    db.execute_batch(include_str!("../schema_leader_command.sql"))
+        .unwrap();
     let tx = db.transaction().unwrap();
     for number in 1..=MAX_ACTIVE_RENEWAL_CONFIRMATIONS {
         tx.execute(
@@ -664,7 +665,7 @@ fn frontier(
     let vote = state.vote_ref();
     let through = LogPosition::from_log_id(state.cluster_committed()?);
     (state.server_state.is_leader()
-        && super::local_voter(local, state)
+        && super::raft_voter(local, state.membership_state.effective())
         && vote.is_committed()
         && *vote.leader_id().node_id() == local.node_id
         && vote.leader_id().term() == confirmation.term

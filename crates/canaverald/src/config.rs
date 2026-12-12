@@ -4,7 +4,9 @@ use crate::{
     local_status::{self, Monitor},
     node_enrolment, private_file,
 };
-use canaveral_domain::ErrorCode;
+use canaveral_domain::{
+    Actor, Command, CommandV2, ErrorCode, Mutation, Query, QueryKind, Store, View,
+};
 use canaveral_store::{OpenError, OpenOptions, SnapshotLimits, SqliteStore, StoreMarker};
 use canaverald::{
     initialise_durable, serve_with_diagnostics, Bootstrap, BoundListener, Diagnostics, Limits,
@@ -29,9 +31,6 @@ pub struct Settings {
     pub bind: Option<SocketAddr>,
     #[arg(long, env = "CANAVERAL_CORE_ENROLMENT_BIND")]
     pub enrolment_bind: Option<SocketAddr>,
-    /// Public address nodes use to reach the enrolment listener.
-    #[arg(long, env = "CANAVERAL_CORE_ENROLMENT_ADVERTISE")]
-    pub enrolment_advertise: Option<SocketAddr>,
     #[arg(long, env = "CANAVERAL_CORE_REPLICATION_BIND")]
     pub replication_bind: Option<SocketAddr>,
     #[arg(long, env = "CANAVERAL_CORE_NODE_CERTIFICATE_SECONDS")]
@@ -257,16 +256,8 @@ impl Serve {
         };
         let change_signal = listener.as_ref().map(BoundListener::change_signal);
         let enrolment_address = flags.enrolment_bind.or(file.enrolment_bind);
-        let enrolment_advertise = flags.enrolment_advertise.or(file.enrolment_advertise);
         if enrolment_address.is_some() && !control {
             return Err(local("the enrolment listener requires the control role"));
-        }
-        if enrolment_advertise.is_some_and(|address| {
-            enrolment_address.is_none() || address.ip().is_unspecified() || address.port() == 0
-        }) {
-            return Err(local(
-                "advertised enrolment requires a listener and a concrete address and port",
-            ));
         }
         let certificate_seconds = flags
             .node_certificate_seconds
@@ -287,35 +278,14 @@ impl Serve {
         let database = local_status::store_path(&state)?;
         let mut replica =
             node_enrolment::BootstrapReplica::prepare(&state, &database, replication_bind)?;
-        let enrolment_bind = match &replica {
-            Some(replica) => replica.enrolment_bind(enrolment_address, enrolment_advertise)?,
-            None => enrolment_address,
-        };
-        let mut enrolment = node_enrolment::Listener::new(enrolment_bind);
-        enrolment.bind().await;
-        let (store, replication) = match &mut replica {
+        let store = match &replica {
             Some(replica) => {
-                let enrolment_endpoints = replica.record_enrolment(
-                    &state,
-                    enrolment.bound_address(),
-                    enrolment_advertise,
-                )?;
-                let (store, transport) = replica
-                    .open(
-                        &state,
-                        &database,
-                        snapshot_limits,
-                        certificate_seconds,
-                        enrolment_endpoints,
-                    )
-                    .await?;
-                (store, Some(transport))
+                replica
+                    .open(&state, &database, snapshot_limits, certificate_seconds)
+                    .await?
             }
-            None => (open_store(&state, snapshot_limits).await?, None),
+            None => open_store(&state, snapshot_limits).await?,
         };
-        if replication.is_some() {
-            enrolment.set_replicated();
-        }
         let store = Arc::new(store);
         let result = async {
             let path = state.join("operator-setup.token");
@@ -350,6 +320,8 @@ impl Serve {
             if let Some(replica) = &mut replica {
                 replica.publish(&state, &store, change_signal.as_ref()).await?;
             }
+            let mut enrolment = node_enrolment::Listener::new(enrolment_address);
+            enrolment.bind().await;
             let (stop_enrolment, stop_receiver) = tokio::sync::watch::channel(());
             let transport = node_enrolment::listen(enrolment, Arc::clone(&store), &state, control,
                 certificate_seconds, change_signal.clone(), stop_receiver);
@@ -375,10 +347,7 @@ impl Serve {
                         .local_addr()
                         .map_err(|_| local("could not read listener address"))?;
                     tracing::info!(%address, "control role listening");
-                    let mut diagnostics = Diagnostics::sqlite(&store, host, started);
-                    if replication.is_some() {
-                        diagnostics = diagnostics.with_replication();
-                    }
+                    let diagnostics = Diagnostics::sqlite(&store, host, started, bootstrap.node.actor().incarnation);
                     serve_with_diagnostics(
                         listener,
                         Arc::clone(&store),
@@ -393,17 +362,11 @@ impl Serve {
                 Ok(())
             };
             let run = async {
-                let replica_transport = async {
-                    if let (Some(transport), Some(replica)) = (&replication, &replica) {
-                        transport.refresh(&store, replica, change_signal.as_ref()).await;
-                    }
-                    std::future::pending::<()>().await;
-                };
                 let result = tokio::select! {
                     _ = monitor.run(&store, Some(path.as_path())) => Err(local("local status monitor stopped")),
                     result = control_plane => result,
                     _ = inventory => Err(local("host role stopped")),
-                    _ = replica_transport => Err(local("replication trust refresh stopped")),
+                    () = drive_clock(&*store, change_signal.as_ref()), if replica.is_none() => Err(local("clock driver stopped")),
                 };
                 let _ = stop_enrolment.send(());
                 result
@@ -420,6 +383,69 @@ impl Serve {
             .map_err(|_| local("could not close the durable store"));
         result.and(close)
     }
+}
+
+async fn drive_clock(store: &impl Store, signal: Option<&canaverald::ChangeSignal>) {
+    // Standalone stores can advance the clock without term-bound leader evidence.
+    let mut previous = tokio::time::Instant::now();
+    loop {
+        tokio::time::sleep_until(previous + std::time::Duration::from_secs(1)).await;
+        let Some(elapsed_seconds) = clock_step(&mut previous, tokio::time::Instant::now()) else {
+            continue;
+        };
+        if !matches!(store.ephemeral_clock_available().await, Ok(true)) {
+            continue;
+        }
+        if let Ok(Ok(reply)) = store
+            .read(Query {
+                actor: Actor::Internal,
+                at: 0,
+                kind: QueryKind::Clock,
+            })
+            .await
+        {
+            if let View::Clock(expected_at) = reply.value {
+                let result = store
+                    .propose(Command::V2(CommandV2 {
+                        actor: Actor::Internal,
+                        at: 0,
+                        if_match: None,
+                        operation: None,
+                        mutation: Mutation::AdvanceClock {
+                            expected_at,
+                            elapsed_seconds,
+                        },
+                    }))
+                    .await;
+                if result.is_ok() {
+                    if let Ok(Ok(after)) = store
+                        .read(Query {
+                            actor: Actor::Internal,
+                            at: 0,
+                            kind: QueryKind::Clock,
+                        })
+                        .await
+                    {
+                        if after.cursor != reply.cursor {
+                            if let Some(signal) = signal {
+                                signal.notify();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn clock_step(previous: &mut tokio::time::Instant, observed: tokio::time::Instant) -> Option<u8> {
+    let elapsed = observed.duration_since(*previous).as_secs();
+    if elapsed == 0 {
+        return None;
+    }
+    // Consume this interval even if the caller cannot commit the tick.
+    *previous += std::time::Duration::from_secs(elapsed);
+    Some(elapsed.min(5) as u8)
 }
 
 fn read_settings(path: Option<PathBuf>, default: &Path) -> Result<Settings, Failure> {
@@ -554,6 +580,23 @@ impl Signals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_step_consumes_elapsed_time_even_when_a_tick_fails() {
+        use std::time::Duration;
+        let start = tokio::time::Instant::now();
+        let observed = |ms| start + Duration::from_millis(ms);
+        let mut baseline = start;
+        assert_eq!(clock_step(&mut baseline, observed(999)), None);
+        // The first proposal fails; no later proposal can reuse its second.
+        assert_eq!(clock_step(&mut baseline, observed(1_000)), Some(1));
+        assert_eq!(clock_step(&mut baseline, observed(1_999)), None);
+        // A stall consumes all seven intervening seconds but contributes five.
+        assert_eq!(clock_step(&mut baseline, observed(8_125)), Some(5));
+        assert_eq!(clock_step(&mut baseline, observed(8_999)), None);
+        assert_eq!(clock_step(&mut baseline, observed(9_000)), Some(1));
+        assert_eq!(baseline, observed(9_000));
+    }
 
     #[tokio::test]
     async fn daemon_reapplies_snapshot_limits_on_startup() {

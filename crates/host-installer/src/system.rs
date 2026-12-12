@@ -121,7 +121,7 @@ fn private_directory(path: &Path) -> Result<()> {
 
 // The caller validates the private parent. The owner arguments also allow
 // unprivileged tests to check the same file and descriptor rules.
-fn lock_file(path: &Path, uid: u32, gid: u32) -> Result<File> {
+fn lock_file(path: &Path, uid: u32, gid: u32) -> Result<InstallerLock> {
     let safe = |meta: &Metadata| {
         meta.is_file()
             && meta.uid() == uid
@@ -159,7 +159,19 @@ fn lock_file(path: &Path, uid: u32, gid: u32) -> Result<File> {
             ),
         ));
     }
-    Ok(fd)
+    Ok(InstallerLock(fd))
+}
+
+/// The held installer lock, released on drop.
+#[derive(Debug)]
+pub(crate) struct InstallerLock(File);
+
+impl Drop for InstallerLock {
+    fn drop(&mut self) {
+        // A spawned command holds a copy of the open file description between fork
+        // and exec. Closing only this descriptor would leave the flock held.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 fn executable(path: &Path) -> Result<()> {
@@ -294,7 +306,7 @@ fn fetch(pins: &[Pin; 2]) -> Result<[Vec<u8>; 2]> {
 }
 
 impl Host for Linux {
-    type Lock = File;
+    type Lock = InstallerLock;
 
     fn authorize(&self) -> Result<()> {
         if unsafe { libc::geteuid() } != 0 {
@@ -318,7 +330,7 @@ impl Host for Linux {
         Ok(())
     }
 
-    fn lock(&self) -> Result<File> {
+    fn lock(&self) -> Result<InstallerLock> {
         let directory = Path::new(INSTALLER_STATE)
             .parent()
             .expect("absolute installer state path");
@@ -654,6 +666,21 @@ impl Host for Linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_the_lock_releases_an_inherited_description() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".lock");
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        let held = lock_file(&path, uid, gid).unwrap();
+        // Like a spawned command before exec, a duplicate keeps the same open
+        // file description alive after the installer's descriptor is closed.
+        let inherited = held.0.try_clone().unwrap();
+        drop(held);
+        lock_file(&path, uid, gid).unwrap();
+        drop(inherited);
+    }
 
     #[test]
     fn lock_is_independent_of_its_parent_and_excludes_other_installers() {

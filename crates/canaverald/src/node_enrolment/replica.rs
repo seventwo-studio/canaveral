@@ -1,6 +1,6 @@
 use super::*;
 use canaveral_store::{
-    replication::{EnrolledPeers, LogPosition, ReplicationOptions, TlsTransport},
+    replication::{ReplicationOptions, TlsTransport},
     OpenError, OpenOptions, SnapshotLimits, StoreMarker,
 };
 use std::io::ErrorKind;
@@ -14,15 +14,6 @@ struct Provision {
     bind: SocketAddr,
     node_key: String,
     ready: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    enrolment: Option<EnrolmentAddresses>,
-}
-
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-struct EnrolmentAddresses {
-    bind: SocketAddr,
-    advertise: Option<SocketAddr>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -52,159 +43,7 @@ pub(crate) struct BootstrapReplica {
     authority: Authority,
 }
 
-pub(crate) struct ReplicaTransport {
-    transport: Arc<TlsTransport>,
-    subject: SubjectId,
-    key: KeyPair,
-    lifetime: u64,
-}
-
-impl ReplicaTransport {
-    /// Applied state narrows transport authority. It is not a public read
-    /// and is never used to attest a trust checkpoint to another process.
-    pub(crate) async fn refresh(
-        &self,
-        store: &SqliteStore,
-        bootstrap: &BootstrapReplica,
-        signal: Option<&ChangeSignal>,
-    ) {
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut changes = signal.map(ChangeSignal::subscribe);
-        let mut previous = None;
-        let mut renew_at = 0;
-        let mut cursor = None;
-        loop {
-            tokio::select! {
-                _ = tick.tick() => {}
-                _ = async {
-                    if let Some(changes) = &mut changes { let _ = changes.changed().await; }
-                    else { std::future::pending::<()>().await; }
-                } => {}
-            }
-            let mut authorities = Vec::new();
-            let mut pins = EnrolledPeers::new();
-            if let Ok(Some(applied)) = store.applied_control_snapshot().await {
-                if cursor.replace(applied.cursor) != Some(applied.cursor) {
-                    if let Some(signal) = signal {
-                        signal.notify();
-                    }
-                }
-                let local = applied.peers.get(&self.subject.node_id);
-                let revision = applied.membership;
-                let position = LogPosition {
-                    term: revision.term,
-                    leader: revision.leader,
-                    index: revision.index,
-                };
-                let evidence = store.committed_trust_evidence(position).await;
-                if let Ok(evidence) = evidence {
-                    if local
-                        .is_some_and(|peer| peer.identity == self.subject.replication_identity())
-                        && evidence.configuration.peers == applied.peers
-                    {
-                        authorities.extend(evidence.trust_bundle.into_values());
-                        for node in applied
-                            .nodes
-                            .into_iter()
-                            .filter(|node| node.cluster.state == NodeState::Active)
-                        {
-                            let Some(peer) = applied.peers.get(&node.id) else {
-                                continue;
-                            };
-                            if peer.identity.incarnation != node.cluster.incarnation {
-                                continue;
-                            }
-                            if let Some(spki) = node
-                                .cluster
-                                .identity
-                                .enrolment_public_key
-                                .and_then(|encoded| STANDARD.decode(encoded).ok())
-                            {
-                                pins.insert(peer.identity, spki);
-                            }
-                        }
-                    }
-                }
-            }
-            if authorities.is_empty() {
-                // Preserve a structurally valid TLS configuration with no
-                // admitted peers while local state is absent or unreadable.
-                authorities.push(bootstrap.authority.certificate.clone());
-                pins.clear();
-            }
-            let current = now();
-            let changed = previous
-                .as_ref()
-                .is_none_or(|(roots, peers)| roots != &authorities || peers != &pins);
-            if !changed && current < renew_at {
-                continue;
-            }
-            let update = (|| {
-                let ca = &bootstrap.authority;
-                let own = ca.issue(self.subject, &self.key, self.lifetime)?;
-                let trust = roots(&authorities)?;
-                self.transport
-                    .replace_enrolment(
-                        trust,
-                        leaf_der(&own.certificate)?,
-                        pkcs8(&self.key),
-                        pins.clone(),
-                    )
-                    .map_err(|_| crypto_error())
-            })();
-            if update.is_ok() {
-                renew_at = current + self.lifetime / 2;
-                previous = Some((authorities, pins));
-            } else {
-                tracing::warn!("could not refresh local replication credentials");
-            }
-        }
-    }
-}
-
 impl BootstrapReplica {
-    pub(crate) fn enrolment_bind(
-        &self,
-        requested: Option<SocketAddr>,
-        advertise: Option<SocketAddr>,
-    ) -> Result<Option<SocketAddr>, Failure> {
-        let Some(recorded) = self.provision.enrolment else {
-            return Ok(requested);
-        };
-        let bind_changed = requested.is_some_and(|bind| {
-            bind.ip() != recorded.bind.ip()
-                || (bind.port() != 0 && bind.port() != recorded.bind.port())
-        });
-        if bind_changed || advertise.is_some_and(|address| Some(address) != recorded.advertise) {
-            return Err(local(
-                "enrolment addresses differ from the committed configuration",
-            ));
-        }
-        Ok(Some(recorded.bind))
-    }
-
-    pub(crate) fn record_enrolment(
-        &mut self,
-        directory: &Path,
-        bound: Option<SocketAddr>,
-        advertise: Option<SocketAddr>,
-    ) -> Result<Vec<SocketAddr>, Failure> {
-        if self.provision.enrolment.is_none() && !self.provision.ready {
-            if let Some(bind) = bound {
-                let advertise = advertise.or_else(|| (!bind.ip().is_unspecified()).then_some(bind));
-                self.provision.enrolment = Some(EnrolmentAddresses { bind, advertise });
-                save(&directory.join(BOOTSTRAP_FILE), &self.provision, true)?;
-            }
-        }
-        Ok(self
-            .provision
-            .enrolment
-            .and_then(|addresses| addresses.advertise)
-            .into_iter()
-            .collect())
-    }
-
     pub(crate) fn reopened_identity(&self) -> Option<canaverald::NodeIdentity> {
         self.provision
             .ready
@@ -217,7 +56,9 @@ impl BootstrapReplica {
         bind: Option<SocketAddr>,
     ) -> Result<Option<Self>, Failure> {
         let path = directory.join(BOOTSTRAP_FILE);
-        let provision = match load::<Provision>(&path)? {
+        let saved = load::<Provision>(&path)?;
+        let fresh = saved.is_none();
+        let provision = match saved {
             Some(provision) => provision,
             None if present(&directory.join("identity.json"))? || present(database)? => {
                 let marker = load::<serde_json::Value>(&directory.join("identity.json"))?;
@@ -228,35 +69,47 @@ impl BootstrapReplica {
                 {
                     return Err(local("replicated store provisioning is missing"));
                 }
-                // Older single-node databases retain their existing opener.
+                if bind.is_some() {
+                    return Err(local("a standalone store cannot set a replication address"));
+                }
+                // Existing standalone databases retain their existing opener.
                 return Ok(None);
             }
             None => {
                 if present(&directory.join(CA_FILE))? {
                     return Err(local("local control authority has no replica provisioning"));
                 }
-                let provision = Provision {
+                let Some(bind) = bind else {
+                    return Ok(None);
+                };
+                Provision {
                     marker: StoreMarker {
                         installation_id: Uuid::new_v4(),
                         node_id: Uuid::new_v4(),
                         epoch: EPOCH,
                     },
-                    bind: bind.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0))),
+                    bind,
                     node_key: STANDARD.encode(key()?.serialize_der()),
                     ready: false,
-                    enrolment: None,
-                };
-                save(&path, &provision, false)?;
-                provision
+                }
             }
         };
-        if provision.marker.epoch != EPOCH
-            || bind.is_some_and(|address| address != provision.bind)
-            || provision.bind.ip().is_unspecified()
-        {
+        if provision.marker.epoch != EPOCH {
+            return Err(local("replication epoch conflicts with local provisioning"));
+        }
+        if bind.is_some_and(|address| address != provision.bind) {
             return Err(local(
-                "replication address or epoch conflicts with local provisioning",
+                "replication bind is fixed at creation; omit the setting or use the saved address",
             ));
+        }
+        // Existing replicas created with an ephemeral loopback port can reopen.
+        if provision.bind.ip().is_unspecified() || (fresh && provision.bind.port() == 0) {
+            return Err(local(
+                "replication bind requires a specific IP address and a nonzero port",
+            ));
+        }
+        if fresh {
+            save(&path, &provision, false)?;
         }
 
         let actor = NodeActor {
@@ -294,8 +147,7 @@ impl BootstrapReplica {
         database: &Path,
         snapshot_limits: SnapshotLimits,
         lifetime: u64,
-        enrolment_endpoints: Vec<SocketAddr>,
-    ) -> Result<(SqliteStore, ReplicaTransport), Failure> {
+    ) -> Result<SqliteStore, Failure> {
         let marker = self.provision.marker;
         let identity_path = directory.join("identity.json");
         let recorded = load::<ReplicaMarker>(&identity_path)?;
@@ -319,12 +171,11 @@ impl BootstrapReplica {
             incarnation: self.authority.node.incarnation,
         };
         let certificate = self.authority.issue(subject, &key, lifetime)?;
-        let transport = TlsTransport::bind_enrolled(
+        let transport = TlsTransport::bind(
             self.provision.bind,
             roots(std::slice::from_ref(&self.authority.certificate))?,
-            leaf_der(&certificate.certificate)?,
+            vec![leaf_der(&certificate.certificate)?],
             pkcs8(&key),
-            EnrolledPeers::new(),
         )
         .await
         .map_err(|error| Failure::Startup(error.to_string()))?;
@@ -335,11 +186,6 @@ impl BootstrapReplica {
                 options.advertised_addresses.push(self.provision.bind);
             }
             options.snapshot_limits = snapshot_limits;
-            options.bootstrap_ca = Some(self.authority.certificate.clone());
-            options.bootstrap_leaf_spki = Some(rcgen::PublicKeyData::subject_public_key_info(&key));
-            options
-                .bootstrap_control_endpoints
-                .clone_from(&enrolment_endpoints);
             options
         };
         let create = || OpenOptions {
@@ -360,21 +206,19 @@ impl BootstrapReplica {
             SqliteStore::create_replicated(database, create(), options()).await
         }
         .map_err(|error| Failure::Startup(error.to_string()))?;
+        if !matches!(store.is_sole_voter().await, Ok(true)) {
+            let _ = store.shutdown().await;
+            return Err(local(
+                "replica provisioning requires a committed sole voter",
+            ));
+        }
         if recorded.is_none() {
             if let Err(error) = save(&identity_path, &ReplicaMarker::from(store.marker()), false) {
                 let _ = store.shutdown().await;
                 return Err(error);
             }
         }
-        Ok((
-            store,
-            ReplicaTransport {
-                transport,
-                subject,
-                key,
-                lifetime,
-            },
-        ))
+        Ok(store)
     }
 
     pub(crate) async fn publish(
@@ -383,60 +227,39 @@ impl BootstrapReplica {
         store: &SqliteStore,
         signal: Option<&ChangeSignal>,
     ) -> Result<(), Failure> {
-        if self.provision.ready {
-            return Ok(());
-        }
         let ca = &self.authority;
-        let committed = store
-            .read_control_snapshot()
-            .await
-            .map_err(|_| Failure::Api(ErrorCode::Unavailable))?
-            .ok_or_else(crypto_error)?;
-        if !matches!(committed.voters.as_slice(), [sole] if sole.len() == 1 && sole.contains(&ca.node.node_id))
-        {
-            return Err(local(
-                "bootstrap provisioning requires the committed sole voter",
-            ));
-        }
+        let committed = super::cluster(store).await?;
         let node = committed
             .nodes
             .iter()
             .find(|node| {
-                node.id == ca.node.node_id && node.cluster.incarnation == ca.node.incarnation
+                node.id == ca.node.node_id
+                    && node.cluster.incarnation == ca.node.incarnation
+                    && node.cluster.state == NodeState::Active
+                    && node.cluster.roles.control
             })
             .ok_or_else(crypto_error)?;
-        let public = public_key(&key_from_base64(&self.provision.node_key)?);
-        if node
-            .cluster
-            .control_ca
-            .as_ref()
-            .is_some_and(|published| published != &ca.certificate)
-            || node
-                .cluster
-                .identity
-                .enrolment_public_key
-                .as_ref()
-                .is_some_and(|enrolled| enrolled != &public)
-        {
-            return Err(crypto_error());
-        }
-        if node.cluster.control_ca.is_none() || node.cluster.identity.enrolment_public_key.is_none()
-        {
-            propose(
-                store,
-                signal,
-                Actor::Node(ca.node),
-                Mutation::PublishControlCa {
-                    node: ca.node,
-                    ca: ca.certificate.clone(),
-                    enrolment_public_key: Some(public),
-                },
-                Some(Operation {
-                    id: Uuid::new_v4(),
-                    fingerprint: Fingerprint::of(ca.certificate.fingerprint().as_bytes()),
-                }),
-            )
-            .await?;
+        match &node.cluster.control_ca {
+            Some(published) if published != &ca.certificate => return Err(crypto_error()),
+            Some(_) if self.provision.ready => return Ok(()),
+            Some(_) => {}
+            None if self.provision.ready => return Err(crypto_error()),
+            None => {
+                propose(
+                    store,
+                    signal,
+                    Actor::Node(ca.node),
+                    Mutation::PublishControlCa {
+                        node: ca.node,
+                        ca: ca.certificate.clone(),
+                    },
+                    Some(Operation {
+                        id: Uuid::new_v4(),
+                        fingerprint: Fingerprint::of(ca.certificate.fingerprint().as_bytes()),
+                    }),
+                )
+                .await?;
+            }
         }
         self.provision.ready = true;
         save(&directory.join(BOOTSTRAP_FILE), &self.provision, true)

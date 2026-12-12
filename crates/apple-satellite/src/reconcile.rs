@@ -184,6 +184,13 @@ struct RuntimeGuard {
     ino: u64,
     directory_identity: (u64, u64),
 }
+impl Drop for RuntimeGuard {
+    fn drop(&mut self) {
+        // A concurrent spawn, such as the handle scan, holds a copy of this
+        // description until it execs. Release the lock before it closes.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
 impl RuntimeGuard {
     fn acquire(machine: &Path) -> Result<Self> {
         let directory = private::walk(machine)?;
@@ -382,6 +389,17 @@ mod tests {
         std::fs::create_dir(&machine).unwrap();
         std::fs::set_permissions(&machine, std::fs::Permissions::from_mode(0o700)).unwrap();
         (temp, machine)
+    }
+    #[test]
+    fn dropping_the_runtime_guard_releases_an_inherited_lock() {
+        let (_temp, machine) = fixture();
+        let guard = RuntimeGuard::acquire(&machine).unwrap();
+        // Like the handle scan before exec, a duplicate keeps the same open
+        // file description alive after the guard's descriptor is closed.
+        let inherited = guard.file.try_clone().unwrap();
+        drop(guard);
+        RuntimeGuard::acquire(&machine).unwrap();
+        drop(inherited);
     }
     #[test]
     fn missing_contested_replaced_and_linked_runtime_locks() {

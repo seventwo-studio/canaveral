@@ -123,11 +123,21 @@ pub struct Authorization {
     pub fenced: bool,
 }
 
+/// The flock on agent.lock, released on drop.
+struct HostLock(File);
+impl Drop for HostLock {
+    fn drop(&mut self) {
+        // A concurrent spawn can inherit the open file description before exec closes
+        // its descriptor. Closing only this descriptor would leave the flock held.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Owns agent.lock for its lifetime. Callers serialize mutations through &mut self.
 /// Publication failure poisons this instance; it cannot grant execution afterward.
 pub struct LeaseGuard {
     path: PathBuf,
-    _lock: File,
+    _lock: HostLock,
     records: BTreeMap<String, Record>,
     deadlines: BTreeMap<String, f64>,
     history_known: bool,
@@ -150,6 +160,7 @@ impl LeaseGuard {
             .truncate(false)
             .open(state.join("agent.lock"))?;
         lock.try_lock()?;
+        let lock = HostLock(lock);
         let path = state.join("lease-execution.json");
         let history_known = path.try_exists()? || !state.join("identity.json").try_exists()?;
         let mut records: BTreeMap<String, Record> = match fs::read(&path) {
@@ -414,5 +425,30 @@ impl LeaseGuard {
             },
             fenced: !allowed,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_the_guard_releases_an_inherited_lock() {
+        let state =
+            std::env::temp_dir().join(format!("canaveral-guard-inherited-{}", std::process::id()));
+        let clock = Clock {
+            wall: 1000.0,
+            monotonic: 10.0,
+        };
+        let guard = LeaseGuard::open(&state, clock).unwrap();
+        // Like a fork before exec, a duplicate keeps the same open file
+        // description alive after the guard's descriptor is closed.
+        let inherited = guard._lock.0.try_clone().unwrap();
+        assert!(LeaseGuard::open(&state, clock).is_err());
+        drop(guard);
+        let reopened = LeaseGuard::open(&state, clock);
+        drop(inherited);
+        fs::remove_dir_all(&state).unwrap();
+        reopened.unwrap();
     }
 }

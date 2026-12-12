@@ -30,10 +30,6 @@ pub(crate) struct MemberState {
     node_id: Uuid,
     endpoints: Vec<SocketAddr>,
     authorities: Vec<PublicControlCa>,
-    #[serde(default)]
-    bundle_revision: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    checkpoint: Option<Checkpoint>,
     private_key: String,
     phase: Phase,
 }
@@ -136,8 +132,6 @@ pub(crate) async fn join(args: Join) -> Result<serde_json::Value, Failure> {
                 node_id: args.node_id.unwrap_or_else(Uuid::new_v4),
                 endpoints: offer.endpoints.clone(),
                 authorities: offer.authorities.clone(),
-                bundle_revision: 0,
-                checkpoint: None,
                 private_key: STANDARD.encode(key()?.serialize_der()),
                 phase: Phase::Pending {
                     operation_id: Uuid::new_v4(),
@@ -191,7 +185,9 @@ pub(crate) async fn join(args: Join) -> Result<serde_json::Value, Failure> {
     let subject = check_issued(&state, &key, &certificate, None)?.0;
     state.endpoints = offer.endpoints;
     state.authorities = offer.authorities;
-    state.update_trust(trust, Some(&certificate))?;
+    if state.check_trust(&trust, Some(&certificate))? == TrustView::Refused {
+        tracing::warn!("{REFUSED_TRUST}");
+    }
     state.phase = Phase::Active { certificate };
     state.write(&directory, true)?;
     #[cfg(test)]
@@ -219,161 +215,59 @@ fn check_issued(
     Ok((subject, expires))
 }
 
+const REFUSED_TRUST: &str = "control node offered a trust bundle or endpoints that differ from \
+     this node's pins; keeping the pinned trust until the update carries verifiable commit proof";
+
+/// How a member treats the trust view a control node returns.
+#[derive(Debug, PartialEq, Eq)]
+enum TrustView {
+    /// The view matches the pinned authorities and endpoints.
+    Pinned,
+    /// The view differs, and the member kept its pins and endpoints.
+    Refused,
+}
+
+fn same_members<T: PartialEq>(left: &[T], right: &[T]) -> bool {
+    left.iter().all(|item| right.contains(item)) && right.iter().all(|item| left.contains(item))
+}
+
 impl MemberState {
-    fn update_trust(&mut self, trust: Trust, issued: Option<&Issued>) -> Result<bool, Failure> {
-        if self.checkpoint.is_some() {
-            return Err(local(
-                "control trust update requires a verified checkpoint chain",
-            ));
-        }
-        if let Some(checkpoint) = trust.checkpoint {
-            if !checkpoint.validates_pins(self.installation_id, &self.authorities) {
-                return Err(local(
-                    "control checkpoint does not match the pinned authorities",
-                ));
-            }
-            return self.adopt_checkpoint(checkpoint, issued);
-        }
-        if trust.revision < self.bundle_revision
-            || (trust.revision == self.bundle_revision
-                && (trust.authorities != self.authorities
-                    || (!trust.endpoints.is_empty() && trust.endpoints != self.endpoints)))
-        {
-            return Err(local(
-                "control node returned a stale or conflicting trust revision",
-            ));
-        }
-        if !self
-            .authorities
-            .iter()
-            .any(|ca| trust.authorities.contains(ca))
-        {
-            return Err(local(
-                "control node returned a trust bundle without a pinned authority",
-            ));
-        }
-        check_issuer(&trust.authorities, issued)?;
-        let changed = self.bundle_revision != trust.revision
-            || (!trust.endpoints.is_empty() && trust.endpoints != self.endpoints);
-        self.authorities = trust.authorities;
-        self.bundle_revision = trust.revision;
-        if !trust.endpoints.is_empty() {
-            self.endpoints = trust.endpoints;
-        }
-        Ok(changed)
-    }
-
-    fn adopt_checkpoint(
-        &mut self,
-        checkpoint: Checkpoint,
-        issued: Option<&Issued>,
-    ) -> Result<bool, Failure> {
-        let (endpoints, authorities) = checkpoint.enrolment_material();
-        if endpoints.is_empty() {
-            return Err(Failure::Api(ErrorCode::EnrolmentUnavailable));
-        }
-        check_issuer(&authorities, issued)?;
-        let changed = self.checkpoint.as_ref() != Some(&checkpoint);
-        self.authorities = authorities;
-        self.endpoints = endpoints;
-        self.checkpoint = Some(checkpoint);
-        Ok(changed)
-    }
-}
-
-fn check_issuer(authorities: &[PublicControlCa], issued: Option<&Issued>) -> Result<(), Failure> {
-    if let Some(issued) = issued {
-        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-            Arc::new(roots(authorities)?),
-            provider(),
-        )
-        .build()
-        .map_err(|_| crypto_error())?;
-        verifier
-            .verify_client_cert(
-                &leaf_der(&issued.certificate)?,
-                &[],
-                rustls::pki_types::UnixTime::now(),
+    /// Check a control node's trust view against this member's pins.
+    ///
+    /// A member cannot yet verify that the cluster committed a change to the
+    /// trust bundle or control endpoints: a control node that was removed
+    /// keeps its CA key and can claim any revision. Until trust updates carry
+    /// proof that a member can verify from the authorities it already pins,
+    /// the member fails closed. It refuses every change, keeps its pins and
+    /// endpoints, and verifies issued certificates against its pins only.
+    fn check_trust(&self, trust: &Trust, issued: Option<&Issued>) -> Result<TrustView, Failure> {
+        if let Some(issued) = issued {
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots(&self.authorities)?),
+                provider(),
             )
-            .map_err(|error| certificate_diagnostic(&error).unwrap_or_else(crypto_error))?;
+            .build()
+            .map_err(|_| crypto_error())?;
+            verifier
+                .verify_client_cert(
+                    &leaf_der(&issued.certificate)?,
+                    &[],
+                    rustls::pki_types::UnixTime::now(),
+                )
+                .map_err(|error| certificate_diagnostic(&error).unwrap_or_else(crypto_error))?;
+        }
+        Ok(
+            if same_members(&trust.authorities, &self.authorities)
+                && (trust.endpoints.is_empty() || same_members(&trust.endpoints, &self.endpoints))
+            {
+                TrustView::Pinned
+            } else {
+                TrustView::Refused
+            },
+        )
     }
-    Ok(())
 }
 
-async fn verify_update(
-    anchor: &Checkpoint,
-    latest: &Checkpoint,
-    key: &KeyPair,
-    certificate: &Issued,
-) -> Result<Checkpoint, Failure> {
-    let fork = || local("conflicting control checkpoint chain");
-    let unavailable = || local("control checkpoint quorum evidence is unavailable");
-    let mut verified = anchor.clone();
-    let key = Arc::new(key.serialize_der());
-    let certificate = Arc::new(certificate.clone());
-    for _ in 0..=canaverald::control_proof::RETAINED_STEPS {
-        if verified == *latest {
-            return Ok(verified);
-        }
-        if verified.position.index >= latest.position.index
-            || verified.installation_id != latest.installation_id
-            || verified.epoch != latest.epoch
-        {
-            return Err(fork());
-        }
-        let (_, authorities) = verified.enrolment_material();
-        let mut queries = tokio::task::JoinSet::new();
-        let authorities = Arc::new(authorities);
-        for endpoints in verified.voter_endpoints() {
-            let key = Arc::clone(&key);
-            let certificate = Arc::clone(&certificate);
-            let authorities = Arc::clone(&authorities);
-            let anchor = verified.position;
-            queries.spawn(async move {
-                let key = KeyPair::try_from(key.as_slice()).map_err(|_| crypto_error())?;
-                let mut stream =
-                    connect(&endpoints, &authorities, Some((&key, &certificate))).await?;
-                write_frame(&mut stream, &Request::Checkpoint { anchor }, REQUEST_LIMIT).await?;
-                match read_frame(&mut stream, REPLY_LIMIT).await? {
-                    Reply::Checkpoint { proof } => Ok(proof),
-                    _ => Err(crypto_error()),
-                }
-            });
-        }
-        let mut candidates: Vec<Proof> = Vec::new();
-        while let Some(reply) = queries.join_next().await {
-            if let Ok(Ok(Some(proof))) = reply {
-                if proof.signatures.len() != 1
-                    || !proof
-                        .signatures
-                        .keys()
-                        .all(|id| proof.has_valid_signature(&verified, *id))
-                {
-                    continue;
-                }
-                if let Some(candidate) = candidates
-                    .iter_mut()
-                    .find(|candidate| candidate.checkpoint == proof.checkpoint)
-                {
-                    for (id, signature) in proof.signatures {
-                        candidate.signatures.entry(id).or_insert(signature);
-                    }
-                } else {
-                    candidates.push(proof);
-                }
-            }
-        }
-        let mut passed = candidates
-            .into_iter()
-            .filter(|proof| proof.verify(&verified).is_ok());
-        let next = passed.next().ok_or_else(unavailable)?;
-        if passed.next().is_some() || next.checkpoint.position.index <= verified.position.index {
-            return Err(fork());
-        }
-        verified = next.checkpoint;
-    }
-    Err(unavailable())
-}
 async fn reanchor(
     state: &MemberState,
     key: &KeyPair,
@@ -400,7 +294,7 @@ async fn contact(
     directory: &Path,
     key: &KeyPair,
     renew_before: u64,
-) -> Result<(), Failure> {
+) -> Result<TrustView, Failure> {
     let Phase::Active { certificate } = &state.phase else {
         return Err(crypto_error());
     };
@@ -424,7 +318,6 @@ async fn contact(
                 &Request::Report {
                     inventory,
                     renew: expiry.saturating_sub(now) <= renew_before,
-                    confirmed: state.checkpoint.as_ref().map(|anchor| anchor.position),
                 },
             )
             .await
@@ -441,35 +334,14 @@ async fn contact(
     if let Some(certificate) = &renewed {
         check_issued(state, key, certificate, Some(subject.incarnation))?;
     }
-    let mut updated = state.clone();
-    let changed = if let Some(anchor) = &state.checkpoint {
-        let latest = trust
-            .checkpoint
-            .ok_or_else(|| local("control checkpoint is missing"))?;
-        let verified = tokio::time::timeout(
-            DEADLINE,
-            verify_update(
-                anchor,
-                &latest,
-                key,
-                renewed.as_ref().unwrap_or(certificate),
-            ),
-        )
-        .await
-        .map_err(|_| Failure::Network)??;
-        updated.adopt_checkpoint(verified, renewed.as_ref())?
-    } else {
-        updated.update_trust(trust, renewed.as_ref())?
-    };
-    let rotated = renewed.is_some();
+    let view = state.check_trust(&trust, renewed.as_ref())?;
     if let Some(certificate) = renewed {
+        let mut updated = state.clone();
         updated.phase = Phase::Active { certificate };
-    }
-    if changed || rotated {
         updated.write(directory, true)?;
         *state = updated;
     }
-    Ok(())
+    Ok(view)
 }
 
 pub(crate) async fn run_member(
@@ -489,6 +361,7 @@ pub(crate) async fn run_member(
     tokio::pin!(shutdown);
     let mut failed = false;
     let mut connected = false;
+    let mut refused = false;
     loop {
         tokio::select! {
             _ = &mut shutdown => return Ok(()),
@@ -499,10 +372,14 @@ pub(crate) async fn run_member(
             result = contact(&mut state, directory, &key, renew_before) => result
         };
         let success = result.is_ok();
-        if let Err(error) = result {
-            if !failed {
-                tracing::warn!(%error, "node inventory contact failed");
+        match result {
+            Err(error) if !failed => tracing::warn!(%error, "node inventory contact failed"),
+            Ok(TrustView::Refused) if !refused => {
+                tracing::warn!("{REFUSED_TRUST}");
+                refused = true;
             }
+            Ok(TrustView::Pinned) => refused = false,
+            _ => {}
         }
         if success && !connected {
             tracing::info!("node inventory contact established");
@@ -602,7 +479,6 @@ pub(super) async fn exchange(
                 }
                 Ok((certificate, trust))
             }
-            Reply::Checkpoint { .. } => Err(crypto_error()),
         }
     })
     .await
@@ -616,24 +492,23 @@ pub(super) async fn recover_fixture(
     authorities: Vec<PublicControlCa>,
     key: &KeyPair,
     certificate: Issued,
-) -> Vec<PublicControlCa> {
+) -> (Vec<PublicControlCa>, bool) {
     let subject = certificate.subject;
     let mut state = MemberState {
         installation_id: subject.installation_id,
         node_id: subject.node_id,
         endpoints: vec![endpoint],
         authorities,
-        bundle_revision: 0,
-        checkpoint: None,
         private_key: STANDARD.encode(key.serialize_der()),
         phase: Phase::Active { certificate },
     };
     state.write(directory, false).unwrap();
-    contact(&mut state, directory, key, RENEW_BEFORE_SECONDS)
+    let view = contact(&mut state, directory, key, RENEW_BEFORE_SECONDS)
         .await
         .unwrap();
-    let Phase::Active { certificate } = &MemberState::read(directory).unwrap().unwrap().phase
-    else {
+    let saved = MemberState::read(directory).unwrap().unwrap();
+    assert_eq!(saved.endpoints, vec![endpoint]);
+    let Phase::Active { certificate } = &saved.phase else {
         panic!("member lost its active identity");
     };
     assert!(
@@ -642,7 +517,7 @@ pub(super) async fn recover_fixture(
             .1
             > now()
     );
-    state.authorities
+    (saved.authorities, view == TrustView::Refused)
 }
 
 #[cfg(test)]
@@ -657,19 +532,15 @@ mod tests {
         PublicControlCa::from_base64(&STANDARD.encode(certificate.der())).unwrap()
     }
 
-    #[tokio::test]
-    async fn member_accepts_only_monotonic_overlapping_trust_and_updates_endpoints() {
-        let first = authority();
-        let survivor = authority();
-        let old_endpoint = "127.0.0.1:10100".parse().unwrap();
-        let new_endpoint = "127.0.0.1:10200".parse().unwrap();
-        let mut state = MemberState {
+    async fn pinned_member(
+        authorities: Vec<PublicControlCa>,
+        endpoints: Vec<SocketAddr>,
+    ) -> MemberState {
+        MemberState {
             installation_id: Uuid::nil(),
             node_id: Uuid::nil(),
-            endpoints: vec![old_endpoint],
-            authorities: vec![first.clone()],
-            bundle_revision: 10,
-            checkpoint: None,
+            endpoints,
+            authorities,
             private_key: String::new(),
             phase: Phase::Pending {
                 operation_id: Uuid::nil(),
@@ -678,99 +549,63 @@ mod tests {
                 inventory: canaverald::inventory(Path::new("."), false).await.unwrap(),
                 mesh_public_key: String::new(),
             },
-        };
-        let update = |revision, authorities| Trust {
-            revision,
-            authorities,
-            endpoints: vec![new_endpoint],
-            checkpoint: None,
-        };
-        assert!(state
-            .update_trust(update(9, vec![first.clone()]), None)
-            .is_err());
-        assert!(state
-            .update_trust(update(10, vec![first.clone()]), None)
-            .is_err());
-        assert!(state
-            .update_trust(update(10, vec![first.clone(), survivor.clone()]), None)
-            .is_err());
-        assert!(state
-            .update_trust(update(11, vec![survivor.clone()]), None)
-            .is_err());
-        assert_eq!(state.endpoints, vec![old_endpoint]);
-        assert_eq!(state.bundle_revision, 10);
-        assert!(state
-            .update_trust(update(11, vec![first.clone(), survivor.clone()]), None)
-            .unwrap());
-        assert!(state
-            .update_trust(update(12, vec![survivor.clone()]), None)
-            .unwrap());
-        assert!(state
-            .update_trust(update(11, vec![first, survivor.clone()]), None)
-            .is_err());
-        assert_eq!(state.endpoints, vec![new_endpoint]);
-        assert_eq!(state.authorities, vec![survivor]);
-        assert_eq!(state.bundle_revision, 12);
+        }
     }
 
     #[tokio::test]
-    async fn managed_member_does_not_replace_pins_from_a_former_control() {
+    async fn member_refuses_a_removed_control_trust_proposal() {
         let former = authority();
         let survivor = authority();
-        let former_id = Uuid::from_u128(10);
-        let survivor_id = Uuid::from_u128(11);
         let legitimate_endpoint = "127.0.0.1:10100".parse().unwrap();
         let fork_endpoint = "127.0.0.1:10200".parse().unwrap();
-        let checkpoint = Checkpoint {
-            installation_id: Uuid::nil(),
-            epoch: 1,
-            position: Position {
-                term: 1,
-                index: 10,
-                leader: former_id,
-            },
-            predecessor: None,
-            voter_sets: vec![[former_id, survivor_id].into_iter().collect()],
-            authorities: [(former_id, former.clone()), (survivor_id, survivor.clone())]
-                .into_iter()
-                .collect(),
-            endpoints: [(former_id, vec![legitimate_endpoint])]
-                .into_iter()
-                .collect(),
-            peers: Default::default(),
-            leaf_pins: Default::default(),
-            final_disposition: None,
-            alternate_leaf_pins: Default::default(),
-        };
-        let mut state = MemberState {
-            installation_id: Uuid::nil(),
-            node_id: Uuid::nil(),
-            endpoints: vec![legitimate_endpoint],
-            authorities: vec![former.clone(), survivor.clone()],
-            bundle_revision: 10,
-            checkpoint: Some(checkpoint.clone()),
-            private_key: String::new(),
-            phase: Phase::Pending {
-                operation_id: Uuid::nil(),
-                previous_incarnation: None,
-                name: String::new(),
-                inventory: canaverald::inventory(Path::new("."), false).await.unwrap(),
-                mesh_public_key: String::new(),
-            },
-        };
-        // The member has not seen the removal, so a response from the former
-        // control still arrives over a channel authenticated by its old pin.
-        // TLS proves the caller still has a pinned CA key. It does not show
-        // that the peer represents the current quorum.
-        let forged = Trust {
-            revision: 50,
-            authorities: vec![former.clone()],
-            endpoints: vec![fork_endpoint],
-            checkpoint: None,
-        };
-        assert!(state.update_trust(forged, None).is_err());
-        assert_eq!(state.checkpoint, Some(checkpoint));
-        assert_eq!(state.authorities, vec![former, survivor]);
-        assert_eq!(state.endpoints, vec![legitimate_endpoint]);
+        let state = pinned_member(
+            vec![former.clone(), survivor.clone()],
+            vec![legitimate_endpoint],
+        )
+        .await;
+        let before = serde_json::to_value(&state).unwrap();
+        // A former control has not lost its key and still matches an old pin.
+        // It claims a later revision that drops the survivor, adds a CA the
+        // member never pinned, or moves the member to its own endpoint.
+        for (authorities, endpoints) in [
+            (vec![former.clone()], vec![fork_endpoint]),
+            (vec![former.clone()], vec![]),
+            (vec![former.clone(), survivor.clone(), authority()], vec![]),
+            (vec![former.clone(), survivor.clone()], vec![fork_endpoint]),
+            (
+                vec![former.clone(), survivor.clone()],
+                vec![legitimate_endpoint, fork_endpoint],
+            ),
+        ] {
+            let proposal = Trust {
+                revision: u64::MAX,
+                authorities,
+                endpoints,
+            };
+            assert_eq!(
+                state.check_trust(&proposal, None).unwrap(),
+                TrustView::Refused
+            );
+        }
+        assert_eq!(serde_json::to_value(&state).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn member_accepts_the_committed_view_that_matches_its_pins() {
+        let first = authority();
+        let second = authority();
+        let endpoint = "127.0.0.1:10100".parse().unwrap();
+        let state = pinned_member(vec![first.clone(), second.clone()], vec![endpoint]).await;
+        for (revision, endpoints) in [(0, vec![]), (7, vec![endpoint])] {
+            let committed = Trust {
+                revision,
+                authorities: vec![second.clone(), first.clone()],
+                endpoints,
+            };
+            assert_eq!(
+                state.check_trust(&committed, None).unwrap(),
+                TrustView::Pinned
+            );
+        }
     }
 }

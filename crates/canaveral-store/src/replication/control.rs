@@ -67,7 +67,8 @@ pub struct MembershipIntent {
 pub struct MembershipReceipt {
     pub operation_id: Uuid,
     pub position: LogPosition,
-    pub withdrawn: bool,
+    #[serde(default)]
+    pub aborted: bool,
 }
 
 /// The predecessor and result let a verifier advance from a configuration
@@ -253,7 +254,7 @@ impl CommittedTrustEvidence {
 pub enum MembershipStep {
     Bootstrap,
     Prepare,
-    Withdraw,
+    Abort,
     AddLearner,
     RemoveLearner,
     UpdateEndpoints,
@@ -877,7 +878,7 @@ pub(crate) fn commit_control_intent(
     Ok(true)
 }
 
-pub(crate) fn withdraw_control_intent(
+pub(crate) fn abort_control_intent(
     tx: &Connection,
     id: LogId,
     operation_id: Uuid,
@@ -889,26 +890,33 @@ pub(crate) fn withdraw_control_intent(
             && pending.position == intent_position
             && pending.joint.is_none()
     }) {
-        let pending = state.pending.take().ok_or(StoreError::Corrupt)?;
-        let position = LogPosition::from_log_id(&id);
-        state.receipts.insert(
-            position.index,
+        state.complete(id, true)?;
+        save_control_state(tx, &state)?;
+    }
+    Ok(())
+}
+
+impl ControlState {
+    fn complete(&mut self, id: LogId, aborted: bool) -> StorageResult<()> {
+        let pending = self.pending.take().ok_or(StoreError::Corrupt)?;
+        let operation_id = pending.intent.operation_id;
+        self.receipts.insert(
+            id.index,
             (
                 pending.intent,
                 pending.position,
                 MembershipReceipt {
                     operation_id,
-                    position,
-                    withdrawn: true,
+                    position: LogPosition::from_log_id(&id),
+                    aborted,
                 },
             ),
         );
-        if state.receipts.len() > RETAINED_RECEIPTS {
-            state.receipts.pop_first();
+        if self.receipts.len() > RETAINED_RECEIPTS {
+            self.receipts.pop_first();
         }
-        save_control_state(tx, &state)?;
+        Ok(())
     }
-    Ok(())
 }
 
 pub(crate) fn apply_control_membership(
@@ -1020,22 +1028,7 @@ pub(crate) fn apply_control_membership(
         if step == MembershipStep::Joint {
             pending.joint = Some(Revision::from_log_id(id));
         } else {
-            let pending = state.pending.take().ok_or(StoreError::Corrupt)?;
-            state.receipts.insert(
-                position.index,
-                (
-                    pending.intent,
-                    pending.position,
-                    MembershipReceipt {
-                        operation_id: effect.operation_id,
-                        position,
-                        withdrawn: false,
-                    },
-                ),
-            );
-            if state.receipts.len() > RETAINED_RECEIPTS {
-                state.receipts.pop_first();
-            }
+            state.complete(id, false)?;
         }
     } else if old.as_ref().is_some_and(trusted) {
         return Err(StoreError::Corrupt);
@@ -1130,7 +1123,7 @@ fn checkpoint_bytes_golden() {
         .insert(identity, vec![21, 22]);
     let encoded = evidence.checkpoint_bytes(Some([0x42; 32])).unwrap();
     assert_eq!(
-        canaveral_domain::Fingerprint::of(&encoded).into_bytes(),
+        canaveral_domain::Fingerprint::of(&encoded).bytes(),
         [
             235, 52, 201, 47, 168, 79, 172, 207, 222, 169, 112, 183, 224, 236, 2, 36, 145, 227,
             190, 121, 181, 178, 7, 216, 2, 166, 20, 191, 113, 138, 236, 25
