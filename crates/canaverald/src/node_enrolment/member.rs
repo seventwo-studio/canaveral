@@ -653,13 +653,19 @@ async fn contact(
     Ok(legacy_view)
 }
 
+#[derive(Default)]
+pub(crate) struct MemberServices {
+    pub protected_execution: Option<HostHeartbeats>,
+    pub ingress: Option<Arc<dyn canaverald::ingress::Platform>>,
+}
+
 pub(crate) async fn run_member(
     mut state: MemberState,
     directory: &Path,
     runtime: &Path,
     renew_before: u64,
     mesh: mesh::MemberMesh,
-    protected_execution: Option<HostHeartbeats>,
+    services: MemberServices,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), Failure> {
     if matches!(state.phase, Phase::Pending { .. }) {
@@ -672,6 +678,8 @@ pub(crate) async fn run_member(
     let (observed, latest) = tokio::sync::watch::channel(state.clone());
     let mesh_latest = latest.clone();
     let placement_latest = latest.clone();
+    let ingress_probe = mesh.probe.clone();
+    let ingress_latest = latest.clone();
     #[cfg(target_os = "linux")]
     let executor = std::env::var_os("CANAVERAL_HOST_EXECUTOR_QUEUE").and_then(|path| {
         match super::executor::Queue::open(path.into(), subject) {
@@ -700,8 +708,16 @@ pub(crate) async fn run_member(
             let state = placement_latest.borrow().clone();
             async move { contact_placement(&state, key, request, probe).await }
         }) => Ok(()),
+        _ = super::ingress::drive(
+            directory, subject, services.ingress,
+            |controller| mesh::probe_grant(&ingress_probe, controller),
+            |request| {
+                let state = ingress_latest.borrow().clone();
+                async move { contact_ingress(&state, key, request).await }
+            },
+        ) => Ok(()),
         _ = async {
-            if let Some(execution) = protected_execution {
+            if let Some(execution) = services.protected_execution {
                 drive_heartbeats(execution, latest, key).await;
             } else {
                 std::future::pending::<()>().await;
@@ -1245,12 +1261,51 @@ pub(super) async fn exchange(
             | Reply::RenewalReady { .. }
             | Reply::RenewalRefused { .. }
             | Reply::MeshV1 { .. }
+            | Reply::IngressV1 { .. }
             | Reply::PlacementV1 { .. }
             | Reply::OutputOfferV1 { .. } => Err(crypto_error()),
         }
     })
     .await
     .map_err(|_| Failure::Network)?
+}
+
+pub(super) async fn contact_ingress(
+    state: &MemberState,
+    key: &KeyPair,
+    request: ingress::Request,
+) -> Result<ingress::Reply, Failure> {
+    let Phase::Active { certificate } = &state.phase else {
+        return Err(crypto_error());
+    };
+    let nonce = request.nonce();
+    let snapshot = matches!(request, ingress::Request::Snapshot { .. });
+    let anchor = state.checkpoint.as_ref().ok_or_else(crypto_error)?;
+    tokio::time::timeout(canaverald::ingress::MAX_SNAPSHOT_AGE, async {
+        let mut stream = connect(
+            &state.endpoints,
+            &state.authorities,
+            Some((key, certificate)),
+        )
+        .await?;
+        let serving = placement_server(
+            &stream,
+            state.installation_id,
+            &state.authorities,
+            Some(anchor),
+        )?;
+        match ingress::exchange(&mut stream, request).await? {
+            Reply::Rejected { code } => Err(Failure::Api(code)),
+            Reply::IngressV1 { reply }
+                if reply.matches(nonce, certificate.subject, serving, snapshot) =>
+            {
+                Ok(reply)
+            }
+            _ => Err(local("unexpected ingress reply or mismatched authority")),
+        }
+    })
+    .await
+    .map_err(|_| local("ingress exchange timed out"))?
 }
 
 pub(super) fn placement_server(

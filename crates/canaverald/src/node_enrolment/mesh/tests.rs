@@ -818,9 +818,10 @@ fn project_prefix_projection_is_versioned_and_binds_the_exact_incarnation() {
     assert!(candidate.for_request(subject, nonce).is_err());
 }
 
-/// The resolver uses a report only while the daemon keeps refreshing it:
-/// a gate the worker closed reaches DNS within the report's freshness even
-/// though the kernel deadline it last reported is still ahead.
+/// The resolver and the ingress grant use a report only while the daemon
+/// keeps refreshing it: a gate the worker closed reaches both within the
+/// report's freshness even though the kernel deadline it last reported is
+/// still ahead.
 #[test]
 fn installed_prefixes_need_a_fresh_report_with_an_open_gate() {
     let runtime = tempfile::tempdir().unwrap();
@@ -864,6 +865,15 @@ fn installed_prefixes_need_a_fresh_report_with_an_open_gate() {
         .unwrap();
     };
     let read = || installed_project_prefixes_at(runtime.path(), state.path(), Some(clock));
+    let grant = |node: u128| {
+        runtime_grant_at(
+            runtime.path(),
+            state.path(),
+            subject(),
+            Uuid::from_u128(node),
+            &clock,
+        )
+    };
     let fresh = Some((boot, time.get() + REPORT_FRESHNESS));
     let expected = BTreeSet::from([(
         NodeActor {
@@ -875,28 +885,50 @@ fn installed_prefixes_need_a_fresh_report_with_an_open_gate() {
 
     write(GateState::Open, fresh);
     assert_eq!(read(), expected, "only verified direct paths count");
+    assert_eq!(grant(2), Some(20_000), "a local controller has no peer");
+    assert_eq!(
+        grant(3),
+        Some(20_000),
+        "the kernel deadline bounds the grant"
+    );
+    assert_eq!(
+        grant(4),
+        None,
+        "the controller needs a verified direct path"
+    );
     assert!(installed_project_prefixes_at(runtime.path(), state.path(), None::<Clock>).is_empty());
     // A refresh that stops leaves the report stale before the grant ends.
     time.set(Duration::from_secs(100) + REPORT_FRESHNESS);
     assert!(read().is_empty());
+    assert_eq!(grant(3), None);
+    assert_eq!(grant(2), None);
     let fresh = Some((boot, time.get() + REPORT_FRESHNESS));
     write(GateState::Open, fresh);
     assert_eq!(read(), expected);
     // The next refresh after a repair reports the gate closed.
     write(GateState::Closed, fresh);
     assert!(read().is_empty());
+    assert_eq!(grant(3), None);
+    assert_eq!(grant(2), None);
     // Reports from before the freshness bound, or another boot, never count.
     write(GateState::Open, None);
     assert!(read().is_empty());
+    assert_eq!(grant(3), None);
+    assert_eq!(grant(2), None);
     write(
         GateState::Open,
         Some((Uuid::from_u128(5), time.get() + REPORT_FRESHNESS)),
     );
     assert!(read().is_empty());
+    assert_eq!(grant(3), None);
+    assert_eq!(grant(2), None);
     // The kernel deadline still bounds a fresh report.
     time.set(Duration::from_secs(120));
     write(GateState::Open, Some((boot, time.get() + REPORT_FRESHNESS)));
     assert!(read().is_empty());
+    // The kernel deadline is exclusive for both local and remote controllers.
+    assert_eq!(grant(3), None);
+    assert_eq!(grant(2), None);
 }
 
 /// A refused plan names its reason, including the adapter's own cause,

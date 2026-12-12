@@ -25,7 +25,7 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 The SQLite application ID identifies Canaveral. Open requires SQLite schema
-and state format 48 and Raft format 45 before replay. These persist project network
+and state format 49 and Raft format 46 before replay. These persist ingress delegations, claims and attachments. Formats 48, 45 and `CNVSNP40` persist project network
 allocations. Formats 47 and 44 bound container admissions
 to the launch digest and record proven absence. Formats 46 and 43 added host
 observations to format 45 and Raft 42. The previous markers added
@@ -96,7 +96,7 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-Snapshot install requires the exact marker `CNVSNP40` and Raft format 45.
+Snapshot install requires the exact marker `CNVSNP41` and Raft format 46.
 The header includes committed control membership state. `CNVSNP37` adds
 remote placement progress. `CNVSNP36` adds
 protected execution ledgers to `CNVSNP35`, which added
@@ -206,7 +206,7 @@ socket's existing address, so a port can be handed over without a
 release-and-rebind gap.
 
 Each TLS connection uses TLS 1.3, client and server certificate validation,
-and ALPN `canaveral-store/28`. Version 2 carried the membership entries and
+and ALPN `canaveral-store/29`. Version 2 carried the membership entries and
 reports applied positions in append replies. Version 3 adds leaf pins,
 endpoint updates, trust archives and the `ActiveLeafPin` query. Its single leaf needs the URI SAN
 `urn:canaveral:store:<installation>:<node>:<incarnation>:<epoch>` and the
@@ -232,7 +232,7 @@ and write races that deadline, so a peer that stalls inside a frame or
 stops reading cannot hold the channel past it. Renew a node's certificate
 before it expires and bind a new transport with it.
 
-On TLS, a four-byte network-order length prefixes each wire v28 `CNVT` frame. The
+On TLS, a four-byte network-order length prefixes each wire v29 `CNVU` frame. The
 frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
 64-bit correlation ID and the sender and destination identities. Control
 bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.
@@ -293,8 +293,8 @@ encoding; forwarded entries wrap it with the member's identity.
 | `RotateNodeIdentity` with an operator session | A voter | The member is a voter; the domain checks the session | Nothing: refused |
 | `RotateNodeIdentity` as a node | The member's own node | The node and incarnation are the member's own | Rotate its own node's identity |
 | Conditional mesh publication relayed | A voter for a nonmember | Exact node and incarnation, version and mesh endpoint required. The domain preserves other endpoints and certificate identity. | Nothing: refused |
-| `ReportInventory`, `ConfirmControlSet` or `ObserveHost` for itself | The member's own node | The node and incarnation are the member's own | Report or confirm only for itself |
-| `ReportInventory`, `ConfirmControlSet` or `ObserveHost` relayed | A voter, for a node outside the replication membership | The member is a voter; the reported node is no member when the entry applies | Nothing: refused |
+| `ReportInventory`, `ConfirmControlSet`, `IssueIngressProjection`, `ConfirmIngressWithdrawal` or `ObserveHost` for itself | The member's own node | The node and incarnation are the member's own | Report or confirm only for itself |
+| `ReportInventory`, `ConfirmControlSet`, `IssueIngressProjection`, `ConfirmIngressWithdrawal` or `ObserveHost` relayed | A voter, for a node outside the replication membership | The member is a voter; the reported node is no member when the entry applies | Nothing: refused |
 | `ActivateNode`, `ReplaceNodeEnrolmentKey` | A voter acting as its own node | The member is a voter; the domain checks its control role and, for activation, that the issuer is its CA | Nothing: refused |
 | `Assign`, `AssignPermanent`, `Unassign`, `SetPlacementHold` | A voter acting as its own node, as the scheduler, for any target node | The member is a voter; the domain checks its active control role and the target's ledger revision | Nothing: refused, because the target may be any node |
 | `AdmitEphemeral`, `ExpireEphemeral`, `NoticeEphemeralPreemption`, `CancelEphemeralPreemption`, `FinishEphemeralPreemption` | A voter acting as its own node, as the ephemeral scheduler | The member is a voter; the domain checks its active control role | Nothing: refused, because the lease may be on any node |
@@ -307,6 +307,7 @@ encoding; forwarded entries wrap it with the member's identity.
 | `Initialise` | A member, internal, for its own installation and node | The installation and node are the member's own | Initialise only an empty store as itself |
 | `SignIn` | A voter, internal | The member is a voter; the domain checks the account version the voter verified the password against | Nothing: refused |
 | `RefreshOperatorSetup`, `AdvanceClock`, `RemotePlacement` | Nobody | — | Nothing: refused |
+| `SetIngressLimits`, `SetIngressAddresses`, `SetIngressDelegation`, `SetIngressPermission`, `PublishIngress`, `WithdrawIngress` | Voter | Client credential checked by the domain | None |
 | `CreateVolume`, `GrowVolume`, `DeleteVolume`, `ClearVolumeHold`, `DiscardVolumeCopy` | Voter | Client credential checked by the domain | None |
 | `AllocateVolume` | Voter | The domain checks the actor's active control role | None |
 | `BeginVolumeOperation`, `ReportVolume`, `GrantVolumeAttachments`, `RefreshPermanentVolumes` | Current member | Authenticated node and incarnation, with copy or execution authority checked by the domain | Own node only |
@@ -384,6 +385,8 @@ and the union of the voter sets for eligibility.
 | `mesh_project_slices` | Local mesh planner | Snapshot must match the requested applied index and node incarnation | `project_endpoint_read_checks_applied_single_voter_and_refuses_a_learner` |
 | `host_project_networks` | Local host reconciliation | Reads committed networks and the optional exact work address from one snapshot | `project_endpoint_read_checks_applied_single_voter_and_refuses_a_learner` |
 | `read_project_endpoints` | Single-voter leader | Checks the membership revision, caller and consumer before returning endpoints | `project_endpoint_read_checks_applied_single_voter_and_refuses_a_learner` |
+| `ingress_limits` | Local admission | Reads the committed refresh limits in one snapshot | `sqlite_store_ingress_conforms` |
+| `ingress_fence_maintenance_issue` | Local diagnostics | Reports a refused fence release without granting authority | `committed_clock_releases_fenced_ingress_claims_only_after_each_grant` |
 | `ephemeral_clock_available` | Local clock driver, including learners | Requires stable single-voter membership and a current applied revision on a replica, or the sole voter on a standalone store (see [command time](#command-time)) | `replicated_clock_ticks_stay_closed_until_term_evidence_exists`, `clock_proposals_are_local_to_standalone_until_term_provenance_exists` |
 | `propose` | Control voter, or an enrolled member acting for its own node as listed above. An internal clock tick only from a store without replication, as its sole voter | `proposal_route`, leader admission and deterministic apply check for forwarded commands; replicas refuse ordinary clock proposals before Raft and reject inherited bare ticks at apply | `learner_refuses_what_needs_a_voter_before_forwarding`, `forwarded_control_authority_needs_a_committed_voter`, `replicated_clock_ticks_stay_closed_until_term_evidence_exists` |
 | `read` | Control voter | Shared `barrier` before the SQLite snapshot, then domain authorization | `learner_transport_admits_only_its_own_proposals`, `elect_forward_and_restart_three` |

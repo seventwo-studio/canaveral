@@ -5,6 +5,7 @@ use uuid::Uuid;
 mod ephemeral;
 mod lease_key;
 pub use lease_key::LeaseCredential;
+mod ingress;
 mod maintenance;
 mod mutation;
 mod permanent;
@@ -16,6 +17,10 @@ pub use maintenance::{
     Maintenance, PruneTarget, ReceiptQueue, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
 use mutation::{mutation_access, prepare, Plan};
+
+pub fn ingress_limits(reader: &impl Reader) -> StorageResult<IngressLimits> {
+    ingress::limits(reader)
+}
 pub use project_network::{
     committed_host_networks, committed_project_network, disjoint_workload_range,
     host_project_networks, project_member_address, routed_project_slices, HostProjectNetwork,
@@ -28,6 +33,25 @@ pub(crate) use remote_service::committed_container_work;
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum RecordKey {
+    IngressLimits,
+    IngressAddresses(NodeActor),
+    IngressPlatform(NodeActor),
+    IngressDelegation(ProjectScope),
+    IngressPermission(Object),
+    IngressClaim(Object),
+    IngressPort(u16),
+    IngressProject(ProjectScope),
+    IngressNode(NodeActor),
+    IngressSequence,
+    IngressFence(NodeActor),
+    IngressFenceQueue,
+    IngressFenceEntry(u64),
+    IngressFenceMaintenanceIssue,
+    IngressProjectionRevision(NodeActor),
+    IngressBudget(ProjectScope),
+    IngressObservation(Object, NodeActor),
+    IngressReportedStates(NodeActor),
+    IngressReportUntil(NodeActor),
     MeshPlacementAdmission(Uuid),
     ProjectNetworkSlots,
     ProjectNetwork(ProjectScope),
@@ -152,7 +176,8 @@ fn terminal(reader: &impl Reader, mutation: &Mutation) -> StorageResult<bool> {
         Mutation::ReportVolume { report, .. } => {
             !matches!(report.event, VolumeEvent::Observed { .. })
         }
-        Mutation::Unassign { .. }
+        Mutation::ConfirmIngressWithdrawal { .. }
+        | Mutation::Unassign { .. }
         | Mutation::FinishServiceScaleDown { .. }
         | Mutation::ConfirmPermanentRemoval { .. }
         | Mutation::FencePermanentExecution { .. }
@@ -245,6 +270,23 @@ pub struct SetupRecord {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Record {
+    IngressLimits(IngressLimits),
+    IngressBudget(ingress::IngressBudget),
+    IngressObservation {
+        observation: IngressObservation,
+        until: Timestamp,
+    },
+    IngressReportedStates(Vec<(Version, IngressRuntimeState)>),
+    IngressAddresses(Vec<std::net::IpAddr>),
+    IngressDelegation(Vec<IngressPortRange>),
+    IngressClaim(Box<IngressClaim>),
+    IngressRoutes(Vec<Object>),
+    IngressFenceEntry {
+        listener: IngressRetirement,
+        node: NodeActor,
+        deadline: Timestamp,
+    },
+    IngressPermission,
     MeshPlacementAdmission(MeshPlacementAdmission),
     ProjectNetworkSlots(Vec<u8>),
     ProjectNetwork(project_network::ProjectNetwork),
@@ -973,7 +1015,8 @@ pub(crate) fn assert_invariants(tx: &crate::store::MemoryTransaction, after: &dy
 pub(crate) fn advance_fixture_clock(tx: &mut impl Transaction, at: Timestamp) -> StorageResult<()> {
     let at = at.max(maintenance::clock(tx)?.at);
     maintenance::advance(tx, at)?;
-    ephemeral::maintain(tx, at)
+    ephemeral::maintain(tx, at)?;
+    ingress::maintain(tx, at)
 }
 
 pub fn apply(
@@ -999,6 +1042,7 @@ pub fn apply(
                 let next = at.saturating_add(u64::from(elapsed_seconds));
                 maintenance::advance(tx, next)?;
                 ephemeral::maintain(tx, next)?;
+                ingress::maintain(tx, next)?;
             }
             Applied::Empty
         };
@@ -1055,6 +1099,7 @@ fn settle(tx: &impl Reader, command: &CommandV2) -> Decision<Settled> {
         }
         _ => {}
     }
+    ingress::guard(tx, identity, &command.mutation)?;
     ephemeral::guard(tx, identity, &command.mutation)?;
     permanent::guard(tx, identity, &command.mutation)?;
     storage::guard(tx, identity, &command.mutation)?;
@@ -1065,6 +1110,7 @@ fn settle(tx: &impl Reader, command: &CommandV2) -> Decision<Settled> {
             Mutation::ReportInventory { .. }
                 | Mutation::ConfirmControlSet { .. }
                 | Mutation::ObserveHost { .. }
+                | Mutation::IssueIngressProjection { .. }
         )
         && !matches!(
             (&command.mutation, identity),
@@ -1411,6 +1457,7 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
     let at = maintenance::clock(reader)?.at;
     let identity = identify(reader, query.actor, at)?;
     let value = match query.kind {
+        QueryKind::Ingress(query) => ingress::read(reader, identity, query)?,
         QueryKind::Get(Subject::Installation) => {
             check(
                 reader,
@@ -1432,6 +1479,7 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
             if let Resource::Permanent(permanent) = &mut value {
                 remote_service::project_status(reader, object, permanent)
                     .map_err(projection_failure)?;
+                ingress::project_status(reader, object, permanent).map_err(projection_failure)?;
             }
             View::Resource(value)
         }

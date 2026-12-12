@@ -935,7 +935,10 @@ pub(super) fn prepare(
             if !disjoint_workload_range(range_base, range_prefix) {
                 return Err(ErrorCode::InvalidRequest.into());
             }
-            if !eligible(&standing(reader, node)?, project) {
+            let host = standing(reader, node)?;
+            if !eligible(&host, project)
+                && !ingress::may_activate_slice(reader, &host, project, generation)?
+            {
                 return Err(ErrorCode::PermanentReportAuthority.into());
             }
             project_network::activate(&mut plan, reader, project, node, generation)?;

@@ -30,6 +30,8 @@ use uuid::Uuid;
 
 #[path = "http/capability_routes.rs"]
 mod capability_routes;
+#[path = "http/ingress.rs"]
+mod ingress_cases;
 
 const PASSWORD: &str = "canaveral test credential password sentinel";
 const PROTOCOL: &str = "canaveral.watch.v1";
@@ -1123,12 +1125,21 @@ async fn key(
 
 impl Fixture {
     async fn build() -> Self {
+        Self::build_with_ingress(false).await
+    }
+
+    async fn build_with_ingress(ingress: bool) -> Self {
         let s = Arc::new(MemoryStore::default());
-        let work = tempfile::tempdir().unwrap();
-        let bootstrap = initialise(&*s, work.path(), "Canaveral", "Node", false)
-            .await
-            .unwrap();
-        let used_setup = bootstrap.setup_credential.unwrap();
+        let used_setup = if ingress {
+            ingress_cases::initialise_linux(&s).await
+        } else {
+            let work = tempfile::tempdir().unwrap();
+            initialise(&*s, work.path(), "Canaveral", "Node", false)
+                .await
+                .unwrap()
+                .setup_credential
+                .unwrap()
+        };
         let operator = person(&s, &used_setup).await;
         let node = s
             .read(Query {
@@ -1632,6 +1643,17 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
     };
     let name = || json!({"name": "Changed"});
     let body = match operation {
+        "setIngressLimits" => Some(json!(IngressLimits::default())),
+        "setIngressAddresses" => Some(json!({"addresses": [ingress_cases::ADDRESS]})),
+        "setIngressDelegation" => Some(json!({"ranges": [{"first":9000,"last":9100}]})),
+        "setIngressPermission" => Some(json!({"allowed":true})),
+        "publishIngress" => {
+            ids.insert("resourceId", ingress_cases::actor_route(actor));
+            Some(ingress_cases::publish_body(f.node))
+        }
+        "manageControlMembership" => {
+            Some(json!({"action":"withdraw","intentPosition":{"term":1,"index":0,"leader":id(1)}}))
+        }
         "createVolume" => {
             ids.insert("resourceId", volume_actor_id(actor));
             Some(json!({"sizeBytes": 4096, "placement": {"kind":"scheduled"}}))
@@ -1665,9 +1687,6 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
         }
         "manageVm" | "manageService" | "manageRoute" => {
             Some(json!({"manager": {"kind": "stack", "id": id(996)}}))
-        }
-        "manageControlMembership" => {
-            Some(json!({"action":"withdraw","intentPosition":{"term":1,"index":0,"leader":id(1)}}))
         }
         "editInstallation" | "editProject" => Some(name()),
         "editNode" => Some(json!({
@@ -2179,9 +2198,13 @@ async fn tenant_matrix() {
         {
             continue;
         }
-        let mut f = Fixture::build().await;
+        let name = operation["operationId"].as_str().unwrap();
+        let ingress = matches!(name, "publishIngress" | "withdrawIngress");
+        let mut f = Fixture::build_with_ingress(ingress).await;
         let kind = permanent_kind(template);
-        if let Some(kind) = kind {
+        if ingress {
+            ingress_cases::seed(&f, name == "withdrawIngress").await;
+        } else if let Some(kind) = kind {
             seed_permanent_matrix(&mut f, kind).await;
         }
         let volumes = template.contains("/volumes");

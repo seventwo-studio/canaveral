@@ -438,12 +438,12 @@ fn frame_parser_refuses_predecessor_magic_with_valid_header() {
         ..local
     };
     let current = Envelope::keepalive(local, peer);
-    assert_eq!(&current[..4], b"CNVT");
+    assert_eq!(&current[..4], b"CNVU");
     assert!(Envelope::parse(&current).unwrap().is_keepalive());
     for magic in [
         b"CNV1", b"CNV2", b"CNV3", b"CNV5", b"CNVE", b"CNV4", b"CNV6", b"CNV7", b"CNV8", b"CNV9",
         b"CNVA", b"CNVB", b"CNVC", b"CNVD", b"CNVF", b"CNVG", b"CNVH", b"CNVI", b"CNVJ", b"CNVK",
-        b"CNVL", b"CNVM", b"CNVN", b"CNVP", b"CNVQ", b"CNVR", b"CNVS",
+        b"CNVL", b"CNVM", b"CNVN", b"CNVP", b"CNVQ", b"CNVR", b"CNVS", b"CNVT",
     ] {
         let mut obsolete = current.clone();
         obsolete[..4].copy_from_slice(magic);

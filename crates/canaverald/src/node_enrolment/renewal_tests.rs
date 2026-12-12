@@ -762,7 +762,8 @@ pub(super) fn serve_renewal_listener(
                 &directory,
                 true,
                 600,
-                None,
+                // Refresh the TLS membership when enrolment commits, before accepting the new certificate.
+                Some(ChangeSignal::default()),
                 receiver,
             )
             .await;
@@ -1879,6 +1880,85 @@ async fn project_endpoint_reads_run_as_the_authenticated_host() {
     Arc::try_unwrap(store)
         .ok()
         .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn ingress_snapshot_uses_authenticated_ingress_node_over_mtls() {
+    let RenewalFixture {
+        directory,
+        store,
+        listener,
+        authority,
+        operator,
+        ..
+    } = RenewalFixture::start().await;
+    let endpoint = listener.local_addr().unwrap();
+    let (stop, server) = serve_renewal_listener(
+        listener,
+        store.clone(),
+        directory.path().to_owned(),
+        Arc::new(renewal::Lane::new(OrdinaryRenewal::FixedEpoch)),
+    );
+    let trusted = [authority.certificate.clone()];
+    let mut inventory = canaverald::inventory(directory.path(), true).await.unwrap();
+    inventory.platform = HostPlatform::Linux;
+    inventory.architecture = "aarch64".into();
+    let (key, leaf) = tests::enrol_host(
+        &store,
+        operator,
+        &inventory,
+        endpoint,
+        &trusted,
+        [47; 32],
+        (canaveral_domain::HostRole::Ingress, None),
+    )
+    .await;
+    let fetch = async |credentials| {
+        let nonce = Uuid::new_v4();
+        let reply = tokio::time::timeout(DEADLINE, async {
+            let mut connection = connect(&[endpoint], &trusted, credentials)
+                .await
+                .expect("connect to ingress control listener over TLS");
+            ingress::exchange(
+                &mut connection,
+                ingress::Request::Snapshot {
+                    nonce,
+                    observations: IngressObservations::Complete(Default::default()),
+                },
+            )
+            .await
+            .expect("exchange ingress snapshot over TLS")
+        })
+        .await
+        .expect("ingress snapshot exchange timed out");
+        (nonce, reply)
+    };
+    let (_, anonymous) = fetch(None).await;
+    assert!(matches!(
+        anonymous,
+        Reply::Rejected {
+            code: ErrorCode::InvalidCredentials
+        }
+    ));
+    let (nonce, authenticated) = fetch(Some((&key, &leaf))).await;
+    let reply = match authenticated {
+        Reply::IngressV1 { reply } => reply,
+        Reply::Rejected { code } => panic!("authenticated projection refused: {code:?}"),
+        _ => panic!("unexpected authenticated projection reply"),
+    };
+    assert!(reply.matches(nonce, leaf.subject, authority.node, true));
+    let projection = reply.projection.unwrap();
+    assert_eq!(projection.node, leaf.subject.actor());
+    assert!(projection.publications.is_empty());
+    assert!(projection.preparations.is_empty());
+    assert!(projection.withdrawals.is_empty());
+    stop.send(()).unwrap();
+    server.await.unwrap();
+    Arc::try_unwrap(store)
+        .unwrap_or_else(|_| panic!("fixture store still held"))
         .shutdown()
         .await
         .unwrap();

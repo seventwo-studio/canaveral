@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 
 pub(super) fn read(
     reader: &impl Reader,
@@ -39,7 +40,11 @@ pub(super) fn read(
     }
     let clock = maintenance::clock(reader)?.at;
     let mut endpoints = Vec::new();
+    let ingress = ingress_sources(reader, project)?;
     for (node, assignment) in network.assignments() {
+        if ingress.contains(&(node, assignment)) {
+            continue;
+        }
         let Some(Record::PermanentReservation(held)) =
             reader.get(&RecordKey::PermanentReservation(assignment))?
         else {
@@ -92,4 +97,34 @@ pub(super) fn read(
         slices: network.slices().filter(|slice| !slice.empty).collect(),
         endpoints,
     }))
+}
+
+fn ingress_sources(
+    reader: &impl Reader,
+    project: ProjectScope,
+) -> StorageResult<BTreeSet<(NodeActor, Uuid)>> {
+    let objects = match reader.get(&RecordKey::IngressProject(project))? {
+        None => return Ok(BTreeSet::new()),
+        Some(Record::IngressRoutes(objects))
+            if objects.len() <= usize::from(MAX_INGRESS_ROUTES_PER_PROJECT) =>
+        {
+            objects
+        }
+        _ => return Err(StoreError::Corrupt),
+    };
+    let mut sources = BTreeSet::new();
+    for object in objects {
+        let Some(Record::IngressClaim(claim)) = reader.get(&RecordKey::IngressClaim(object))?
+        else {
+            return Err(StoreError::Corrupt);
+        };
+        sources.extend(
+            claim
+                .attachments
+                .into_iter()
+                .filter(|attachment| !attachment.withdrawn)
+                .map(|attachment| (attachment.node, attachment.assignment_id)),
+        );
+    }
+    Ok(sources)
 }

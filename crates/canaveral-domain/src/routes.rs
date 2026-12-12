@@ -750,7 +750,93 @@ route!(
     "NodeLocal::ControlMembership",
     [ManageCluster]
 );
+route!(
+    GET_INGRESS_LIMITS,
+    "GET",
+    "/installation/ingress-limits",
+    "getIngressLimits",
+    "QueryKind::Ingress(Limits)",
+    [ConfigureIngress]
+);
+route!(
+    SET_INGRESS_LIMITS,
+    "PUT",
+    "/installation/ingress-limits",
+    "setIngressLimits",
+    "Mutation::SetIngressLimits",
+    [ConfigureIngress]
+);
+route!(
+    GET_INGRESS_ADDRESSES,
+    "GET",
+    "/nodes/{nodeId}/ingress-addresses",
+    "getIngressAddresses",
+    "QueryKind::Ingress(Addresses)",
+    [ConfigureIngress]
+);
+route!(
+    SET_INGRESS_ADDRESSES,
+    "PUT",
+    "/nodes/{nodeId}/ingress-addresses",
+    "setIngressAddresses",
+    "Mutation::SetIngressAddresses",
+    [ConfigureIngress]
+);
+route!(
+    GET_INGRESS_DELEGATION,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/ingress-delegation",
+    "getIngressDelegation",
+    "QueryKind::Ingress(Delegation)",
+    [ConfigureIngress]
+);
+route!(
+    SET_INGRESS_DELEGATION,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/ingress-delegation",
+    "setIngressDelegation",
+    "Mutation::SetIngressDelegation",
+    [ConfigureIngress]
+);
+route!(GET_INGRESS_PERMISSION, "GET", "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}/ingress-permission", "getIngressPermission", "QueryKind::Ingress(Permission)", [ManageProjectMembers]);
+route!(SET_INGRESS_PERMISSION, "PUT", "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}/ingress-permission", "setIngressPermission", "Mutation::SetIngressPermission", [ManageProjectMembers]);
+route!(
+    GET_INGRESS_PUBLICATION,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/publication",
+    "getIngressPublication",
+    "QueryKind::Ingress(Publication)",
+    [ReadPermanent]
+);
+route!(
+    PUBLISH_INGRESS,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/publication",
+    "publishIngress",
+    "Mutation::PublishIngress",
+    [PublishIngress]
+);
+route!(
+    WITHDRAW_INGRESS,
+    "DELETE",
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/publication",
+    "withdrawIngress",
+    "Mutation::WithdrawIngress",
+    [PublishIngress]
+);
+
 pub const HTTP_ROUTES: &[HttpRoute] = &[
+    GET_INGRESS_LIMITS,
+    SET_INGRESS_LIMITS,
+    GET_INGRESS_ADDRESSES,
+    SET_INGRESS_ADDRESSES,
+    GET_INGRESS_DELEGATION,
+    SET_INGRESS_DELEGATION,
+    GET_INGRESS_PERMISSION,
+    SET_INGRESS_PERMISSION,
+    GET_INGRESS_PUBLICATION,
+    PUBLISH_INGRESS,
+    WITHDRAW_INGRESS,
     CONTROL_MEMBERSHIP,
     GET_CONTROL_SET,
     GET_VOLUME_RECOVERY,

@@ -25,6 +25,7 @@ use tokio::{
 
 const CA_FILE: &str = "control-ca.json";
 
+mod ingress_control;
 #[path = "replica.rs"]
 pub(super) mod replica;
 
@@ -854,6 +855,8 @@ struct Admission {
     endpoints: std::sync::Mutex<MemberWindow>,
     network_sync: std::sync::Mutex<MemberWindow>,
     output: std::sync::Mutex<MemberWindow>,
+    ingress: std::sync::Mutex<ingress_control::RefreshWindow>,
+    ingress_withdrawals: std::sync::Mutex<MemberWindow>,
     placement_attestations: std::sync::Mutex<BTreeMap<Uuid, MeshPlacementAdmission>>,
     mesh_read_back: std::sync::Mutex<BTreeMap<Uuid, (u64, u64)>>,
     store_unavailable: StoreUnavailable,
@@ -982,6 +985,8 @@ impl Default for Admission {
             endpoints: MemberWindow::new(64).into(),
             network_sync: MemberWindow::new(32).into(),
             output: MemberWindow::new(8).into(),
+            ingress: std::sync::Mutex::default(),
+            ingress_withdrawals: MemberWindow::new(64).into(),
             placement_attestations: std::sync::Mutex::default(),
             mesh_read_back: std::sync::Mutex::default(),
             store_unavailable: StoreUnavailable::default(),
@@ -1273,6 +1278,23 @@ async fn connection(
             retained,
         )
         .await;
+    }
+    if let Request::IngressV1 { request } = request {
+        let reply = match peer {
+            Some(chain) => {
+                match ingress_control::reply(services, captured, &chain, request).await {
+                    Ok(reply) => Reply::IngressV1 { reply },
+                    Err(Failure::Api(code)) => Reply::Rejected { code },
+                    Err(_) => Reply::Rejected {
+                        code: ErrorCode::Unavailable,
+                    },
+                }
+            }
+            None => Reply::Rejected {
+                code: ErrorCode::InvalidCredentials,
+            },
+        };
+        return write_frame(&mut stream, &reply, ingress::REPLY_BYTES).await;
     }
     if let Request::PlacementV1 { request } = request {
         let report = matches!(request, placement::Request::Report { .. });

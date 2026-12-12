@@ -1039,6 +1039,12 @@ pub(super) fn prepare(
             {
                 return Err(ErrorCode::NodeNotActive.into());
             }
+            if value.cluster.placement.fenced
+                && !hold.fenced
+                && !ingress::claimed_assignments(reader, *node)?.is_empty()
+            {
+                return Err(ErrorCode::IngressWithdrawalPending.into());
+            }
             if value.cluster.placement == *hold {
                 return Ok(Plan::new(Applied::Empty));
             }
@@ -1070,6 +1076,7 @@ pub(super) fn prepare(
             if hold.fenced {
                 permanent::fence(&mut plan, reader, *node)?;
                 project_network::fence(&mut plan, reader, *node)?;
+                ingress::fence(&mut plan, reader, *node)?;
             }
             let mut returned = ephemeral::HeldReturn::default();
             for key in released {

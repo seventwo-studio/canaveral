@@ -831,21 +831,14 @@ fn installed_project_prefixes_at(
     state: &Path,
     clock: Option<impl ContinuousClock>,
 ) -> BTreeSet<(NodeActor, canaveral_mesh::ProjectPrefix)> {
-    let report = load::<StatusReport>(&runtime.join(STATUS_FILE))
-        .ok()
-        .flatten();
-    let Some((report, clock)) = report.zip(clock) else {
+    let Some(clock) = clock else {
         return BTreeSet::new();
     };
-    let ahead = |bound: Option<(Uuid, Duration)>| {
-        bound.is_some_and(|(boot, until)| clock.boot_id() == boot && clock.now() < until)
+    let Some(report) = fresh_report(runtime, state, &clock) else {
+        return BTreeSet::new();
     };
-    if !(ahead(report.fresh_until)
-        && ahead(report.status.kernel_deadline)
-        && matches!(report.status.gate, GateState::Open)
-        && state
-            .canonicalize()
-            .is_ok_and(|state| report.state_directory == state))
+    if !(ahead(&clock, report.status.kernel_deadline)
+        && matches!(report.status.gate, GateState::Open))
     {
         return BTreeSet::new();
     }
@@ -869,6 +862,63 @@ fn installed_project_prefixes_at(
 pub(crate) fn clear_status(runtime: &Path) -> Result<(), Failure> {
     private_file::remove(&runtime.join(STATUS_FILE))
         .map_err(|_| local("could not clear the previous mesh status report"))
+}
+
+/// The report the daemon wrote for this state directory, while its
+/// freshness bound is still ahead on `clock`. A report without one, from
+/// another boot, or from a daemon that stopped refreshing it yields none.
+#[cfg(any(test, target_os = "linux"))]
+fn fresh_report(
+    runtime: &Path,
+    state: &Path,
+    clock: &impl ContinuousClock,
+) -> Option<StatusReport> {
+    let report = load::<StatusReport>(&runtime.join(STATUS_FILE)).ok()??;
+    (ahead(clock, report.fresh_until)
+        && state
+            .canonicalize()
+            .is_ok_and(|state| report.state_directory == state))
+    .then_some(report)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn ahead(clock: &impl ContinuousClock, bound: Option<(Uuid, Duration)>) -> bool {
+    bound.is_some_and(|(boot, until)| clock.boot_id() == boot && clock.now() < until)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn runtime_grant(
+    runtime: &Path,
+    state: &Path,
+    subject: SubjectId,
+    controller: Uuid,
+) -> Option<u64> {
+    runtime_grant_at(
+        runtime,
+        state,
+        subject,
+        controller,
+        &canaveral_mesh::linux::LinuxClock::open().ok()?,
+    )
+}
+
+/// The grant to `controller` in a fresh report. Ingress stops trusting the
+/// report on the same freshness bound as project discovery, so a daemon
+/// that stops refreshing it closes both within `REPORT_FRESHNESS`.
+#[cfg(any(test, target_os = "linux"))]
+fn runtime_grant_at(
+    runtime: &Path,
+    state: &Path,
+    subject: SubjectId,
+    controller: Uuid,
+    clock: &impl ContinuousClock,
+) -> Option<u64> {
+    fresh_report(runtime, state, clock)?.status.grant_at(
+        subject,
+        controller,
+        clock.boot_id(),
+        clock.now(),
+    )
 }
 
 type ProbeRequest = (Uuid, tokio::sync::oneshot::Sender<Option<u64>>);

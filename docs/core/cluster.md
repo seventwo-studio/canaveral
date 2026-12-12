@@ -306,12 +306,13 @@ and a loss log prefix that holds until all pinned voters apply the resolving
 slot. Schema and state 44, Raft 41 and `CNVSNP36` add protected execution
 admissions, renewal identities and retirement records. Control checkpoints
 sign committed HTTP API endpoints alongside enrolment endpoints and peer pins.
+Schema and state 49, Raft 46 and `CNVSNP41` persist ingress delegations, claims and attachments.
 Schema and state 48, Raft 45 and `CNVSNP40` persist project network allocations.
 Schema and state 47, Raft 44 and `CNVSNP39` bound container admissions to the
 launch digest and record proven absence. Schema and state 46, Raft 43 and
 `CNVSNP38` added host observations.
 Schema and state 45, Raft 42 and `CNVSNP37` added remote placement progress
-and committed-clock issuer margins. Wire v28 uses `CNVT` and ALPN `canaveral-store/28`.
+and committed-clock issuer margins. Wire v29 uses `CNVU` and ALPN `canaveral-store/29`.
 The store exposes applied trust evidence
 for the last 16 membership positions.
 `CNVSNP29` added permanent reconcile records to `CNVSNP28`. Open checks the
@@ -378,6 +379,17 @@ Resolution and release remain admissible. Restore connectivity to the
 original voter database so the store can prove every pinned voter's applied
 progress. Monitor disk use and preserve the database for operator recovery
 if the required history cannot be recovered.
+
+The version 1 ingress exchange uses the enrolled-node mutual TLS listener.
+Projection responses echo the nonce and bind the controller and recipient
+incarnations. Control commits each projection allowance before returning it.
+A grant has a nominal 25-second window plus the committed-clock issuer
+margin. The proxy uses the original request's boot-clock sample, a
+three-second freshness bound, an 11-second margin against the grant and
+the mesh lease cutoff. A newer projection can withdraw an exact backend
+permit before new sockets are prepared. The packet adapter must supply
+verified listeners and verified paths from the exact project attachment.
+
 
 ### Store diagnostics
 

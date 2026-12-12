@@ -3892,6 +3892,48 @@ fn project_endpoint_snapshot_reads_ready_remote_replicas_and_withdraws_only_the_
             View::ProjectEndpoints(page) => page,
             _ => panic!("expected project endpoint view"),
         };
+
+    let route = obj(
+        Collection::Permanent {
+            project,
+            resource_kind: PermanentKind::Route,
+        },
+        id(991),
+    );
+    let assignment_id = id(992);
+    let mut plan = Plan::new(Applied::Empty);
+    let (address, slice_generation) =
+        project_network::reserve(&mut plan, &tx, project, HOST, assignment_id)
+            .unwrap_or_else(|_| panic!("reserve ingress source"));
+    for (key, value) in plan.writes {
+        tx.put(key, value).unwrap();
+    }
+    tx.put(
+        RecordKey::IngressProject(project),
+        Record::IngressRoutes(vec![route]),
+    )
+    .unwrap();
+    tx.put(
+        RecordKey::IngressClaim(route),
+        Record::IngressClaim(Box::new(IngressClaim {
+            route,
+            route_generation: 1,
+            generation: 1,
+            port: 9000,
+            withdrawal_reason: None,
+            attachments: vec![IngressAttachment {
+                node: HOST,
+                addresses: vec!["192.0.2.1".parse().unwrap()],
+                assignment_id,
+                address,
+                slice_generation,
+                grant_deadline: None,
+                withdrawal_requested: false,
+                withdrawn: false,
+            }],
+        })),
+    )
+    .unwrap();
     let before = snapshot(&tx);
     assert_eq!(before.project, project);
     assert_eq!(before.slices.len(), 2);
@@ -4366,3 +4408,6 @@ fn reports_of_executing_work_need_standing_not_a_mesh_grant() {
         Applied::Rejected(_)
     ));
 }
+
+#[path = "remote_service_tests/ingress.rs"]
+mod ingress_projection;

@@ -267,6 +267,23 @@ async fn domain_conformance() {
 }
 
 #[tokio::test]
+async fn sqlite_store_ingress_conforms() {
+    let directory = tempdir().unwrap();
+    let id = Uuid::from_u128(1);
+    let store = SqliteStore::create(
+        directory.path().join("store.db"),
+        OpenOptions {
+            installation_id: Some(id),
+            node_id: Some(id),
+        },
+    )
+    .await
+    .unwrap();
+    canaveral_domain::testing::ingress_conformance(&store, AT).await;
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn operator_setup_rotation_is_durable_and_single_use() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("store.db");
@@ -514,6 +531,9 @@ async fn foreign_or_newer_store_refused() {
         (45, 42),
         (46, 43),
         (47, 44),
+        (48, 45),
+        (48, database::RAFT_FORMAT),
+        (database::SCHEMA_VERSION, 45),
         (47, database::RAFT_FORMAT),
         (database::SCHEMA_VERSION, 44),
         (44, database::RAFT_FORMAT),
@@ -544,7 +564,7 @@ async fn foreign_or_newer_store_refused() {
             }
         );
         assert_eq!(error.to_string(), format!(
-            "store has schema {schema} and Raft format {found}, expected schema 48 and Raft format 45. Recreate the store in a fresh state directory."
+            "store has schema {schema} and Raft format {found}, expected schema 49 and Raft format 46. Recreate the store in a fresh state directory."
         ));
         if [(22, 19), (23, 20)].contains(&(schema, found)) {
             use crate::replication::{MemoryNetwork, PeerIdentity, ReplicationOptions, TokioClock};
@@ -2148,7 +2168,7 @@ async fn current_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 48 is newer than supported schema 2"
+        "store schema 49 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();
@@ -3394,7 +3414,7 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
     let version: u32 = db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!((version, database::SCHEMA_VERSION), (48, 48));
+    assert_eq!((version, database::SCHEMA_VERSION), (49, 49));
     // Schema 3 adds the epoch and schema 4 the bootstrap flag.
     let (epoch, bootstrap_pending, raft_format): (i64, bool, u32) = db
         .query_row(
@@ -3405,7 +3425,7 @@ async fn fresh_store_reaches_the_scheduler_format_with_earlier_state() {
         .unwrap();
     assert_eq!(
         (epoch, bootstrap_pending, raft_format),
-        (database::sql_index(marker.epoch).unwrap(), false, 45)
+        (database::sql_index(marker.epoch).unwrap(), false, 46)
     );
     for table in [
         "identity",
@@ -3600,4 +3620,91 @@ async fn clock_proposals_are_local_to_standalone_until_term_provenance_exists() 
     );
     assert_eq!(member.health().await.unwrap().last_applied, before);
     member.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ingress_records_survive_snapshot_install() {
+    let directory = tempdir().unwrap();
+    let id = Uuid::from_u128(1);
+    let source = SqliteStore::create(
+        directory.path().join("ingress-source.db"),
+        OpenOptions {
+            installation_id: Some(id),
+            node_id: Some(id),
+        },
+    )
+    .await
+    .unwrap();
+    let source_ref = &source;
+    canaveral_domain::testing::ingress_conformance_at_checkpoint(
+        source_ref,
+        AT,
+        |route| async move {
+            let project = route.collection.project().unwrap();
+            let marker = StoreMarker {
+                node_id: Uuid::new_v4(),
+                ..source_ref.marker()
+            };
+            source_ref
+                .raft
+                .add_learner(
+                    marker.node_id,
+                    crate::raft::Member::new(marker.node_id),
+                    false,
+                )
+                .await
+                .unwrap();
+            let mut image = snapshot::build(&source_ref.database).await.unwrap();
+            let receiver_dir = tempdir().unwrap();
+            let restored = SqliteStore::create_empty_member(
+                receiver_dir.path().join("ingress-restored.db"),
+                marker,
+            )
+            .await
+            .unwrap();
+            snapshot::install(
+                &restored.database,
+                image.meta.clone(),
+                copy_snapshot(&mut image.snapshot),
+            )
+            .await
+            .unwrap();
+            let keys = [
+                RecordKey::IngressClaim(route),
+                RecordKey::IngressNode(canaveral_domain::NodeActor {
+                    node_id: id,
+                    incarnation: 1,
+                }),
+                RecordKey::IngressPort(9000),
+                RecordKey::IngressProject(project),
+                RecordKey::IngressDelegation(project),
+                RecordKey::ProjectNetwork(project),
+            ];
+            for key in keys {
+                let from_source = source_ref
+                    .database
+                    .snapshot({
+                        let key = key.clone();
+                        move |rows| rows.get(&key)
+                    })
+                    .await
+                    .unwrap();
+                assert!(
+                    from_source.is_some(),
+                    "expected an ingress record for {key:?}"
+                );
+                let from_snapshot = restored
+                    .database
+                    .snapshot(move |rows| rows.get(&key))
+                    .await
+                    .unwrap();
+                assert_eq!(from_snapshot, from_source);
+            }
+            let mut rebuilt = snapshot::build(&restored.database).await.unwrap();
+            assert_same_snapshot(&mut image.snapshot, &mut rebuilt.snapshot);
+            restored.shutdown().await.unwrap();
+        },
+    )
+    .await;
+    source.shutdown().await.unwrap();
 }

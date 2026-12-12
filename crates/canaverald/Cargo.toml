@@ -9,7 +9,7 @@ publish = false
 default = ["installer"]
 embedded-dashboard = ["dep:flate2", "dep:sha2"]
 installer = ["dep:canaveral-install"]
-native-host-fixture = ["canaveral-container/native-fixture"]
+native-host-fixture = ["canaveral-container/native-fixture", "canaveral-network/native-fixture"]
 
 [dependencies]
 canaveral-install = { path = "../canaveral-install", optional = true }

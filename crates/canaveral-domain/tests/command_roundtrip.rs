@@ -121,7 +121,86 @@ fn samples() -> Golden {
         boot_origin: id,
         supervisor_origin: 1,
     };
+    let route = Object {
+        collection: Collection::Permanent {
+            project,
+            resource_kind: PermanentKind::Route,
+        },
+        id,
+    };
+    let ingress_member = Object {
+        collection: Collection::ProjectMembers { project },
+        id,
+    };
+    let session = Actor::Session(verifier);
+    let listener_address = "192.0.2.1".parse().unwrap();
     let mutations = [
+        (
+            session,
+            Mutation::SetIngressLimits {
+                limits: IngressLimits::default(),
+            },
+        ),
+        (
+            session,
+            Mutation::SetIngressAddresses {
+                node_id: remote_node.node_id,
+                addresses: vec![listener_address],
+            },
+        ),
+        (
+            session,
+            Mutation::SetIngressDelegation {
+                project,
+                ranges: vec![IngressPortRange {
+                    first: 9000,
+                    last: 9100,
+                }],
+            },
+        ),
+        (
+            session,
+            Mutation::SetIngressPermission {
+                member: ingress_member,
+                allowed: true,
+            },
+        ),
+        (
+            session,
+            Mutation::PublishIngress {
+                route,
+                route_generation: 1,
+                binds: vec![IngressBind {
+                    node_id: remote_node.node_id,
+                    addresses: vec![listener_address],
+                }],
+            },
+        ),
+        (session, Mutation::WithdrawIngress { route }),
+        (
+            Actor::Node(remote_node),
+            Mutation::IssueIngressProjection {
+                node: remote_node,
+                identity_revision: 3,
+                observations: vec![IngressObservation {
+                    listener: IngressRetirement {
+                        route,
+                        generation: 1,
+                    },
+                    state: IngressRuntimeState::ProjectConnectionShareExhausted,
+                }]
+                .into(),
+            },
+        ),
+        (
+            Actor::Node(remote_node),
+            Mutation::ConfirmIngressWithdrawal {
+                route,
+                node: remote_node,
+                identity_revision: Some(3),
+                generation: 1,
+            },
+        ),
         remote(RemotePlacement::AttestMesh {
             node: remote_node,
             identity_revision: 3,
@@ -1331,6 +1410,7 @@ fn samples() -> Golden {
             .into_iter()
             .collect(),
             replica_steps: Vec::new(),
+            ingress_routes: Vec::new(),
         }))
     });
     let resources = [
@@ -1476,6 +1556,17 @@ fn samples() -> Golden {
             Applied::EphemeralHold(None),
             Applied::PermanentPermit(ReportPermit { id: 1, reservation_revision: Some(2), node, generation: 1, protection: PermanentProtection::Local }),
             Applied::PermanentReceipt { version: 1 },
+            Applied::IngressProjection(Box::new(IngressProjection {
+                version: 1, node: remote_node, revision: 1, clock: at, grant_deadline: at + 35,
+                limits: IngressLimits::default(), publications: Vec::new(), preparations: vec![IngressPreparation { listener: IngressRetirement { route, generation: 1 }, assignment_id: id, source: "10.128.0.2".parse().unwrap(), source_slice_generation: 1 }], withdrawals: vec![IngressRetirement { route, generation: 1 }],
+            })),
+            Applied::IngressStatus(IngressStatus {
+                route_id: id,
+                port: Some(9000),
+                claim_generation: Some(1),
+                state: IngressState::Pending,
+                reason: IngressReason::ListenerPending,
+            }),
             Applied::VolumeDispatch(dispatch),
             Applied::Recorded { version: 4 },
             Applied::PermanentVersionConflict { version: 2 },

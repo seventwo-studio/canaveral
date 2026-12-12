@@ -142,9 +142,10 @@ fn node_bound(actor: NodeActor, command: &CommandV2) -> Option<Relay> {
         Mutation::ReportInventory { .. } => {
             reports_itself(actor, command).then_some(Relay::OwnNode)
         }
-        Mutation::ObserveHost { node, .. } | Mutation::ConfirmControlSet { node, .. } => {
-            (*node == actor).then_some(Relay::OwnNode)
-        }
+        Mutation::IssueIngressProjection { node, .. }
+        | Mutation::ConfirmIngressWithdrawal { node, .. }
+        | Mutation::ObserveHost { node, .. }
+        | Mutation::ConfirmControlSet { node, .. } => (*node == actor).then_some(Relay::OwnNode),
         Mutation::RotateNodeIdentity { node, .. } => (*node == actor).then_some(Relay::OwnNode),
         // Publishing a CA adds a trust anchor for every node.
         Mutation::PublishControlCa { node, .. } => (*node == actor).then_some(Relay::Voter),
@@ -211,9 +212,10 @@ fn reports_itself(actor: NodeActor, command: &CommandV2) -> bool {
                 incarnation,
             } == actor
         }
-        Mutation::ObserveHost { node, .. } | Mutation::ConfirmControlSet { node, .. } => {
-            node == actor
-        }
+        Mutation::IssueIngressProjection { node, .. }
+        | Mutation::ConfirmIngressWithdrawal { node, .. }
+        | Mutation::ObserveHost { node, .. }
+        | Mutation::ConfirmControlSet { node, .. } => node == actor,
         _ => false,
     }
 }
@@ -241,7 +243,7 @@ fn credential_authorized(mutation: &Mutation) -> bool {
         // Node or internal authority only.
         Mutation::Initialise { .. }
         | Mutation::RefreshOperatorSetup { .. }
-        | Mutation::ObserveHost { .. }
+        | Mutation::IssueIngressProjection { .. } | Mutation::ConfirmIngressWithdrawal { .. } | Mutation::ObserveHost { .. }
         | Mutation::ConfirmControlSet { .. }
         | Mutation::AdmitProtectedExecution { .. }
         | Mutation::RenewProtectedExecution { .. }
@@ -322,7 +324,7 @@ fn credential_authorized(mutation: &Mutation) -> bool {
         | Mutation::GrowVolume { .. }
         | Mutation::DeleteVolume { .. }
         | Mutation::ClearVolumeHold { .. }
-        | Mutation::DiscardVolumeCopy { .. } => true,
+        | Mutation::SetIngressLimits { .. } | Mutation::SetIngressAddresses { .. } | Mutation::SetIngressDelegation { .. } | Mutation::SetIngressPermission { .. } | Mutation::PublishIngress { .. } | Mutation::WithdrawIngress { .. } | Mutation::DiscardVolumeCopy { .. } => true,
     }
 }
 
@@ -342,6 +344,8 @@ mod tests {
             | "retire_protected_execution" => None,
             "initialise"
             | "report_inventory"
+            | "issue_ingress_projection"
+            | "confirm_ingress_withdrawal"
             | "observe_host"
             | "rotate_node_identity"
             | "confirm_control_set" => Some(Relay::OwnNode),
@@ -382,6 +386,12 @@ mod tests {
             | "grow_volume"
             | "delete_volume"
             | "clear_volume_hold"
+            | "set_ingress_limits"
+            | "set_ingress_addresses"
+            | "set_ingress_delegation"
+            | "set_ingress_permission"
+            | "publish_ingress"
+            | "withdraw_ingress"
             | "discard_volume_copy"
             | "accept_setup"
             | "cancel_ephemeral"
@@ -642,7 +652,9 @@ mod tests {
                 *node_id = other.node_id;
                 *incarnation = other.incarnation;
             }
-            Mutation::ObserveHost { node, .. }
+            Mutation::IssueIngressProjection { node, .. }
+            | Mutation::ConfirmIngressWithdrawal { node, .. }
+            | Mutation::ObserveHost { node, .. }
             | Mutation::ConfirmControlSet { node, .. }
             | Mutation::ActivateNode { node, .. }
             | Mutation::PublishControlCa { node, .. }
@@ -692,7 +704,7 @@ mod tests {
         let learner = peer(3, 1);
         let commands = fixtures();
         let kinds: BTreeSet<_> = commands.iter().map(|(kind, _)| kind.as_str()).collect();
-        assert_eq!(kinds.len(), 82, "the fixture names every mutation kind");
+        assert_eq!(kinds.len(), 90, "the fixture names every mutation kind");
         for (kind, command) in &commands {
             let rule = table(kind);
             // The originator's own command follows the table.
@@ -860,7 +872,11 @@ mod tests {
             let relayed = with_actor(&with_node(&command, worker), Actor::Node(worker));
             let report = matches!(
                 kind.as_str(),
-                "report_inventory" | "observe_host" | "confirm_control_set"
+                "report_inventory"
+                    | "issue_ingress_projection"
+                    | "confirm_ingress_withdrawal"
+                    | "observe_host"
+                    | "confirm_control_set"
             );
             assert_eq!(
                 requirement(&relayed, peer(1, 1)),

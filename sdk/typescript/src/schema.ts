@@ -647,6 +647,116 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/installation/ingress-limits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read ingress limits */
+        get: operations["getIngressLimits"];
+        /** Set ingress limits */
+        put: operations["setIngressLimits"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/nodes/{nodeId}/ingress-addresses": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                nodeId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** Read ingress addresses */
+        get: operations["getIngressAddresses"];
+        /** Set ingress addresses */
+        put: operations["setIngressAddresses"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/ingress-delegation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** Read ingress delegation */
+        get: operations["getIngressDelegation"];
+        /** Set ingress delegation */
+        put: operations["setIngressDelegation"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}/ingress-permission": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                projectMemberId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** Read ingress permission */
+        get: operations["getIngressPermission"];
+        /** Set ingress permission */
+        put: operations["setIngressPermission"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/projects/{projectId}/routes/{resourceId}/publication": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        /** Read ingress publication */
+        get: operations["getIngressPublication"];
+        /**
+         * Reserve a TCP publication
+         * @description Requires an explicit project member publication grant.
+         */
+        put: operations["publishIngress"];
+        post?: never;
+        /**
+         * Withdraw a TCP publication
+         * @description Requires an explicit project member publication grant. A project owner can also withdraw a claim.
+         */
+        delete: operations["withdrawIngress"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/installation": {
         parameters: {
             query?: never;
@@ -1737,7 +1847,49 @@ export interface components {
             spec: components["schemas"]["ServiceSpec"];
             manager?: components["schemas"]["PermanentWriteManager"];
         };
+        IngressLimits: {
+            projectRoutes: number;
+            projectConnections: number;
+            nodeListeners: number;
+            nodeConnections: number;
+            /** @description Values below four are refused with ingress_refresh_rate_too_low. */
+            nodeRefreshesPerFiveSeconds: number;
+            /** @default 60 */
+            connectionIdleSeconds?: number;
+        };
+        /** @description Exact IPv4 or IPv6 listener address. Wildcard, loopback and project or mesh addresses are excluded. */
+        IngressAddress: string;
+        IngressAddresses: {
+            addresses: components["schemas"]["IngressAddress"][];
+        };
+        IngressDelegation: {
+            ranges: {
+                first: number;
+                last: number;
+            }[];
+        };
+        IngressPermission: {
+            allowed: boolean;
+        };
+        IngressPublish: {
+            routeGeneration: components["schemas"]["Version"];
+            binds: {
+                nodeId: components["schemas"]["Id"];
+                addresses: components["schemas"]["IngressAddress"][];
+            }[];
+        };
+        IngressStatus: {
+            routeId: components["schemas"]["Id"];
+            port: number | null;
+            claimGeneration: components["schemas"]["Version"] | null;
+            /** @enum {unknown} */
+            state: "inert" | "pending" | "serving" | "withdrawing";
+            /** @enum {unknown} */
+            reason: "publication_required" | "listener_pending" | "backend_unresolved" | "no_ready_replica" | "node_unavailable" | "node_binding_withdrawn" | "bind_address_revoked" | "delegation_revoked" | "withdrawal_pending" | "serving" | "project_connection_share_exhausted" | "node_connection_limit_exhausted" | "connection_share_pending" | "descriptor_limit_insufficient" | "listener_address_in_use";
+        };
         ServiceResource: {
+            /** @description Publication placement and the current reason for withheld traffic on a single-resource read. */
+            ingressRoutes?: components["schemas"]["IngressStatus"][];
             id: components["schemas"]["Id"];
             project: components["schemas"]["PermanentProjectScope"];
             spec: components["schemas"]["ServiceSpec"];
@@ -1794,6 +1946,8 @@ export interface components {
             manager?: components["schemas"]["PermanentWriteManager"];
         };
         RouteResource: {
+            /** @description Publication placement and the current reason for withheld traffic on a single-resource read. */
+            ingressRoutes?: components["schemas"]["IngressStatus"][];
             id: components["schemas"]["Id"];
             project: components["schemas"]["PermanentProjectScope"];
             spec: components["schemas"]["RouteSpec"];
@@ -2177,7 +2331,7 @@ export interface components {
         /** @description Opaque cursor scoped to the authenticated principal, view and installation. */
         Cursor: string;
         /** @enum {string} */
-        ErrorCode: "volume_size_invalid" | "volume_shrink" | "volume_topology_unsupported" | "volume_quota" | "volume_contribution" | "volume_referenced" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "volume_report_stale" | "volume_report_authority" | "lease_key_already_issued" | "lease_key_claim_raced" | "capability_not_found" | "capability_unsupported" | "capability_unavailable" | "capability_remote" | "capability_busy" | "capability_lease_ended" | "capability_channel_lost" | "capability_publish_uncertain" | "ssh_host_key_changed" | "invalid_path" | "permission_denied" | "conflict" | "limit_exceeded" | "display_size_exceeded" | "integrity_mismatch" | "cancelled" | "deadline_exceeded" | "io" | "invalid_request" | "unauthenticated" | "invalid_credentials" | "forbidden" | "origin_rejected" | "not_found" | "method_not_allowed" | "request_timeout" | "operation_conflict" | "control_membership_required" | "control_checkpoint_required" | "control_leaf_key_inactive" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "cursor_expired" | "version_conflict" | "payload_too_large" | "unsupported_media_type" | "upgrade_required" | "precondition_required" | "receipt_quota_exceeded" | "rate_limited" | "certificate_change_forbidden" | "node_identity_in_use" | "untrusted_certificate_issuer" | "role_has_reservations" | "assignment_already_reserved" | "reservation_limit_exceeded" | "stale_incarnation" | "last_control_node" | "node_has_reservations" | "node_has_direct_reservations" | "node_not_active" | "no_eligible_node" | "node_affinity_mismatch" | "node_excluded" | "node_fenced" | "node_draining" | "node_over_committed" | "node_tenancy_mismatch" | "platform_mismatch" | "macos_guest_limit" | "preemption_required" | "no_role" | "architecture_mismatch" | "insufficient_cpu" | "insufficient_memory" | "insufficient_disk" | "insufficient_gpu_memory" | "insufficient_failover_reserve" | "failover_reserve_occupied" | "budget_cpu_exceeded" | "budget_memory_exceeded" | "budget_disk_exceeded" | "budget_gpu_memory_exceeded" | "invalid_failover_reserve" | "permanent_quota" | "permanent_busy" | "permanent_management_conflict" | "permanent_report_authority" | "permanent_report_stale" | "permanent_placement_stale" | "ephemeral_intent_conflict" | "ephemeral_transition" | "ephemeral_quota" | "ephemeral_clock_unavailable" | "service_clock_unavailable" | "ephemeral_policy_denied" | "ephemeral_unsatisfiable" | "ephemeral_admission_changed" | "internal" | "unavailable" | "voter_required" | "loss_retention_full" | "control_quorum_unavailable" | "control_leader_required" | "control_leader_address_unavailable" | "enrolment_unavailable";
+        ErrorCode: "ingress_invalid" | "ingress_already_published" | "ingress_refresh_rate_too_low" | "ingress_wildcard_address" | "ingress_loopback_address" | "ingress_mesh_address" | "ingress_project_address" | "ingress_address_denied" | "ingress_port_not_delegated" | "ingress_port_taken" | "ingress_route_limit" | "ingress_listener_limit" | "ingress_attachment_unavailable" | "host_project_network_limit" | "project_host_addresses_exhausted" | "project_host_slices_exhausted" | "project_network_pool_exhausted" | "project_network_cleanup_pending" | "ingress_node_unavailable" | "ingress_platform_unavailable" | "ingress_withdrawal_pending" | "ingress_claim_stale" | "volume_size_invalid" | "volume_shrink" | "volume_topology_unsupported" | "volume_quota" | "volume_contribution" | "volume_referenced" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "volume_report_stale" | "volume_report_authority" | "lease_key_already_issued" | "lease_key_claim_raced" | "capability_not_found" | "capability_unsupported" | "capability_unavailable" | "capability_remote" | "capability_busy" | "capability_lease_ended" | "capability_channel_lost" | "capability_publish_uncertain" | "ssh_host_key_changed" | "invalid_path" | "permission_denied" | "conflict" | "limit_exceeded" | "display_size_exceeded" | "integrity_mismatch" | "cancelled" | "deadline_exceeded" | "io" | "invalid_request" | "unauthenticated" | "invalid_credentials" | "forbidden" | "origin_rejected" | "not_found" | "method_not_allowed" | "request_timeout" | "operation_conflict" | "control_membership_required" | "control_checkpoint_required" | "control_leaf_key_inactive" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "cursor_expired" | "version_conflict" | "payload_too_large" | "unsupported_media_type" | "upgrade_required" | "precondition_required" | "receipt_quota_exceeded" | "rate_limited" | "certificate_change_forbidden" | "node_identity_in_use" | "untrusted_certificate_issuer" | "role_has_reservations" | "assignment_already_reserved" | "reservation_limit_exceeded" | "stale_incarnation" | "last_control_node" | "node_has_reservations" | "node_has_direct_reservations" | "node_not_active" | "no_eligible_node" | "node_affinity_mismatch" | "node_excluded" | "node_fenced" | "node_draining" | "node_over_committed" | "node_tenancy_mismatch" | "platform_mismatch" | "macos_guest_limit" | "preemption_required" | "no_role" | "architecture_mismatch" | "insufficient_cpu" | "insufficient_memory" | "insufficient_disk" | "insufficient_gpu_memory" | "insufficient_failover_reserve" | "failover_reserve_occupied" | "budget_cpu_exceeded" | "budget_memory_exceeded" | "budget_disk_exceeded" | "budget_gpu_memory_exceeded" | "invalid_failover_reserve" | "permanent_quota" | "permanent_busy" | "permanent_management_conflict" | "permanent_report_authority" | "permanent_report_stale" | "permanent_placement_stale" | "ephemeral_intent_conflict" | "ephemeral_transition" | "ephemeral_quota" | "ephemeral_clock_unavailable" | "service_clock_unavailable" | "ephemeral_policy_denied" | "ephemeral_unsatisfiable" | "ephemeral_admission_changed" | "internal" | "unavailable" | "voter_required" | "loss_retention_full" | "control_quorum_unavailable" | "control_leader_required" | "control_leader_address_unavailable" | "enrolment_unavailable";
         /** @description Internal refusal when an issuing control node or CA fingerprint does not match the trust bundle. */
         EnrolmentProblem: components["schemas"]["Problem"] & {
             /** @constant */
@@ -2612,7 +2766,7 @@ export interface components {
                     /** @constant */
                     status?: 400;
                     /** @enum {unknown} */
-                    code?: "volume_size_invalid" | "invalid_request" | "invalid_path";
+                    code?: "volume_size_invalid" | "invalid_request" | "invalid_path" | "ingress_invalid" | "ingress_refresh_rate_too_low" | "ingress_wildcard_address" | "ingress_loopback_address" | "ingress_mesh_address" | "ingress_project_address" | "ingress_address_denied";
                 };
             };
         };
@@ -2640,7 +2794,7 @@ export interface components {
                     /** @constant */
                     status?: 403;
                     /** @enum {unknown} */
-                    code?: "volume_report_authority" | "forbidden" | "origin_rejected" | "certificate_change_forbidden" | "permission_denied";
+                    code?: "volume_report_authority" | "forbidden" | "origin_rejected" | "certificate_change_forbidden" | "permission_denied" | "ingress_port_not_delegated";
                 };
             };
         };
@@ -2696,7 +2850,7 @@ export interface components {
                     /** @constant */
                     status?: 409;
                     /** @enum {unknown} */
-                    code?: "volume_shrink" | "volume_topology_unsupported" | "volume_quota" | "volume_contribution" | "volume_referenced" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "volume_report_stale" | "permanent_quota" | "permanent_busy" | "permanent_management_conflict" | "permanent_report_authority" | "permanent_report_stale" | "permanent_placement_stale" | "ephemeral_intent_conflict" | "ephemeral_transition" | "ephemeral_quota" | "ephemeral_policy_denied" | "ephemeral_unsatisfiable" | "ephemeral_admission_changed" | "operation_conflict" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "stale_incarnation" | "last_control_node" | "control_membership_required" | "node_has_reservations" | "node_has_direct_reservations" | "node_identity_in_use" | "role_has_reservations" | "node_not_active" | "failover_reserve_occupied" | "lease_key_already_issued" | "conflict" | "cancelled" | "control_checkpoint_required" | "control_leaf_key_inactive";
+                    code?: "volume_shrink" | "volume_topology_unsupported" | "volume_quota" | "volume_contribution" | "volume_referenced" | "volume_not_ready" | "volume_writer_busy" | "volume_detach_held" | "volume_report_stale" | "permanent_quota" | "permanent_busy" | "permanent_management_conflict" | "permanent_report_authority" | "permanent_report_stale" | "permanent_placement_stale" | "ephemeral_intent_conflict" | "ephemeral_transition" | "ephemeral_quota" | "ephemeral_policy_denied" | "ephemeral_unsatisfiable" | "ephemeral_admission_changed" | "operation_conflict" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "stale_incarnation" | "last_control_node" | "control_membership_required" | "node_has_reservations" | "node_has_direct_reservations" | "node_identity_in_use" | "role_has_reservations" | "node_not_active" | "failover_reserve_occupied" | "lease_key_already_issued" | "conflict" | "cancelled" | "control_checkpoint_required" | "control_leaf_key_inactive" | "ingress_already_published" | "ingress_port_taken" | "ingress_route_limit" | "ingress_listener_limit" | "ingress_attachment_unavailable" | "host_project_network_limit" | "project_host_addresses_exhausted" | "project_host_slices_exhausted" | "project_network_pool_exhausted" | "project_network_cleanup_pending" | "ingress_node_unavailable" | "ingress_platform_unavailable" | "ingress_withdrawal_pending" | "ingress_claim_stale";
                 };
             };
         };
@@ -4805,6 +4959,404 @@ export interface operations {
             410: components["responses"]["Problem410"];
             413: components["responses"]["Problem413"];
             415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getIngressLimits: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IngressLimits"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    setIngressLimits: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IngressLimits"];
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getIngressAddresses: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                nodeId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IngressAddresses"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    setIngressAddresses: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                nodeId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IngressAddresses"];
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getIngressDelegation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IngressDelegation"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    setIngressDelegation: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IngressDelegation"];
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getIngressPermission: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                projectMemberId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IngressPermission"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    setIngressPermission: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                projectMemberId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IngressPermission"];
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getIngressPublication: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    /** @description Publication generation when a claim exists. */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IngressStatus"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    publishIngress: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IngressPublish"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    /** @description Publication generation when a claim exists. */
+                    ETag?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IngressStatus"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    withdrawIngress: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+                /** @description Strong ETag of the resource, including quotation marks. */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                organisationId: components["schemas"]["Id"];
+                projectId: components["schemas"]["Id"];
+                resourceId: components["schemas"]["Id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Accepted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            412: components["responses"]["Problem412"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            428: components["responses"]["Problem428"];
             429: components["responses"]["Problem429"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];

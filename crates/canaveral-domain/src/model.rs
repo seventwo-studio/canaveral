@@ -492,6 +492,42 @@ pub struct SetupGrant {
     rename_all_fields = "camelCase"
 )]
 pub enum Mutation {
+    IssueIngressProjection {
+        node: NodeActor,
+        identity_revision: Version,
+        observations: crate::IngressObservations,
+    },
+    SetIngressLimits {
+        limits: crate::IngressLimits,
+    },
+    SetIngressAddresses {
+        node_id: Uuid,
+        addresses: Vec<std::net::IpAddr>,
+    },
+    SetIngressDelegation {
+        project: ProjectScope,
+        ranges: Vec<crate::IngressPortRange>,
+    },
+    SetIngressPermission {
+        member: Object,
+        allowed: bool,
+    },
+    PublishIngress {
+        route: Object,
+        binds: Vec<crate::IngressBind>,
+        route_generation: Version,
+    },
+    WithdrawIngress {
+        route: Object,
+    },
+    /// A node reports a durable retirement floor after closing the listener
+    /// and all its streams. Control may instead apply a confirmed fence.
+    ConfirmIngressWithdrawal {
+        route: Object,
+        node: NodeActor,
+        identity_revision: Option<Version>,
+        generation: Version,
+    },
     RemotePlacement {
         controller: NodeActor,
         time: crate::PlacementTime,
@@ -928,6 +964,8 @@ pub enum Command {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Applied {
+    IngressProjection(Box<crate::IngressProjection>),
+    IngressStatus(crate::IngressStatus),
     Resource(Resource),
     Session(Session),
     /// The hold a preemption command took or found for its trigger, or none
@@ -1084,6 +1122,28 @@ errors! {
     CapabilityDeadlineExceeded => ("deadline_exceeded", 504, "Capability deadline exceeded"),
     CapabilityIo => ("io", 502, "Target capability I/O failed"),
     CapabilitySshHostKeyChanged => ("ssh_host_key_changed", 502, "SSH host key changed"),
+    IngressRefreshRateTooLow => ("ingress_refresh_rate_too_low", 400, "Ingress requires at least four refreshes per node per five seconds"),
+    IngressAlreadyPublished => ("ingress_already_published", 409, "The route already has a TCP publication"),
+    IngressInvalid => ("ingress_invalid", 400, "Invalid TCP publication"),
+    IngressWildcardAddress => ("ingress_wildcard_address", 400, "A wildcard cannot be a listener address"),
+    IngressLoopbackAddress => ("ingress_loopback_address", 400, "A loopback address cannot be a listener address"),
+    IngressMeshAddress => ("ingress_mesh_address", 400, "A mesh address cannot be a listener address"),
+    IngressProjectAddress => ("ingress_project_address", 400, "A project address cannot be a listener address"),
+    IngressAddressDenied => ("ingress_address_denied", 400, "Listener address is not allowed"),
+    IngressPortNotDelegated => ("ingress_port_not_delegated", 403, "Port is outside the project delegation"),
+    IngressPortTaken => ("ingress_port_taken", 409, "Port is already reserved"),
+    IngressRouteLimit => ("ingress_route_limit", 409, "Project publication limit reached"),
+    IngressListenerLimit => ("ingress_listener_limit", 409, "Ingress node listener limit reached"),
+    HostProjectNetworkLimit => ("host_project_network_limit", 409, "The node has reached its project slice limit"),
+    ProjectHostAddressesExhausted => ("project_host_addresses_exhausted", 409, "The project slice has no free addresses"),
+    ProjectHostSlicesExhausted => ("project_host_slices_exhausted", 409, "The project has no free host slices"),
+    ProjectNetworkPoolExhausted => ("project_network_pool_exhausted", 409, "The installation has no free project networks"),
+    ProjectNetworkCleanupPending => ("project_network_cleanup_pending", 409, "Project network cleanup is still pending"),
+    IngressAttachmentUnavailable => ("ingress_attachment_unavailable", 409, "Ingress attachment could not be reserved"),
+    IngressPlatformUnavailable => ("ingress_platform_unavailable", 409, "The ingress node has no live forwarding platform"),
+    IngressNodeUnavailable => ("ingress_node_unavailable", 409, "Ingress node is unavailable"),
+    IngressWithdrawalPending => ("ingress_withdrawal_pending", 409, "Listener withdrawal has not been proved"),
+    IngressClaimStale => ("ingress_claim_stale", 409, "Publication generation changed"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
     VoterRequired => ("voter_required", 503, "Send the request to a control voter"),

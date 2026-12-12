@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, isAbsolute, join, parse } from "node:path";
+import { dirname, isAbsolute, join, normalize, parse } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Plugin } from "vite";
 
@@ -17,7 +17,9 @@ const upstreamLicenses = new Map([
 const noticeName = /^(?:notice|copyrightnotice)(?:\.(?:md|txt))?$/i;
 
 function packageDirectory(file: string) {
-  let directory = dirname(file);
+  // Vite uses forward slashes even on Windows. Match Node's native paths
+  // before deduplicating modules that are also resolved explicitly.
+  let directory = dirname(normalize(file));
   while (directory !== parse(directory).root) {
     if (existsSync(join(directory, "package.json"))) return directory;
     directory = dirname(directory);

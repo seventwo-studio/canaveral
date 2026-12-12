@@ -19,6 +19,7 @@ pub use capability_host::remote as capability_channel;
 mod dashboard;
 mod diagnostics;
 mod host;
+pub mod ingress;
 mod limits;
 pub mod reconcile;
 mod transport;

@@ -429,6 +429,9 @@ pub struct PermanentResource {
     /// desired replica slot. Never stored: publishing clears it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replica_steps: Vec<ReplicaSteps>,
+    /// Derived publication state on single-resource reads only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ingress_routes: Vec<crate::IngressStatus>,
 }
 
 /// The public steps of one service replica slot.

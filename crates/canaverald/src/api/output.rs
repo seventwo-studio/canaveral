@@ -415,6 +415,7 @@ mod tests {
             revoked: false.into(),
             changed: AtomicUsize::default(),
             service: PermanentResource {
+                ingress_routes: vec![],
                 id: object.id,
                 project,
                 version: 1,

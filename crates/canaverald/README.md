@@ -710,6 +710,8 @@ sudo canaverald host-executor --state-dir "$STATE" --queue "$QUEUE" \
 For an executor managed by a service, restart its existing unit in place
 of the foreground `host-executor` command.
 
+Follow [the TCP publication commands](../../docs/core/ingress.md) to enable and operate ingress on a routed host.
+
 The hosted `core/foundation` job tests plan fetches over mTLS in
 [`mesh_plans_follow_committed_rotation_and_removal_over_mtls`](src/node_enrolment/control.rs).
 It also sends a plan request through the visitor TLS lane without an

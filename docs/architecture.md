@@ -593,6 +593,15 @@ For installations with no public address, a **tunnel provider** publishes a
 route through an external edge instead. Providers are adapters behind one
 interface.
 
+The project connection cap applies across the installation (D49). The
+control role commits equal per-node shares across a project's ingress nodes.
+The lowest node ID receives the remainder. A lone node receives the entire
+cap. During a change, retained nodes continue at the smaller of the old
+and new shares. New nodes wait until incompatible grants expire. A reduced
+cap takes effect once those grants fit the new split. Uneven traffic can
+exhaust an individual node's share while another node still has room. The
+route reports that refusal to the project.
+
 The ingress engine and the first tunnel provider are
 [adopted defaults](#adopted-defaults) (A3).
 
@@ -1116,3 +1125,10 @@ it differed from the offered options.
 | D42 | Project endpoint read authority and budget (9 December 2026) | Read from a dedicated single-voter committed snapshot with no leader barrier. Keep the generic read contract. Admit eight active projects per node and one read per project per 700 ms, for at most 64 admitted reads per node per five seconds. Report a placement refusal at the project limit and log endpoint rate limiting at warn level. |
 | D43 | Tenant containers on a dedicated control node (2026-12-09) | A control node dedicated to one organisation may run tenant containers regardless of how many organisations the installation hosts. Document the shared-kernel risk. A kernel or runtime escape there can expose the cluster CA key and every organisation's state in the control database. Operators who host more than one organisation should keep control nodes free of tenant containers. |
 | D44 | Container output custody (9 December 2026) | The executor keeps a node-local tail of stdout and stderr. It retains the bounded last exit output while the same host holds the replica slot. Control authenticates the project reader, then relays a bounded read to that host over the enrolled TLS channel. Output can contain tenant secrets. It never enters replicated state, control logs, snapshots or backups. The service read names a missing tail or unreachable host. |
+| D45 | TCP ingress scope (9 December 2026) | Publish public TCP service ports first. Add hostname routing, TLS and certificates in a separate slice. Keep connection matching separate from backend selection. Existing route records remain inert until explicitly published. |
+| D46 | Publication authority (9 December 2026) | The operator delegates port ranges to projects and configures exact allowed bind addresses on each ingress node. Project owners grant and revoke publication permission per member. It is independent of ordinary permanent-resource writes. A project claims a port exclusively across the installation and chooses explicit addresses from the node allowlists. Refuse wildcard, loopback, mesh and project-network addresses. |
+| D47 | Ingress backend access (9 December 2026) | Control reserves an attachment on a committed routed project slice for the ingress node. It counts against the node's eight-project limit. Expiring authority allows access to the published service's exact replica permits and named backend port. |
+| D48 | Ingress balancing and withdrawal (9 December 2026) | Rotate new connections over ready, reachable replicas and close each withdrawn replica's existing connections. Stop at the ingress node's lease deadline independently of daemon progress and apply missed revocations before resuming. Release claims after exact acknowledgement bound to node incarnation and claim generation once the listener and connections are closed, or after confirmed fencing and the listener deadline. API deletion or expiry alone releases no claim. |
+| D49 | Ingress budgets (9 December 2026) | By default allow 16 published routes and 1,024 concurrent connections per project, 64 listeners and 8,192 concurrent connections per ingress node, and bound projection refreshes. The operator can adjust these limits. Refusals name the exhausted limit. The lead interprets the project cap as installation-wide. Commit equal shares across each project’s ingress nodes, and give the lowest node ID the remainder. During changes, retained nodes continue at the smaller of the old and new shares. New nodes wait for incompatible grants to expire. A reduced project cap takes effect after outstanding grants fit the new split. |
+| D51 | Ingress formats (9 December 2026) | On integration use SQLite schema and state 49, Raft format 46, snapshot magic `CNVSNP41`, frame magic `CNVU` and TLS ALPN `canaveral-store/29`. Refuse incompatible formats in both directions. Version and authenticate the ingress projection separately. Advance the network checkpoint only if its persisted intents change. |
+| D52 | TCP ingress lifetimes (9 December 2026) | Admit new connections for up to three seconds after a fresh projection. Existing connections can continue to the earlier of the node lease or grant deadline less the 11-second margin. Withdrawn backends stop immediately. Require at least four refreshes per node per five seconds. The operator sets a connection idle timeout of 1 through 86,400 seconds, with a default of 60 seconds. Per-route idle timeout control remains an open owner decision. |

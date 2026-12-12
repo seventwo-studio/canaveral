@@ -23,6 +23,7 @@ use uuid::Uuid;
 mod control;
 pub(crate) mod executor;
 mod first_placement;
+mod ingress;
 mod member;
 pub(crate) mod mesh;
 mod output;
@@ -226,6 +227,9 @@ enum Request {
     MeshV1 {
         request: mesh::Request,
     },
+    IngressV1 {
+        request: ingress::Request,
+    },
     PlacementV1 {
         request: placement::Request,
     },
@@ -242,6 +246,7 @@ impl Request {
             | Self::Checkpoint { .. }
             | Self::Heartbeat { .. }
             | Self::MeshV1 { .. }
+            | Self::IngressV1 { .. }
             | Self::PlacementV1 { .. }
             | Self::OutputPollV1 { .. } => Err(crypto_error()),
         }
@@ -299,6 +304,9 @@ enum Reply {
     },
     MeshV1 {
         plan: mesh::Plan,
+    },
+    IngressV1 {
+        reply: ingress::Reply,
     },
     PlacementV1 {
         reply: placement::Reply,
@@ -476,16 +484,39 @@ async fn read_frame<T: DeserializeOwned>(
     stream: &mut (impl AsyncRead + Unpin),
     limit: usize,
 ) -> Result<T, Failure> {
-    let length = stream.read_u32().await.map_err(|_| Failure::Network)? as usize;
+    read_frame_detailed(stream, limit)
+        .await
+        .map_err(|error| match error {
+            FrameReadError::Length | FrameReadError::Payload => Failure::Network,
+            FrameReadError::Size => local("invalid node protocol message size"),
+            FrameReadError::Decode => local("invalid node protocol message"),
+        })
+}
+
+enum FrameReadError {
+    Length,
+    Size,
+    Payload,
+    Decode,
+}
+
+async fn read_frame_detailed<T: DeserializeOwned>(
+    stream: &mut (impl AsyncRead + Unpin),
+    limit: usize,
+) -> Result<T, FrameReadError> {
+    let length = stream
+        .read_u32()
+        .await
+        .map_err(|_| FrameReadError::Length)? as usize;
     if length == 0 || length > limit {
-        return Err(local("invalid node protocol message size"));
+        return Err(FrameReadError::Size);
     }
     let mut bytes = vec![0; length];
     stream
         .read_exact(&mut bytes)
         .await
-        .map_err(|_| Failure::Network)?;
-    serde_json::from_slice(&bytes).map_err(|_| local("invalid node protocol message"))
+        .map_err(|_| FrameReadError::Payload)?;
+    serde_json::from_slice(&bytes).map_err(|_| FrameReadError::Decode)
 }
 
 async fn write_frame<T: Serialize>(

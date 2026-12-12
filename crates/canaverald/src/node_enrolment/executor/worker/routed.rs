@@ -26,8 +26,8 @@ pub(super) fn prefix_refresh(host: &Host) -> Result<Option<threads::Polling>, Fa
 pub(super) struct Settings {
     namespace: PathBuf,
     pub(super) interface: String,
-    mesh_runtime: PathBuf,
-    project_guard: PathBuf,
+    pub(super) mesh_runtime: PathBuf,
+    pub(super) project_guard: PathBuf,
 }
 
 impl Settings {
@@ -105,7 +105,7 @@ impl Sweep {
 }
 
 impl Host {
-    fn network_sync(
+    pub(super) fn network_sync(
         &self,
         change: Option<placement::NetworkChange>,
         work: Option<PermanentWork>,

@@ -279,6 +279,37 @@ equivalent host-owned attachment and filtering engine. The contract, journal
 and resolver tests run on all three platforms. The Ubuntu packet fixture
 uses separate network and mount namespaces and a synthetic uplink.
 
+## Routed ingress attachments
+
+The host executor can own a TCP ingress attachment alongside its workload
+attachments. It installs the committed project source address in a private
+network namespace and attaches the veth to the existing routed project bridge.
+The mesh-side veth and its peer disable IPv6 address generation before link-up.
+In the mesh namespace, the attachment adds a port to the bridge. The bridge
+has the usual connected IPv4 /26. The same-project /20 route via the bridge
+gateway lives inside the private attachment namespace.
+
+The existing project bridge and mesh guards still apply. The private
+namespace adds a default-drop inet table. It allows TCP only between the
+assigned source and the exact projected backend IP and port. New backend
+connections require fresh authority. Established connections have the earlier
+cutoff of the backend's readiness, the node lease and the forwarding grant.
+The public TCP listener binds to an explicitly approved address in the host
+namespace. The ingress worker never bridges the public and project networks.
+
+The executor records the attachment identity before creating it. A restart
+drops the old sockets and lets the journal recover or remove their veths.
+A confirmed fence stops routing the old slice. The ingress source address
+stays reserved until its grant expires or control receives exact withdrawal
+proof, even when the publication can no longer be served.
+
+Ingress gate rules combine a Linux set timeout with an absolute
+`meta time` cutoff. Set timeouts bound forwarding while the kernel is awake
+and still expire if wall time moves backwards. The wall cutoff covers
+suspend, when jiffies can stop. This combination assumes wall time is
+maintained across suspend. The Rust reactor separately checks Linux
+`CLOCK_BOOTTIME`, which includes suspend, against its grant deadline.
+
 ## Routed Linux hosts
 
 Control allocates a /20 from `10.128.0.0/12` for each active project, up to 256.
@@ -332,7 +363,10 @@ endpoint is missing in the daemon's namespace, which the daemon checks on
 every refresh; see
 [mesh route loss](../../crates/canaverald/README.md#provision-a-routed-namespace-on-each-linux-host). A remote address therefore stops being answered
 within about two seconds of the worker closing its gate, including when a
-repair closes it or a busy worker stops replying. To keep these reads cheap,
+repair closes it or a busy worker stops replying. TCP ingress
+reaches remote backends through the same read and takes its admission
+grant from the same report under the same bound, so remote replicas leave its
+backend set on the same signal. To keep these reads cheap,
 the worker reads WireGuard handshake times for status at most every three
 seconds; the ages it reports are still computed when asked.
 Workloads have no WAN egress through this routed mode.
@@ -356,9 +390,11 @@ other mode already confirmed is acknowledged without being observed again.
 
 To switch a host:
 
-1. Remove, or move to other hosts, every service replica placed on it.
-   There is no operator drain hold for hosts yet. A replica that stays
-   keeps its network, and step 3 names it.
+1. Remove, or move to other hosts, every service replica placed on it,
+   and [withdraw](ingress.md#withdraw-the-publication) every ingress
+   publication bound to it. There is no operator drain hold for hosts yet.
+   A replica or ingress attachment that stays keeps its network, and
+   step 3 names it.
 2. Keep the executor running in its current mode while its cleanup sweep
    removes each empty network. A committed retirement waits three seconds
    before its cleanup. If the host stops before control acknowledges a

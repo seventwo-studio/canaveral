@@ -98,6 +98,7 @@ pub struct Query {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QueryKind {
+    Ingress(crate::IngressQuery),
     ServicePlacement {
         object: Object,
         replica: u16,
@@ -263,6 +264,11 @@ pub struct GrantCandidatePage {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum View {
+    IngressLimits(crate::IngressLimits),
+    IngressAddresses(Vec<std::net::IpAddr>),
+    IngressDelegation(Vec<crate::IngressPortRange>),
+    IngressPermission(bool),
+    IngressStatus(crate::IngressStatus),
     ServicePlacement {
         images_pinned: bool,
         registry_allowed: bool,

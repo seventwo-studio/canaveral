@@ -417,6 +417,7 @@ departing-voter dispositions, domain-effect versions and trust archives.
 Schema and state 43, Raft 40 and `CNVSNP35` add leader-proven internal
 commands, renewal confirmations and the loss prefix hold.
 Schema and state 44, Raft 41 and `CNVSNP36` add protected executions.
+Schema and state 49, Raft 46 and `CNVSNP41` persist ingress delegations, claims and attachments.
 Schema and state 48, Raft 45 and `CNVSNP40` persist project network allocations.
 Schema and state 47, Raft 44 and `CNVSNP39` bound container admissions to the
 launch digest and record proven absence. Schema and state 46, Raft 43 and

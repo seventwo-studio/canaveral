@@ -11290,6 +11290,172 @@ coverage:
       - job: core/foundation-web-portable
         tests: *safe-config-tests
 
+  - capabilities:
+      - cli:ingress
+      - cli:ingress operator
+      - cli:ingress operator limits
+      - cli:ingress operator set-limits
+      - cli:ingress operator addresses
+      - cli:ingress operator set-addresses
+      - cli:ingress operator delegation
+      - cli:ingress operator set-delegation
+      - cli:ingress project
+      - cli:ingress project permission
+      - cli:ingress project grant
+      - cli:ingress project revoke
+      - cli:ingress project show
+      - cli:ingress project publish
+      - cli:ingress project withdraw
+      - cli:service
+      - cli:service show
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::cli::tests::subcommand_inventory
+          - canaverald-bin::cli::ingress_client::tests::ingress_client_uses_the_public_operator_and_project_resources
+          - http::ingress_cases::publication_rechecks_permission_before_replay
+  - capabilities:
+      - feature:ingress-native-packet-isolation-and-withdrawal
+      - feature:ingress-attachment-passes-the-mesh-route-check
+      - feature:ingress-native-deadline-and-recovery
+      - feature:ingress-remote-mesh-mss
+    checks:
+      - job: core/host-executor-native
+        tests:
+          - canaverald-bin::node_enrolment::executor::worker::ingress::native::routed_ingress_admits_exact_ports_and_withdraws_before_address_reuse
+  - capabilities:
+      - feature:ingress-kernel-cutoff-rounding
+    checks:
+      - job: core/project-network
+        tests:
+          - canaveral_network::ingress_deadline::tests::ingress_cutoff_remains_live_after_a_readback_crosses_the_second_boundary
+  - capabilities:
+      - feature:ingress-executor-retry-and-fair-cleanup
+    checks:
+      - job: core/host-executor-native
+        tests:
+          - canaverald-bin::node_enrolment::executor::worker::ingress::tests::ingress_platform_retries_startup_after_a_local_failure
+          - canaverald-bin::node_enrolment::executor::worker::ingress::tests::obsolete_ingress_cleanup_rotates_past_a_held_row
+  - capabilities:
+      - command:IssueIngressProjection
+      - feature:ingress-exact-ready-backend-projection
+      - feature:ingress-global-project-connection-shares
+      - feature:ingress-authenticated-projection-wire
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::ingress_projection::ingress_projection_pins_named_ready_backends_and_waits_for_share_expiry
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::ingress_projection::committed_clock_releases_fenced_ingress_claims_only_after_each_grant
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::ingress_projection::ingress_only_node_prepares_before_receiving_a_routed_publication
+          - canaveral_domain::apply::cluster_tests::permanent_tests::remote_service_tests::ingress_projection::authenticated_ineligible_ingress_node_receives_and_acknowledges_withdrawal
+          - canaveral_domain::apply::ingress::budget::tests::project_share_division_is_deterministic_and_conserves_capacity
+          - canaveral_domain::apply::ingress::budget::tests::retained_ingress_shares_conserve_capacity_across_layout_and_cap_changes
+          - canaveral_domain::apply::ingress::budget::tests::live_ingress_grants_conserve_the_committed_cap_across_small_histories
+          - command_roundtrip::command_roundtrip
+          - canaverald-bin::node_enrolment::ingress::tests::ingress_wire_binds_version_nonce_controller_and_exact_recipient
+          - canaverald-bin::node_enrolment::ingress::tests::ingress_wire_reports_the_failed_reply_stage
+          - canaverald-bin::node_enrolment::control::renewal_tests::ingress_snapshot_uses_authenticated_ingress_node_over_mtls
+  - capabilities:
+      - feature:ingress-tcp-forwarding-deadline-and-budgets
+      - feature:ingress-refresh-admission
+      - feature:ingress-max-node-status-freshness
+      - feature:ingress-ack-refresh-budget-and-io-retry
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::ingress::tests::ingress_policy_rejects_stale_or_foreign_projection_and_uses_earliest_deadline
+          - canaverald::ingress::tests::ingress_tcp_rotates_exact_backends_and_closes_withdrawn_streams
+          - canaverald::ingress::tests::ingress_tcp_enforces_node_limit_and_joins_streams_before_withdrawal_proof
+          - canaverald::ingress::tests::ingress_tcp_freshness_stops_new_connections_and_preserves_a_granted_stream
+          - canaverald::ingress::tests::ingress_tcp_retains_a_flow_on_an_unvisited_gate_without_extending_it
+          - canaverald::ingress::tests::ingress_tcp_uses_the_configured_idle_timeout
+          - canaverald::ingress::tests::ingress_descriptor_budget_counts_both_stream_ends_and_listeners
+          - canaverald::ingress::tests::ingress_accept_recovers_after_transient_socket_errors
+          - canaverald::ingress::tests::ingress_tcp_installed_listener_recovers_from_a_transient_accept_error
+          - canaverald::ingress::tests::public_ingress_bind_refuses_wildcard_loopback_and_mapped_loopback
+          - canaverald-bin::node_enrolment::ingress::tests::ingress_withdrawal_journal_recovers_and_discards_an_older_incarnation
+          - canaverald-bin::node_enrolment::ingress::tests::ingress_withdrawal_acks_share_one_refresh_budget
+          - canaverald-bin::node_enrolment::ingress::tests::ingress_reports_every_listener_in_one_bounded_request
+          - canaveral_domain::apply::ingress::projection::tests::complete_ingress_status_stays_serving_at_the_maximum_node_limit
+          - canaverald-bin::node_enrolment::ingress::tests::ingress_driver_retries_after_a_withdrawal_journal_io_error
+          - canaverald-bin::node_enrolment::control::ingress_control::tests::refresh_limit_is_rolling_configurable_and_node_scoped
+  - capabilities:
+      - feature:tcp-ingress-publication-authority
+      - query:Ingress
+      - command:SetIngressLimits
+      - command:SetIngressAddresses
+      - command:SetIngressDelegation
+      - command:SetIngressPermission
+      - command:PublishIngress
+      - command:WithdrawIngress
+      - command:ConfirmIngressWithdrawal
+      - error:ingress_invalid
+      - error:ingress_already_published
+      - error:ingress_refresh_rate_too_low
+      - error:ingress_wildcard_address
+      - error:ingress_loopback_address
+      - error:ingress_mesh_address
+      - error:ingress_project_address
+      - error:ingress_address_denied
+      - error:ingress_port_not_delegated
+      - error:ingress_port_taken
+      - error:ingress_route_limit
+      - error:ingress_listener_limit
+      - error:ingress_attachment_unavailable
+      - error:host_project_network_limit
+      - error:project_host_addresses_exhausted
+      - error:project_host_slices_exhausted
+      - error:project_network_pool_exhausted
+      - error:project_network_cleanup_pending
+      - error:ingress_node_unavailable
+      - error:ingress_platform_unavailable
+      - error:ingress_withdrawal_pending
+      - error:ingress_claim_stale
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::testing::tests::memory_store_ingress_conforms
+          - canaveral_store::tests::sqlite_store_ingress_conforms
+          - canaveral_domain::apply::ingress::tests::fence_requires_the_exact_claim_and_its_grant_deadline
+          - canaveral_domain::apply::ingress::tests::ingress_allocations_for_multiple_hosts_compose_in_one_transaction
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - api:getIngressLimits
+      - api:setIngressLimits
+      - api:getIngressAddresses
+      - api:setIngressAddresses
+      - api:getIngressDelegation
+      - api:setIngressDelegation
+      - api:getIngressPermission
+      - api:setIngressPermission
+      - api:getIngressPublication
+      - api:publishIngress
+      - api:withdrawIngress
+    checks:
+      - job: core/foundation
+        tests:
+          - http::openapi_conformance
+          - http::tenant_matrix
+          - http::ingress_cases::publication_rechecks_permission_before_replay
+  - capabilities:
+      - feature:ingress-store-format
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::wire::frame_parser_refuses_predecessor_magic_with_valid_header
+          - canaveral_store::snapshot::format_version_is_checked_independently_of_checksum
+          - canaveral_store::tests::ingress_records_survive_snapshot_install
+          - canaveral_store::tests::foreign_or_newer_store_refused
+          - canaveral_store::replication::tests::tls_processes::obsolete_alpn_is_refused_as_a_version_mismatch
+  - capabilities:
+      - feature:ingress-grant-needs-a-fresh-mesh-report
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::executor::threads::tests::refreshing_repeats_on_its_period_and_goes_stale_when_stopped
+          - canaverald-bin::node_enrolment::executor::threads::tests::a_failing_refresh_leaves_no_value
+          - canaverald-bin::node_enrolment::mesh::tests::installed_prefixes_need_a_fresh_report_with_an_open_gate
+
 unhosted:
   - capability: local-volume-native-writer-handoff
     reason: Requires production VM disk wiring and approved Linux and Apple guest I/O trials
@@ -11491,5 +11657,38 @@ uncovered:
     package: sdk/typescript
     reason: Not yet wrapped by a CanaveralClient method
   - capability: sdk-method:manageControlMembership
+    package: sdk/typescript
+    reason: Not yet wrapped by a CanaveralClient method
+  - capability: sdk-method:getIngressAddresses
+    package: sdk/typescript
+    reason: Not yet wrapped by a CanaveralClient method
+  - capability: sdk-method:getIngressDelegation
+    package: sdk/typescript
+    reason: Not yet wrapped by a CanaveralClient method
+  - capability: sdk-method:getIngressLimits
+    package: sdk/typescript
+    reason: Not yet wrapped by a CanaveralClient method
+  - capability: sdk-method:getIngressPermission
+    package: sdk/typescript
+    reason: Not yet wrapped by a CanaveralClient method
+  - capability: sdk-method:getIngressPublication
+    package: sdk/typescript
+    reason: Not yet wrapped by a CanaveralClient method
+  - capability: sdk-method:publishIngress
+    package: sdk/typescript
+    reason: Not yet wrapped by a CanaveralClient method
+  - capability: sdk-method:setIngressAddresses
+    package: sdk/typescript
+    reason: Not yet wrapped by a CanaveralClient method
+  - capability: sdk-method:setIngressDelegation
+    package: sdk/typescript
+    reason: Not yet wrapped by a CanaveralClient method
+  - capability: sdk-method:setIngressLimits
+    package: sdk/typescript
+    reason: Not yet wrapped by a CanaveralClient method
+  - capability: sdk-method:setIngressPermission
+    package: sdk/typescript
+    reason: Not yet wrapped by a CanaveralClient method
+  - capability: sdk-method:withdrawIngress
     package: sdk/typescript
     reason: Not yet wrapped by a CanaveralClient method

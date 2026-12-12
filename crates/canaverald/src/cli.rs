@@ -15,6 +15,7 @@ use std::{
 use uuid::Uuid;
 
 mod cluster;
+mod ingress_client;
 #[path = "mcp/mod.rs"]
 mod mcp;
 mod permanent;
@@ -106,7 +107,7 @@ enum Operation {
     },
     #[cfg(feature = "installer")]
     #[command(flatten)]
-    Service(crate::install_cli::ServiceCommand),
+    Installer(crate::install_cli::ServiceCommand),
     Setup {
         #[arg(long)]
         credential_file: Option<PathBuf>,
@@ -183,6 +184,16 @@ enum Operation {
         project: Uuid,
         #[command(subcommand)]
         command: volume::Command,
+    },
+    Ingress {
+        #[command(subcommand)]
+        command: ingress_client::Command,
+    },
+    Service {
+        #[command(flatten)]
+        scope: ingress_client::Scope,
+        #[command(subcommand)]
+        command: ingress_client::Service,
     },
     Permanent {
         #[arg(long)]
@@ -480,7 +491,7 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
         .map(Some);
     }
     #[cfg(feature = "installer")]
-    if let Operation::Service(command) = &command {
+    if let Operation::Installer(command) = &command {
         return command
             .run()
             .map_err(|error| Failure::Startup(error.to_string()));
@@ -545,7 +556,7 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
         Operation::NodeDefaults { command } => command.run(&api).await?,
         Operation::JoinToken { command } => command.run(&api).await?,
         #[cfg(feature = "installer")]
-        Operation::Service(_) => unreachable!(),
+        Operation::Installer(_) => unreachable!(),
         Operation::Setup {
             credential_file,
             password_file,
@@ -636,6 +647,8 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
             project,
             command,
         } => command.run(&api, organisation, project).await?,
+        Operation::Ingress { command } => command.run(&api).await?,
+        Operation::Service { scope, command } => command.run(&api, scope).await?,
         Operation::Permanent {
             organisation,
             project,
