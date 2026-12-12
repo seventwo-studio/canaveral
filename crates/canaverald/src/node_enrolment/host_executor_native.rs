@@ -1492,7 +1492,9 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
         service.containers[0].command = Some(vec!["/hello".into()]);
         service.containers[0].args = Some(vec!["fail-with-output".into()]);
         service.containers[0].health_check = None;
-        service.containers[0].restart_policy = RestartPolicy::Never;
+        // Last-exit output belongs to the reserved slot. Never releases it
+        // during cleanup, while OnFailure keeps it through restart backoff.
+        service.containers[0].restart_policy = RestartPolicy::OnFailure;
         let created = mutate(
             Mutation::CreatePermanent {
                 object: failed_object,
@@ -1568,8 +1570,8 @@ async fn enrolled_container_stops_when_its_control_grants_end() {
                             .filter(|_| execution.permit.is_none())
                     {
                         assert!(
-                            execution.restart_blocked,
-                            "never policy must suppress replacement"
+                            execution.restart_blocked && execution.restart_reserved,
+                            "restart backoff must retain the failed replica's slot"
                         );
                         assert_eq!(
                             execution.reservation,
