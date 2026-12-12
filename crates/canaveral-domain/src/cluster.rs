@@ -295,6 +295,10 @@ impl TryFrom<ControlCaWire> for PublicControlCa {
 }
 
 impl PublicControlCa {
+    pub fn from_der(certificate: &[u8]) -> Result<Self, ErrorCode> {
+        Self::from_base64(&STANDARD.encode(certificate))
+    }
+
     pub fn from_base64(certificate: &str) -> Result<Self, ErrorCode> {
         const MAX_DER_BYTES: usize = 16_384;
         if certificate.len() > MAX_DER_BYTES.div_ceil(3) * 4 {
@@ -333,7 +337,14 @@ impl PublicControlCa {
         &self.certificate
     }
 
-    pub(crate) fn shares_key_with(&self, other: &Self) -> bool {
+    pub fn certificate_der(&self) -> Vec<u8> {
+        STANDARD
+            .decode(&self.certificate)
+            .expect("validated public certificate")
+    }
+
+    /// Compare issuing keys even if a CA certificate was reissued.
+    pub fn shares_key_with(&self, other: &Self) -> bool {
         self.public_key_hash == other.public_key_hash
     }
 }

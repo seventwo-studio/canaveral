@@ -411,6 +411,15 @@ impl SqliteStore {
                 std::future::pending::<()>().await;
             }
             let marker = database.marker();
+            if let Some(options) = &replication {
+                if let Some(effect) = &options.membership_domain_effect {
+                    database.set_membership_domain_effect(Arc::clone(effect));
+                }
+                database
+                    .set_trust_transport(Arc::clone(&options.transport))
+                    .await
+                    .map_err(OpenError::Storage)?;
+            }
             let replication = replication
                 .map(|options| replication::Replication::new(database.clone(), options))
                 .transpose()
@@ -469,17 +478,23 @@ impl SqliteStore {
                 .map_err(|_| OpenError::RaftStartup)?
         {
             let member = if let Some(lane) = &self.replication {
+                let member = lane.bootstrap_member();
+                let voters = raft::Voters::new(
+                    vec![std::collections::BTreeSet::from([self.marker.node_id])],
+                    std::collections::BTreeMap::from([(self.marker.node_id, member.clone())]),
+                )
+                .map_err(|_| OpenError::RaftStartup)?;
                 lane.check_membership_policy(
                     replication::MembershipStep::Bootstrap,
                     None,
-                    None,
+                    Some(&voters),
                     None,
                 )
                 .map_err(|_| OpenError::RaftStartup)?;
                 lane.allow_campaign()
                     .await
                     .map_err(|_| OpenError::RaftStartup)?;
-                lane.bootstrap_member()
+                member
             } else {
                 raft::Member::new(self.marker.node_id)
             };
@@ -516,6 +531,12 @@ impl SqliteStore {
 
     pub fn marker(&self) -> StoreMarker {
         self.marker
+    }
+
+    /// The committed control trust view: issuers, leaf pins and endpoints.
+    /// It changes only when a membership or control entry applies.
+    pub fn applied_trust(&self) -> tokio::sync::watch::Receiver<replication::AppliedTrust> {
+        self.database.applied_trust()
     }
 
     /// Return the receive limits configured for this process.

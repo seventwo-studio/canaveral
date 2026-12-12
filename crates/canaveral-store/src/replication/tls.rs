@@ -21,7 +21,7 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
-const ALPN: &[u8] = b"canaveral-store/2";
+const ALPN: &[u8] = b"canaveral-store/3";
 const IDENTITY_PREFIX: &str = "urn:canaveral:store:";
 
 /// Mutual TLS 1.3. In addition to trust chains and key possession, the lane
@@ -173,6 +173,12 @@ impl Credentials {
 }
 
 impl Transport for TlsTransport {
+    fn active_leaf_pin(&self) -> Option<Vec<u8>> {
+        let leaf = self.credentials.lock().unwrap().leaf.clone();
+        let (_, certificate) = parse_x509_certificate(leaf.as_ref()).ok()?;
+        Some(certificate.public_key().raw.to_vec())
+    }
+
     fn identity(&self) -> PeerIdentity {
         self.identity
     }

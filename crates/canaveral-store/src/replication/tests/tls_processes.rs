@@ -24,6 +24,28 @@ const SEED: u64 = 94;
 const PREFIX: &str = "CANAVERAL_TLS_FIXTURE ";
 const LIMIT: Duration = Duration::from_secs(240);
 
+/// Records each removed control authority in the same transaction as the
+/// membership change, so a crash leaves both or neither.
+struct DomainRemovalFixture;
+
+impl MembershipDomainEffect for DomainRemovalFixture {
+    fn version(&self) -> &str {
+        "test-removal/1"
+    }
+
+    fn remove_control_authority(
+        &self,
+        rows: &mut dyn canaveral_domain::Transaction,
+        identity: PeerIdentity,
+        _: LogPosition,
+    ) -> canaveral_domain::StorageResult<()> {
+        rows.put(
+            canaveral_domain::RecordKey::AssignmentNode(identity.node_id),
+            canaveral_domain::Record::AssignmentNode(identity.node_id),
+        )
+    }
+}
+
 fn timing_seed() -> u64 {
     std::env::var("CANAVERAL_TLS_TEST_TIMING_SEED").map_or(SEED, |seed| {
         seed.parse()
@@ -111,6 +133,15 @@ impl Fixture {
             epoch: 1,
             incarnation: 1,
         });
+        // Child processes sign trust checkpoints with the parent's control keys.
+        for (index, key) in control_fixture_keys().iter().enumerate() {
+            write_private(
+                &directory
+                    .path()
+                    .join(format!("control-fixture-{index}.pk8")),
+                key,
+            );
+        }
         let issuer = issuer();
         write_private(&directory.path().join("ca.der"), issuer.der().as_ref());
         for (index, identity) in identities.iter().enumerate() {
@@ -291,6 +322,7 @@ async fn tls_child() {
     let managed = directory.parent().unwrap().join("managed").is_file();
     if managed {
         replication.bootstrap_ca = Some(control_ca(0));
+        replication.membership_domain_effect = Some(Arc::new(DomainRemovalFixture));
     }
     let state_dir = directory.join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
@@ -359,6 +391,7 @@ async fn tls_child() {
                             peer,
                             ca: control_ca(index),
                             endpoints: vec![format!("127.0.0.1:87{index}").parse().unwrap()],
+                            leaf_spki: None,
                         },
                     };
                     store.prepare_membership(intent.clone()).await.unwrap();
@@ -381,11 +414,13 @@ async fn tls_child() {
                     let intent = MembershipIntent {
                         operation_id: Uuid::from_u128(u128::from(revision.index) + 1000),
                         expected_revision: revision,
-                        change: MembershipChange::Transition { voters },
+                        change: MembershipChange::Transition {
+                            voters,
+                            departing: Default::default(),
+                        },
                     };
                     store.prepare_membership(intent.clone()).await.unwrap();
-                    store
-                        .apply_membership(intent.operation_id, revision)
+                    apply_test_membership(&store, intent.operation_id, revision)
                         .await
                         .unwrap()
                         .position
@@ -406,7 +441,7 @@ async fn tls_child() {
             "applyControl" => {
                 let operation_id = serde_json::from_value(request["operation"].clone()).unwrap();
                 let revision = serde_json::from_value(request["revision"].clone()).unwrap();
-                match store.apply_membership(operation_id, revision).await {
+                match apply_test_membership(&store, operation_id, revision).await {
                     Ok(receipt) => json!({"receipt":receipt}),
                     Err(error) => json!({"error":format!("{error:?}")}),
                 }
@@ -824,7 +859,7 @@ async fn refuse_foreign_certificates(fixture: &Fixture, leader: &mut Process) {
                 .with_root_certificates(roots(fixture.issuer.der().clone()))
                 .with_client_auth_cert(vec![leaf], key)
                 .unwrap();
-        config.alpn_protocols = vec![b"canaveral-store/2".to_vec()];
+        config.alpn_protocols = vec![b"canaveral-store/3".to_vec()];
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         let result = tokio::time::timeout(TEST_TIMEOUT, async {
             let socket = TcpStream::connect(target.addresses[0]).await.unwrap();
@@ -1034,7 +1069,7 @@ async fn frames_in_flight_end_when_a_certificate_expires() {
             .with_root_certificates(roots(ca.der().clone()))
             .with_client_auth_cert(vec![short], short_key)
             .unwrap();
-    config.alpn_protocols = vec![b"canaveral-store/2".to_vec()];
+    config.alpn_protocols = vec![b"canaveral-store/3".to_vec()];
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let address = server.local_addr().unwrap();
     let name = ServerName::try_from(identity(1).certificate_dns_name()).unwrap();
@@ -1249,6 +1284,9 @@ async fn control_membership_sigkill_preserves_atomic_trust() {
                     fixture.identities[0].node_id,
                     fixture.identities[1].node_id,
                 ]),
+                departing: [(fixture.identities[2].node_id, DepartingVoter::Remove)]
+                    .into_iter()
+                    .collect(),
             },
         };
         leader
@@ -1283,6 +1321,17 @@ async fn control_membership_sigkill_preserves_atomic_trust() {
             let removed = fixture.identities[2].node_id;
             let finished = point == "after-final";
             assert_eq!(config.get_node(&removed).is_none(), finished, "{point}");
+            let rows = crate::records::Rows::new(&db, None);
+            assert_eq!(
+                canaveral_domain::Reader::get(
+                    &rows,
+                    &canaveral_domain::RecordKey::AssignmentNode(removed)
+                )
+                .unwrap()
+                .is_some(),
+                finished,
+                "{point}",
+            );
             assert_eq!(
                 !evidence.trust_bundle.contains_key(&removed),
                 finished,

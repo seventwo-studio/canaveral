@@ -407,5 +407,7 @@ Schema and state 40, Raft 37 and `CNVSNP32` add control membership intents,
 effects, receipts and trust evidence.
 Schema and state 41, Raft 38 and `CNVSNP33` add service replica health,
 retiring replica spans and restart streaks.
+Schema and state 42, Raft 39 and `CNVSNP34` add leaf pins, endpoint updates,
+departing-voter dispositions, domain-effect versions and trust archives.
 Earlier markers are refused. The command envelope stays
 at 2 and the outcome envelope at 1.

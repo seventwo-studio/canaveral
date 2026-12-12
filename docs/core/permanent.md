@@ -159,8 +159,10 @@ failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
-The store requires schema and state format 41 and Raft format 38 at open
-before replay, and `CNVSNP33` at snapshot install. These add service replica
+The store requires schema and state format 42 and Raft format 39 at open
+before replay, and `CNVSNP34` at snapshot install. These add leaf pins,
+endpoint updates, departing-voter dispositions, domain-effect versions and
+trust checkpoint archives to formats 41, 38 and `CNVSNP33`, which added service replica
 health, retiring replica spans and restart streaks to formats 40, 37 and
 `CNVSNP32`, which added control membership intents, effects, receipts and
 trust evidence. Formats 39, 36 and `CNVSNP31`

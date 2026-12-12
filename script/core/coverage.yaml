@@ -946,6 +946,7 @@ coverage:
           - canaveral_store::replication::admission::tests::control_entries_have_explicit_relay_classes
           - canaveral_store::replication::tests::control_proposal_is_refused_on_inbound_append
           - canaveral_store::replication::tests::abort_before_joint_is_replay_safe_and_survives_snapshot
+          - canaveral_store::replication::tests::abort_releases_a_stalled_membership_intent
           - canaveral_store::replication::tests::control_membership_resumes_and_preserves_exact_evidence
           - canaveral_store::replication::tests::tls_processes::control_membership_sigkill_preserves_atomic_trust
   - capabilities:
@@ -957,6 +958,47 @@ coverage:
           - canaveral_store::replication::tests::control_membership_resumes_and_preserves_exact_evidence
           - canaveral_store::replication::tests::tls_processes::control_membership_sigkill_preserves_atomic_trust
           - canaveral_store::replication::tests::uncommitted_membership_fork_never_yields_trust_evidence
+  - capabilities:
+      - trait:MembershipDomainEffect.version
+      - trait:MembershipDomainEffect.remove_control_authority
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::tls_processes::control_membership_sigkill_preserves_atomic_trust
+          - canaveral_store::replication::tests::replica_refuses_membership_with_a_different_domain_effect_version
+  - capabilities:
+      - trait:Transport.apply_trust
+      - trait:Transport.active_leaf_pin
+      - membership-error:LeafKeyInactive
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::leaf_rotation_waits_for_offline_learner_to_apply_overlap
+          - canaveral_store::replication::tests::committed_endpoint_update_supplies_the_leader_api_address
+          - canaveral_store::replication::control::checkpoint_bytes_golden
+  - capabilities:
+      - membership-op:leader_barrier
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::committed_endpoint_update_supplies_the_leader_api_address
+          - canaveral_store::replication::tests::aborted_receipt_and_endpoint_survive_new_leader_and_snapshot
+  - capabilities:
+      - membership-op:archive_trust_checkpoint
+      - membership-error:CheckpointRequired
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::archived_checkpoint_survives_replacement_of_the_only_old_voter
+          - canaveral_store::replication::tests::retained_evidence_keeps_evicted_anchor_and_receipts_remain_bounded
+  - capabilities:
+      - membership-error:StaleLearner
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::managed_rotation_requires_resolving_unpromoted_learners
+          - canaveral_store::replication::tests::departing_failed_voter_does_not_block_promotion
+          - canaveral_store::replication::tests::managed_membership_scripts_match_the_durable_model
   - capabilities:
       - trait:MembershipPolicy.allow
       - membership-error:PolicyRefused
