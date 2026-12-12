@@ -1208,9 +1208,15 @@ each desired replica slot has its ordinal and one of the following states.
 | --- | --- |
 | `running` | Output captured from the current execution |
 | `exited` | Output retained after a confirmed natural exit and full replica cleanup |
-| `tail_gone` | Output was requested but the replica has no available tail, for example because it has never started or its tail was evicted |
+| `tail_gone` | The replica has never started, its reservation was released, or its tail is otherwise unavailable |
 | `host_unreachable` | Control could not get a reply from the assigned host within the read budget |
 | `output_busy` | The control node reached its poll or read capacity. Retry later |
+
+Control can retrieve exit output only while the host retains the replica's
+reservation. A failed replica with `on_failure` keeps its reservation during
+restart backoff. After any exit with `never` or a successful exit with
+`on_failure`, cleanup releases the reservation and the read returns
+`tail_gone`, even before the host discards the bytes.
 
 For each available replica, `members` lists captured members by name with
 `stdout` and `stderr`. Each stream has `text` and a `truncated` marker.
